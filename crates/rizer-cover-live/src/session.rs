@@ -9,6 +9,10 @@ use rizer_rpc::{PendingId, Rpc, Status};
 use rizer_symbols::{Atom, NodeName, Pid};
 
 use crate::error::CoverLiveError;
+use crate::form_patch::{
+    FormPatchModuleState, fp_instrument_modules, fp_reset, fp_snapshot, fp_uncover_all,
+    fp_uncover_fire_and_forget,
+};
 use crate::native::{
     args_coverage_support, args_get_coverage, args_reset_coverage, args_set_coverage_mode,
     is_stdlib_module, parse_coverage_support, parse_get_coverage, parse_reset_coverage,
@@ -214,6 +218,8 @@ pub struct CoverSession<'a, A: Adapter> {
     mode: CoverageMode,
     /// Modules instrumented by this session; used for cleanup.
     instrumented: Vec<Atom>,
+    /// Per-module state for the form-patch path. Empty on the native path.
+    form_patch_states: Vec<FormPatchModuleState>,
     /// Stashed anchor pid for `end()` cleanup (see module-level anchor
     /// composition note). `None` when `AnchorPolicy::NoAnchor` or when the
     /// session already ended.
@@ -302,22 +308,19 @@ impl<'a, A: Adapter> CoverSession<'a, A> {
         let modules = resolve_module_filter(&config.module_filter, &loaded);
 
         // Instrument per the resolved path.
-        match resolved_path {
+        let form_patch_states = match resolved_path {
             CoverPath::Native => {
                 native_set_coverage_mode(rpc, adapter, config.mode, timeout)?;
+                vec![]
             }
             CoverPath::FormPatch => {
-                // Unreachable in chunk A: resolve_path returns FormPatchDeferred
-                // for form-patch. Guard here for completeness.
-                return Err(CoverLiveError::FormPatchDeferred {
-                    reason: "rizer-cover-live chunk B: form-patch instrument path",
-                });
+                fp_instrument_modules(rpc, adapter, &modules, config.mode, timeout)?
             }
             CoverPath::Auto => {
                 // resolve_path never returns Auto.
                 unreachable!("resolve_path must not return CoverPath::Auto");
             }
-        }
+        };
 
         // Update the anchor with the actual CleanupActions (one UncoverModule
         // per instrumented module). If we stashed a pid, we update via
@@ -339,6 +342,7 @@ impl<'a, A: Adapter> CoverSession<'a, A> {
             resolved_path,
             mode: config.mode,
             instrumented: modules,
+            form_patch_states,
             anchor_pid,
             ended: false,
         })
@@ -354,19 +358,30 @@ impl<'a, A: Adapter> CoverSession<'a, A> {
                 &self.instrumented,
                 timeout,
             ),
-            _ => Err(CoverLiveError::FormPatchDeferred {
-                reason: "rizer-cover-live chunk B: form-patch snapshot path",
-            }),
+            CoverPath::FormPatch => fp_snapshot(
+                self.rpc,
+                self.adapter,
+                &self.form_patch_states,
+                self.mode,
+                timeout,
+            ),
+            CoverPath::Auto => unreachable!("resolved_path is never Auto"),
         }
     }
 
     /// Zero the counters in place.
+    ///
+    /// On the form-patch path, reset re-runs `cover_instrument` to create a
+    /// fresh counter array. `counters` has no bulk-zero API; re-instrumenting
+    /// is the simplest correct choice (the source is pre-printed in the module
+    /// state; companion recompiles and reloads with fresh counters at zero).
     pub fn reset(&mut self, timeout: Duration) -> Result<(), CoverLiveError> {
         match self.resolved_path {
             CoverPath::Native => native_reset(self.rpc, self.adapter, &self.instrumented, timeout),
-            _ => Err(CoverLiveError::FormPatchDeferred {
-                reason: "rizer-cover-live chunk B: form-patch reset path",
-            }),
+            CoverPath::FormPatch => {
+                fp_reset(self.rpc, self.adapter, &self.form_patch_states, timeout)
+            }
+            CoverPath::Auto => unreachable!("resolved_path is never Auto"),
         }
     }
 
@@ -388,9 +403,18 @@ impl<'a, A: Adapter> CoverSession<'a, A> {
                 native_reset(self.rpc, self.adapter, &self.instrumented, timeout)?;
                 Ok(snap)
             }
-            _ => Err(CoverLiveError::FormPatchDeferred {
-                reason: "rizer-cover-live chunk B: form-patch snapshot_and_reset path",
-            }),
+            CoverPath::FormPatch => {
+                let snap = fp_snapshot(
+                    self.rpc,
+                    self.adapter,
+                    &self.form_patch_states,
+                    self.mode,
+                    timeout,
+                )?;
+                fp_reset(self.rpc, self.adapter, &self.form_patch_states, timeout)?;
+                Ok(snap)
+            }
+            CoverPath::Auto => unreachable!("resolved_path is never Auto"),
         }
     }
 
@@ -406,11 +430,19 @@ impl<'a, A: Adapter> CoverSession<'a, A> {
                 &self.instrumented,
                 timeout,
             )?,
-            _ => {
-                return Err(CoverLiveError::FormPatchDeferred {
-                    reason: "rizer-cover-live chunk B: form-patch end path",
-                });
+            CoverPath::FormPatch => {
+                let snap = fp_snapshot(
+                    self.rpc,
+                    self.adapter,
+                    &self.form_patch_states,
+                    self.mode,
+                    timeout,
+                )?;
+                // Uncover all modules (best-effort: first error is returned).
+                fp_uncover_all(self.rpc, self.adapter, &self.form_patch_states, timeout)?;
+                snap
             }
+            CoverPath::Auto => unreachable!("resolved_path is never Auto"),
         };
 
         // Run anchor cleanup_now if we have a stashed pid.
@@ -431,6 +463,12 @@ impl<A: Adapter> Drop for CoverSession<'_, A> {
     fn drop(&mut self) {
         if self.ended {
             return;
+        }
+        // Form-patch: fire-and-forget cover_uncover for each module. No reply
+        // wait (cannot block in Drop); peer-side anchor handles the rest if
+        // present.
+        if self.resolved_path == CoverPath::FormPatch && !self.form_patch_states.is_empty() {
+            fp_uncover_fire_and_forget(self.rpc, self.adapter, &self.form_patch_states);
         }
         // Best-effort: send cleanup_anchor without waiting for the reply.
         // We cannot block in Drop; the peer-side anchor handles the rest.

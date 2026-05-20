@@ -1,50 +1,1284 @@
-//! Form-patch instrumentation path (chunk B stub).
+//! Form-patch instrumentation path (chunk B).
 //!
-//! This module is scaffolded for chunk A. The entry-point function bodies
-//! are `unimplemented!()` pending the chunk-B companion extension, which
-//! adds `rizer_companion:compile_forms_and_load/2` and implements the
-//! rewrite + reload pipeline.
+//! Flow per module:
 //!
-//! Chunk B: form-patch path + `rizer_companion` compile-and-load helper
-//! extension.
+//! 1. RPC `code:get_object_code(Module)` -> `{Module, Binary, Filename}` or
+//!    `error`. Capture `Binary` (the original `.beam`) for use by `cover_uncover`
+//!    later.
+//! 2. Parse `Binary` via `rizer-beam-format` -> `DebugInfo::Erlang { abstract_code, .. }`.
+//!    Unwrap `{raw_abstract_v1, Forms}` wrapper when present (beam_lib compat shape).
+//! 3. `rizer_erl_ast::parse_forms(forms_term)` -> `Module`.
+//! 4. Run `rizer-erl-rewrite` `Instrument` pass with a `Custom` bump closure ->
+//!    instrumented `Module`. The closure records a site->location table.
+//! 5. `rizer_erl_ast::print_module(&module)` -> Erlang source `String` (round-trip faithful).
+//! 6. RPC `rizer_companion:cover_instrument(Module, Source::binary, NumSites)` ->
+//!    `{ok, Module}` | `{error, Reason}`.
+//!
+//! Snapshot (`cover_read`):
+//!   RPC `rizer_companion:cover_read(Module, NumSites)` -> `{ok, [Count]}` (1-based).
+//!   Map counts back via the site table to build `ModuleCoverage`.
+//!
+//! Reset:
+//!   Re-runs `cover_instrument` to create a fresh counter array. `counters` has no
+//!   bulk-zero API; re-instrumenting is the cheapest correct choice (the source was
+//!   already printed; companion recompiles and reloads).
+//!
+//! Uncover (`cover_uncover`):
+//!   RPC `rizer_companion:cover_uncover(Module, OriginalBin)` -> `ok` | `{error, _}`.
+//!   Best-effort on `Drop`.
+//!
+//! `Line` / `LineCounters` on FormPatch return `CoverModeUnsupported` (per-line
+//! sites not yet emitted; deferred to chunk-B Elixir followup).
 
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use rizer_beam_format::ParsedBeam;
+use rizer_erl_ast::{Anno, Expr, Module as ErlModule};
+use rizer_erl_rewrite::{
+    BumpArgsTemplate, BumpCall, Instrument, InstrumentContext, InstrumentSite, Pass,
+};
+use rizer_etf::{Term, TermDescription};
+use rizer_rpc::{PendingId, Rpc, Status};
 use rizer_symbols::Atom;
 
 use crate::error::CoverLiveError;
-use crate::types::{CoverageMode, CoverageSnapshot};
+use crate::types::{
+    BranchCoverage, BranchLabel, ClauseCoverage, CoverPath, CoverageMode, CoverageSnapshot,
+    FunctionCoverage, ModuleCoverage,
+};
+
+// ---------------------------------------------------------------------------
+// Per-module state retained for snapshot / reset / uncover
+// ---------------------------------------------------------------------------
+
+/// Per-site location info captured during instrumentation.
+#[derive(Debug, Clone)]
+pub(crate) struct SiteInfo {
+    /// Global zero-based per-site index (matches the counters array index).
+    pub index: u32,
+    /// Function atom.
+    pub function: Atom,
+    /// Function arity.
+    pub arity: u32,
+    /// Zero-based clause index within the function.
+    pub clause_index: u32,
+    /// Source line of the clause.
+    pub line: u32,
+}
+
+/// Everything retained for one instrumented module on the form-patch path.
+#[derive(Debug)]
+pub(crate) struct FormPatchModuleState {
+    /// Module atom.
+    pub module: Atom,
+    /// Original `.beam` bytes captured from `code:get_object_code/1`.
+    pub original_beam: Vec<u8>,
+    /// Instrumented Erlang source (for re-instrumentation on `reset`).
+    pub source: String,
+    /// Number of counter sites emitted.
+    pub num_sites: u32,
+    /// Site->location table; index `i` maps counter slot `i` to its source
+    /// location.
+    pub site_table: Vec<SiteInfo>,
+}
+
+// ---------------------------------------------------------------------------
+// Internal RPC helpers (use the session's Rpc + Adapter indirectly)
+// ---------------------------------------------------------------------------
+
+fn known_atom(s: &str) -> Atom {
+    Atom::from_utf8(s.as_bytes()).expect("statically-known atom")
+}
+
+fn a(s: &str) -> Atom {
+    known_atom(s)
+}
+
+/// Drive one pending RPC call to completion, returning the reply term.
+pub(crate) fn drive_pending<A: rizer_erldist::Adapter>(
+    adapter: &mut A,
+    rpc: &mut Rpc,
+    pending_id: PendingId,
+    timeout: Duration,
+    context: &'static str,
+) -> Result<Term, CoverLiveError> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let now = Instant::now();
+        let remaining = deadline.saturating_duration_since(now);
+        if remaining.is_zero() {
+            return Err(CoverLiveError::UnexpectedReply {
+                context,
+                term: TermDescription::Atom("timeout".to_owned()),
+            });
+        }
+        let events = adapter
+            .poll(remaining.min(Duration::from_millis(200)))
+            .map_err(|e| CoverLiveError::Adapter(e.to_string()))?;
+        for ev in &events {
+            rpc.on_event(ev);
+        }
+        while let Some(out) = rpc.take_outbound() {
+            adapter
+                .send(out)
+                .map_err(|e| CoverLiveError::Adapter(e.to_string()))?;
+        }
+        match rpc.poll(pending_id) {
+            Status::Ready(reply) => return Ok(reply),
+            Status::Pending => {
+                if Instant::now() >= deadline {
+                    return Err(CoverLiveError::UnexpectedReply {
+                        context,
+                        term: TermDescription::Atom("timeout".to_owned()),
+                    });
+                }
+            }
+            Status::Unknown => {
+                return Err(CoverLiveError::UnexpectedReply {
+                    context,
+                    term: TermDescription::OtherShape,
+                });
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Instrumentation pipeline (pure, no I/O)
+// ---------------------------------------------------------------------------
+
+/// Extract abstract forms from a parsed BEAM file's `Dbgi` chunk.
+///
+/// Returns the form-list `Term` ready to pass to `rizer_erl_ast::parse_forms`.
+/// Handles the `{raw_abstract_v1, Forms}` wrapper that `beam_lib` historically
+/// exposed: if `abstract_code` is a two-tuple `{raw_abstract_v1, Forms}`, unwrap
+/// to `Forms`. This shape is not expected from `rizer-beam-format` (it strips the
+/// wrapper), but is handled for robustness.
+pub(crate) fn extract_abstract_forms(beam_bytes: &[u8]) -> Result<Term, CoverLiveError> {
+    let parsed =
+        ParsedBeam::parse(beam_bytes).map_err(|e| CoverLiveError::InstrumentationFailed {
+            module: a("<beam>"),
+            reason: format!("beam parse error: {e}"),
+        })?;
+
+    let dbgi = parsed
+        .dbgi()
+        .ok_or_else(|| CoverLiveError::InstrumentationFailed {
+            module: a("<beam>"),
+            reason: "Dbgi chunk absent (compiled with +strip or no_debug_info)".to_owned(),
+        })?
+        .map_err(|e| CoverLiveError::InstrumentationFailed {
+            module: a("<beam>"),
+            reason: format!("Dbgi decode error: {e}"),
+        })?;
+
+    let abstract_code = match dbgi {
+        rizer_beam_format::DebugInfo::Erlang { abstract_code, .. } => abstract_code,
+        rizer_beam_format::DebugInfo::Empty => {
+            return Err(CoverLiveError::InstrumentationFailed {
+                module: a("<beam>"),
+                reason: "Dbgi chunk is empty (module compiled without debug_info)".to_owned(),
+            });
+        }
+        rizer_beam_format::DebugInfo::Elixir { .. } => {
+            return Err(CoverLiveError::InstrumentationFailed {
+                module: a("<beam>"),
+                reason: "Elixir debug info format; Erlang abstract code required for form-patch"
+                    .to_owned(),
+            });
+        }
+        rizer_beam_format::DebugInfo::Encrypted { .. } => {
+            return Err(CoverLiveError::InstrumentationFailed {
+                module: a("<beam>"),
+                reason: "Dbgi chunk is encrypted; cannot extract abstract code".to_owned(),
+            });
+        }
+        rizer_beam_format::DebugInfo::Other { backend, .. } => {
+            return Err(CoverLiveError::InstrumentationFailed {
+                module: a("<beam>"),
+                reason: format!(
+                    "unknown debug info backend `{}`; Erlang abstract code required",
+                    backend.as_str()
+                ),
+            });
+        }
+    };
+
+    // Handle {raw_abstract_v1, Forms} wrapper (beam_lib compat shape).
+    // rizer-beam-format delivers the raw abstract_code term; the parser
+    // unwraps the `{debug_info_v1, erl_abstract_code, {AbstrCode, Opts}}`
+    // envelope and hands us `AbstrCode` which should be a form list. If
+    // it's wrapped as `{raw_abstract_v1, Forms}` (legacy beam_lib path),
+    // unwrap it.
+    let forms = match &abstract_code {
+        Term::Tuple(elems) if elems.len() == 2 => {
+            if matches!(&elems[0], Term::Atom(a) if a.as_str() == "raw_abstract_v1") {
+                elems[1].clone()
+            } else {
+                abstract_code
+            }
+        }
+        _ => abstract_code,
+    };
+
+    Ok(forms)
+}
+
+/// Shared reference to the per-module site table populated by the instrument pass.
+type SiteTableRef = Arc<Mutex<Vec<SiteInfo>>>;
+
+/// Build an `Instrument` pass + a site table for the given module and mode.
+///
+/// Returns `(pass, site_table_ref)` where `site_table_ref` is populated after
+/// calling `pass.run(module)`.
+pub(crate) fn build_instrument_pass(
+    mode: CoverageMode,
+    module_name: Atom,
+) -> Result<(Instrument, SiteTableRef), CoverLiveError> {
+    // Line / LineCounters: not yet supported on form-patch.
+    if matches!(mode, CoverageMode::Line | CoverageMode::LineCounters) {
+        return Err(CoverLiveError::CoverModeUnsupported {
+            mode,
+            path: CoverPath::FormPatch,
+        });
+    }
+
+    let site_table: Arc<Mutex<Vec<SiteInfo>>> = Arc::new(Mutex::new(Vec::new()));
+    let site_table_clone = Arc::clone(&site_table);
+    let module_atom = module_name.clone();
+
+    let bump_call = BumpCall {
+        module: a("counters"),
+        function: a("add"),
+        args_template: BumpArgsTemplate::Custom(Arc::new(move |ctx: &InstrumentContext| {
+            // Record the site.
+            let info = SiteInfo {
+                index: ctx.index,
+                function: ctx.function.clone(),
+                arity: ctx.arity,
+                clause_index: ctx.clause_index,
+                line: ctx.line,
+            };
+            site_table_clone.lock().unwrap().push(info);
+
+            // Emit: counters:add(persistent_term:get({cover, Module}), Index+1, 1)
+            let anno = Anno::new(ctx.line);
+            vec![
+                // persistent_term:get({cover, Module})
+                Expr::Call {
+                    callee: Box::new(Expr::Remote {
+                        module: Box::new(Expr::Atom {
+                            value: a("persistent_term"),
+                            anno: anno.clone(),
+                        }),
+                        function: Box::new(Expr::Atom {
+                            value: a("get"),
+                            anno: anno.clone(),
+                        }),
+                        anno: anno.clone(),
+                    }),
+                    args: vec![Expr::Tuple {
+                        elements: vec![
+                            Expr::Atom {
+                                value: a("cover"),
+                                anno: anno.clone(),
+                            },
+                            Expr::Atom {
+                                value: module_atom.clone(),
+                                anno: anno.clone(),
+                            },
+                        ],
+                        anno: anno.clone(),
+                    }],
+                    anno: anno.clone(),
+                },
+                // Index+1 (counters are 1-based)
+                Expr::Integer {
+                    value: (ctx.index as i64) + 1,
+                    anno: anno.clone(),
+                },
+                // 1
+                Expr::Integer {
+                    value: 1,
+                    anno: anno.clone(),
+                },
+            ]
+        })),
+    };
+
+    let sites = match mode {
+        CoverageMode::Function | CoverageMode::FunctionCounters => {
+            vec![InstrumentSite::EveryClauseBody]
+        }
+        CoverageMode::Branch => {
+            vec![InstrumentSite::EveryBranch]
+        }
+        CoverageMode::Line | CoverageMode::LineCounters => {
+            // Already handled above; unreachable here.
+            unreachable!("Line/LineCounters guarded above")
+        }
+    };
+
+    let pass = Instrument { bump_call, sites };
+    Ok((pass, site_table))
+}
+
+/// Run the instrumentation pipeline for one module and return the
+/// `FormPatchModuleState`.
+///
+/// Pure (no I/O): takes the original `.beam` bytes, does the rewrite,
+/// returns the state including the printed source.
+pub(crate) fn instrument_module(
+    module_atom: Atom,
+    original_beam: Vec<u8>,
+    mode: CoverageMode,
+) -> Result<FormPatchModuleState, CoverLiveError> {
+    // Step 2: extract abstract forms from the .beam.
+    let forms_term = extract_abstract_forms(&original_beam)?;
+
+    // Step 3: parse forms into AST.
+    let erl_module: ErlModule = rizer_erl_ast::parse_forms(forms_term).map_err(|e| {
+        CoverLiveError::InstrumentationFailed {
+            module: module_atom.clone(),
+            reason: format!("parse_forms error: {e:?}"),
+        }
+    })?;
+
+    // Step 4: build and run Instrument pass.
+    let (pass, site_table_ref) = build_instrument_pass(mode, module_atom.clone())?;
+    let instrumented = pass
+        .run(erl_module)
+        .map_err(|e| CoverLiveError::InstrumentationFailed {
+            module: module_atom.clone(),
+            reason: format!("Instrument pass error: {e:?}"),
+        })?;
+
+    // Drop `pass` before extracting the site table. `Instrument::run` takes
+    // `&self`, so `pass` still holds a strong reference to the Arc inside the
+    // closure. Dropping it first ensures try_unwrap sees only one owner.
+    drop(pass);
+
+    let site_table = Arc::try_unwrap(site_table_ref)
+        .map_err(|_| CoverLiveError::InstrumentationFailed {
+            module: module_atom.clone(),
+            reason: "site table Arc unexpectedly shared after pass".to_owned(),
+        })?
+        .into_inner()
+        .expect("Mutex not poisoned");
+
+    let num_sites = site_table.len() as u32;
+
+    // Step 5: print to Erlang source.
+    let source = rizer_erl_ast::print_module(&instrumented);
+
+    Ok(FormPatchModuleState {
+        module: module_atom,
+        original_beam,
+        source,
+        num_sites,
+        site_table,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot mapping (pure)
+// ---------------------------------------------------------------------------
+
+/// Map a `cover_read` count list to a `ModuleCoverage`.
+///
+/// `counts` is 1-based (index 1 = counter slot 1). `site_table` maps
+/// zero-based site indices to source locations.
+pub(crate) fn map_snapshot(
+    module_atom: Atom,
+    counts: &[u64],
+    site_table: &[SiteInfo],
+    mode: CoverageMode,
+) -> ModuleCoverage {
+    match mode {
+        CoverageMode::Function | CoverageMode::FunctionCounters => {
+            map_function_snapshot(module_atom, counts, site_table, mode)
+        }
+        CoverageMode::Branch => map_branch_snapshot(module_atom, counts, site_table),
+        _ => {
+            // Line/LineCounters are rejected before we ever get here.
+            // Returning empty coverage is the safe fallback if somehow reached.
+            ModuleCoverage {
+                module: module_atom,
+                functions: vec![],
+            }
+        }
+    }
+}
+
+fn map_function_snapshot(
+    module_atom: Atom,
+    counts: &[u64],
+    site_table: &[SiteInfo],
+    mode: CoverageMode,
+) -> ModuleCoverage {
+    use std::collections::BTreeMap;
+
+    // Group SiteInfos by (function, arity) in emission order. Using BTreeMap
+    // keeps function order deterministic.
+    let mut groups: BTreeMap<(String, u32), Vec<&SiteInfo>> = BTreeMap::new();
+    for info in site_table {
+        groups
+            .entry((info.function.as_str().to_owned(), info.arity))
+            .or_default()
+            .push(info);
+    }
+
+    let functions = groups
+        .into_values()
+        .map(|sites| {
+            let first = sites[0];
+            let clauses = sites
+                .iter()
+                .map(|site| {
+                    // counter slots are 1-based: slot = site.index + 1
+                    let count = counts.get(site.index as usize).copied().unwrap_or(0);
+                    ClauseCoverage {
+                        clause_index: site.clause_index,
+                        hit: count > 0,
+                        call_count: if matches!(mode, CoverageMode::FunctionCounters) {
+                            Some(count)
+                        } else {
+                            None
+                        },
+                    }
+                })
+                .collect();
+            FunctionCoverage {
+                function: first.function.clone(),
+                arity: first.arity,
+                clauses,
+                line_coverage: vec![],
+                branch_coverage: vec![],
+            }
+        })
+        .collect();
+
+    ModuleCoverage {
+        module: module_atom,
+        functions,
+    }
+}
+
+fn map_branch_snapshot(
+    module_atom: Atom,
+    counts: &[u64],
+    site_table: &[SiteInfo],
+) -> ModuleCoverage {
+    use std::collections::BTreeMap;
+
+    // Group by (function, arity) for the FunctionCoverage wrapper.
+    // Branch sites don't map cleanly to clauses in the function-clause sense,
+    // so we use clause_index = site.index (monotonically increasing within the
+    // function group) for the ClauseCoverage entry. The BranchCoverage entry
+    // carries the label.
+    //
+    // v0.1 note: the reverse-mapping from branch-site index to the AST branch
+    // node it came from requires a richer pass output (a BranchMap from
+    // rizer-erl-rewrite). Building that map is deferred; here we attach a
+    // per-site synthetic_line = site.line and a Clause label with the
+    // site index as both index and total. Full branch reverse-mapping is
+    // out of scope for v0.1 (see docs/crates/rizer-cover-live.md).
+    let mut groups: BTreeMap<(String, u32), Vec<&SiteInfo>> = BTreeMap::new();
+    for info in site_table {
+        groups
+            .entry((info.function.as_str().to_owned(), info.arity))
+            .or_default()
+            .push(info);
+    }
+
+    let functions = groups
+        .into_values()
+        .map(|sites| {
+            let first = sites[0];
+            let mut clauses = vec![];
+            let mut branch_coverage = vec![];
+
+            for site in &sites {
+                let count = counts.get(site.index as usize).copied().unwrap_or(0);
+                clauses.push(ClauseCoverage {
+                    clause_index: site.index,
+                    hit: count > 0,
+                    call_count: None,
+                });
+                branch_coverage.push(BranchCoverage {
+                    synthetic_line: site.line,
+                    original_line: site.line,
+                    label: BranchLabel::Clause {
+                        index: site.index,
+                        total: sites.len() as u32,
+                    },
+                    hit: count > 0,
+                    call_count: None,
+                });
+            }
+
+            FunctionCoverage {
+                function: first.function.clone(),
+                arity: first.arity,
+                clauses,
+                line_coverage: vec![],
+                branch_coverage,
+            }
+        })
+        .collect();
+
+    ModuleCoverage {
+        module: module_atom,
+        functions,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RPC helpers for companion cover_* calls
+// ---------------------------------------------------------------------------
+
+/// `code:get_object_code(Module)` -> `(Binary, Filename)` or error.
+pub(crate) fn rpc_get_object_code<A: rizer_erldist::Adapter>(
+    rpc: &mut Rpc,
+    adapter: &mut A,
+    module: &Atom,
+    timeout: Duration,
+) -> Result<Vec<u8>, CoverLiveError> {
+    let args = Term::List {
+        elements: vec![Term::Atom(module.clone())],
+        tail: Box::new(Term::Nil),
+    };
+    let (pending_id, msg) = rpc.call(a("code"), a("get_object_code"), args);
+    adapter
+        .send(msg)
+        .map_err(|e| CoverLiveError::Adapter(e.to_string()))?;
+    let reply = drive_pending(adapter, rpc, pending_id, timeout, "code:get_object_code/1")?;
+
+    // Expected: {Module, Binary, Filename} (3-tuple), or the atom `error`.
+    match &reply {
+        Term::Tuple(elems) if elems.len() == 3 => match &elems[1] {
+            Term::Binary(bytes) => Ok(bytes.clone()),
+            other => Err(CoverLiveError::UnexpectedReply {
+                context: "code:get_object_code/1 binary field",
+                term: rizer_etf::describe_term(other),
+            }),
+        },
+        Term::Atom(a) if a.as_str() == "error" => Err(CoverLiveError::InstrumentationFailed {
+            module: module.clone(),
+            reason: "code:get_object_code/1 returned error (module not loaded or no beam on disk)"
+                .to_owned(),
+        }),
+        other => Err(CoverLiveError::UnexpectedReply {
+            context: "code:get_object_code/1",
+            term: rizer_etf::describe_term(other),
+        }),
+    }
+}
+
+/// `rizer_companion:cover_instrument(Module, SourceBinary, NumSites)` ->
+/// `{ok, Module}` | `{error, Reason}`.
+pub(crate) fn rpc_cover_instrument<A: rizer_erldist::Adapter>(
+    rpc: &mut Rpc,
+    adapter: &mut A,
+    module: &Atom,
+    source: &str,
+    num_sites: u32,
+    timeout: Duration,
+) -> Result<(), CoverLiveError> {
+    let args = Term::List {
+        elements: vec![
+            Term::Atom(module.clone()),
+            Term::Binary(source.as_bytes().to_vec()),
+            Term::Integer(num_sites as i32),
+        ],
+        tail: Box::new(Term::Nil),
+    };
+    let (pending_id, msg) = rpc.call(a("rizer_companion"), a("cover_instrument"), args);
+    adapter
+        .send(msg)
+        .map_err(|e| CoverLiveError::Adapter(e.to_string()))?;
+    let reply = drive_pending(
+        adapter,
+        rpc,
+        pending_id,
+        timeout,
+        "rizer_companion:cover_instrument/3",
+    )?;
+
+    match &reply {
+        Term::Tuple(elems) if elems.len() == 2 => match (&elems[0], &elems[1]) {
+            (Term::Atom(ok), Term::Atom(mod_atom)) if ok.as_str() == "ok" && mod_atom == module => {
+                Ok(())
+            }
+            (Term::Atom(err), reason) if err.as_str() == "error" => {
+                Err(CoverLiveError::InstrumentationFailed {
+                    module: module.clone(),
+                    reason: format!(
+                        "rizer_companion:cover_instrument/3 error: {:?}",
+                        rizer_etf::describe_term(reason)
+                    ),
+                })
+            }
+            _ => Err(CoverLiveError::UnexpectedReply {
+                context: "rizer_companion:cover_instrument/3",
+                term: rizer_etf::describe_term(&reply),
+            }),
+        },
+        _ => Err(CoverLiveError::UnexpectedReply {
+            context: "rizer_companion:cover_instrument/3",
+            term: rizer_etf::describe_term(&reply),
+        }),
+    }
+}
+
+/// `rizer_companion:cover_read(Module, NumSites)` -> `[Count]` (0-based slice,
+/// 1-based on the wire -> converted to 0-based for `map_snapshot`).
+///
+/// Returns a `Vec<u64>` of length `num_sites`; index `i` = counter slot `i+1`.
+pub(crate) fn rpc_cover_read<A: rizer_erldist::Adapter>(
+    rpc: &mut Rpc,
+    adapter: &mut A,
+    module: &Atom,
+    num_sites: u32,
+    timeout: Duration,
+) -> Result<Vec<u64>, CoverLiveError> {
+    let args = Term::List {
+        elements: vec![Term::Atom(module.clone()), Term::Integer(num_sites as i32)],
+        tail: Box::new(Term::Nil),
+    };
+    let (pending_id, msg) = rpc.call(a("rizer_companion"), a("cover_read"), args);
+    adapter
+        .send(msg)
+        .map_err(|e| CoverLiveError::Adapter(e.to_string()))?;
+    let reply = drive_pending(
+        adapter,
+        rpc,
+        pending_id,
+        timeout,
+        "rizer_companion:cover_read/2",
+    )?;
+
+    match &reply {
+        Term::Tuple(elems) if elems.len() == 2 => match (&elems[0], &elems[1]) {
+            (Term::Atom(ok), list) if ok.as_str() == "ok" => {
+                parse_count_list(list, num_sites, module)
+            }
+            (Term::Atom(err), Term::Atom(reason))
+                if err.as_str() == "error" && reason.as_str() == "not_instrumented" =>
+            {
+                Err(CoverLiveError::NotCovered {
+                    module: module.clone(),
+                })
+            }
+            (Term::Atom(err), reason) if err.as_str() == "error" => {
+                Err(CoverLiveError::UnexpectedReply {
+                    context: "rizer_companion:cover_read/2 error",
+                    term: rizer_etf::describe_term(reason),
+                })
+            }
+            _ => Err(CoverLiveError::UnexpectedReply {
+                context: "rizer_companion:cover_read/2",
+                term: rizer_etf::describe_term(&reply),
+            }),
+        },
+        _ => Err(CoverLiveError::UnexpectedReply {
+            context: "rizer_companion:cover_read/2",
+            term: rizer_etf::describe_term(&reply),
+        }),
+    }
+}
+
+fn parse_count_list(
+    list: &Term,
+    num_sites: u32,
+    module: &Atom,
+) -> Result<Vec<u64>, CoverLiveError> {
+    let elems = match list {
+        Term::Nil => vec![],
+        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => elements.clone(),
+        _ => {
+            return Err(CoverLiveError::UnexpectedReply {
+                context: "rizer_companion:cover_read/2 count list",
+                term: rizer_etf::describe_term(list),
+            });
+        }
+    };
+
+    // Expect exactly num_sites entries (companion sends max(num_sites,1);
+    // accept >= num_sites).
+    let expected = num_sites.max(1) as usize;
+    if elems.len() < expected {
+        return Err(CoverLiveError::InstrumentationFailed {
+            module: module.clone(),
+            reason: format!(
+                "cover_read returned {} counts, expected {}",
+                elems.len(),
+                expected
+            ),
+        });
+    }
+
+    let mut counts = Vec::with_capacity(num_sites as usize);
+    for (i, elem) in elems.iter().enumerate().take(num_sites as usize) {
+        let n = match elem {
+            Term::SmallInteger(n) => *n as u64,
+            Term::Integer(n) if *n >= 0 => *n as u64,
+            _ => {
+                return Err(CoverLiveError::UnexpectedReply {
+                    context: "rizer_companion:cover_read/2 count element",
+                    term: rizer_etf::describe_term(elem),
+                });
+            }
+        };
+        // counts[i] corresponds to counter slot i+1; site.index == i.
+        let _ = i; // consumed above
+        counts.push(n);
+    }
+    Ok(counts)
+}
+
+/// `rizer_companion:cover_uncover(Module, OriginalBin)` -> `ok` | error.
+pub(crate) fn rpc_cover_uncover<A: rizer_erldist::Adapter>(
+    rpc: &mut Rpc,
+    adapter: &mut A,
+    module: &Atom,
+    original_beam: &[u8],
+    timeout: Duration,
+) -> Result<(), CoverLiveError> {
+    let args = Term::List {
+        elements: vec![
+            Term::Atom(module.clone()),
+            Term::Binary(original_beam.to_vec()),
+        ],
+        tail: Box::new(Term::Nil),
+    };
+    let (pending_id, msg) = rpc.call(a("rizer_companion"), a("cover_uncover"), args);
+    adapter
+        .send(msg)
+        .map_err(|e| CoverLiveError::Adapter(e.to_string()))?;
+    let reply = drive_pending(
+        adapter,
+        rpc,
+        pending_id,
+        timeout,
+        "rizer_companion:cover_uncover/2",
+    )?;
+
+    match &reply {
+        Term::Atom(ok) if ok.as_str() == "ok" => Ok(()),
+        _ => Err(CoverLiveError::UnexpectedReply {
+            context: "rizer_companion:cover_uncover/2",
+            term: rizer_etf::describe_term(&reply),
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Session-level entry points (called from session.rs)
+// ---------------------------------------------------------------------------
 
 /// Instrument a list of modules on the peer using the form-patch path.
 ///
-/// Reads `Dbgi` forms via `rizer-beam-format` + `rizer-erl-ast`, runs them
-/// through the `rizer-erl-rewrite` `Instrument` pass, recompiles via
-/// `compile:forms/2`, and hot-loads the instrumented module via
-/// `rizer_companion:compile_forms_and_load/2`.
+/// For each module:
+/// 1. `code:get_object_code/1` to capture the original `.beam`.
+/// 2. Parse and rewrite via the Instrument pass.
+/// 3. `rizer_companion:cover_instrument/3` to compile + load on the peer.
 ///
-/// Chunk-B stub: `unimplemented!()` until the companion extension lands.
-#[allow(dead_code)]
-pub(crate) fn instrument(
-    _modules: &[Atom],
-    _mode: CoverageMode,
-) -> Result<Vec<Atom>, CoverLiveError> {
-    unimplemented!("rizer-cover-live chunk B: form-patch instrument path")
+/// Returns one `FormPatchModuleState` per successfully instrumented module.
+/// Modules that fail are wrapped in `InstrumentationFailed`; callers may
+/// choose best-effort or abort-on-first-error.
+pub(crate) fn fp_instrument_modules<A: rizer_erldist::Adapter>(
+    rpc: &mut Rpc,
+    adapter: &mut A,
+    modules: &[Atom],
+    mode: CoverageMode,
+    timeout: Duration,
+) -> Result<Vec<FormPatchModuleState>, CoverLiveError> {
+    // Reject Line/LineCounters eagerly.
+    if matches!(mode, CoverageMode::Line | CoverageMode::LineCounters) {
+        return Err(CoverLiveError::CoverModeUnsupported {
+            mode,
+            path: CoverPath::FormPatch,
+        });
+    }
+
+    let mut states = Vec::with_capacity(modules.len());
+
+    for module in modules {
+        // Step 1: get original .beam bytes.
+        let original_beam = rpc_get_object_code(rpc, adapter, module, timeout)?;
+
+        // Steps 2-5: parse, rewrite, print.
+        let state = instrument_module(module.clone(), original_beam, mode)?;
+
+        // Step 6: companion compile + load.
+        rpc_cover_instrument(
+            rpc,
+            adapter,
+            module,
+            &state.source,
+            state.num_sites,
+            timeout,
+        )?;
+
+        states.push(state);
+    }
+
+    Ok(states)
 }
 
-/// Snapshot counters for the instrumented modules via the form-patch path.
-///
-/// Chunk-B stub: `unimplemented!()` until the companion extension lands.
-#[allow(dead_code)]
-pub(crate) fn snapshot(
-    _modules: &[Atom],
-    _mode: CoverageMode,
+/// Snapshot all instrumented modules.
+pub(crate) fn fp_snapshot<A: rizer_erldist::Adapter>(
+    rpc: &mut Rpc,
+    adapter: &mut A,
+    states: &[FormPatchModuleState],
+    mode: CoverageMode,
+    timeout: Duration,
 ) -> Result<CoverageSnapshot, CoverLiveError> {
-    unimplemented!("rizer-cover-live chunk B: form-patch snapshot path")
+    let mut snap = CoverageSnapshot {
+        modules: Vec::new(),
+        mode,
+        path_used: CoverPath::FormPatch,
+        at: Instant::now(),
+    };
+
+    for state in states {
+        let counts = rpc_cover_read(rpc, adapter, &state.module, state.num_sites, timeout)?;
+        let mod_cov = map_snapshot(state.module.clone(), &counts, &state.site_table, mode);
+        snap.modules.push(mod_cov);
+    }
+
+    Ok(snap)
 }
 
-/// Remove form-patch instrumentation from the given modules.
+/// Reset all instrumented modules by re-instrumenting (creates a fresh counter array).
 ///
-/// Reloads the original (non-instrumented) module code.
-/// Chunk-B stub: `unimplemented!()` until the companion extension lands.
-#[allow(dead_code)]
-pub(crate) fn uncover(_modules: &[Atom]) -> Result<(), CoverLiveError> {
-    unimplemented!("rizer-cover-live chunk B: form-patch uncover path")
+/// Re-running `cover_instrument` is the simplest correct reset: `counters` has no
+/// bulk-zero API, and re-using the same pre-printed source avoids re-running the
+/// full AST pipeline. The companion re-creates the counter array and reloads the
+/// module, so all counters start at zero.
+pub(crate) fn fp_reset<A: rizer_erldist::Adapter>(
+    rpc: &mut Rpc,
+    adapter: &mut A,
+    states: &[FormPatchModuleState],
+    timeout: Duration,
+) -> Result<(), CoverLiveError> {
+    for state in states {
+        rpc_cover_instrument(
+            rpc,
+            adapter,
+            &state.module,
+            &state.source,
+            state.num_sites,
+            timeout,
+        )?;
+    }
+    Ok(())
+}
+
+/// Uncover all instrumented modules (best-effort: continues even on error).
+///
+/// Returns the first error encountered, or `Ok(())` if all uncovered cleanly.
+/// Used by `end()` where errors are surfaced; the `Drop` path ignores the result.
+pub(crate) fn fp_uncover_all<A: rizer_erldist::Adapter>(
+    rpc: &mut Rpc,
+    adapter: &mut A,
+    states: &[FormPatchModuleState],
+    timeout: Duration,
+) -> Result<(), CoverLiveError> {
+    let mut first_err: Option<CoverLiveError> = None;
+    for state in states {
+        let r = rpc_cover_uncover(rpc, adapter, &state.module, &state.original_beam, timeout);
+        if let Err(e) = r
+            && first_err.is_none()
+        {
+            first_err = Some(e);
+        }
+    }
+    match first_err {
+        None => Ok(()),
+        Some(e) => Err(e),
+    }
+}
+
+/// Send `cover_uncover` fire-and-forget (no reply wait). Used in `Drop`.
+pub(crate) fn fp_uncover_fire_and_forget<A: rizer_erldist::Adapter>(
+    rpc: &mut Rpc,
+    adapter: &mut A,
+    states: &[FormPatchModuleState],
+) {
+    for state in states {
+        let args = Term::List {
+            elements: vec![
+                Term::Atom(state.module.clone()),
+                Term::Binary(state.original_beam.clone()),
+            ],
+            tail: Box::new(Term::Nil),
+        };
+        let (_pending_id, msg) = rpc.call(a("rizer_companion"), a("cover_uncover"), args);
+        let _ = adapter.send(msg);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use rizer_symbols::Atom;
+
+    use super::*;
+
+    fn atom(s: &str) -> Atom {
+        Atom::from_utf8(s.as_bytes()).unwrap()
+    }
+
+    // Build a minimal site table for testing snapshot mapping.
+    fn make_sites(entries: &[(&str, u32, u32, u32)]) -> Vec<SiteInfo> {
+        entries
+            .iter()
+            .enumerate()
+            .map(|(i, (func, arity, clause_idx, line))| SiteInfo {
+                index: i as u32,
+                function: atom(func),
+                arity: *arity,
+                clause_index: *clause_idx,
+                line: *line,
+            })
+            .collect()
+    }
+
+    // ---- Module AST builders (no OTP dependency) ----
+
+    fn build_one_function_module(module_name: &str, func_name: &str) -> rizer_erl_ast::Module {
+        use rizer_erl_ast::{Anno, Clause, Expr, Form, Module};
+        Module {
+            name: atom(module_name),
+            forms: vec![Form::Function {
+                name: atom(func_name),
+                arity: 0,
+                clauses: vec![Clause {
+                    patterns: vec![],
+                    guards: vec![],
+                    body: vec![Expr::Atom {
+                        value: atom("ok"),
+                        anno: Anno::new(3),
+                    }],
+                    anno: Anno::new(3),
+                }],
+                anno: Anno::new(2),
+            }],
+        }
+    }
+
+    fn build_two_clause_module(module_name: &str, func_name: &str) -> rizer_erl_ast::Module {
+        use rizer_erl_ast::{Anno, Clause, Expr, Form, Module};
+        Module {
+            name: atom(module_name),
+            forms: vec![Form::Function {
+                name: atom(func_name),
+                arity: 1,
+                clauses: vec![
+                    Clause {
+                        patterns: vec![Expr::Atom {
+                            value: atom("a"),
+                            anno: Anno::new(3),
+                        }],
+                        guards: vec![],
+                        body: vec![Expr::Atom {
+                            value: atom("one"),
+                            anno: Anno::new(3),
+                        }],
+                        anno: Anno::new(3),
+                    },
+                    Clause {
+                        patterns: vec![Expr::Atom {
+                            value: atom("_"),
+                            anno: Anno::new(4),
+                        }],
+                        guards: vec![],
+                        body: vec![Expr::Atom {
+                            value: atom("two"),
+                            anno: Anno::new(4),
+                        }],
+                        anno: Anno::new(4),
+                    },
+                ],
+                anno: Anno::new(2),
+            }],
+        }
+    }
+
+    fn build_two_function_module() -> rizer_erl_ast::Module {
+        use rizer_erl_ast::{Anno, Clause, Expr, Form, Module};
+        Module {
+            name: atom("tabmod"),
+            forms: vec![
+                Form::Function {
+                    name: atom("go"),
+                    arity: 0,
+                    clauses: vec![Clause {
+                        patterns: vec![],
+                        guards: vec![],
+                        body: vec![Expr::Atom {
+                            value: atom("ok"),
+                            anno: Anno::new(3),
+                        }],
+                        anno: Anno::new(3),
+                    }],
+                    anno: Anno::new(2),
+                },
+                Form::Function {
+                    name: atom("helper"),
+                    arity: 1,
+                    clauses: vec![Clause {
+                        patterns: vec![Expr::Atom {
+                            value: atom("x"),
+                            anno: Anno::new(4),
+                        }],
+                        guards: vec![],
+                        body: vec![Expr::Atom {
+                            value: atom("ok"),
+                            anno: Anno::new(4),
+                        }],
+                        anno: Anno::new(4),
+                    }],
+                    anno: Anno::new(3),
+                },
+            ],
+        }
+    }
+
+    // ---- AST inspection helpers ----
+
+    fn first_bump_args(module: &rizer_erl_ast::Module) -> Vec<Expr> {
+        use rizer_erl_ast::Form;
+        for form in &module.forms {
+            if let Form::Function { clauses, .. } = form {
+                for clause in clauses {
+                    if let Some(Expr::Call { args, .. }) = clause.body.first() {
+                        return args.clone();
+                    }
+                }
+            }
+        }
+        vec![]
+    }
+
+    fn all_bump_args(module: &rizer_erl_ast::Module) -> Vec<Vec<Expr>> {
+        use rizer_erl_ast::Form;
+        let mut result = vec![];
+        for form in &module.forms {
+            if let Form::Function { clauses, .. } = form {
+                for clause in clauses {
+                    if let Some(Expr::Call { args, .. }) = clause.body.first() {
+                        result.push(args.clone());
+                    }
+                }
+            }
+        }
+        result
+    }
+
+    fn is_remote_call_expr(expr: &Expr, m: &str, f: &str) -> bool {
+        match expr {
+            Expr::Call { callee, .. } => match callee.as_ref() {
+                Expr::Remote {
+                    module, function, ..
+                } => {
+                    matches!(module.as_ref(), Expr::Atom { value, .. } if value.as_str() == m)
+                        && matches!(function.as_ref(), Expr::Atom { value, .. } if value.as_str() == f)
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    // ---- Custom bump closure emits the right Expr shape ----
+
+    /// The Custom bump closure must produce three args:
+    /// `persistent_term:get({cover, Module})`, `Index+1` (1-based), `1`.
+    #[test]
+    fn custom_bump_closure_emits_correct_three_args() {
+        let module = atom("mymod");
+        let (pass, site_table_ref) =
+            build_instrument_pass(CoverageMode::Function, module.clone()).unwrap();
+        let erl_module = build_one_function_module("mymod", "f");
+        let instrumented = pass.run(erl_module).unwrap();
+
+        let bump_args = first_bump_args(&instrumented);
+        assert_eq!(
+            bump_args.len(),
+            3,
+            "bump must have exactly 3 args: {bump_args:?}"
+        );
+
+        // Arg 0: persistent_term:get({cover, mymod})
+        assert!(
+            is_remote_call_expr(&bump_args[0], "persistent_term", "get"),
+            "arg 0 must be persistent_term:get(...): {:?}",
+            bump_args[0]
+        );
+
+        // Arg 1: integer 1 (index 0 + 1; counters are 1-based)
+        assert!(
+            matches!(&bump_args[1], Expr::Integer { value: 1, .. }),
+            "arg 1 must be 1 (first site, 1-based): {:?}",
+            bump_args[1]
+        );
+
+        // Arg 2: integer 1 (increment)
+        assert!(
+            matches!(&bump_args[2], Expr::Integer { value: 1, .. }),
+            "arg 2 must be 1 (increment): {:?}",
+            bump_args[2]
+        );
+
+        // `pass` takes &self in run() so it is still live; lock directly.
+        let table = site_table_ref.lock().unwrap();
+        assert_eq!(table.len(), 1, "one site for f/0");
+        assert_eq!(table[0].index, 0);
+        assert_eq!(table[0].function.as_str(), "f");
+    }
+
+    /// Second site gets index 1 -> arg[1] = 2 (1-based).
+    #[test]
+    fn custom_bump_second_site_gets_index_two() {
+        let module = atom("twoclause");
+        let (pass, _) = build_instrument_pass(CoverageMode::Function, module.clone()).unwrap();
+        let erl_module = build_two_clause_module("twoclause", "f");
+        let instrumented = pass.run(erl_module).unwrap();
+
+        let all_args = all_bump_args(&instrumented);
+        assert_eq!(all_args.len(), 2, "two clauses -> two bumps");
+        assert!(
+            matches!(&all_args[0][1], Expr::Integer { value: 1, .. }),
+            "first site arg[1] must be 1: {:?}",
+            &all_args[0][1]
+        );
+        assert!(
+            matches!(&all_args[1][1], Expr::Integer { value: 2, .. }),
+            "second site arg[1] must be 2: {:?}",
+            &all_args[1][1]
+        );
+    }
+
+    // ---- Site table correctness ----
+
+    #[test]
+    fn site_table_captures_function_arity_clause_index() {
+        let module = atom("tabmod");
+        let (pass, site_table_ref) =
+            build_instrument_pass(CoverageMode::Function, module.clone()).unwrap();
+        let erl_module = build_two_function_module();
+        pass.run(erl_module).unwrap();
+        // `pass` is still live (run takes &self); lock directly.
+        let table = site_table_ref.lock().unwrap();
+        assert_eq!(table.len(), 2);
+        assert_eq!(table[0].function.as_str(), "go");
+        assert_eq!(table[0].arity, 0);
+        assert_eq!(table[0].clause_index, 0);
+        assert_eq!(table[0].index, 0);
+        assert_eq!(table[1].function.as_str(), "helper");
+        assert_eq!(table[1].arity, 1);
+        assert_eq!(table[1].clause_index, 0);
+        assert_eq!(table[1].index, 1);
+    }
+
+    // ---- Snapshot mapping ----
+
+    #[test]
+    fn map_snapshot_function_mode_hit_when_count_nonzero() {
+        let sites = make_sites(&[("go", 0, 0, 3), ("helper", 1, 0, 4)]);
+        let counts = vec![5u64, 0u64];
+
+        let mc = map_snapshot(atom("mymod"), &counts, &sites, CoverageMode::Function);
+        assert_eq!(mc.functions.len(), 2);
+
+        let go = mc
+            .functions
+            .iter()
+            .find(|f| f.function.as_str() == "go")
+            .unwrap();
+        assert!(go.clauses[0].hit, "go/0 must be hit");
+        assert_eq!(
+            go.clauses[0].call_count, None,
+            "Function mode has no call_count"
+        );
+
+        let helper = mc
+            .functions
+            .iter()
+            .find(|f| f.function.as_str() == "helper")
+            .unwrap();
+        assert!(!helper.clauses[0].hit, "helper/1 must not be hit");
+    }
+
+    #[test]
+    fn map_snapshot_function_counters_mode_has_call_count() {
+        let sites = make_sites(&[("go", 0, 0, 3)]);
+        let counts = vec![7u64];
+        let mc = map_snapshot(
+            atom("mymod"),
+            &counts,
+            &sites,
+            CoverageMode::FunctionCounters,
+        );
+        assert_eq!(mc.functions[0].clauses[0].call_count, Some(7));
+    }
+
+    #[test]
+    fn map_snapshot_zero_counts_mean_not_hit() {
+        let sites = make_sites(&[("go", 0, 0, 3)]);
+        let counts = vec![0u64];
+        let mc = map_snapshot(atom("mymod"), &counts, &sites, CoverageMode::Function);
+        assert!(!mc.functions[0].clauses[0].hit);
+    }
+
+    #[test]
+    fn map_snapshot_branch_mode_produces_branch_and_clause_coverage() {
+        let sites = make_sites(&[("f", 1, 0, 5), ("f", 1, 1, 6)]);
+        let counts = vec![3u64, 0u64];
+        let mc = map_snapshot(atom("branchmod"), &counts, &sites, CoverageMode::Branch);
+        assert_eq!(mc.functions.len(), 1);
+        let fc = &mc.functions[0];
+        assert_eq!(fc.branch_coverage.len(), 2);
+        assert!(fc.branch_coverage[0].hit);
+        assert!(!fc.branch_coverage[1].hit);
+    }
+
+    // ---- Line / LineCounters on FormPatch -> CoverModeUnsupported ----
+
+    #[test]
+    fn line_mode_on_form_patch_returns_unsupported() {
+        let result = build_instrument_pass(CoverageMode::Line, atom("m"));
+        assert!(
+            matches!(
+                &result,
+                Err(CoverLiveError::CoverModeUnsupported {
+                    mode: CoverageMode::Line,
+                    path: CoverPath::FormPatch,
+                })
+            ),
+            "Line mode on FormPatch must be CoverModeUnsupported"
+        );
+    }
+
+    #[test]
+    fn line_counters_mode_on_form_patch_returns_unsupported() {
+        let result = build_instrument_pass(CoverageMode::LineCounters, atom("m"));
+        assert!(
+            matches!(
+                &result,
+                Err(CoverLiveError::CoverModeUnsupported {
+                    mode: CoverageMode::LineCounters,
+                    path: CoverPath::FormPatch,
+                })
+            ),
+            "LineCounters mode on FormPatch must be CoverModeUnsupported"
+        );
+    }
 }

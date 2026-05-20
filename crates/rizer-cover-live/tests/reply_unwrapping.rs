@@ -367,16 +367,22 @@ fn anchor_required_when_companion_absent() {
 }
 
 // ---------------------------------------------------------------------------
-// FormPatchDeferred: any path that resolves to FormPatch
+// FormPatch path is now operational (chunk B). These tests verify the path
+// proceeds past path-resolution and into the instrument pipeline, requiring
+// more replies than the old "return FormPatchDeferred immediately" shape.
 // ---------------------------------------------------------------------------
 
+/// Explicit FormPatch + Function mode resolves the path successfully, then
+/// attempts to query `erlang:loaded/0`. Verify the path is no longer
+/// `FormPatchDeferred` by checking the error is something downstream (a
+/// transport/timeout error when the mock has no `loaded` reply).
 #[test]
-fn form_patch_deferred_on_explicit_form_patch_path() {
-    // Explicit FormPatch -> FormPatchDeferred.
-    // coverage_support/0 still fires first (it is always probed);
-    // then resolve_path is called with FormPatch -> FormPatchDeferred.
+fn form_patch_explicit_path_proceeds_past_path_resolution() {
+    // Only one reply (coverage_support -> true). After path resolution,
+    // begin() calls erlang:loaded/0 which times out because no reply is
+    // queued. The error must NOT be FormPatchDeferred.
     let replies = vec![
-        atom_term("true"), // coverage_support -> true (probe always runs)
+        atom_term("true"), // coverage_support
     ];
     let (adapter, _sent) = MockAdapter::new(replies);
     let mut rpc = mock_rpc();
@@ -393,17 +399,18 @@ fn form_patch_deferred_on_explicit_form_patch_path() {
     let result = CoverSession::begin(&mut rpc, &mut adapter, config, TIMEOUT);
     let err = expect_err(result, "expected Err");
     assert!(
-        matches!(err, CoverLiveError::FormPatchDeferred { .. }),
-        "expected FormPatchDeferred on explicit FormPatch path, got {err:?}"
+        !matches!(err, CoverLiveError::FormPatchDeferred { .. }),
+        "FormPatch path must NOT return FormPatchDeferred (chunk B implemented): {err:?}"
     );
 }
 
+/// Auto + Branch mode resolves to FormPatch (not deferred). Verify the path
+/// proceeds past path-resolution into the instrument pipeline.
 #[test]
-fn form_patch_deferred_when_auto_resolves_to_branch() {
-    // Auto + Branch mode -> form-patch deferred in chunk A.
-    // coverage_support probe must fire first for Auto.
+fn form_patch_auto_branch_proceeds_past_path_resolution() {
+    // Only coverage_support reply; erlang:loaded/0 will time out -> not FormPatchDeferred.
     let replies = vec![
-        atom_term("true"), // coverage_support -> true (but Branch still needs form-patch)
+        atom_term("true"), // coverage_support
     ];
     let (adapter, _sent) = MockAdapter::new(replies);
     let mut rpc = mock_rpc();
@@ -420,8 +427,8 @@ fn form_patch_deferred_when_auto_resolves_to_branch() {
     let result = CoverSession::begin(&mut rpc, &mut adapter, config, TIMEOUT);
     let err = expect_err(result, "expected Err");
     assert!(
-        matches!(err, CoverLiveError::FormPatchDeferred { .. }),
-        "expected FormPatchDeferred for Auto+Branch, got {err:?}"
+        !matches!(err, CoverLiveError::FormPatchDeferred { .. }),
+        "Auto+Branch must NOT return FormPatchDeferred (chunk B implemented): {err:?}"
     );
 }
 

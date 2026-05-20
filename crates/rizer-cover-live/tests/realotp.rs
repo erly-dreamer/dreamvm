@@ -79,6 +79,29 @@ fn prepare_covworker(tmpdir: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Compile covworker.erl with `+debug_info` (not `+line_coverage`) for
+/// form-patch tests. `+line_coverage` strips the abstract_code from the Dbgi
+/// chunk (sets it to `none`); form-patch requires the full abstract_code.
+fn prepare_covworker_debug_info(tmpdir: &str) -> Result<(), String> {
+    use std::fs;
+    use std::process::Command;
+
+    fs::create_dir_all(tmpdir).map_err(|e| format!("mkdir {tmpdir}: {e}"))?;
+
+    let src = format!("{tmpdir}/covworker.erl");
+    fs::write(&src, COVWORKER_SRC).map_err(|e| format!("write {src}: {e}"))?;
+
+    let status = Command::new("erlc")
+        .args(["+debug_info", "-o", tmpdir, &src])
+        .status()
+        .map_err(|e| format!("erlc spawn: {e}"))?;
+    if !status.success() {
+        return Err(format!("erlc failed: exit code {status}"));
+    }
+
+    Ok(())
+}
+
 fn start_cover_node(name: &str, tmpdir: &str) -> Option<OtpFixture> {
     // The eval adds the pre-compiled covworker to the code path and loads it.
     // This is the PRE-instrumentation load (before set_coverage_mode).
@@ -418,6 +441,248 @@ fn native_line_mode_snapshot_has_line_hits() {
                 return Err(format!(
                     "expected line hits after 3 calls; cov_mod: {cov_mod:?}"
                 ));
+            }
+
+            session.end(TIMEOUT).map_err(|e| format!("end: {e:?}"))?;
+            Ok(())
+        },
+    );
+    result.expect("all retry attempts failed");
+}
+
+// ---------------------------------------------------------------------------
+// Form-patch scenarios
+//
+// Form-patch works on already-loaded modules: `begin` with CoverPath::FormPatch
+// calls `code:get_object_code`, rewrites the AST via `rizer-erl-rewrite`, then
+// ships the instrumented source to `rizer_companion:cover_instrument/3`.  No
+// reload is required after begin -- the companion reloads the instrumented module
+// as part of cover_instrument.
+//
+// RequireAnchor ensures the companion is present on the peer before
+// cover_instrument is called.
+// ---------------------------------------------------------------------------
+
+/// Covworker source for branch-mode tests: has a `case` expression so the
+/// instrument pass produces per-branch sites.
+const COVWORKER_BRANCH_SRC: &str = concat!(
+    "-module(covworker_branch).\n",
+    "-export([classify/1]).\n",
+    "classify(X) ->\n",
+    "    case X > 0 of\n",
+    "        true  -> positive;\n",
+    "        false -> nonpositive\n",
+    "    end.\n"
+);
+
+fn prepare_branch_worker(tmpdir: &str) -> Result<(), String> {
+    use std::fs;
+    use std::process::Command;
+
+    fs::create_dir_all(tmpdir).map_err(|e| format!("mkdir {tmpdir}: {e}"))?;
+
+    let src = format!("{tmpdir}/covworker_branch.erl");
+    fs::write(&src, COVWORKER_BRANCH_SRC).map_err(|e| format!("write {src}: {e}"))?;
+
+    // debug_info suffices for form-patch (Dbgi abstract_code is present).
+    let status = Command::new("erlc")
+        .args(["+debug_info", "-o", tmpdir, &src])
+        .status()
+        .map_err(|e| format!("erlc spawn: {e}"))?;
+    if !status.success() {
+        return Err(format!("erlc failed: exit code {status}"));
+    }
+    Ok(())
+}
+
+fn start_form_patch_node(name: &str, tmpdir: &str, module: &str) -> Option<OtpFixture> {
+    let eval = format!(
+        "true = code:add_path(\"{tmpdir}\"), \
+         {{module, {module}}} = code:load_file({module}), \
+         timer:sleep(infinity)."
+    );
+    OtpFixture::start(
+        &OtpNodeSpec::new(name)
+            .eval(eval)
+            .readiness_timeout(Duration::from_secs(15)),
+    )
+}
+
+/// Form-patch function mode:
+/// begin (RequireAnchor, FormPatch, Function) -> drive 3 ->
+/// snapshot has function hits -> reset -> zero -> drive 2 -> end non-zero.
+#[test]
+fn fp_function_mode_begin_snapshot_reset_end() {
+    if !epmd_available() || !erl_available() {
+        return;
+    }
+    let tmpdir = "/tmp/rizer_cov_fp_fn1";
+    // form-patch requires abstract_code in the Dbgi chunk; +line_coverage
+    // replaces it with `none`. Use +debug_info for the form-patch beam.
+    if prepare_covworker_debug_info(tmpdir).is_err() {
+        return;
+    }
+    let result: Result<(), String> = try_with_retry(
+        3,
+        Duration::from_secs(2),
+        |_e: &String| true,
+        || {
+            let fixture = match start_form_patch_node("coverlive_fp_fn1", tmpdir, "covworker") {
+                Some(f) => f,
+                None => return Ok(()),
+            };
+
+            let (mut sess_conn, sess_lc) = connect(&fixture, "coverlive_fp_fn1_sess")?;
+            let mut sess_rpc = Rpc::new(sess_lc, false);
+
+            // Auxiliary connection for drive calls.
+            let (mut aux_conn, aux_lc) = connect(&fixture, "coverlive_fp_fn1_aux")?;
+            let mut aux_rpc = Rpc::new(aux_lc, false);
+
+            let config = CoverConfig {
+                path: CoverPath::FormPatch,
+                mode: CoverageMode::Function,
+                anchor_policy: AnchorPolicy::RequireAnchor,
+                module_filter: ModuleFilter::Include(vec![a("covworker")]),
+                companion_required_for_form_patch: true,
+            };
+
+            // begin: cover_instrument rewrites + loads covworker; no reload needed.
+            let mut session = CoverSession::begin(&mut sess_rpc, &mut sess_conn, config, TIMEOUT)
+                .map_err(|e| format!("begin: {e:?}"))?;
+
+            // Drive 3 calls.
+            drive_covworker(&mut aux_rpc, &mut aux_conn, 3)?;
+
+            let snap1 = session
+                .snapshot(TIMEOUT)
+                .map_err(|e| format!("snapshot1: {e:?}"))?;
+            let cov_mod = snap1
+                .modules
+                .iter()
+                .find(|m| m.module.as_str() == "covworker")
+                .ok_or("covworker not in snapshot1")?;
+            let has_hits = cov_mod
+                .functions
+                .iter()
+                .any(|fc| fc.clauses.iter().any(|c| c.hit));
+            if !has_hits {
+                return Err(format!(
+                    "expected function hits after 3 calls; cov_mod: {cov_mod:?}"
+                ));
+            }
+
+            session
+                .reset(TIMEOUT)
+                .map_err(|e| format!("reset: {e:?}"))?;
+
+            let snap2 = session
+                .snapshot(TIMEOUT)
+                .map_err(|e| format!("snapshot2: {e:?}"))?;
+            let still_hits = snap2.modules.iter().any(|mc| {
+                mc.functions
+                    .iter()
+                    .any(|fc| fc.clauses.iter().any(|c| c.hit))
+            });
+            if still_hits {
+                return Err("expected zero hits after reset".to_owned());
+            }
+
+            drive_covworker(&mut aux_rpc, &mut aux_conn, 2)?;
+
+            let final_snap = session.end(TIMEOUT).map_err(|e| format!("end: {e:?}"))?;
+            let final_mod = final_snap
+                .modules
+                .iter()
+                .find(|m| m.module.as_str() == "covworker")
+                .ok_or("covworker not in final snapshot")?;
+            let final_hits = final_mod
+                .functions
+                .iter()
+                .any(|fc| fc.clauses.iter().any(|c| c.hit));
+            if !final_hits {
+                return Err("expected hits in final snapshot after 2 post-reset calls".to_owned());
+            }
+
+            Ok(())
+        },
+    );
+    result.expect("all retry attempts failed");
+}
+
+/// Form-patch branch mode:
+/// begin (RequireAnchor, FormPatch, Branch) with a module that has a case
+/// expression -> drive calls hitting both branches -> snapshot has branch hits.
+#[test]
+fn fp_branch_mode_snapshot_has_branch_hits() {
+    if !epmd_available() || !erl_available() {
+        return;
+    }
+    let tmpdir = "/tmp/rizer_cov_fp_br1";
+    if prepare_branch_worker(tmpdir).is_err() {
+        return;
+    }
+    let result: Result<(), String> = try_with_retry(
+        3,
+        Duration::from_secs(2),
+        |_e: &String| true,
+        || {
+            let fixture =
+                match start_form_patch_node("coverlive_fp_br1", tmpdir, "covworker_branch") {
+                    Some(f) => f,
+                    None => return Ok(()),
+                };
+
+            let (mut sess_conn, sess_lc) = connect(&fixture, "coverlive_fp_br1_sess")?;
+            let mut sess_rpc = Rpc::new(sess_lc, false);
+
+            let (mut aux_conn, aux_lc) = connect(&fixture, "coverlive_fp_br1_aux")?;
+            let mut aux_rpc = Rpc::new(aux_lc, false);
+
+            let config = CoverConfig {
+                path: CoverPath::FormPatch,
+                mode: CoverageMode::Branch,
+                anchor_policy: AnchorPolicy::RequireAnchor,
+                module_filter: ModuleFilter::Include(vec![a("covworker_branch")]),
+                companion_required_for_form_patch: true,
+            };
+
+            let mut session = CoverSession::begin(&mut sess_rpc, &mut sess_conn, config, TIMEOUT)
+                .map_err(|e| format!("begin: {e:?}"))?;
+
+            // classify(1) -> positive (true branch); classify(-1) -> nonpositive
+            // (false branch). Each call exercises a different branch arm.
+            let drive_classify =
+                |rpc: &mut Rpc, conn: &mut DistConnection, arg: i32| -> Result<(), String> {
+                    let args = Term::List {
+                        elements: vec![Term::Integer(arg)],
+                        tail: Box::new(Term::Nil),
+                    };
+                    let (pending_id, msg) = rpc.call(a("covworker_branch"), a("classify"), args);
+                    conn.send(msg).map_err(|e| format!("send classify: {e}"))?;
+                    recv_reply(rpc, conn, pending_id)?;
+                    Ok(())
+                };
+
+            drive_classify(&mut aux_rpc, &mut aux_conn, 1)?;
+            drive_classify(&mut aux_rpc, &mut aux_conn, -1)?;
+
+            let snap = session
+                .snapshot(TIMEOUT)
+                .map_err(|e| format!("snapshot: {e:?}"))?;
+            let cov_mod = snap
+                .modules
+                .iter()
+                .find(|m| m.module.as_str() == "covworker_branch")
+                .ok_or("covworker_branch not in snapshot")?;
+
+            // Branch mode: branch_coverage entries should have hits.
+            let has_branch_hits = cov_mod
+                .functions
+                .iter()
+                .any(|fc| fc.branch_coverage.iter().any(|bc| bc.hit));
+            if !has_branch_hits {
+                return Err(format!("expected branch hits; cov_mod: {cov_mod:?}"));
             }
 
             session.end(TIMEOUT).map_err(|e| format!("end: {e:?}"))?;

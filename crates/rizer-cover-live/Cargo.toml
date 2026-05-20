@@ -23,6 +23,8 @@ rizer-cluster = { path = "../rizer-cluster" }
 rizer-cluster-fanout = { path = "../rizer-cluster-fanout" }
 rizer-dist-pool = { path = "../rizer-dist-pool" }
 rizer-anchor = { path = "../rizer-anchor" }
+rizer-beam-format = { path = "../rizer-beam-format" }
+rizer-erl-ast = { path = "../rizer-erl-ast" }
 rizer-erl-rewrite = { path = "../rizer-erl-rewrite" }
 rizer-etf = { path = "../rizer-etf" }
 thiserror = { workspace = true }

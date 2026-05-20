@@ -64,6 +64,11 @@ pub struct InstrumentContext {
     pub clause_index: u32,
     /// Source line of the clause.
     pub line: u32,
+    /// Global zero-based per-site index across the whole module (in emission
+    /// order). Populated before the closure is invoked so custom counter sinks
+    /// (e.g. `counters:add(persistent_term:get({cover, M}), Index+1, 1)`) can
+    /// encode the site's position without maintaining their own counter.
+    pub index: u32,
 }
 
 /// Which sites in the module to instrument.
@@ -132,6 +137,9 @@ impl Pass for Instrument {
                                 arity,
                                 clause_index: clause_idx as u32,
                                 line: clause.anno.line,
+                                // `index` is set inside `make_bump_call_expr`
+                                // right before the Custom closure fires.
+                                index: 0,
                             };
                             if self.should_instrument_clause(
                                 &func_ref,
@@ -263,7 +271,19 @@ fn make_bump_call_expr(bump: &BumpCall, ctx: &InstrumentContext, index: u32, ann
                 },
             ]
         }
-        BumpArgsTemplate::Custom(f) => f(ctx),
+        BumpArgsTemplate::Custom(f) => {
+            // Populate the site index so the closure can encode it in the
+            // emitted call (e.g. `counters:add(Cref, Index+1, 1)`).
+            let ctx_with_index = InstrumentContext {
+                module: ctx.module.clone(),
+                function: ctx.function.clone(),
+                arity: ctx.arity,
+                clause_index: ctx.clause_index,
+                line: ctx.line,
+                index,
+            };
+            f(&ctx_with_index)
+        }
     };
 
     Expr::Call {
@@ -455,6 +475,9 @@ fn instrument_clauses(
                 arity,
                 clause_index: idx as u32,
                 line,
+                // `index` is set inside `make_bump_call_expr` right before
+                // the Custom closure fires.
+                index: 0,
             };
             let index = *site_counter;
             *site_counter += 1;

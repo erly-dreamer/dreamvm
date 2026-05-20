@@ -152,6 +152,33 @@ fn custom_args_template_invoked() {
     );
 }
 
+/// Verify that `InstrumentContext::index` increases monotonically across sites
+/// when `BumpArgsTemplate::Custom` is used.  The two-clause `f/1` module has
+/// two clause-body sites; their indices must be 0 and 1.
+#[test]
+fn custom_closure_receives_increasing_site_indices() {
+    let indices = Arc::new(std::sync::Mutex::new(Vec::<u32>::new()));
+    let indices_clone = Arc::clone(&indices);
+    let pass = Instrument {
+        bump_call: BumpCall {
+            module: "my_mod".parse::<Atom>().unwrap(),
+            function: "bump".parse::<Atom>().unwrap(),
+            args_template: BumpArgsTemplate::Custom(Arc::new(move |ctx: &InstrumentContext| {
+                indices_clone.lock().unwrap().push(ctx.index);
+                vec![]
+            })),
+        },
+        sites: vec![InstrumentSite::EveryClauseBody],
+    };
+    pass.run(two_clause_module()).unwrap();
+    let seen = indices.lock().unwrap().clone();
+    assert_eq!(
+        seen,
+        vec![0, 1],
+        "Custom closure must see monotonically increasing indices: {seen:?}"
+    );
+}
+
 #[test]
 fn bump_call_is_remote_call_shape() {
     let pass = Instrument {

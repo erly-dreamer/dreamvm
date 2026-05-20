@@ -78,12 +78,13 @@ fn cover_config_explicit_construction() {
 // through the exported error types by checking which error variant arises.
 // The actual path resolution is exercised more fully in src/path.rs unit tests.
 
+/// FormPatchDeferred still exists as an error variant for callers that surface
+/// it from other code paths (e.g. custom routing); the variant must still
+/// Display correctly even though form-patch is now operational.
 #[test]
-fn form_patch_path_deferred_in_chunk_a() {
-    // Explicit FormPatch -> FormPatchDeferred regardless of mode.
-    // Verify the error variant is constructible and Display-serialises correctly.
+fn form_patch_deferred_error_variant_still_displays() {
     let err = CoverLiveError::FormPatchDeferred {
-        reason: "test: form-patch not yet implemented",
+        reason: "test: some other deferred path",
     };
     assert!(err.to_string().contains("form-patch path deferred"));
 }
