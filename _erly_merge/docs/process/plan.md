@@ -44,23 +44,33 @@ scope-doc Status + roadmap row to `ready (v0.1)`.
 
 ## Last completed
 
-**Wave 5 chunk A: `rizer-cover-live` native path.** Full type
-surface (`CoverSession`, `ClusterCoverSession`, `CoverageWatcher`,
-all snapshot + error types), native path operational (four `code:`
-BIFs via `rizer-rpc`), anchor composition via anchor-pid stash
+**Wave 5 chunk A: `rizer-cover-live` native path (3 commits:
+buildout, review fixes, real-OTP correctness).** Full type surface
+(`CoverSession`, `ClusterCoverSession`, `CoverageWatcher`, all
+snapshot + error types), anchor composition via anchor-pid stash
 (first live-family consumer of `rizer-anchor`: install in `begin`,
-stash pid, reconstruct cleanup_now RPC in `end`/`Drop`). Layer-7
-entry wired in `xtask::layer_map`. Test surface: 21 unit tests
-(config defaults, error shapes, BranchLabel propagation through
-FunctionCoverage, ModuleFilter skip-set spot-check); 8 lifecycle
-tests scripted via MockAdapter (begin/snapshot/reset/snapshot_and_reset/end
-wire shapes, drop-without-end best-effort cleanup, NoAnchor path);
-12 reply_unwrapping tests (one per constructible CoverLiveError
-variant on the native path); 3 realotp `#[ignore]`-gated (Function,
-FunctionCounters, Line modes on OTP 27+); 2 cluster_realotp
-`#[ignore]`-gated (three-fixture survey, one-node-down). Form-patch
-path scaffolded with `unimplemented!()` pending chunk B. Scope-doc
-Status stays `anticipated` until chunk B flips.
+stash pid, reconstruct cleanup_now RPC in `end`/`Drop`; cluster
+path installs per-peer). Layer-7 entry wired in `xtask::layer_map`.
+Form-patch path scaffolded with `unimplemented!()` pending chunk B;
+scope-doc Status stays `anticipated`.
+
+The native path was **wrong on first buildout** and the bug was
+caught only because the realotp tests were RUN locally (OTP 28.3)
+instead of left `#[ignore]`-gated. Three verified-and-fixed defects:
+(1) `get_coverage/2` takes a Level (`function`/`line`), not the mode
+atom; (2) reply is a bare list `[{{F,A},V}]`/`[{Line,V}]`, not
+`{ok,_}`; (3) a module is only instrumented if (re)loaded AFTER
+`set_coverage_mode` -- an uninstrumented module raises `badarg`,
+surfacing over rex as `{badrpc,{'EXIT',{badarg,_}}}`, now mapped to
+typed `NotCovered` and skipped best-effort per module. Cluster
+`begin` now retries the first-contact RPC to absorb the
+fresh-connection rex-readiness race (was silently dropping a healthy
+peer). Test surface: 21 unit + 8 lifecycle + 14 reply_unwrapping
+(MockAdapter, real `{badrpc,...}` shapes); 3 single-peer realotp
+**un-ignored and passing** (compile+load a fresh `covworker` after
+begin, drive deterministic calls, assert hits); 2 cluster_realotp
+`#[ignore]`-gated for 3-BEAM weight (verified green via `--ignored`).
+Native-coverage semantics recorded in `docs/upstream-footguns.md`.
 
 ## _Last completed (previous)
 
@@ -187,30 +197,11 @@ this loop. See *Last completed*.)
 
 ## Recent discoveries
 
-- **`rizer-cover-live` chunk A native path was wrong against real
-  OTP -- the `#[ignore]`-gated realotp tests had never been run.**
-  Ran them locally (OTP 28.3); all three failed. Three verified
-  defects: (1) `get_coverage/2` takes a Level (`function`/`line`),
-  NOT the coverage mode atom -- passing `function_counters` raises
-  `badarg`; the mode decides bool-vs-int values, the level decides
-  granularity. (2) The reply is a BARE proper list `[{{F,A},V}]` /
-  `[{Line,V}]`, not `{ok, List}` as the parser assumed; line key is
-  a bare integer, not `{F,A,Line}`. (3) A module is only
-  instrumented if (re)loaded AFTER `set_coverage_mode`; boot-loaded
-  / sticky stdlib modules return `badarg` (surfaces over rpc as an
-  `{'EXIT',{badarg,_}}` 2-tuple). Full semantics recorded in
-  `docs/upstream-footguns.md` ("Native code coverage"). Fix in
-  flight: correct `native.rs` (level vs mode, bare-list decode,
-  per-module badarg -> skip), make the survey best-effort per
-  module, rewrite realotp to load a fresh module after `begin`, fix
-  the mock tests to encode the real shapes, then un-ignore the
-  realotp suite so it actually runs. This reopens chunk A; the
-  earlier "native path operational" claim was unverified.
-- **Process note:** `#[ignore]`-and-never-run realotp gating hid a
-  whole-path bug behind green mock tests (mock scripts encoded the
-  parser's own wrong model -- the `feedback_wire_roundtrip_not_sufficient`
-  failure mode at the BIF level). When OTP is available locally,
-  realotp tests should be RUN at buildout time, not deferred.
+(empty -- the chunk-A native-path defects were fixed and shipped;
+verified OTP coverage semantics live in `docs/upstream-footguns.md`
+("Native code coverage"), and the "run realotp at buildout when OTP
+is present, do not leave `#[ignore]`-gated" lesson is now in
+`docs/stewardship/test-discipline.md`.)
 
 ## Eventually
 
