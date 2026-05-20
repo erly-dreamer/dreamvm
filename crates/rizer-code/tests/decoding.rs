@@ -629,3 +629,27 @@ fn code_mode_derives_clone_and_eq() {
     let m = CodeMode::Interactive;
     assert_eq!(m.clone(), CodeMode::Interactive);
 }
+
+// ---------------------------------------------------------------------------
+// Improper charlist rejection
+// ---------------------------------------------------------------------------
+
+/// An improper charlist (proper prefix + non-Nil tail atom) must return
+/// `Err`, not `Ok` with a silently-decoded prefix.
+///
+/// `[104, 105 | bad]` encodes "hi" as a charlist head but the tail is the
+/// atom `bad`, making it improper.  The decoder must reject this rather than
+/// silently returning "hi".
+#[test]
+fn all_loaded_improper_charlist_path_is_error() {
+    let improper_charlist = Term::List {
+        elements: vec![Term::SmallInteger(104), Term::SmallInteger(105)],
+        tail: Box::new(atom_term("bad")),
+    };
+    let entry = tuple2(atom_term("mymod"), improper_charlist);
+    let result = parse_all_loaded_reply(proper_list(vec![entry]));
+    assert!(
+        matches!(result, Err(CodeError::WrongValueType { key: "loaded", .. })),
+        "expected WrongValueType for improper charlist, got {result:?}"
+    );
+}

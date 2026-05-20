@@ -528,6 +528,30 @@ fn read_file_info_wrong_tag_is_malformed() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// Improper charlist rejection -- list_dir
+// ---------------------------------------------------------------------------
+
+/// An improper charlist filename (proper codepoint prefix + non-Nil tail
+/// atom) must return `Err(InvalidFilename)`, not `Ok` with the silently-
+/// decoded prefix.
+///
+/// `[104, 105 | bad]` encodes "hi" as the head but the tail is the atom
+/// `bad`, making it improper.  The decoder must reject this.
+#[test]
+fn list_dir_improper_charlist_filename_is_error() {
+    let improper_charlist = Term::List {
+        elements: vec![Term::SmallInteger(104), Term::SmallInteger(105)],
+        tail: Box::new(atom_term("bad")),
+    };
+    let reply = ok_reply(proper_list(vec![improper_charlist]));
+    let err = parse_list_dir_reply(reply).unwrap_err();
+    assert!(
+        matches!(err, FileError::InvalidFilename { .. }),
+        "expected InvalidFilename for improper charlist, got {err:?}"
+    );
+}
+
 // Suppress dead-code warning for FileInfo and FileTime in tests.
 #[allow(dead_code)]
 fn _use_types(_: FileInfo, _: FileTime) {}

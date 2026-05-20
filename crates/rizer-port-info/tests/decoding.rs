@@ -538,3 +538,29 @@ fn port_info_item_input_and_output() {
         .unwrap();
     assert_eq!(item_out, PortInfoItem::Output(200));
 }
+
+// ---------------------------------------------------------------------------
+// Improper charlist rejection
+// ---------------------------------------------------------------------------
+
+/// An improper charlist for `name` (proper prefix + non-Nil tail atom) must
+/// return `Err`, not `Ok` with the silently-decoded prefix.
+///
+/// `[104, 105 | bad]` encodes "hi" as the head but the tail is the atom
+/// `bad`, making it improper.  The decoder must reject this.
+#[test]
+fn port_info_item_name_improper_charlist_is_error() {
+    let improper_charlist = Term::List {
+        elements: vec![Term::SmallInteger(104), Term::SmallInteger(105)],
+        tail: Box::new(atom_term("bad")),
+    };
+    let reply = tuple2(atom_term("name"), improper_charlist);
+    let result = parse_port_info_item_reply(reply, &Item::Name, "erlang:port_info/2");
+    assert!(
+        matches!(
+            result,
+            Err(PortInfoError::WrongValueType { key: "name", .. })
+        ),
+        "expected WrongValueType for improper charlist, got {result:?}"
+    );
+}

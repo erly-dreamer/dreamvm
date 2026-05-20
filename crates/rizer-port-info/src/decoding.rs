@@ -330,11 +330,7 @@ fn require_atom(t: &Term, key: &'static str, call: &'static str) -> Result<Atom,
     etf_expect_atom(t).map_err(|got| PortInfoError::WrongValueType { key, call, got })
 }
 
-fn require_boolean(
-    t: &Term,
-    key: &'static str,
-    call: &'static str,
-) -> Result<bool, PortInfoError> {
+fn require_boolean(t: &Term, key: &'static str, call: &'static str) -> Result<bool, PortInfoError> {
     etf_expect_bool(t).map_err(|got| PortInfoError::WrongValueType { key, call, got })
 }
 
@@ -453,7 +449,18 @@ fn require_charlist_string(
 ) -> Result<String, PortInfoError> {
     let elements = match t {
         Term::Nil => return Ok(String::new()),
-        Term::List { elements, .. } => elements,
+        Term::List { elements, tail } if matches!(**tail, Term::Nil) => elements,
+        Term::List { elements, .. } => {
+            // Improper charlist: tail is not Nil.  Report via WrongValueType
+            // with the element count rather than silently decoding the prefix.
+            return Err(PortInfoError::WrongValueType {
+                key,
+                call,
+                got: rizer_etf::TermDescription::List {
+                    length: elements.len(),
+                },
+            });
+        }
         other => {
             return Err(PortInfoError::WrongValueType {
                 key,

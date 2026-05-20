@@ -408,7 +408,18 @@ fn decode_loaded_filename(term: Term, call: &'static str) -> Result<ModuleSource
 fn decode_charlist_path(term: Term, call: &'static str) -> Result<String, CodeError> {
     let elements = match term {
         Term::Nil => return Ok(String::new()),
-        Term::List { elements, .. } => elements,
+        Term::List { elements, tail } if matches!(*tail, Term::Nil) => elements,
+        Term::List { elements, .. } => {
+            // Improper charlist: the tail is not Nil.  Report as WrongValueType
+            // using the element count so the error is as informative as possible.
+            return Err(CodeError::WrongValueType {
+                key: "loaded",
+                call,
+                got: rizer_etf::TermDescription::List {
+                    length: elements.len(),
+                },
+            });
+        }
         other => {
             return Err(CodeError::WrongValueType {
                 key: "loaded",

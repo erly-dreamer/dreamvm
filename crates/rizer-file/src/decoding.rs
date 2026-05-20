@@ -212,7 +212,17 @@ fn decode_error_reason(reason: Term, call: &'static str) -> FileError {
 fn decode_charlist_filename(elem: Term, call: &'static str) -> Result<String, FileError> {
     let elements = match &elem {
         Term::Nil => return Ok(String::new()),
-        Term::List { elements, .. } => elements,
+        Term::List { elements, tail } if matches!(**tail, Term::Nil) => elements,
+        Term::List { elements, .. } => {
+            // Improper charlist: tail is not Nil.  Reject rather than
+            // silently decoding the proper prefix.
+            return Err(FileError::InvalidFilename {
+                call,
+                got: rizer_etf::TermDescription::List {
+                    length: elements.len(),
+                },
+            });
+        }
         // `list_dir` can also return binaries when +fnu is active. Surfaced
         // as InvalidFilename rather than silently converting.
         other => {
