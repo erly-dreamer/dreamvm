@@ -846,6 +846,41 @@ No tokio, no async-std, no salsa. No logging.
 
 ## Open questions
 
+0. **Form-patch forms transport -- BLOCKING for the form-patch
+   path (chunk B).** The designed flow reads the target's Dbgi
+   abstract forms, parses to a `rizer_erl_ast::Module`, runs the
+   `rizer-erl-rewrite` `Instrument` pass (`Module -> Module`),
+   then must ship the instrumented forms back to the peer for
+   `compile:forms`. But rizer-erl-ast has **no `Module -> Term`
+   abstract-forms encoder** -- only the decoder (`parse_forms:
+   Term -> Module`) and a source-text printer (`print_module:
+   Module -> String`). Three resolutions, each with cross-crate
+   consequences:
+   - **(A) Build the `Module -> Term` encoder in rizer-erl-ast.**
+     Natural complement to the decoder; a real toolbox capability
+     (mutation testing, codegen, any rewrite-and-reload tool).
+     Keeps the sanctioned Instrument pass (branch coverage works);
+     forms round-trip is exact. Companion `cover_instrument`
+     stays `(Module, Forms, NumSites)` as shipped. Cost: a careful
+     mirror of every decoder variant + round-trip property +
+     `compile:forms`-accepts differential. Largest effort; most
+     reusable.
+   - **(B) Ship source via the existing `print_module`.** Peer
+     scans+parses+compiles the source. Cheapest (printer exists),
+     but depends on the printer producing compile-faithful source
+     for *post-expansion* abstract code, and changes the companion
+     contract to accept source rather than abstract forms.
+   - **(C) Term-level instrument shortcut.** Inject the bump-call
+     tuples directly into the raw Dbgi forms `Term`, bypassing the
+     typed AST and rizer-erl-rewrite. Avoids encoder and printer
+     but duplicates instrumentation logic, forfeits branch
+     coverage, and is single-use -- fails the simplicity bar.
+   Lean: **(A)** -- honest foundation work that unblocks more than
+   cover-live, no source-text fragility -- pending a check of
+   whether `print_module` already guarantees compile-faithful
+   output (which would make (B) viable as a cheaper interim).
+   Escalated to the maintainer; the companion `cover_instrument`
+   contract (already shipped taking abstract `Forms`) presumes (A).
 1. **Cross-module snapshot atomicity.** The current shape
    reads counters module-by-module; traffic during the survey
    moves counters on already-read modules. A consumer
