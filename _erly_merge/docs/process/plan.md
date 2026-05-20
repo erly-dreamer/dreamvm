@@ -34,40 +34,42 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Elixir-AST pair buildout -- second half: `rizer-elixir-dbgi`.**
-`rizer-elixir-quoted` shipped `ready (v0.1)` (see *Last completed*).
-Next is `rizer-elixir-dbgi` (layer 2, sibling of `rizer-erl-ast` per
-ADR 0009): a Term decoder lifting the Elixir-Dbgi `metadata` + `specs`
-payload (`rizer-beam-format::DebugInfo::Elixir`) into a typed
-`ElixirDbgi` (module, definitions, attributes, struct, specs, types,
-callbacks, compile_opts; clause bodies as raw `Term` at v0.1). Unlike
-quoted, this crate **requires a differential oracle** per ADR 0008
-(`gen-elixir-dbgi-oracle`, same pattern as rizer-erl-ast's), real
-`.beam` fixtures compiled from hand-rolled `.ex` via the pinned Elixir,
-and forward-compat `UnknownVersion` handling. Reject the diarizer
-silent-Nil-substitution pattern (by-design.md). Scope:
-`docs/crates/rizer-elixir-dbgi.md`. Not yet dispatched.
+**Elixir-AST pair COMPLETE.** Both halves shipped `ready (v0.1)`:
+`rizer-elixir-quoted` (source-text scanner) and `rizer-elixir-dbgi`
+(compiled-AST Term decoder, see *Last completed*). No item is pulled
+into *Now*. Next is a maintainer decision -- candidates from
+`docs/design/02-roadmap.md` "Upcoming": the pullable-now coverage
+follow-ups (`rizer-cover-report` renders a `CoverageSnapshot`,
+explicitly pullable since cover-live is `ready`), the trigger-gated
+foundation/application crates (`rizer-cluster-mutate`, `rizer-rollout`,
+`rizer-elixir-spec` -- now unblocked, it consumes the raw `Spec` /
+`TypeDef` / `Callback` terms this crate surfaces), or the small Up-next
+wishlist items. None pulled yet.
 
 ## Last completed
 
-**`rizer-elixir-quoted` v0.1 buildout + flip.** The source-text
-structural scanner for Elixir (layer 3, over tree-sitter-elixir via
-`rizer-source`; template sibling `rizer-exdoc`). `extract(&str) ->
-ElixirSource` + `probe(&str) -> bool`, both total; surfaces module
-defs (nested preserved, not flattened), the six function-flavored
-definition kinds with kind/visibility, both body shapes (`do:`
-short-form -> `body_span None`), syntactic default-arg arity, and the
-four module-relationship calls (`use`/`import`/`alias`/`require`),
-with `alias Foo.{Bar,Baz}` multi-entry expansion. Non-literal-dotted
-names silently skipped (not coerced). 86 unit/integration tests + 1
-doctest; two hand-rolled fixtures compile under the pinned toolchain.
-No differential oracle by design (running `Code.string_to_quoted/2`
-would conflate scanning with macro-expansion-tier semantics). Probe
-node-shapes recorded in the scanner doc-comments (`alias A.B.C` is a
-single token split on `.`; `defguard ... when` has no `do_block`;
-multi-alias uses a `dot`+`tuple` shape). Fresh-eyes review found no
-BLOCKERs; two nits fixed (early-exit `?` -> `continue` for keyword-pair
-error-recovery resilience; dropped dead `expand_multi_alias` params).
+**`rizer-elixir-dbgi` v0.1 buildout + flip** (second half of the
+Elixir-AST pair). Layer-2 sibling of `rizer-erl-ast`: `parse_module(
+metadata, specs, version) -> Result<ElixirDbgi, DbgiError>` lifts the
+`DebugInfo::Elixir` payload into typed module / definitions / attributes
+/ struct / specs / types / callbacks; clause bodies + spec/type/callback
+grammar surface as raw `Term` (typed parsing is the future
+`rizer-elixir-spec`'s job). `probe()` per ADR 0018. Forward-compat:
+unknown version atom -> `Err(UnknownVersion { raw: Box<Term> })`. ADR
+0008 differential oracle is real (Elixir probe emits a structural
+fingerprint from the compiled `.beam`; the Rust test recomputes it from
+`parse_module` and diffs). 37 tests. A fresh-eyes review found 3
+BLOCKERs, all fixed: a fabricated `TypeVisibility::Type` fallback;
+silent-drop of malformed known-kind specs/types/callbacks (the
+`try_decode_*` helpers now return `Result` and propagate -- fail-loud
+per the resilience mandate); and a fabricated line number for a
+malformed required field. Footgun recorded: `@macrocallback` has no
+`:macrocallback` debug-info kind -- Elixir folds it into the `:callback`
+stream as a `MACRO-`-prefixed name with arity+1; `Callback.is_macro` is
+derived from that prefix (name kept verbatim, no demangling at this
+tier). Buildout note: the first builder exhausted context at the finish
+line; a fresh agent finalized (clippy + 3-arg signature reconciliation),
+then review-fix, then this flip.
 
 ## Up next
 
@@ -91,10 +93,12 @@ this loop. See *Last completed*.)
 
 ### Other active threads (parked behind the buildout)
 
-- **`rizer-elixir-dbgi` buildout.** Active -- the second half of
-  the Elixir-AST pair is the current *Now* item (see above).
-  `rizer-elixir-quoted` half landed `ready (v0.1)`. This entry
-  retires when dbgi lands.
+- **`rizer-elixir-spec` (Elixir typespec grammar).** Now unblocked:
+  `rizer-elixir-dbgi` surfaces `Spec.spec` / `TypeDef.definition` /
+  `Callback.spec` as raw `Term`; this anticipated sibling consumes
+  those and produces typed parses (the Elixir analogue of how
+  `rizer-spec` sits beside `rizer-erl-ast`). Roadmap status
+  `candidate`. Trigger: a consumer that wants typed Elixir specs.
 - **Phase 9.5 sequence.** Nine ADR-0017 BIF-query pairs +
   three lifecycle wrappers shipped. Two BIFs deferred with
   documented unblock triggers (`supervisor:which_child/2` --
@@ -121,10 +125,10 @@ this loop. See *Last completed*.)
 
 ## Recent discoveries
 
-(empty -- the elixir-quoted buildout surfaced one out-of-scope flake,
-routed to *Open questions* below: `rizer-eprof-live::realotp
-manual_named_profiling_observes_workload` failed once in preflight
-with `NothingToAnalyze` and passed clean on immediate re-run.)
+(empty -- the Elixir-AST pair's findings are routed: the `@macrocallback`
+debug-info encoding is in `docs/upstream-footguns.md`; the
+`rizer-eprof-live::realotp manual_named_profiling_observes_workload`
+flake is under *Open questions* below.)
 
 ## Eventually
 

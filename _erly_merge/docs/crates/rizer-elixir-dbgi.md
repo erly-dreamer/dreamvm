@@ -1,6 +1,6 @@
 # rizer-elixir-dbgi
 
-Status: anticipated
+Status: ready
 Release: v0.1
 Layer: 2 (depends on `rizer-symbols`, `rizer-etf`; siblings
 `rizer-erl-ast` at the same layer per ADR 0009)
