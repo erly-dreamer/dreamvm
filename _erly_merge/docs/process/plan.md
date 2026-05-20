@@ -128,9 +128,19 @@ this loop. See *Last completed*.)
 ## Recent discoveries
 
 (empty -- the Elixir-AST pair's findings are routed: the `@macrocallback`
-debug-info encoding is in `docs/upstream-footguns.md`; the
+debug-info encoding is in `docs/upstream-footguns.md`. The
 `rizer-eprof-live::realotp manual_named_profiling_observes_workload`
-flake is under *Open questions* below.)
+flake is resolved -- root-caused to a dead workload generator, not a
+quiet window: the test drove activity over a second Rust-side dist
+connection, and a freshly-booted peer clean-closes its first user
+connection during net_kernel's early-life setup window often enough
+(~15%) to kill the generator before the profiling window opened,
+yielding `nothing_to_analyze`. Fixed by generating the workload
+peer-side via the boot `-eval`. The investigation also surfaced a
+real harness bug: `OtpFixture::wait_for_registered_name` returned
+`false` on the first `undefined` lookup instead of waiting through it,
+so it never actually waited for a slow `-eval` registration; now fixed
+to retry until the budget is spent.)
 
 ## Eventually
 
@@ -191,16 +201,6 @@ runs.
   non-deterministic oracle scenarios are a known deferred item.
   Detail in `docs/crates/rizer-erldist.md` Open Q8 and
   `crates/xtask/src/oracle/erldist_canon.rs`.
-- **`rizer-eprof-live::realotp manual_named_profiling_observes_workload`
-  flake.** Failed once in a full preflight with `analyze():
-  NothingToAnalyze` (the sampled profiling window observed no workload),
-  passed clean on immediate re-run (saw `application_controller`
-  traffic). Same eprof/fprof realotp timing-flake family the
-  `set_default_gleader` + `try_with_retry` work touched, but this
-  test apparently still races a quiet workload window. Candidate fix:
-  busier/longer-pinned workload or a `try_with_retry` wrapper around
-  the analyze assertion. Out of scope for the Elixir-AST pair; pick up
-  when next in rizer-eprof-live.
 Crate-specific open questions live in the *Open questions*
 section of each crate's scope doc under `docs/crates/`. Pull
 the relevant scope doc when working on that crate; the
