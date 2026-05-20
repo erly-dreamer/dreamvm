@@ -65,26 +65,28 @@ the `EveryBranch` instrument walk only descends into `Block`/`Call` and
 tuples / match RHS / arm bodies are silently uninstrumented (undercounts).
 Chosen design = unify + retire + fix (best design, no backcompat):
 
-- **Phase 1 (`rizer-erl-rewrite`, shipped `ready`):** reimplement the
-  `EveryBranch` instrument walk on `walk_expr_bottom_up` (fixes the
-  nested-branch bug, deletes the bespoke recursion); enrich
-  `InstrumentContext` with `arm_total` / `branch_node_line` / `branch_kind`
-  (new `BranchKind` enum) / `generated`; extract `BranchLabel` + `BranchKind`
-  into a `branch.rs` vocabulary module (cover-live re-exports `BranchLabel`);
-  delete `RenumberForBranches`/`BranchMap`/`BranchEntry`/`RenumberStrategy`,
-  renumber.rs, its lib.rs export, and property tests 3/4 (they test the
-  deleted BranchMap). `BranchLabel::Clause { index, total }` stays -- no new
-  variants. Behavior change (more sites instrumented = the fix) -> regenerate
-  golden fixtures + re-run the differential/round-trip. Net-negative LOC.
-- **Phase 2 (`rizer-cover-live`):** thread enriched context into `SiteInfo`,
-  rewrite `map_branch_snapshot` (form_patch.rs ~456) for real
-  `original_line` (branch-node line) + `BranchLabel` + a `generated` flag on
-  `BranchCoverage`; fix the stale comment at form_patch.rs:470. Completes
-  Erlang branch coverage.
-- **Phase 3 (`rizer-cover-live`):** Elixir realotp fixture
+- **Phase 1 (`rizer-erl-rewrite`) -- DONE, reviewed.** Reimplemented the
+  `EveryBranch` instrument walk on `walk_expr_bottom_up` (fixed the
+  nested-branch undercount bug, deleted the bespoke recursion); enriched
+  `InstrumentContext` (`arm_total` / `branch_node_line` / `branch_kind:
+  Option<BranchKind>` / `generated`; new `BranchKind` enum incl. `Function`
+  for the head-bump path); extracted `BranchLabel` + `BranchKind` into
+  `branch.rs`; deleted the dead `RenumberForBranches`/`BranchMap` pathway
+  (+58/-1763). EveryBranch no longer bumps the function head (that is
+  EveryClauseBody's job). No golden-fixture regen needed (tests are
+  structural + value-differential).
+- **Phase 2 (`rizer-cover-live`) -- DONE, reviewed.** Threaded the enriched
+  context into `SiteInfo`; de-stubbed `map_branch_snapshot` to emit real
+  `node_line` (branch-node line) + `BranchLabel::Clause { index: arm,
+  total }` + `branch_kind` + `generated`. Reshaped `BranchCoverage` (dropped
+  `synthetic_line`/`original_line`, added `node_line`/`branch_kind`/
+  `generated`). Branch mode emits `branch_coverage` only (no bogus
+  ClauseCoverage). realotp branch test asserts real labels + node lines.
+  Completes Erlang branch coverage.
+- **Phase 3 (`rizer-cover-live`) -- ACTIVE.** Elixir realotp fixture
   (`case`/`cond`/`if`) via `CoverPath::FormPatch` branch mode; assert branch
-  lines == `.ex` source lines; `generated`-arm policy (count + flag, report
-  suppresses). Near-zero new code.
+  `node_line` == `.ex` source lines (the verified-free part); `generated`-arm
+  policy (count + flag, report suppresses). Near-zero new code.
 
 Then **`rizer-elixir-spec`** (consumes dbgi's raw `Spec`/`TypeDef`/`Callback`
 terms; the real validation consumer for dbgi). Oracle-bearing -> split the
