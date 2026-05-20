@@ -826,6 +826,40 @@ pub(crate) fn rpc_cover_uncover<A: rizer_erldist::Adapter>(
     }
 }
 
+/// Check whether `{cover, Module}` is already present in the peer's
+/// `persistent_term` -- i.e. some cover session already instrumented this
+/// module. RPCs `persistent_term:get({cover, Module}, undefined)`: an
+/// `undefined` reply means not-instrumented (safe to proceed); anything else
+/// means another session (or stale leftover from a crashed session) owns the
+/// counter array, so we surface `AlreadyCovered` rather than overwriting its
+/// `persistent_term` key and corrupting both sessions' counts (behavioural
+/// guarantee 3). Called only on the begin path, NOT on reset (reset knowingly
+/// re-instruments its own module).
+pub(crate) fn rpc_check_not_instrumented<A: rizer_erldist::Adapter>(
+    rpc: &mut Rpc,
+    adapter: &mut A,
+    module: &Atom,
+    timeout: Duration,
+) -> Result<(), CoverLiveError> {
+    let key = Term::Tuple(vec![Term::Atom(a("cover")), Term::Atom(module.clone())]);
+    let args = Term::List {
+        elements: vec![key, Term::Atom(a("undefined"))],
+        tail: Box::new(Term::Nil),
+    };
+    let (pending_id, msg) = rpc.call(a("persistent_term"), a("get"), args);
+    adapter
+        .send(msg)
+        .map_err(|e| CoverLiveError::Adapter(e.to_string()))?;
+    let reply = drive_pending(adapter, rpc, pending_id, timeout, "persistent_term:get/2")?;
+
+    match &reply {
+        Term::Atom(undef) if undef.as_str() == "undefined" => Ok(()),
+        _ => Err(CoverLiveError::AlreadyCovered {
+            module: module.clone(),
+        }),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Elixir backend: peer-side debug_info conversion
 // ---------------------------------------------------------------------------
@@ -1063,6 +1097,10 @@ pub(crate) fn fp_instrument_modules<A: rizer_erldist::Adapter>(
     let mut states = Vec::with_capacity(modules.len());
 
     for module in modules {
+        // Step 0: refuse to race another session's instrumentation of this
+        // module (behavioural guarantee 3). Begin-path only; reset re-instruments.
+        rpc_check_not_instrumented(rpc, adapter, module, timeout)?;
+
         // Step 1: get original .beam bytes.
         let original_beam = rpc_get_object_code(rpc, adapter, module, timeout)?;
 

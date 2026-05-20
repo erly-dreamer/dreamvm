@@ -35,7 +35,7 @@ use std::time::Duration;
 
 use rizer_companion_beams::COMPANION_PROTOCOL_VSN;
 use rizer_cover_live::{
-    AnchorPolicy, CoverConfig, CoverPath, CoverSession, CoverageMode, ModuleFilter,
+    AnchorPolicy, CoverConfig, CoverLiveError, CoverPath, CoverSession, CoverageMode, ModuleFilter,
 };
 use rizer_erldist::DistMessage;
 use rizer_etf::Term;
@@ -527,12 +527,14 @@ fn cover_uncover_ok() -> Term {
 /// Build the NoAnchor FormPatch begin replies for one module (bool_ops):
 ///  1. coverage_support -> false (FormPatch explicit, value doesn't matter)
 ///  2. erlang:loaded -> [bool_ops]
-///  3. code:get_object_code -> {bool_ops, Beam, Path}
-///  4. rizer_companion:cover_instrument -> {ok, bool_ops}
+///  3. persistent_term:get({cover, bool_ops}, undefined) -> undefined (not yet covered)
+///  4. code:get_object_code -> {bool_ops, Beam, Path}
+///  5. rizer_companion:cover_instrument -> {ok, bool_ops}
 fn fp_no_anchor_begin_replies() -> Vec<Term> {
     vec![
         atom_term("false"),
         proper_list(vec![atom_term("bool_ops")]),
+        atom_term("undefined"),
         get_object_code_reply("bool_ops", BOOL_OPS_BEAM),
         cover_instrument_ok("bool_ops"),
     ]
@@ -547,9 +549,10 @@ fn fp_no_anchor_begin_replies() -> Vec<Term> {
 ///  5. rizer_companion:install_anchor -> {ok, AnchorPid}
 ///  6. erlang:loaded -> [bool_ops]
 ///  7. erlang:function_exported -> true (companion probe)
-///  8. code:get_object_code -> {bool_ops, Beam, Path}
-///  9. rizer_companion:cover_instrument -> {ok, bool_ops}
-/// 10. rizer_companion:update_anchor -> ok
+///  8. persistent_term:get({cover, bool_ops}, undefined) -> undefined (not yet covered)
+///  9. code:get_object_code -> {bool_ops, Beam, Path}
+/// 10. rizer_companion:cover_instrument -> {ok, bool_ops}
+/// 11. rizer_companion:update_anchor -> ok
 fn fp_require_anchor_begin_replies(anchor_pid: &Pid) -> Vec<Term> {
     vec![
         // 1. code:coverage_support -> false
@@ -566,11 +569,13 @@ fn fp_require_anchor_begin_replies(anchor_pid: &Pid) -> Vec<Term> {
         proper_list(vec![atom_term("bool_ops")]),
         // 7. erlang:function_exported(rizer_companion, cover_instrument, 3) -> true
         atom_term("true"),
-        // 8. code:get_object_code -> {bool_ops, Beam, Path}
+        // 8. persistent_term:get({cover, bool_ops}, undefined) -> undefined
+        atom_term("undefined"),
+        // 9. code:get_object_code -> {bool_ops, Beam, Path}
         get_object_code_reply("bool_ops", BOOL_OPS_BEAM),
-        // 9. rizer_companion:cover_instrument -> {ok, bool_ops}
+        // 10. rizer_companion:cover_instrument -> {ok, bool_ops}
         cover_instrument_ok("bool_ops"),
-        // 10. rizer_companion:update_anchor -> ok
+        // 11. rizer_companion:update_anchor -> ok
         atom_term("ok"),
     ]
 }
@@ -599,8 +604,9 @@ fn fp_begin_no_anchor_sends_get_object_code_then_cover_instrument() {
         CoverSession::begin(&mut rpc, &mut adapter, config, TIMEOUT).expect("begin should succeed");
 
     let msgs = sent.borrow();
-    // 1 coverage_support + 1 loaded + 1 get_object_code + 1 cover_instrument = 4
-    assert_eq!(msgs.len(), 4, "expected 4 RPCs, got {}", msgs.len());
+    // 1 coverage_support + 1 loaded + 1 persistent_term:get + 1 get_object_code
+    // + 1 cover_instrument = 5
+    assert_eq!(msgs.len(), 5, "expected 5 RPCs, got {}", msgs.len());
 
     let (m0, f0) = extract_mf(&msgs[0]);
     assert_eq!(m0, "code");
@@ -611,12 +617,16 @@ fn fp_begin_no_anchor_sends_get_object_code_then_cover_instrument() {
     assert_eq!(f1, "loaded");
 
     let (m2, f2) = extract_mf(&msgs[2]);
-    assert_eq!(m2, "code");
-    assert_eq!(f2, "get_object_code");
+    assert_eq!(m2, "persistent_term");
+    assert_eq!(f2, "get");
 
     let (m3, f3) = extract_mf(&msgs[3]);
-    assert_eq!(m3, "rizer_companion");
-    assert_eq!(f3, "cover_instrument");
+    assert_eq!(m3, "code");
+    assert_eq!(f3, "get_object_code");
+
+    let (m4, f4) = extract_mf(&msgs[4]);
+    assert_eq!(m4, "rizer_companion");
+    assert_eq!(f4, "cover_instrument");
 
     assert!(matches!(session.path(), CoverPath::FormPatch));
 }
@@ -646,29 +656,35 @@ fn fp_begin_require_anchor_sends_probe_then_get_object_code() {
         CoverSession::begin(&mut rpc, &mut adapter, config, TIMEOUT).expect("begin should succeed");
 
     let msgs = sent.borrow();
-    // 1 coverage_support + 4 anchor + 1 loaded + 1 function_exported + 1 get_object_code
-    // + 1 cover_instrument + 1 update_anchor = 10
-    assert_eq!(msgs.len(), 10, "expected 10 RPCs, got {}", msgs.len());
+    // 1 coverage_support + 4 anchor + 1 loaded + 1 function_exported
+    // + 1 persistent_term:get + 1 get_object_code + 1 cover_instrument
+    // + 1 update_anchor = 11
+    assert_eq!(msgs.len(), 11, "expected 11 RPCs, got {}", msgs.len());
 
     // msg[6] = function_exported (companion probe)
     let (m6, f6) = extract_mf(&msgs[6]);
     assert_eq!(m6, "erlang");
     assert_eq!(f6, "function_exported");
 
-    // msg[7] = get_object_code
+    // msg[7] = persistent_term:get (already-covered check)
     let (m7, f7) = extract_mf(&msgs[7]);
-    assert_eq!(m7, "code");
-    assert_eq!(f7, "get_object_code");
+    assert_eq!(m7, "persistent_term");
+    assert_eq!(f7, "get");
 
-    // msg[8] = cover_instrument
+    // msg[8] = get_object_code
     let (m8, f8) = extract_mf(&msgs[8]);
-    assert_eq!(m8, "rizer_companion");
-    assert_eq!(f8, "cover_instrument");
+    assert_eq!(m8, "code");
+    assert_eq!(f8, "get_object_code");
 
-    // msg[9] = update_anchor
+    // msg[9] = cover_instrument
     let (m9, f9) = extract_mf(&msgs[9]);
     assert_eq!(m9, "rizer_companion");
-    assert_eq!(f9, "update_anchor");
+    assert_eq!(f9, "cover_instrument");
+
+    // msg[10] = update_anchor
+    let (m10, f10) = extract_mf(&msgs[10]);
+    assert_eq!(m10, "rizer_companion");
+    assert_eq!(f10, "update_anchor");
 
     assert!(matches!(session.path(), CoverPath::FormPatch));
 }
@@ -698,10 +714,10 @@ fn fp_snapshot_sends_cover_read_per_module() {
     let snap = session.snapshot(TIMEOUT).expect("snapshot");
 
     let msgs = sent.borrow();
-    // 4 begin + 1 cover_read
-    assert_eq!(msgs.len(), 5, "expected 5 RPCs, got {}", msgs.len());
+    // 5 begin + 1 cover_read
+    assert_eq!(msgs.len(), 6, "expected 6 RPCs, got {}", msgs.len());
 
-    let (ms, fs) = extract_mf(&msgs[4]);
+    let (ms, fs) = extract_mf(&msgs[5]);
     assert_eq!(ms, "rizer_companion");
     assert_eq!(fs, "cover_read");
 
@@ -735,10 +751,10 @@ fn fp_reset_sends_cover_instrument_per_module() {
     session.reset(TIMEOUT).expect("reset");
 
     let msgs = sent.borrow();
-    // 4 begin + 1 cover_instrument (reset)
-    assert_eq!(msgs.len(), 5, "expected 5 RPCs, got {}", msgs.len());
+    // 5 begin + 1 cover_instrument (reset)
+    assert_eq!(msgs.len(), 6, "expected 6 RPCs, got {}", msgs.len());
 
-    let (mr, fr) = extract_mf(&msgs[4]);
+    let (mr, fr) = extract_mf(&msgs[5]);
     assert_eq!(mr, "rizer_companion");
     assert_eq!(fr, "cover_instrument");
 }
@@ -769,16 +785,16 @@ fn fp_end_sends_cover_read_then_cover_uncover() {
     let _snap = session.end(TIMEOUT).expect("end");
 
     let msgs = sent.borrow();
-    // 4 begin + 1 cover_read + 1 cover_uncover
-    assert_eq!(msgs.len(), 6, "expected 6 RPCs, got {}", msgs.len());
-
-    let (m4, f4) = extract_mf(&msgs[4]);
-    assert_eq!(m4, "rizer_companion");
-    assert_eq!(f4, "cover_read");
+    // 5 begin + 1 cover_read + 1 cover_uncover
+    assert_eq!(msgs.len(), 7, "expected 7 RPCs, got {}", msgs.len());
 
     let (m5, f5) = extract_mf(&msgs[5]);
     assert_eq!(m5, "rizer_companion");
-    assert_eq!(f5, "cover_uncover");
+    assert_eq!(f5, "cover_read");
+
+    let (m6, f6) = extract_mf(&msgs[6]);
+    assert_eq!(m6, "rizer_companion");
+    assert_eq!(f6, "cover_uncover");
 }
 
 // ---------------------------------------------------------------------------
@@ -807,13 +823,65 @@ fn fp_drop_without_end_fires_cover_uncover() {
     }
 
     let msgs = sent.borrow();
-    // 4 begin + 1 cover_uncover from Drop (fire-and-forget)
+    // 5 begin + 1 cover_uncover from Drop (fire-and-forget)
     assert!(
-        msgs.len() >= 5,
-        "expected at least 5 RPCs (4 begin + 1 drop cover_uncover), got {}",
+        msgs.len() >= 6,
+        "expected at least 6 RPCs (5 begin + 1 drop cover_uncover), got {}",
         msgs.len()
     );
-    let (mlast, flast) = extract_mf(&msgs[4]);
+    let (mlast, flast) = extract_mf(&msgs[5]);
     assert_eq!(mlast, "rizer_companion");
     assert_eq!(flast, "cover_uncover");
+}
+
+// ---------------------------------------------------------------------------
+// M3: FormPatch begin refuses to race an already-instrumented module
+// ---------------------------------------------------------------------------
+
+#[test]
+fn fp_begin_already_covered_when_persistent_term_present() {
+    // coverage_support + loaded, then persistent_term:get returns a non-undefined
+    // value (some other session already owns {cover, bool_ops}).
+    let replies = vec![
+        atom_term("false"),
+        proper_list(vec![atom_term("bool_ops")]),
+        // persistent_term:get({cover, bool_ops}, undefined) -> a counter ref stand-in
+        // (anything that is not the `undefined` atom signals already-instrumented).
+        Term::Tuple(vec![atom_term("atomics"), Term::SmallInteger(7)]),
+    ];
+
+    let (adapter, sent) = MockAdapter::new(replies);
+    let mut rpc = mock_rpc();
+    let mut adapter = adapter;
+
+    let config = CoverConfig {
+        path: CoverPath::FormPatch,
+        mode: CoverageMode::Function,
+        anchor_policy: AnchorPolicy::NoAnchor,
+        module_filter: ModuleFilter::Include(vec![a("bool_ops")]),
+        companion_required_for_form_patch: false,
+    };
+
+    let result = CoverSession::begin(&mut rpc, &mut adapter, config, TIMEOUT);
+    match result {
+        Err(CoverLiveError::AlreadyCovered { module }) => {
+            assert_eq!(module.as_str(), "bool_ops");
+        }
+        Ok(_) => panic!("begin must refuse an already-instrumented module"),
+        Err(other) => panic!("expected AlreadyCovered, got {other:?}"),
+    }
+
+    // No instrumentation work happened: get_object_code / cover_instrument never sent.
+    let msgs = sent.borrow();
+    for m in msgs.iter() {
+        let (_, f) = extract_mf(m);
+        assert_ne!(
+            f, "get_object_code",
+            "must not fetch object code when already covered"
+        );
+        assert_ne!(
+            f, "cover_instrument",
+            "must not instrument when already covered"
+        );
+    }
 }
