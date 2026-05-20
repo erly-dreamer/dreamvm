@@ -34,17 +34,43 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Elixir-AST pair COMPLETE.** Both halves shipped `ready (v0.1)`:
-`rizer-elixir-quoted` (source-text scanner) and `rizer-elixir-dbgi`
-(compiled-AST Term decoder, see *Last completed*). No item is pulled
-into *Now*. Next is a maintainer decision -- candidates from
-`docs/design/02-roadmap.md` "Upcoming": the pullable-now coverage
-follow-ups (`rizer-cover-report` renders a `CoverageSnapshot`,
-explicitly pullable since cover-live is `ready`), the trigger-gated
-foundation/application crates (`rizer-cluster-mutate`, `rizer-rollout`,
-`rizer-elixir-spec` -- now unblocked, it consumes the raw `Spec` /
-`TypeDef` / `Callback` terms this crate surfaces), or the small Up-next
-wishlist items. None pulled yet.
+**Branch-coverage reverse-mapping (precision tier-A), then
+`rizer-elixir-spec`.** Maintainer-directed. Tier-A = each branch maps to
+source `file + line + stable arm index` (enough for a future
+`rizer-cover-report` lcov/cobertura `BRDA`); semantic source-construct
+naming is tier-B, deferred (no consumer; and dbgi bodies are raw `Term`,
+quoted has no expr spans, so it cannot be built on them today anyway).
+
+**Key empirical finding (verified, contradicts the documented deferral):**
+the Elixir branch reverse-mapping needs **neither rizer-elixir-dbgi nor
+rizer-elixir-quoted**. Elixir embeds `.ex` source lines + columns in its
+debug info and they survive the `elixir_erl:debug_info(erlang_v1, ...)`
+conversion: a probe module's `case`/`if`/`cond` produced abstract forms
+whose branch nodes carry the exact source lines, with `erl_anno:generated`
+flagging compiler-synthesized arms (`if` then/else, `cond` fallback). So
+cover-live's existing form-patch path already has source lines; the gap is
+only that branch *labels* are stub-quality. The scope-doc "concrete
+consumer" framing on quoted/dbgi (and cover-live's "needs a join layer"
+deferral) was over-scoped -- needs an honesty pass.
+
+Phasing (forced order 1->2->3):
+- **Phase 1 (`rizer-erl-rewrite`, shipped `ready`):** enrich
+  `InstrumentContext` (additive, pre-1.0) with `arm_index` / `arm_total` /
+  `branch_node_line` / `branch_kind` / `generated`; the `EveryBranch`
+  instrument walk already visits these nodes but discards the facts.
+  `BranchLabel::Clause { index, total }` is sufficient -- no new variants.
+- **Phase 2 (`rizer-cover-live`):** thread the enriched context into
+  `SiteInfo` and rewrite `map_branch_snapshot` (form_patch.rs ~456) to emit
+  real `original_line` (branch-node line) + `BranchLabel` + a `generated`
+  flag on `BranchCoverage`. Completes Erlang branch coverage.
+- **Phase 3 (`rizer-cover-live`):** Elixir realotp fixture
+  (`case`/`cond`/`if`) through `CoverPath::FormPatch` branch mode; assert
+  branch lines == `.ex` source lines; decide `generated`-arm policy
+  (count + flag, let the report suppress). Near-zero new code.
+
+Then **`rizer-elixir-spec`** (consumes dbgi's raw `Spec`/`TypeDef`/`Callback`
+terms; the real validation consumer for dbgi). Oracle-bearing -> split the
+dispatch or run on opus. Check `~/projects/diarizer` for prior art.
 
 ## Last completed
 
