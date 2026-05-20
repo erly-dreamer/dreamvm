@@ -129,32 +129,62 @@ collect_keys(Tab, Key, N, Acc) ->
 %% (the OTP-cover cleanup action) is the WRONG teardown for this path; use
 %% `cover_uncover/2` instead.
 
-%% Compile instrumented abstract forms and hot-load them. `Forms` is a list of
-%% `erl_parse:abstract_form()` terms; `NumSites` sizes the counter array
-%% (number of bump sites the Instrument pass emitted). Allocates the counter
-%% array, stores it in `persistent_term`, compiles, and loads. On compile or
-%% load failure the `persistent_term` entry is rolled back so a failed instrument
-%% leaves no orphaned counter ref. Returns `{ok, Module}` | `{error, Reason}`.
-cover_instrument(Module, Forms, NumSites)
-        when is_atom(Module), is_list(Forms),
+%% Compile instrumented Erlang source and hot-load it. `Source` is a binary
+%% carrying the instrumented module's source text, produced Rust-side by
+%% `rizer_erl_ast::print_module` after the `rizer-erl-rewrite` Instrument pass
+%% (the printer is round-trip-faithful: re-parsing through `erl_parse` yields an
+%% equivalent form list). `NumSites` sizes the counter array (number of bump
+%% sites the Instrument pass emitted). Scans + parses the source into forms,
+%% allocates the counter array, stores it in `persistent_term`, compiles, and
+%% loads. On scan / parse / compile / load failure the `persistent_term` entry
+%% is rolled back (or never created) so a failed instrument leaves no orphaned
+%% counter ref. Returns `{ok, Module}` | `{error, Reason}`.
+cover_instrument(Module, Source, NumSites)
+        when is_atom(Module), is_binary(Source),
              is_integer(NumSites), NumSites >= 0 ->
     try
-        Cref = counters:new(max(NumSites, 1), [write_concurrency]),
-        persistent_term:put({cover, Module}, Cref),
-        case compile:forms(Forms, [binary, return_errors]) of
-            {ok, Module, Bin} ->
-                cover_load_instrumented(Module, Bin);
-            {ok, Module, Bin, _Warnings} ->
-                cover_load_instrumented(Module, Bin);
-            Other ->
-                persistent_term:erase({cover, Module}),
-                {error, {compile, Other}}
+        case cover_source_to_forms(Source) of
+            {ok, Forms} ->
+                Cref = counters:new(max(NumSites, 1), [write_concurrency]),
+                persistent_term:put({cover, Module}, Cref),
+                case compile:forms(Forms, [binary, return_errors]) of
+                    {ok, Module, Bin} ->
+                        cover_load_instrumented(Module, Bin);
+                    {ok, Module, Bin, _Warnings} ->
+                        cover_load_instrumented(Module, Bin);
+                    Other ->
+                        persistent_term:erase({cover, Module}),
+                        {error, {compile, Other}}
+                end;
+            {error, _} = Err ->
+                Err
         end
     catch
         error:Reason -> {error, Reason}
     end;
 cover_instrument(_, _, _) ->
     {error, badarg}.
+
+%% Scan + parse Erlang source (a binary) into an `erl_parse` form list,
+%% splitting the token stream on `dot` boundaries and parsing each form
+%% independently. Returns `{ok, Forms}` | `{error, {scan|parse, Info}}`.
+cover_source_to_forms(Source) ->
+    case erl_scan:string(unicode:characters_to_list(Source)) of
+        {ok, Tokens, _} -> cover_parse_forms(Tokens, [], []);
+        {error, Info, _} -> {error, {scan, Info}}
+    end.
+
+cover_parse_forms([], [], Acc) ->
+    {ok, lists:reverse(Acc)};
+cover_parse_forms([], _Partial, _Acc) ->
+    {error, {parse, trailing_tokens}};
+cover_parse_forms([{dot, _} = Dot | Rest], Partial, Acc) ->
+    case erl_parse:parse_form(lists:reverse([Dot | Partial])) of
+        {ok, Form} -> cover_parse_forms(Rest, [], [Form | Acc]);
+        {error, Info} -> {error, {parse, Info}}
+    end;
+cover_parse_forms([Tok | Rest], Partial, Acc) ->
+    cover_parse_forms(Rest, [Tok | Partial], Acc).
 
 cover_load_instrumented(Module, Bin) ->
     case code:load_binary(Module, "rizer_cover_instrumented", Bin) of

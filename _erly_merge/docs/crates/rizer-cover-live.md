@@ -875,12 +875,19 @@ No tokio, no async-std, no salsa. No logging.
      typed AST and rizer-erl-rewrite. Avoids encoder and printer
      but duplicates instrumentation logic, forfeits branch
      coverage, and is single-use -- fails the simplicity bar.
-   Lean: **(A)** -- honest foundation work that unblocks more than
-   cover-live, no source-text fragility -- pending a check of
-   whether `print_module` already guarantees compile-faithful
-   output (which would make (B) viable as a cheaper interim).
-   Escalated to the maintainer; the companion `cover_instrument`
-   contract (already shipped taking abstract `Forms`) presumes (A).
+   **Resolved: (B).** `print_module` is documented and tested as
+   round-trip-faithful (re-parsing its output through `erl_parse`
+   yields an equivalent form list), so shipping source is a
+   sanctioned capability, not a hack -- and (A) would be
+   speculative foundation work with no consumer beyond cover-live
+   (the project's YAGNI bar). The companion `cover_instrument`
+   takes `(Module, Source :: binary, NumSites)`; it scans + parses
+   + compiles the source peer-side (`cover_source_to_forms`). The
+   form-patch flow: read Dbgi -> `parse_forms` -> `Module` ->
+   `Instrument` pass (Custom bump emitting
+   `counters:add(persistent_term:get({cover, Mod}), Index, 1)`) ->
+   `print_module` -> source -> companion. Verified end-to-end
+   against OTP 28.3.
 1. **Cross-module snapshot atomicity.** The current shape
    reads counters module-by-module; traffic during the survey
    moves counters on already-read modules. A consumer
