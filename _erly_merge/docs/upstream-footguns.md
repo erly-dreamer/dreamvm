@@ -683,6 +683,32 @@ lives in our code (or "N/A: documented only").
 
 ## Native code coverage (`code:` BIFs, OTP 27+)
 
+### `+line_coverage` alone STRIPS `abstract_code` from `Dbgi` -- form-patch needs `+debug_info`
+
+- **Audit:** does your form-patch / AST-rewrite path read a module's
+  `abstract_code` from the `Dbgi` chunk? Are you pointing it at beams that
+  might be compiled with `+line_coverage` (the native line-coverage flag) but
+  WITHOUT `+debug_info`?
+- **What bit us (verified OTP 28.3):** compiling with `+line_coverage` alone
+  leaves the `Dbgi` `abstract_code` chunk as `no_abstract_code`. Form-patch
+  coverage (`rizer-cover-live`) reads abstract forms from `Dbgi`, so it cannot
+  instrument such a module -- it surfaces `InstrumentationFailed { reason:
+  "Dbgi chunk is empty" }`. The flags coexist if BOTH are passed
+  (`+debug_info +line_coverage` -> abstract_code present), but `+line_coverage`
+  by itself does not imply `+debug_info`. Verified:
+  - `[debug_info]`               -> abstract_code present
+  - `[line_coverage]`            -> abstract_code **none**
+  - `[debug_info, line_coverage]`-> abstract_code present
+  More broadly, the default `erlc` (no flags) also strips abstract_code, so
+  production beams typically have none and form-patch cannot touch them -- this
+  is a deployment reality, not just a test-fixture quirk.
+- **Mitigation:** `rizer-cover-live`'s form-patch surfaces the empty-Dbgi case
+  as a typed `InstrumentationFailed` rather than fabricating coverage; its
+  realotp fixtures compile the form-patch worker with `+debug_info`
+  (`prepare_covworker_debug_info`), separate from the native fixtures'
+  `+line_coverage` build. Consumers must point form-patch at debug_info-bearing
+  beams. See `crates/rizer-cover-live/src/form_patch.rs`.
+
 ### `code:get_coverage/2` takes a Level, not the coverage Mode -- and the module must be loaded AFTER `set_coverage_mode`
 
 - **Audit:** are you (a) passing the `function_counters` / `line_counters`
