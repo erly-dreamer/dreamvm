@@ -144,10 +144,10 @@ fn bool_ops_round_trip_instrument_uninstrument() {
 
 #[test]
 fn case_if_every_branch_instruments_nested_branches() {
-    // Move-A bug fix: EveryBranch now instruments branch arms anywhere in
-    // the body, including branches nested inside other branches' arms and
-    // inside containers. case_if.erl's `classify/1` has an `if` nested in a
-    // `case` arm; both must receive arm bumps.
+    // EveryBranch instruments the arms of every branch node. case_if.erl has
+    // two standalone branch nodes -- a `case` in `classify/1` and an `if` in
+    // `signum/1` -- and every arm of both must receive a bump. (The
+    // nested-branch path is exercised precisely in tests/property.rs.)
     let module = load_module(CASE_IF_BEAM, "case_if");
     let pass = Instrument {
         bump_call: BumpCall {
@@ -258,8 +258,8 @@ fn nested_full_pipeline() {
         "no bool ops after full pipeline"
     );
 
-    // Uninstrument round-trip after renumber (not back to original since
-    // renumber mutated line numbers, but the desugar output is stable).
+    // Uninstrument round-trip: instrument then uninstrument restores the
+    // desugared module (the bump calls are removed; desugar output is stable).
     let restored = Uninstrument {
         bump_call_module: "cov".parse::<Atom>().unwrap(),
         bump_call_function: "bump".parse::<Atom>().unwrap(),

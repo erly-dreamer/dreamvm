@@ -1,4 +1,4 @@
-// Real-fixture differential test: parse -> desugar -> renumber -> instrument
+// Real-fixture differential test: parse -> desugar -> instrument
 // with a no-effect bump, then feed both original and rewritten source to the
 // escript probe and assert the return values match.
 //
