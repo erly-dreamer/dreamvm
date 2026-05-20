@@ -19,6 +19,12 @@
 //!                              curated input set in `oracles/elixir-module/inputs.toml`.
 //!                              Requires Elixir on PATH (pinned via `mise.toml`). See
 //!                              ADR 0008.
+//!   gen-elixir-dbgi-oracle     Regenerate the rizer-elixir-dbgi differential oracle by
+//!                              driving `oracles/elixir-dbgi/probe.exs` over the curated
+//!                              .ex fixtures in `oracles/elixir-dbgi/inputs.toml`. The
+//!                              probe compiles each .ex file with the pinned Elixir and
+//!                              extracts the Dbgi chunk structural fingerprint. Requires
+//!                              Elixir on PATH (pinned via `mise.toml`). See ADR 0008.
 //!   gen-etf-oracle             Regenerate the rizer-etf differential oracle by driving
 //!                              `oracles/etf/probe.erl` against the curated Erlang term
 //!                              sources in `oracles/etf/inputs.toml`. Requires OTP on
@@ -384,6 +390,7 @@ fn main() {
         Some("check-fixtures-compile") => exit_on_err(cmd_check_fixtures_compile()),
         Some("gen-atom-oracle") => exit_on_err(oracle::gen_atom_oracle()),
         Some("gen-elixir-module-oracle") => exit_on_err(oracle::gen_elixir_module_oracle()),
+        Some("gen-elixir-dbgi-oracle") => exit_on_err(oracle::gen_elixir_dbgi_oracle()),
         Some("gen-etf-oracle") => exit_on_err(oracle::gen_etf_oracle()),
         Some("gen-beam-format-oracle") => exit_on_err(oracle::gen_beam_format_oracle()),
         Some("gen-cookie-oracle") => exit_on_err(oracle::gen_cookie_oracle()),
@@ -465,7 +472,7 @@ fn usage() {
     eprintln!(
         "available: preflight, check-layers, check-roadmap-status, check-fixtures-compile, \
          sync-fixture-cache, \
-         gen-atom-oracle, gen-elixir-module-oracle, \
+         gen-atom-oracle, gen-elixir-module-oracle, gen-elixir-dbgi-oracle, \
          gen-etf-oracle, gen-beam-format-oracle, gen-cookie-oracle, gen-companion-beams, \
          check-companion-beams, gen-erl-ast-oracle, \
          gen-epmd-oracle, gen-erldist-oracle, gen-rpc-oracle, gen-spec-oracle, \
@@ -926,6 +933,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-diagnostics", 2),
         ("rizer-disk-log", 2),
         ("rizer-erl-ast", 2),
+        ("rizer-elixir-dbgi", 2),
         ("rizer-erl-term", 2),
         ("rizer-etf", 2),
         ("rizer-gleam-cache", 2),

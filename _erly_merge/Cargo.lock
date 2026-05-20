@@ -1577,6 +1577,17 @@ name = "rizer-edoc"
 version = "0.0.0"
 
 [[package]]
+name = "rizer-elixir-dbgi"
+version = "0.0.0"
+dependencies = [
+ "rizer-beam-format",
+ "rizer-etf",
+ "rizer-symbols",
+ "serde",
+ "toml 0.8.23",
+]
+
+[[package]]
 name = "rizer-elixir-quoted"
 version = "0.0.0"
 dependencies = [

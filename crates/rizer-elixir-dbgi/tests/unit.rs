@@ -1,0 +1,420 @@
+//! Unit tests for `rizer-elixir-dbgi`.
+//!
+//! Covers the documented behavioural guarantees, per-shape decode,
+//! per-error-variant negative tests, and forward-compatibility behaviour.
+
+use std::str::FromStr;
+
+use rizer_etf::Term;
+use rizer_symbols::Atom;
+
+use rizer_elixir_dbgi::{DbgiError, parse_module, probe};
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn atom(s: &str) -> Term {
+    Term::Atom(Atom::from_str(s).unwrap())
+}
+
+fn atom_sym(s: &str) -> Atom {
+    Atom::from_str(s).unwrap()
+}
+
+fn u32_term(n: u32) -> Term {
+    Term::SmallInteger(n as u8)
+}
+
+fn nil_term() -> Term {
+    Term::Nil
+}
+
+fn list(items: Vec<Term>) -> Term {
+    if items.is_empty() {
+        Term::Nil
+    } else {
+        Term::List {
+            elements: items,
+            tail: Box::new(Term::Nil),
+        }
+    }
+}
+
+fn tuple(items: Vec<Term>) -> Term {
+    Term::Tuple(items)
+}
+
+fn map(pairs: Vec<(Term, Term)>) -> Term {
+    Term::Map(pairs)
+}
+
+fn kv_pair(k: &str, v: Term) -> (Term, Term) {
+    (atom(k), v)
+}
+
+// Build a minimal valid metadata map.
+fn minimal_metadata(
+    module_name: &str,
+    definitions: Vec<Term>,
+    attributes: Vec<Term>,
+    struct_val: Term,
+) -> Term {
+    map(vec![
+        kv_pair("module", atom(module_name)),
+        kv_pair("definitions", list(definitions)),
+        kv_pair("attributes", list(attributes)),
+        kv_pair("struct", struct_val),
+        kv_pair("compile_opts", nil_term()),
+    ])
+}
+
+// Build a minimal valid clause term: {Meta, Args, Guards, Body}
+fn simple_clause(line: u32) -> Term {
+    tuple(vec![
+        // Meta: [{line, N}]
+        list(vec![tuple(vec![atom("line"), u32_term(line)])]),
+        // Args: []
+        nil_term(),
+        // Guards: []
+        nil_term(),
+        // Body: :ok
+        atom("ok"),
+    ])
+}
+
+// Build a minimal definition entry: {{Name, Arity}, Kind, Meta, Clauses}
+fn simple_def(name: &str, arity: u32, kind: &str, line: u32) -> Term {
+    tuple(vec![
+        tuple(vec![atom(name), u32_term(arity)]),
+        atom(kind),
+        list(vec![tuple(vec![atom("line"), u32_term(line)])]),
+        list(vec![simple_clause(line)]),
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// Behavioural guarantee 1: Closed DefinitionKind set
+// ---------------------------------------------------------------------------
+
+#[test]
+fn unknown_definition_kind_returns_error() {
+    let meta = minimal_metadata(
+        "Elixir.Test",
+        vec![tuple(vec![
+            tuple(vec![atom("foo"), u32_term(0)]),
+            atom("badkind"), // not a valid kind
+            list(vec![tuple(vec![atom("line"), u32_term(1)])]),
+            list(vec![simple_clause(1)]),
+        ])],
+        vec![],
+        atom("nil"),
+    );
+    let result = parse_module(meta, nil_term(), atom_sym("elixir_v1"));
+    assert!(
+        matches!(result, Err(DbgiError::UnexpectedShape { reason, .. }) if reason.contains("kind")),
+        "expected UnexpectedShape for unknown kind, got {result:?}"
+    );
+}
+
+#[test]
+fn all_four_definition_kinds_decode_correctly() {
+    for kind in ["def", "defp", "defmacro", "defmacrop"] {
+        let meta = minimal_metadata(
+            "Elixir.Test",
+            vec![simple_def("foo", 0, kind, 1)],
+            vec![],
+            atom("nil"),
+        );
+        let result = parse_module(meta, nil_term(), atom_sym("elixir_v1"));
+        assert!(
+            result.is_ok(),
+            "parse_module failed for kind={kind}: {result:?}"
+        );
+        let dbgi = result.unwrap();
+        assert_eq!(dbgi.definitions.len(), 1);
+        assert_eq!(dbgi.definitions[0].kind as u8, {
+            use rizer_elixir_dbgi::DefinitionKind::*;
+            match kind {
+                "def" => Def as u8,
+                "defp" => Defp as u8,
+                "defmacro" => Defmacro as u8,
+                "defmacrop" => Defmacrop as u8,
+                _ => unreachable!(),
+            }
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Behavioural guarantee 2: Unknown version forward-compatibility
+// ---------------------------------------------------------------------------
+
+#[test]
+fn unknown_version_returns_unknown_version_error() {
+    let raw_meta = minimal_metadata("Elixir.Test", vec![], vec![], atom("nil"));
+    let result = parse_module(raw_meta.clone(), nil_term(), atom_sym("elixir_v2"));
+    match result {
+        Err(DbgiError::UnknownVersion { version, .. }) => {
+            assert_eq!(version.as_str(), "elixir_v2");
+        }
+        other => panic!("expected UnknownVersion, got {other:?}"),
+    }
+}
+
+#[test]
+fn elixir_v1_succeeds() {
+    let meta = minimal_metadata("Elixir.Test", vec![], vec![], atom("nil"));
+    let result = parse_module(meta, nil_term(), atom_sym("elixir_v1"));
+    assert!(result.is_ok(), "elixir_v1 should succeed: {result:?}");
+}
+
+#[test]
+fn completely_unknown_version_preserves_raw_payload() {
+    let raw_meta = minimal_metadata("Elixir.Test", vec![], vec![], atom("nil"));
+    match parse_module(raw_meta, nil_term(), atom_sym("some_future_version")) {
+        Err(DbgiError::UnknownVersion { version, raw }) => {
+            assert_eq!(version.as_str(), "some_future_version");
+            // raw is the metadata map; it should be a map term (boxed for size).
+            assert!(matches!(*raw, Term::Map(_)), "raw payload should be a map");
+        }
+        other => panic!("expected UnknownVersion, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Behavioural guarantee 3: Module-mangled names verbatim
+// ---------------------------------------------------------------------------
+
+#[test]
+fn module_name_is_verbatim_beam_atom() {
+    let meta = minimal_metadata("Elixir.MyApp.Server", vec![], vec![], atom("nil"));
+    let dbgi = parse_module(meta, nil_term(), atom_sym("elixir_v1")).unwrap();
+    assert_eq!(dbgi.module.as_str(), "Elixir.MyApp.Server");
+}
+
+// ---------------------------------------------------------------------------
+// Behavioural guarantee 4: Bodies as raw Term
+// ---------------------------------------------------------------------------
+
+#[test]
+fn clause_body_is_raw_term() {
+    let body_term = tuple(vec![atom("hello"), atom("world")]);
+    let clause = tuple(vec![
+        list(vec![tuple(vec![atom("line"), u32_term(5)])]),
+        nil_term(),
+        nil_term(),
+        body_term.clone(),
+    ]);
+    let def_entry = tuple(vec![
+        tuple(vec![atom("greet"), u32_term(1)]),
+        atom("def"),
+        list(vec![tuple(vec![atom("line"), u32_term(5)])]),
+        list(vec![clause]),
+    ]);
+    let meta = minimal_metadata("Elixir.Test", vec![def_entry], vec![], atom("nil"));
+    let dbgi = parse_module(meta, nil_term(), atom_sym("elixir_v1")).unwrap();
+    assert_eq!(dbgi.definitions.len(), 1);
+    let def = &dbgi.definitions[0];
+    assert_eq!(def.clauses.len(), 1);
+    // Body is kept as-is.
+    assert!(
+        matches!(&def.clauses[0].body, Term::Tuple(elems) if elems.len() == 2),
+        "body should be a 2-tuple"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// probe() tests (ADR 0018)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn probe_true_for_map_with_definitions_key() {
+    let meta = minimal_metadata("Elixir.Test", vec![], vec![], atom("nil"));
+    assert!(probe(&meta), "probe should return true for Elixir Dbgi map");
+}
+
+#[test]
+fn probe_false_for_non_map() {
+    assert!(!probe(&nil_term()));
+    assert!(!probe(&atom("elixir_v1")));
+    assert!(!probe(&list(vec![atom("foo")])));
+}
+
+#[test]
+fn probe_false_for_map_without_definitions_key() {
+    let other_map = map(vec![
+        kv_pair("module", atom("Elixir.Foo")),
+        kv_pair("something_else", nil_term()),
+    ]);
+    assert!(!probe(&other_map));
+}
+
+// ---------------------------------------------------------------------------
+// Error variant: MissingKey
+// ---------------------------------------------------------------------------
+
+#[test]
+fn missing_module_key_returns_missing_key_error() {
+    // Map without `:module` key.
+    let meta = map(vec![
+        kv_pair("definitions", nil_term()),
+        kv_pair("attributes", nil_term()),
+        kv_pair("struct", atom("nil")),
+        kv_pair("compile_opts", nil_term()),
+    ]);
+    let result = parse_module(meta, nil_term(), atom_sym("elixir_v1"));
+    assert!(
+        matches!(result, Err(DbgiError::MissingKey { key: "module" })),
+        "expected MissingKey(module), got {result:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Attribute decoding
+// ---------------------------------------------------------------------------
+
+#[test]
+fn attributes_decoded_as_keyword_pairs() {
+    let attrs = list(vec![
+        // {vsn, "1.0"}
+        tuple(vec![atom("vsn"), Term::Binary(b"1.0".to_vec())]),
+        // {behaviour, some_behaviour}
+        tuple(vec![atom("behaviour"), atom("gen_server")]),
+    ]);
+    let meta = minimal_metadata(
+        "Elixir.Test",
+        vec![],
+        {
+            // extract Vec<Term> from the list term
+            if let Term::List { elements, .. } = attrs {
+                elements
+            } else {
+                vec![]
+            }
+        },
+        atom("nil"),
+    );
+    let dbgi = parse_module(meta, nil_term(), atom_sym("elixir_v1")).unwrap();
+    assert_eq!(dbgi.attributes.len(), 2);
+    assert_eq!(dbgi.attributes[0].name.as_str(), "vsn");
+    assert_eq!(dbgi.attributes[1].name.as_str(), "behaviour");
+}
+
+// ---------------------------------------------------------------------------
+// Specs decoding from absform attribute forms
+// ---------------------------------------------------------------------------
+
+#[test]
+fn spec_form_decoded_correctly() {
+    // {attribute, 5, spec, {{foo, 1}, [exprs]}}
+    let spec_form = tuple(vec![
+        atom("attribute"),
+        u32_term(5),
+        atom("spec"),
+        tuple(vec![
+            tuple(vec![atom("foo"), u32_term(1)]),
+            list(vec![atom("any")]),
+        ]),
+    ]);
+    let meta = minimal_metadata("Elixir.Test", vec![], vec![], atom("nil"));
+    let dbgi = parse_module(meta, list(vec![spec_form]), atom_sym("elixir_v1")).unwrap();
+    assert_eq!(dbgi.specs.len(), 1);
+    assert_eq!(dbgi.specs[0].name.as_str(), "foo");
+    assert_eq!(dbgi.specs[0].arity, 1);
+    assert_eq!(dbgi.specs[0].line, 5);
+}
+
+#[test]
+fn type_form_decoded_correctly() {
+    // Public @type: {attribute, 3, type, {my_type, type_expr, []}}
+    // paired with an export_type form to mark it as public.
+    let type_form = tuple(vec![
+        atom("attribute"),
+        u32_term(3),
+        atom("type"),
+        tuple(vec![atom("my_type"), atom("integer"), nil_term()]),
+    ]);
+    // export_type list: [{my_type, 0}]
+    let export_type_form = tuple(vec![
+        atom("attribute"),
+        u32_term(3),
+        atom("export_type"),
+        list(vec![tuple(vec![atom("my_type"), u32_term(0)])]),
+    ]);
+    let meta = minimal_metadata("Elixir.Test", vec![], vec![], atom("nil"));
+    let dbgi = parse_module(
+        meta,
+        list(vec![type_form, export_type_form]),
+        atom_sym("elixir_v1"),
+    )
+    .unwrap();
+    assert_eq!(dbgi.types.len(), 1);
+    assert_eq!(dbgi.types[0].name.as_str(), "my_type");
+    assert_eq!(dbgi.types[0].arity, 0);
+    assert_eq!(dbgi.types[0].line, 3);
+    assert!(matches!(
+        dbgi.types[0].visibility,
+        rizer_elixir_dbgi::TypeVisibility::Type
+    ));
+}
+
+#[test]
+fn typep_form_without_export_decoded_as_typep() {
+    // Private @typep: {attribute, 5, type, {priv_type, ...}} with no export_type.
+    let type_form = tuple(vec![
+        atom("attribute"),
+        u32_term(5),
+        atom("type"),
+        tuple(vec![atom("priv_type"), atom("integer"), nil_term()]),
+    ]);
+    let meta = minimal_metadata("Elixir.Test", vec![], vec![], atom("nil"));
+    let dbgi = parse_module(meta, list(vec![type_form]), atom_sym("elixir_v1")).unwrap();
+    assert_eq!(dbgi.types.len(), 1);
+    assert_eq!(dbgi.types[0].name.as_str(), "priv_type");
+    assert!(matches!(
+        dbgi.types[0].visibility,
+        rizer_elixir_dbgi::TypeVisibility::Typep
+    ));
+}
+
+#[test]
+fn callback_form_decoded_correctly() {
+    // {attribute, 10, callback, {{do_something, 2}, [exprs]}}
+    let cb_form = tuple(vec![
+        atom("attribute"),
+        u32_term(10),
+        atom("callback"),
+        tuple(vec![
+            tuple(vec![atom("do_something"), u32_term(2)]),
+            list(vec![atom("any")]),
+        ]),
+    ]);
+    let meta = minimal_metadata("Elixir.Test", vec![], vec![], atom("nil"));
+    let dbgi = parse_module(meta, list(vec![cb_form]), atom_sym("elixir_v1")).unwrap();
+    assert_eq!(dbgi.callbacks.len(), 1);
+    assert_eq!(dbgi.callbacks[0].name.as_str(), "do_something");
+    assert_eq!(dbgi.callbacks[0].arity, 2);
+    assert_eq!(dbgi.callbacks[0].line, 10);
+    assert!(!dbgi.callbacks[0].optional);
+}
+
+// ---------------------------------------------------------------------------
+// Definition line and source_file extraction
+// ---------------------------------------------------------------------------
+
+#[test]
+fn definition_line_extracted_from_meta() {
+    let def = simple_def("run", 0, "def", 42);
+    let meta = minimal_metadata("Elixir.Test", vec![def], vec![], atom("nil"));
+    let dbgi = parse_module(meta, nil_term(), atom_sym("elixir_v1")).unwrap();
+    assert_eq!(dbgi.definitions[0].line, 42);
+}
+
+#[test]
+fn definition_with_no_definitions_list() {
+    let meta = minimal_metadata("Elixir.Empty", vec![], vec![], atom("nil"));
+    let dbgi = parse_module(meta, nil_term(), atom_sym("elixir_v1")).unwrap();
+    assert!(dbgi.definitions.is_empty());
+    assert_eq!(dbgi.module.as_str(), "Elixir.Empty");
+}

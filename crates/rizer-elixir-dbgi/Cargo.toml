@@ -1,0 +1,22 @@
+[package]
+name = "rizer-elixir-dbgi"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Elixir compiled debug-info (Dbgi) decoder for the rizer toolbox."
+
+# Layer 2: format readers (see crates/xtask/src/main.rs::layer_map).
+# Same-layer DAG with `rizer-etf` and `rizer-beam-format` per ADR 0009;
+# this crate decodes `rizer-etf` Term values from the Elixir `Dbgi`
+# chunk's `{elixir_v1, Map, Specs}` payload. Sans-io per ADR 0002.
+# Surface declared in `docs/crates/rizer-elixir-dbgi.md`.
+
+[dependencies]
+rizer-symbols = { path = "../rizer-symbols" }
+rizer-etf = { path = "../rizer-etf" }
+
+[dev-dependencies]
+rizer-beam-format = { path = "../rizer-beam-format" }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"

@@ -93,7 +93,7 @@ References:
 ### Crate-wide shape (provisional)
 
 ```text
-pub fn parse_module(metadata: Term, specs: Term)
+pub fn parse_module(metadata: Term, specs: Term, version: Atom)
     -> Result<ElixirDbgi, DbgiError>;
 
 pub struct ElixirDbgi {
@@ -259,7 +259,7 @@ Detailed during pickup. Headline guarantees:
   `StructDef`, `StructField`, `Spec`, `TypeDef`, `Callback`,
   `DefinitionKind`, `TypeVisibility`, `DbgiError` types as
   sketched.
-- `parse_module(metadata: Term, specs: Term) -> Result<...>`
+- `parse_module(metadata: Term, specs: Term, version: Atom) -> Result<...>`
   entry point.
 - `probe(metadata: &Term) -> bool` per ADR 0018, returning
   true when the metadata looks like an Elixir-Dbgi map (has
@@ -360,6 +360,12 @@ for `Term` / `TermDescription`.
   crate tier demands a differential oracle. This crate is
   format-crate-shaped (Term -> typed value with decoder bias
   risk). No view-crate inheritance carve-out applies.
+- **`version` is a separate `parse_module` parameter, not
+  derived from `metadata`.** In `rizer_beam_format::DebugInfo::
+  Elixir { version, metadata, specs }`, `version` is a sibling
+  field of `metadata`, not a key inside it. Threading it
+  explicitly keeps the caller contract honest and avoids re-
+  deriving a value that is already available at the call site.
 - **No shared identity type with rizer-elixir-quoted.** The
   source-text crate's `ModuleName { parts: Vec<String> }`
   and this crate's compiler-mangled `AtomSymbol` are
