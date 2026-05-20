@@ -38,7 +38,7 @@ use std::time::{Duration, Instant};
 use rizer_beam_format::ParsedBeam;
 use rizer_erl_ast::{Anno, Expr, Module as ErlModule};
 use rizer_erl_rewrite::{
-    BumpArgsTemplate, BumpCall, Instrument, InstrumentContext, InstrumentSite, Pass,
+    BranchKind, BumpArgsTemplate, BumpCall, Instrument, InstrumentContext, InstrumentSite, Pass,
 };
 use rizer_etf::{Term, TermDescription};
 use rizer_rpc::{PendingId, Rpc, Status};
@@ -63,10 +63,18 @@ pub(crate) struct SiteInfo {
     pub function: Atom,
     /// Function arity.
     pub arity: u32,
-    /// Zero-based clause index within the function.
+    /// Zero-based clause index within the branch node (arm position).
     pub clause_index: u32,
     /// Source line of the clause.
     pub line: u32,
+    /// Total number of arms in the branch node.
+    pub arm_total: u32,
+    /// Source line of the branch node (the `case`/`if`/... keyword).
+    pub branch_node_line: u32,
+    /// What kind of branch node this arm belongs to.
+    pub branch_kind: Option<BranchKind>,
+    /// Compiler-synthesized arm (e.g. Elixir `if`/`cond` else-arm).
+    pub generated: bool,
 }
 
 /// Everything retained for one instrumented module on the form-patch path.
@@ -253,6 +261,10 @@ pub(crate) fn build_instrument_pass(
                 arity: ctx.arity,
                 clause_index: ctx.clause_index,
                 line: ctx.line,
+                arm_total: ctx.arm_total,
+                branch_node_line: ctx.branch_node_line,
+                branch_kind: ctx.branch_kind,
+                generated: ctx.generated,
             };
             site_table_clone.lock().unwrap().push(info);
 
@@ -461,17 +473,10 @@ fn map_branch_snapshot(
     use std::collections::BTreeMap;
 
     // Group by (function, arity) for the FunctionCoverage wrapper.
-    // Branch sites don't map cleanly to clauses in the function-clause sense,
-    // so we use clause_index = site.index (monotonically increasing within the
-    // function group) for the ClauseCoverage entry. The BranchCoverage entry
-    // carries the label.
-    //
-    // v0.1 note: the reverse-mapping from branch-site index to the AST branch
-    // node it came from requires a richer pass output (a BranchMap from
-    // rizer-erl-rewrite). Building that map is deferred; here we attach a
-    // per-site synthetic_line = site.line and a Clause label with the
-    // site index as both index and total. Full branch reverse-mapping is
-    // out of scope for v0.1 (see docs/crates/rizer-cover-live.md).
+    // Each SiteInfo carries the full per-arm context from the InstrumentContext:
+    // clause_index (0-based arm position within the branch node), arm_total,
+    // branch_node_line (source line of the case/if/... keyword), branch_kind,
+    // and generated. The ClauseCoverage entry uses the arm's clause_index.
     let mut groups: BTreeMap<(String, u32), Vec<&SiteInfo>> = BTreeMap::new();
     for info in site_table {
         groups
@@ -490,17 +495,25 @@ fn map_branch_snapshot(
             for site in &sites {
                 let count = counts.get(site.index as usize).copied().unwrap_or(0);
                 clauses.push(ClauseCoverage {
-                    clause_index: site.index,
+                    clause_index: site.clause_index,
                     hit: count > 0,
                     call_count: None,
                 });
+                // branch_kind is always Some in EveryBranch (branch) mode; every
+                // site is a branch arm. Unwrapping here is correct: a None would
+                // mean the rewriter emitted a branch site without classifying it,
+                // which is an invariant violation.
+                let branch_kind = site
+                    .branch_kind
+                    .expect("branch site has no branch_kind; InstrumentContext invariant violated");
                 branch_coverage.push(BranchCoverage {
-                    synthetic_line: site.line,
-                    original_line: site.line,
+                    node_line: site.branch_node_line,
                     label: BranchLabel::Clause {
-                        index: site.index,
-                        total: sites.len() as u32,
+                        index: site.clause_index,
+                        total: site.arm_total,
                     },
+                    branch_kind,
+                    generated: site.generated,
                     hit: count > 0,
                     call_count: None,
                 });
@@ -1235,7 +1248,8 @@ mod tests {
         Atom::from_utf8(s.as_bytes()).unwrap()
     }
 
-    // Build a minimal site table for testing snapshot mapping.
+    // Build a minimal site table for testing snapshot mapping (function/line modes).
+    // branch_kind is None; use make_branch_sites for branch-mode tests.
     fn make_sites(entries: &[(&str, u32, u32, u32)]) -> Vec<SiteInfo> {
         entries
             .iter()
@@ -1246,7 +1260,35 @@ mod tests {
                 arity: *arity,
                 clause_index: *clause_idx,
                 line: *line,
+                arm_total: 0,
+                branch_node_line: *line,
+                branch_kind: None,
+                generated: false,
             })
+            .collect()
+    }
+
+    // Build a site table for branch-mode snapshot tests.
+    // entries: (func, arity, clause_index, line, arm_total, branch_node_line, branch_kind)
+    fn make_branch_sites(entries: &[(&str, u32, u32, u32, u32, u32, BranchKind)]) -> Vec<SiteInfo> {
+        entries
+            .iter()
+            .enumerate()
+            .map(
+                |(i, (func, arity, clause_idx, line, arm_total, branch_node_line, kind))| {
+                    SiteInfo {
+                        index: i as u32,
+                        function: atom(func),
+                        arity: *arity,
+                        clause_index: *clause_idx,
+                        line: *line,
+                        arm_total: *arm_total,
+                        branch_node_line: *branch_node_line,
+                        branch_kind: Some(*kind),
+                        generated: false,
+                    }
+                },
+            )
             .collect()
     }
 
@@ -1540,7 +1582,11 @@ mod tests {
 
     #[test]
     fn map_snapshot_branch_mode_produces_branch_and_clause_coverage() {
-        let sites = make_sites(&[("f", 1, 0, 5), ("f", 1, 1, 6)]);
+        // Two arms of a case expression on source line 4, arms at lines 5/6.
+        let sites = make_branch_sites(&[
+            ("f", 1, 0, 5, 2, 4, BranchKind::Case),
+            ("f", 1, 1, 6, 2, 4, BranchKind::Case),
+        ]);
         let counts = vec![3u64, 0u64];
         let mc = map_snapshot(atom("branchmod"), &counts, &sites, CoverageMode::Branch);
         assert_eq!(mc.functions.len(), 1);
@@ -1548,6 +1594,23 @@ mod tests {
         assert_eq!(fc.branch_coverage.len(), 2);
         assert!(fc.branch_coverage[0].hit);
         assert!(!fc.branch_coverage[1].hit);
+        // Verify real labels and source lines.
+        assert_eq!(fc.branch_coverage[0].node_line, 4);
+        assert_eq!(fc.branch_coverage[1].node_line, 4);
+        match fc.branch_coverage[0].label {
+            BranchLabel::Clause { index, total } => {
+                assert_eq!(index, 0);
+                assert_eq!(total, 2);
+            }
+        }
+        match fc.branch_coverage[1].label {
+            BranchLabel::Clause { index, total } => {
+                assert_eq!(index, 1);
+                assert_eq!(total, 2);
+            }
+        }
+        assert_eq!(fc.branch_coverage[0].branch_kind, BranchKind::Case);
+        assert!(!fc.branch_coverage[0].generated);
     }
 
     // ---- Line / LineCounters on FormPatch -> EveryLine instrumentation ----

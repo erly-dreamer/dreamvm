@@ -33,7 +33,8 @@
 use std::time::Duration;
 
 use rizer_cover_live::{
-    AnchorPolicy, CoverConfig, CoverPath, CoverSession, CoverageMode, ModuleFilter,
+    AnchorPolicy, BranchKind, BranchLabel, CoverConfig, CoverPath, CoverSession, CoverageMode,
+    ModuleFilter,
 };
 use rizer_erldist_blocking::DistConnection;
 use rizer_etf::Term;
@@ -1231,6 +1232,171 @@ fn fp_elixir_line_mode_reset_clears_and_reaccumulates() {
                 return Err("expected hits in final snapshot after 2 post-reset calls".to_owned());
             }
 
+            Ok(())
+        },
+    );
+    result.expect("all retry attempts failed");
+}
+
+// ---------------------------------------------------------------------------
+// Form-patch branch mode: real labels + source lines
+// ---------------------------------------------------------------------------
+
+/// Form-patch branch mode:
+/// begin (FormPatch, Branch) with `covworker_branch` -> drive both arms ->
+/// snapshot BranchCoverage entries have correct node_line, label, and
+/// branch_kind derived from the enriched InstrumentContext.
+///
+/// covworker_branch source (COVWORKER_BRANCH_SRC):
+///   line 1: -module(covworker_branch).
+///   line 2: -export([classify/1]).
+///   line 3: classify(X) ->
+///   line 4:     case X > 0 of
+///   line 5:         true  -> positive;
+///   line 6:         false -> nonpositive
+///   line 7:     end.
+///
+/// Expected: 2 BranchCoverage entries, both with node_line=4, branch_kind=Case,
+/// Clause{index=0,total=2} and Clause{index=1,total=2}, both hit.
+#[test]
+fn fp_branch_mode_snapshot_has_real_labels_and_node_lines() {
+    if !epmd_available() || !erl_available() {
+        return;
+    }
+    let tmpdir = "/tmp/rizer_cov_fp_br2";
+    if prepare_branch_worker(tmpdir).is_err() {
+        return;
+    }
+    let result: Result<(), String> = try_with_retry(
+        3,
+        Duration::from_secs(2),
+        |_e: &String| true,
+        || {
+            let fixture =
+                match start_form_patch_node("coverlive_fp_br2", tmpdir, "covworker_branch") {
+                    Some(f) => f,
+                    None => return Ok(()),
+                };
+
+            let (mut sess_conn, sess_lc) = connect(&fixture, "coverlive_fp_br2_sess")?;
+            let mut sess_rpc = Rpc::new(sess_lc, false);
+
+            let (mut aux_conn, aux_lc) = connect(&fixture, "coverlive_fp_br2_aux")?;
+            let mut aux_rpc = Rpc::new(aux_lc, false);
+
+            let config = CoverConfig {
+                path: CoverPath::FormPatch,
+                mode: CoverageMode::Branch,
+                anchor_policy: AnchorPolicy::RequireAnchor,
+                module_filter: ModuleFilter::Include(vec![a("covworker_branch")]),
+                companion_required_for_form_patch: true,
+            };
+
+            let mut session = CoverSession::begin(&mut sess_rpc, &mut sess_conn, config, TIMEOUT)
+                .map_err(|e| format!("begin: {e:?}"))?;
+
+            // Drive both arms: classify(1) -> true arm, classify(-1) -> false arm.
+            let drive_classify =
+                |rpc: &mut Rpc, conn: &mut DistConnection, arg: i32| -> Result<(), String> {
+                    let args = Term::List {
+                        elements: vec![Term::Integer(arg)],
+                        tail: Box::new(Term::Nil),
+                    };
+                    let (pending_id, msg) = rpc.call(a("covworker_branch"), a("classify"), args);
+                    conn.send(msg).map_err(|e| format!("send classify: {e}"))?;
+                    recv_reply(rpc, conn, pending_id)?;
+                    Ok(())
+                };
+
+            drive_classify(&mut aux_rpc, &mut aux_conn, 1)?;
+            drive_classify(&mut aux_rpc, &mut aux_conn, -1)?;
+
+            let snap = session
+                .snapshot(TIMEOUT)
+                .map_err(|e| format!("snapshot: {e:?}"))?;
+            let cov_mod = snap
+                .modules
+                .iter()
+                .find(|m| m.module.as_str() == "covworker_branch")
+                .ok_or("covworker_branch not in snapshot")?;
+
+            // Collect all BranchCoverage entries across all functions.
+            let mut branches: Vec<_> = cov_mod
+                .functions
+                .iter()
+                .flat_map(|fc| fc.branch_coverage.iter())
+                .collect();
+
+            // covworker_branch has one case with 2 arms; expect exactly 2 entries.
+            if branches.len() != 2 {
+                return Err(format!(
+                    "expected 2 branch entries, got {}; cov_mod: {cov_mod:?}",
+                    branches.len()
+                ));
+            }
+
+            // Sort by clause index for deterministic ordering.
+            branches.sort_by_key(|bc| match bc.label {
+                BranchLabel::Clause { index, .. } => index,
+            });
+
+            // Both arms were exercised.
+            for (i, bc) in branches.iter().enumerate() {
+                if !bc.hit {
+                    return Err(format!("arm {i} not hit; full entry: {bc:?}"));
+                }
+            }
+
+            // node_line is the `case` keyword line (line 4).
+            for bc in &branches {
+                if bc.node_line != 4 {
+                    return Err(format!(
+                        "expected node_line=4 (the `case` line), got {}; entry: {bc:?}",
+                        bc.node_line
+                    ));
+                }
+            }
+
+            // branch_kind is Case.
+            for bc in &branches {
+                if bc.branch_kind != BranchKind::Case {
+                    return Err(format!(
+                        "expected BranchKind::Case, got {:?}; entry: {bc:?}",
+                        bc.branch_kind
+                    ));
+                }
+            }
+
+            // Labels: Clause{index=0,total=2} and Clause{index=1,total=2}.
+            match branches[0].label {
+                BranchLabel::Clause { index, total } => {
+                    if index != 0 || total != 2 {
+                        return Err(format!(
+                            "arm 0: expected Clause{{0,2}}, got Clause{{{index},{total}}}"
+                        ));
+                    }
+                }
+            }
+            match branches[1].label {
+                BranchLabel::Clause { index, total } => {
+                    if index != 1 || total != 2 {
+                        return Err(format!(
+                            "arm 1: expected Clause{{1,2}}, got Clause{{{index},{total}}}"
+                        ));
+                    }
+                }
+            }
+
+            // Neither arm is compiler-synthesized.
+            for bc in &branches {
+                if bc.generated {
+                    return Err(format!(
+                        "expected generated=false for Erlang case arm; entry: {bc:?}"
+                    ));
+                }
+            }
+
+            session.end(TIMEOUT).map_err(|e| format!("end: {e:?}"))?;
             Ok(())
         },
     );

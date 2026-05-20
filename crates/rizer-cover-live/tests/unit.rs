@@ -8,9 +8,9 @@
 //! - `BranchLabel` propagation through `FunctionCoverage`.
 
 use rizer_cover_live::{
-    AnchorPolicy, BranchCoverage, BranchLabel, ClauseCoverage, CoverConfig, CoverLiveError,
-    CoverPath, CoverageMode, CoverageSnapshot, FunctionCoverage, LineCoverage, ModuleCoverage,
-    ModuleFilter,
+    AnchorPolicy, BranchCoverage, BranchKind, BranchLabel, ClauseCoverage, CoverConfig,
+    CoverLiveError, CoverPath, CoverageMode, CoverageSnapshot, FunctionCoverage, LineCoverage,
+    ModuleCoverage, ModuleFilter,
 };
 use rizer_symbols::Atom;
 
@@ -120,9 +120,10 @@ fn branch_coverage_label_roundtrips_through_function_coverage() {
     // BranchLabel::Clause { index, total } is the only variant in the rewriter.
     let label = BranchLabel::Clause { index: 0, total: 2 };
     let branch = BranchCoverage {
-        synthetic_line: 100,
-        original_line: 42,
+        node_line: 42,
         label,
+        branch_kind: BranchKind::Case,
+        generated: false,
         hit: true,
         call_count: Some(3),
     };
@@ -154,9 +155,10 @@ fn function_coverage_with_populated_branch_field() {
     // Second clause of a three-clause case block, unhit.
     let label = BranchLabel::Clause { index: 1, total: 3 };
     let branch = BranchCoverage {
-        synthetic_line: 200,
-        original_line: 10,
+        node_line: 10,
         label,
+        branch_kind: BranchKind::Case,
+        generated: false,
         hit: false,
         call_count: None,
     };

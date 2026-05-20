@@ -333,9 +333,14 @@ pub struct LineCoverage {
 }
 
 pub struct BranchCoverage {
-    pub synthetic_line: u32,
-    pub original_line: u32,
+    /// Source line of the branch node (the `case`/`if`/`receive`/`try` keyword).
+    pub node_line: u32,
+    /// Which arm of the branch node, and how many arms total.
     pub label: rizer_erl_rewrite::BranchLabel,
+    /// What kind of branch node this arm belongs to.
+    pub branch_kind: rizer_erl_rewrite::BranchKind,
+    /// Compiler-synthesized arm (e.g. an Elixir `if`/`cond` else-arm).
+    pub generated: bool,
     pub hit: bool,
     pub call_count: Option<u64>,
 }
@@ -446,10 +451,15 @@ Asymmetric depth is by design, not a flaw.
 
 - **Erlang.** Native path works for all four modes when the
   modules are compiled with `[line_coverage]` (for the line
-  modes). Form-patch path works fully. Branch coverage via
-  rewriter works fully; reverse-mapping (synthetic line ->
-  source position) is one-to-one because abstract form == source
-  structure.
+  modes). Form-patch path works fully. Branch coverage via the
+  form-patch rewriter emits real per-arm labels and source lines:
+  each `BranchCoverage` entry carries `node_line` (the source
+  line of the `case`/`if`/`receive`/`try` keyword),
+  `BranchLabel::Clause { index, total }` for the arm's position
+  within the branch node, `branch_kind` classifying the node
+  type, and `generated` for compiler-synthesized arms. The
+  mapping is exact because Erlang abstract form == source
+  structure (no join layer needed).
 - **Elixir.** Native `function` / `function_counters` work
   (the JIT instruments function entries language-agnostically
   at code-load time). Native `line` / `line_counters` are
@@ -462,10 +472,11 @@ Asymmetric depth is by design, not a flaw.
   ...)` backend callback, then instruments and recompiles like any
   Erlang module. Use **explicit `CoverPath::FormPatch`** for Elixir
   line coverage; `Auto` does not yet auto-detect Elixir (see the
-  deferred per-module-fallback note above). Reverse-mapping for
-  branch coverage requires `rizer-elixir-dbgi` (anticipated)
-  + `rizer-elixir-quoted` (anticipated) + a join layer; not in
-  scope here.
+  deferred per-module-fallback note above). Elixir branch coverage
+  tier-A (real per-arm labels + source lines) lands in Phase 3.
+  Verified finding: Elixir's `erlang_v1` abstract forms already
+  carry `.ex` source lines, so tier-A requires no join layer --
+  Phase 3 validates this via realotp.
 - **Gleam.** Gleam emits Erlang source which goes through the
   standard Erlang compile path. Native + form-patch both work
   in principle; reverse-mapping for branch labels back to

@@ -2,7 +2,7 @@
 
 use rizer_symbols::Atom;
 
-pub use rizer_erl_rewrite::BranchLabel;
+pub use rizer_erl_rewrite::{BranchKind, BranchLabel};
 
 // ---------------------------------------------------------------------------
 // Configuration types
@@ -168,12 +168,14 @@ pub struct LineCoverage {
 /// can construct one from its fields.
 #[derive(Debug)]
 pub struct BranchCoverage {
-    /// The synthetic line number assigned by the rewriter to this branch site.
-    pub synthetic_line: u32,
-    /// The original source line from which the branch site was derived.
-    pub original_line: u32,
-    /// Branch label emitted by `rizer-erl-rewrite`.
+    /// Source line of the branch node (the `case`/`if`/`receive`/`try` keyword).
+    pub node_line: u32,
+    /// Which arm of the branch node, and how many arms total.
     pub label: BranchLabel,
+    /// What kind of branch node this arm belongs to.
+    pub branch_kind: BranchKind,
+    /// Compiler-synthesized arm (e.g. an Elixir `if`/`cond` else-arm).
+    pub generated: bool,
     /// Whether the branch was taken at least once.
     pub hit: bool,
     /// Execution count; `Some` when the form-patch counter mode is active.

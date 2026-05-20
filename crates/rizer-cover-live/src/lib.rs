@@ -50,6 +50,6 @@ pub use error::{CoverLiveError, TermDescription};
 pub use recipe::CoverageWatcher;
 pub use session::CoverSession;
 pub use types::{
-    AnchorPolicy, BranchCoverage, BranchLabel, ClauseCoverage, CoverConfig, CoverPath,
+    AnchorPolicy, BranchCoverage, BranchKind, BranchLabel, ClauseCoverage, CoverConfig, CoverPath,
     CoverageMode, CoverageSnapshot, FunctionCoverage, LineCoverage, ModuleCoverage, ModuleFilter,
 };
