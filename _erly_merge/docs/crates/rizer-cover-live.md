@@ -1,6 +1,6 @@
 # rizer-cover-live
 
-Status: anticipated
+Status: ready (v0.1)
 Layer: 7 (application-tier; depends on `rizer-symbols`,
 `rizer-erldist`, `rizer-erldist-blocking`, `rizer-rpc`,
 `rizer-cover`, `rizer-cluster`, `rizer-cluster-fanout`,
@@ -417,12 +417,26 @@ Explicit `CoverPath::Native` skips fallback and surfaces
 The resolved path is observable via `CoverSession::path()` for
 consumer-side diagnostics.
 
-[Chunk-A note: rule 2's per-module `[line_coverage]` fallback is
-deferred to chunk B. Until the form-patch path lands, `Auto` +
-`Line`/`LineCounters` resolves to `Native`; modules not compiled
-with `[line_coverage]` produce empty line data (best-effort),
-rather than falling back to form-patch. The fallback activates
-when chunk B implements the form-patch path.]
+**Deferred: per-module `Auto` fallback (rules 2 and 4).** `resolve_path`
+is a pure pre-check on `(requested path, coverage_support, mode)`; it
+does **not** inspect each target module's `Dbgi` backend. Two `Auto`
+refinements the prose above describes are therefore deferred with an
+engineering reason -- per-module `Dbgi` inspection at `begin` is
+`O(modules)` extra I/O (a `get_object_code` + chunk decode per module)
+that the current pre-check avoids:
+- **Rule 2** (`Line`/`LineCounters` + a module not compiled with
+  `[line_coverage]` -> fall back to `FormPatch`): not implemented.
+  `Auto` + `Line` on OTP 27+ resolves to `Native`; a module without
+  `[line_coverage]` reports empty line data.
+- **Rule 4** (Elixir module + line/branch mode -> fall back to
+  `FormPatch`): not implemented. `Auto` cannot detect Elixir-ness
+  without the per-module `Dbgi` peek.
+The supported path for these cases is **explicit
+`CoverPath::FormPatch`**, which works fully for Erlang and Elixir line
+coverage (the form-patch path reads each module's `Dbgi` anyway, so the
+backend is known there). When a consumer surfaces who wants `Auto` to do
+the per-module routing transparently, the begin-time `Dbgi` peek earns
+its place. Tracked in *Out of scope -> Deferred*.
 
 ### Language asymmetry
 
@@ -442,8 +456,14 @@ Asymmetric depth is by design, not a flaw.
   silently broken because Elixir's compiler invokes the Erlang
   compiler in a path that skips the `sys_coverage` pass --
   modules carry no `executable_line` instructions for the JIT
-  to instrument. Auto falls back to form-patch. Reverse-mapping
-  for branch coverage requires `rizer-elixir-dbgi` (anticipated)
+  to instrument. The form-patch path covers Elixir line coverage:
+  it converts the module's `:elixir_erl` debug-info to Erlang
+  abstract forms via the peer-side `elixir_erl:debug_info(erlang_v1,
+  ...)` backend callback, then instruments and recompiles like any
+  Erlang module. Use **explicit `CoverPath::FormPatch`** for Elixir
+  line coverage; `Auto` does not yet auto-detect Elixir (see the
+  deferred per-module-fallback note above). Reverse-mapping for
+  branch coverage requires `rizer-elixir-dbgi` (anticipated)
   + `rizer-elixir-quoted` (anticipated) + a join layer; not in
   scope here.
 - **Gleam.** Gleam emits Erlang source which goes through the
@@ -454,9 +474,9 @@ Asymmetric depth is by design, not a flaw.
 
 Reference: `~/rizer-analysis/coverage/05-language-asymmetry.md`
 plus the ElixirForum thread cited in the source-of-truth
-links. The Elixir gap will land in
-`docs/upstream-footguns.md` when this crate's implementation
-work begins.
+links. The Elixir debug-info backend conversion and the
+`+line_coverage`-strips-`abstract_code` interaction are recorded in
+`docs/upstream-footguns.md` ("Native code coverage").
 
 ### Behavioural guarantees
 
@@ -694,6 +714,18 @@ crate does.
   in the aggregate result; today the consumer reads
   `CoverageSnapshot::path_used` per peer. Trigger: a consumer
   asks for an aggregate "path mix" axis.
+- **Per-module `Auto` fallback (Dbgi-aware path selection).**
+  `Auto` rerouting an individual module to `FormPatch` based on
+  that module's `Dbgi` backend or `[line_coverage]` build flag --
+  i.e. path-selection rules 2 and 4 from *Path selection logic*.
+  *Engineering reason:* `resolve_path` is a pure pre-check on
+  `(path, coverage_support, mode)`; honouring these rules requires
+  a per-module `Dbgi` peek at `begin` (`get_object_code` + chunk
+  decode per module), `O(modules)` extra I/O. The supported path
+  for Elixir line coverage and Erlang-line-on-non-`[line_coverage]`
+  modules is explicit `CoverPath::FormPatch`, which works fully.
+  Trigger: a consumer who wants `Auto` to do per-module routing
+  transparently rather than selecting `FormPatch` explicitly.
 - **Criterion benchmarks.** Deferred-with-trigger per ADR
   0015. *Engineering reason:* both paths' overhead is
   documented in the OTP-side benchmark numbers (native ~7.8%
@@ -729,16 +761,20 @@ crate does.
   best-effort cleanup; recipe surface (`between`, `watch`)
   exercises closure / interval semantics.
 - Real-OTP integration tests (`tests/realotp.rs`,
-  `#[ignore]`-gated): OTP 27 fixture exercising all four
-  native modes against an Erlang module; OTP 26 fixture
-  exercising the form-patch path; an Elixir fixture
-  (compiled via the `mise.toml`-pinned Elixir toolchain)
-  exercising line-coverage fallback to form-patch. Per-test
-  scenarios mirror `rizer-anchor`'s ephemeral-node pattern
-  via `rizer_otp_harness::OtpFixture`.
+  availability-gated -- self-skip via `OtpFixture` /
+  `elixirc_available` when the pinned toolchain is absent, run by
+  default otherwise per `test-discipline.md`): all four native
+  modes against an Erlang module; the form-patch path (Function /
+  Branch / Line / LineCounters) against an Erlang module compiled
+  with `+debug_info`; Elixir line coverage via the form-patch
+  `elixir_erl` backend conversion. The three-fixture cluster survey
+  (`tests/cluster_realotp.rs`) stays `#[ignore]`-gated for 3-BEAM
+  parallel-load weight. Per-test scenarios mirror `rizer-anchor`'s
+  ephemeral-node pattern via `rizer_otp_harness::OtpFixture`.
 - `pub use rizer_etf::TermDescription;` in `error.rs`; no
   local redefinition. `pub use rizer_erl_rewrite::BranchLabel;`
-  for branch-coverage snapshots.
+  in `types.rs` (re-exported from the crate root) for
+  branch-coverage snapshots; no local redefinition.
 - Layer 7 entry in `crates/xtask/src/main.rs::layer_map`
   with edges to every dependency in the header. All five
   gates green: `cargo fmt --check --all`, `cargo build
@@ -846,48 +882,6 @@ No tokio, no async-std, no salsa. No logging.
 
 ## Open questions
 
-0. **Form-patch forms transport -- BLOCKING for the form-patch
-   path (chunk B).** The designed flow reads the target's Dbgi
-   abstract forms, parses to a `rizer_erl_ast::Module`, runs the
-   `rizer-erl-rewrite` `Instrument` pass (`Module -> Module`),
-   then must ship the instrumented forms back to the peer for
-   `compile:forms`. But rizer-erl-ast has **no `Module -> Term`
-   abstract-forms encoder** -- only the decoder (`parse_forms:
-   Term -> Module`) and a source-text printer (`print_module:
-   Module -> String`). Three resolutions, each with cross-crate
-   consequences:
-   - **(A) Build the `Module -> Term` encoder in rizer-erl-ast.**
-     Natural complement to the decoder; a real toolbox capability
-     (mutation testing, codegen, any rewrite-and-reload tool).
-     Keeps the sanctioned Instrument pass (branch coverage works);
-     forms round-trip is exact. Companion `cover_instrument`
-     stays `(Module, Forms, NumSites)` as shipped. Cost: a careful
-     mirror of every decoder variant + round-trip property +
-     `compile:forms`-accepts differential. Largest effort; most
-     reusable.
-   - **(B) Ship source via the existing `print_module`.** Peer
-     scans+parses+compiles the source. Cheapest (printer exists),
-     but depends on the printer producing compile-faithful source
-     for *post-expansion* abstract code, and changes the companion
-     contract to accept source rather than abstract forms.
-   - **(C) Term-level instrument shortcut.** Inject the bump-call
-     tuples directly into the raw Dbgi forms `Term`, bypassing the
-     typed AST and rizer-erl-rewrite. Avoids encoder and printer
-     but duplicates instrumentation logic, forfeits branch
-     coverage, and is single-use -- fails the simplicity bar.
-   **Resolved: (B).** `print_module` is documented and tested as
-   round-trip-faithful (re-parsing its output through `erl_parse`
-   yields an equivalent form list), so shipping source is a
-   sanctioned capability, not a hack -- and (A) would be
-   speculative foundation work with no consumer beyond cover-live
-   (the project's YAGNI bar). The companion `cover_instrument`
-   takes `(Module, Source :: binary, NumSites)`; it scans + parses
-   + compiles the source peer-side (`cover_source_to_forms`). The
-   form-patch flow: read Dbgi -> `parse_forms` -> `Module` ->
-   `Instrument` pass (Custom bump emitting
-   `counters:add(persistent_term:get({cover, Mod}), Index, 1)`) ->
-   `print_module` -> source -> companion. Verified end-to-end
-   against OTP 28.3.
 1. **Cross-module snapshot atomicity.** The current shape
    reads counters module-by-module; traffic during the survey
    moves counters on already-read modules. A consumer
@@ -904,13 +898,11 @@ No tokio, no async-std, no salsa. No logging.
    purged, after which `get_coverage/2` returns empty data.
    Detection and a typed `ModuleReplacedExternally` event
    need `rizer-hcr-safety` primitives we do not yet have.
-3. **`Auto` + `Branch` mode.** When `path = Auto` and the
-   consumer requests `Branch`, the native path cannot
-   serve it; lean is silent fallback to form-patch since
-   the consumer asked for the mode, not the path. The
-   alternative (error with `CoverModeUnsupported` and
-   force the consumer to be explicit) sharpens the typed-
-   error surface at the cost of consumer ceremony.
+3. **`Auto` + `Branch` mode.** *Resolved as shipped:* `Auto` +
+   `Branch` resolves to `FormPatch` (the consumer asked for the
+   mode, not the path; native has no branch hook). The
+   per-module-Dbgi `Auto` refinements that remain deferred are the
+   line-mode ones (rules 2 and 4); see *Out of scope -> Deferred*.
 4. **Watcher cadence: fixed vs adaptive.** v0.1 ships a
    fixed-interval watcher. An adaptive variant (denser
    snapshots when coverage is changing, sparser when it is

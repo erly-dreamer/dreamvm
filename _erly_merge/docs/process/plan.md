@@ -34,43 +34,45 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Wave 5 chunk B: form-patch path + companion compile-and-load helper.**
-Extend `rizer_companion.erl` with a `compile_forms_and_load/2` helper
-(or analogue), regenerate the `.beam` matrix via
-`cargo xtask gen-companion-beams`, fill in `form_patch.rs` (today
-`unimplemented!()`), add form-patch realotp scenarios for OTP-26
-and Elixir line-coverage fallback, and flip `rizer-cover-live`'s
-scope-doc Status + roadmap row to `ready (v0.1)`.
+**Foundation buildout (Waves 1-5) COMPLETE.** `rizer-cover-live`
+shipped `ready (v0.1)`, the Wave 5 capstone -- the last of the
+nine new + four widened crates. Native coverage (four `code:`
+BIFs) and form-patch coverage (Function / FunctionCounters / Line /
+LineCounters / Branch on Erlang; line coverage on Elixir via the
+`elixir_erl` backend conversion) both work end-to-end and are
+real-OTP-validated. Next item is a maintainer decision: pull from
+*Up next* (wishlist follow-ups) or the post-buildout roadmap
+(`docs/design/02-roadmap.md` "Upcoming": `rizer-cluster-mutate`,
+`rizer-rollout`, the cluster explorer application, `rizer-erl-ast`
+`Module -> Term` encoder if a second consumer appears). No item is
+pulled into *Now* yet.
 
 ## Last completed
 
-**Wave 5 chunk A: `rizer-cover-live` native path (3 commits:
-buildout, review fixes, real-OTP correctness).** Full type surface
-(`CoverSession`, `ClusterCoverSession`, `CoverageWatcher`, all
-snapshot + error types), anchor composition via anchor-pid stash
-(first live-family consumer of `rizer-anchor`: install in `begin`,
-stash pid, reconstruct cleanup_now RPC in `end`/`Drop`; cluster
-path installs per-peer). Layer-7 entry wired in `xtask::layer_map`.
-Form-patch path scaffolded with `unimplemented!()` pending chunk B;
-scope-doc Status stays `anticipated`.
-
-The native path was **wrong on first buildout** and the bug was
-caught only because the realotp tests were RUN locally (OTP 28.3)
-instead of left `#[ignore]`-gated. Three verified-and-fixed defects:
-(1) `get_coverage/2` takes a Level (`function`/`line`), not the mode
-atom; (2) reply is a bare list `[{{F,A},V}]`/`[{Line,V}]`, not
-`{ok,_}`; (3) a module is only instrumented if (re)loaded AFTER
-`set_coverage_mode` -- an uninstrumented module raises `badarg`,
-surfacing over rex as `{badrpc,{'EXIT',{badarg,_}}}`, now mapped to
-typed `NotCovered` and skipped best-effort per module. Cluster
-`begin` now retries the first-contact RPC to absorb the
-fresh-connection rex-readiness race (was silently dropping a healthy
-peer). Test surface: 21 unit + 8 lifecycle + 14 reply_unwrapping
-(MockAdapter, real `{badrpc,...}` shapes); 3 single-peer realotp
-**un-ignored and passing** (compile+load a fresh `covworker` after
-begin, drive deterministic calls, assert hits); 2 cluster_realotp
-`#[ignore]`-gated for 3-BEAM weight (verified green via `--ignored`).
-Native-coverage semantics recorded in `docs/upstream-footguns.md`.
+**Wave 5 chunk B: `rizer-cover-live` form-patch path + v0.1 flip.**
+The full form-patch arc across cover-live, rizer-erl-rewrite, and
+the companion: companion v3 (`cover_instrument`/`read`/`uncover`,
+source-transport variant, beams regenerated OTP 26/27/28);
+`InstrumentSite::EveryLine` (statement-level per-line bumps) added
+to rizer-erl-rewrite; form-patch Function/Branch then Line/LineCounters
+wired; Elixir line coverage via peer-side
+`elixir_erl:debug_info(erlang_v1, ...)` conversion; cluster
+form-patch; `CompanionRequired` probe; `AlreadyCovered`
+double-instrument guard. Architecture decision (Open Q0): ship
+instrumented modules as source via the round-trip-faithful
+`print_module` rather than build a `Module -> Term` encoder (YAGNI).
+Three OTP/Elixir footguns recorded (`+line_coverage` strips
+abstract_code; `:elixir_erl` debug-info needs the peer-side backend
+callback; native `get_coverage` Level-vs-Mode + load-ordering). A
+fresh-eyes review caught DoD gaps (cluster form-patch stub, dead
+`CompanionRequired`, missing form-patch lifecycle tests, native
+LineCounters realotp) -- all closed before the flip. Deferred with
+engineering reasons: per-module `Auto` Dbgi fallback (rules 2/4 --
+explicit `FormPatch` is the documented Elixir path), branch->source
+reverse-mapping precision, comprehension-qualifier instrumentation. (Chunk A -- the native
+path, found wrong on first buildout and corrected against real
+OTP 28.3 -- is the prior chunk; its defect story lives in git and
+`docs/upstream-footguns.md`.)
 
 ## _Last completed (previous)
 
