@@ -476,7 +476,13 @@ fn map_branch_snapshot(
     // Each SiteInfo carries the full per-arm context from the InstrumentContext:
     // clause_index (0-based arm position within the branch node), arm_total,
     // branch_node_line (source line of the case/if/... keyword), branch_kind,
-    // and generated. The ClauseCoverage entry uses the arm's clause_index.
+    // and generated. Branch mode populates `branch_coverage` only -- `clauses`
+    // (function-clause coverage) and `line_coverage` stay empty, the same way
+    // `line_coverage` is left empty here and `branch_coverage` is left empty in
+    // the function/line snapshots. Per-arm data lives in `branch_coverage`;
+    // emitting a ClauseCoverage per arm would give a function with two branch
+    // nodes duplicate clause indices (`[0, 1, 0, 1]`), which misrepresents the
+    // function-clause roster ClauseCoverage is meant to be.
     let mut groups: BTreeMap<(String, u32), Vec<&SiteInfo>> = BTreeMap::new();
     for info in site_table {
         groups
@@ -489,16 +495,10 @@ fn map_branch_snapshot(
         .into_values()
         .map(|sites| {
             let first = sites[0];
-            let mut clauses = vec![];
             let mut branch_coverage = vec![];
 
             for site in &sites {
                 let count = counts.get(site.index as usize).copied().unwrap_or(0);
-                clauses.push(ClauseCoverage {
-                    clause_index: site.clause_index,
-                    hit: count > 0,
-                    call_count: None,
-                });
                 // branch_kind is always Some in EveryBranch (branch) mode; every
                 // site is a branch arm. Unwrapping here is correct: a None would
                 // mean the rewriter emitted a branch site without classifying it,
@@ -522,7 +522,7 @@ fn map_branch_snapshot(
             FunctionCoverage {
                 function: first.function.clone(),
                 arity: first.arity,
-                clauses,
+                clauses: vec![],
                 line_coverage: vec![],
                 branch_coverage,
             }
