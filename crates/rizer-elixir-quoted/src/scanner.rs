@@ -365,7 +365,7 @@ fn try_extract_alias(call: tree_sitter::Node<'_>, source: &str) -> Vec<AliasCall
         }
         "dot" => {
             // `alias Foo.{Bar, Baz}` -> dot(alias="Foo", ".", tuple(alias="Bar", alias="Baz"))
-            expand_multi_alias(first_arg, source, call_span, call_line)
+            expand_multi_alias(first_arg, source)
         }
         _ => {
             // Non-literal argument (e.g. `alias var.Mod`); silently skip.
@@ -384,8 +384,15 @@ fn extract_as_alias(arguments: tree_sitter::Node<'_>, source: &str) -> Option<Mo
             let mut kw_cursor = child.walk();
             for pair in child.named_children(&mut kw_cursor) {
                 if pair.kind() == "pair" {
-                    let keyword_node = pair.named_child(0)?;
-                    let value_node = pair.named_child(1)?;
+                    // Skip structurally incomplete pairs (tree-sitter error
+                    // recovery can produce them) rather than aborting the scan
+                    // -- a valid `as:` may come after a broken earlier pair.
+                    let Some(keyword_node) = pair.named_child(0) else {
+                        continue;
+                    };
+                    let Some(value_node) = pair.named_child(1) else {
+                        continue;
+                    };
                     let kw_text = &source[keyword_node.start_byte()..keyword_node.end_byte()];
                     // keyword node text includes the trailing ": " -- trim it.
                     if kw_text.trim_end() == "as:" && value_node.kind() == "alias" {
@@ -405,12 +412,7 @@ fn extract_as_alias(arguments: tree_sitter::Node<'_>, source: &str) -> Option<Mo
 ///
 /// The `dot` node has: `alias="Foo"`, `.`, `tuple(alias="Bar", alias="Baz")`.
 /// Each `alias` child of the tuple produces one entry with path `Foo.X`.
-fn expand_multi_alias(
-    dot: tree_sitter::Node<'_>,
-    source: &str,
-    call_span: ByteRange,
-    call_line: u32,
-) -> Vec<AliasCall> {
+fn expand_multi_alias(dot: tree_sitter::Node<'_>, source: &str) -> Vec<AliasCall> {
     // First named child of dot is the prefix alias node.
     let prefix_node = dot.named_child(0);
     let prefix_text = match prefix_node {
@@ -447,14 +449,8 @@ fn expand_multi_alias(
         });
     }
 
-    // If no entries were expanded (empty tuple or no alias children),
-    // fall back to the whole call_span.
-    if result.is_empty() {
-        // Silently skip: empty or non-literal brace group.
-        let _ = call_span;
-        let _ = call_line;
-    }
-
+    // Empty or non-literal brace group yields no entries; consumers see an
+    // empty Vec rather than a fabricated whole-call record.
     result
 }
 
