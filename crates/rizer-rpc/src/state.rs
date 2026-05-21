@@ -8,7 +8,9 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use rizer_erldist::{DistEvent, DistMessage, MonitorTarget, SpawnOption, SpawnResult};
+use rizer_erldist::{
+    AltactTarget, DistEvent, DistMessage, MonitorTarget, SpawnOption, SpawnResult,
+};
 use rizer_etf::Term;
 use rizer_symbols::{Atom, Pid, Ref};
 
@@ -885,6 +887,29 @@ impl Rpc {
         }
     }
 
+    /// Correlate an alias-targeted reply (from either `DOP_ALIAS_SEND` op 33
+    /// or `DOP_ALTACT_SIG_SEND` op 37) against a pending alias-mref call.
+    ///
+    /// The reply payload is the canonical `{[alias|Mref], Reply}` 2-tuple; we
+    /// match the alias tag, confirm the inner reference equals the signal's
+    /// alias, and resolve the pending entry. Returns `None` (ignore) on any
+    /// shape mismatch or if the alias is not pending.
+    fn correlate_alias_reply(&mut self, alias: &Ref, message: &Term) -> Option<PendingId> {
+        let Term::Tuple(elements) = message else {
+            return None;
+        };
+        if elements.len() != 2 {
+            return None;
+        }
+        let inner_ref = match_alias_tag(&elements[0], &self.alias_atom)?;
+        if inner_ref != alias {
+            return None;
+        }
+        let reply = elements[1].clone();
+        let pending_id = self.alias_index.remove(alias)?;
+        self.resolve_if_not_cancelled(pending_id, reply)
+    }
+
     /// Inspect an inbound distribution event.
     ///
     /// Matches reply shapes for all pending families:
@@ -923,20 +948,24 @@ impl Rpc {
         match msg.as_ref() {
             // --- canonical OTP alias-send reply (DOP_ALIAS_SEND, op 33) ---
             DistMessage::AliasSend { alias, message, .. } => {
-                let Term::Tuple(elements) = message else {
-                    return None;
-                };
-                if elements.len() != 2 {
-                    return None;
-                }
-                let inner_ref = match_alias_tag(&elements[0], &self.alias_atom)?;
-                if inner_ref != alias {
-                    return None;
-                }
-                let reply = elements[1].clone();
-                let pending_id = self.alias_index.remove(alias)?;
-                self.resolve_if_not_cancelled(pending_id, reply)
+                self.correlate_alias_reply(alias, message)
             }
+
+            // --- modern alias-send reply (DOP_ALTACT_SIG_SEND, op 37) ---
+            //
+            // When DFLAG_ALTACT_SIG is negotiated (the modern default), an
+            // OTP-28+ peer delivers an alias-targeted message signal as op 37
+            // instead of op 33. A `gen_server:call` / `rpc:call` reply is sent
+            // to the caller's alias, so it arrives here. The correlation is
+            // identical to the op-33 path: To carries the alias reference and
+            // the payload is the `{[alias|Mref], Reply}` tuple. Exit signals
+            // (`is_exit`) are not replies and fall through to `None`.
+            DistMessage::AltactSigSend {
+                to: AltactTarget::Alias(alias),
+                is_exit: false,
+                payload,
+                ..
+            } => self.correlate_alias_reply(alias, payload),
 
             // --- legacy Send reply (alias-mref) and server_call reply ---
             DistMessage::Send { to, message, .. } if to == &self.self_pid => {

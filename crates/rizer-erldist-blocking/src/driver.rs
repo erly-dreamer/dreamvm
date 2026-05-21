@@ -957,31 +957,38 @@ pub fn health_check<T: BlockingTransport>(
 /// Does `msg` look like the rex reply to a health-check probe tagged with
 /// `[alias | expected_alias]`?
 ///
-/// Recognises the reply the same two ways `rizer-rpc`'s `on_event` does: the
-/// canonical `DOP_ALIAS_SEND` addressed to our alias, and the legacy
-/// pid-addressed `{[alias|Mref], Reply}` shape a pre-alias peer would use. (The
-/// `AliasSend` arm is intentionally simpler than `rizer-rpc`'s -- it matches on
-/// the alias alone, no body validation or index lookup, because a liveness
-/// probe has exactly one outstanding alias and only needs "did rex reply to
-/// *this* probe.") The point is to verify the probe got *its own* reply rather
-/// than any inbound message -- which is how a crashed-worker `badrpc` reply
-/// previously read as success.
+/// Recognises the reply the same ways `rizer-rpc`'s `on_event` does: the
+/// modern `DOP_ALTACT_SIG_SEND` (op 37) alias reply a `DFLAG_ALTACT_SIG`-aware
+/// peer sends, the canonical `DOP_ALIAS_SEND` (op 33) a pre-ALTACT alias-aware
+/// peer sends, and the legacy pid-addressed `{[alias|Mref], Reply}` shape a
+/// pre-alias peer would use. (The alias arms are intentionally simpler than
+/// `rizer-rpc`'s -- they match on the alias alone, no body validation or index
+/// lookup, because a liveness probe has exactly one outstanding alias and only
+/// needs "did rex reply to *this* probe.") The point is to verify the probe got
+/// *its own* reply rather than any inbound message -- which is how a
+/// crashed-worker `badrpc` reply previously read as success.
 ///
-/// The legacy arm covers both `Send` and `SendSender` (a pre-alias peer that
-/// negotiated `DFLAG_SEND_SENDER` would use the latter). Against any
-/// alias-aware peer the reply is always `AliasSend` -- OTP routes a message to
-/// an external ref via `DOP_ALIAS_SEND` regardless of `SEND_SENDER` -- so the
-/// legacy arms only matter for peers older than OTP 24.
+/// Which alias op the peer uses depends on the negotiated flags: OTP 28+ with
+/// `DFLAG_ALTACT_SIG` (the modern default) routes the alias reply via op 37;
+/// an OTP 24-27 alias-aware peer uses op 33. The legacy `Send` / `SendSender`
+/// arm only matters for peers older than OTP 24.
 fn health_reply_matches(
     msg: &DistMessage,
     expected_alias: &rizer_symbols::Ref,
     self_pid: &rizer_symbols::Pid,
     alias_atom: &rizer_symbols::Atom,
 ) -> bool {
+    use rizer_erldist::AltactTarget;
     use rizer_etf::Term;
 
     match msg {
-        // Canonical OTP-24+ alias reply: ALIAS_SEND addressed to our alias.
+        // Modern OTP-28+ alias reply: ALTACT_SIG_SEND (op 37) to our alias.
+        DistMessage::AltactSigSend {
+            to: AltactTarget::Alias(alias),
+            is_exit: false,
+            ..
+        } => alias == expected_alias,
+        // OTP-24+ alias reply: ALIAS_SEND addressed to our alias.
         DistMessage::AliasSend { alias, .. } => alias == expected_alias,
         // Legacy pre-alias peer: a pid-addressed Send / SendSender carrying
         // `{[alias|Mref], Reply}`.
@@ -1453,6 +1460,42 @@ mod tests {
             trace_token: None,
         };
         assert!(health_reply_matches(&reply, &alias, &me, &alias_atom));
+    }
+
+    #[test]
+    fn reply_matcher_accepts_altact_alias_send_to_our_alias() {
+        use rizer_erldist::AltactTarget;
+        // Modern OTP-28+ peer: the alias reply arrives as ALTACT_SIG_SEND.
+        let alias = a_ref(1);
+        let me = a_pid(1);
+        let alias_atom: Atom = "alias".parse().unwrap();
+        let reply = DistMessage::AltactSigSend {
+            from: a_pid(99),
+            to: AltactTarget::Alias(alias.clone()),
+            is_exit: false,
+            prio: false,
+            payload: Term::Atom("peer@host".parse().unwrap()),
+            trace_token: None,
+        };
+        assert!(health_reply_matches(&reply, &alias, &me, &alias_atom));
+    }
+
+    #[test]
+    fn reply_matcher_ignores_altact_exit_to_our_alias() {
+        use rizer_erldist::AltactTarget;
+        // An ALTACT exit signal (is_exit=true) is not a call reply.
+        let alias = a_ref(1);
+        let me = a_pid(1);
+        let alias_atom: Atom = "alias".parse().unwrap();
+        let exit = DistMessage::AltactSigSend {
+            from: a_pid(99),
+            to: AltactTarget::Alias(alias.clone()),
+            is_exit: true,
+            prio: false,
+            payload: Term::Atom("killed".parse().unwrap()),
+            trace_token: None,
+        };
+        assert!(!health_reply_matches(&exit, &alias, &me, &alias_atom));
     }
 
     #[test]

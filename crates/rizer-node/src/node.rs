@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rizer_erldist::{Adapter, PeerInfo};
+use rizer_erldist::{AltactTarget, MonitorTarget, SpawnReplyFlags, SpawnResult};
 use rizer_erldist::{DFlag, DFlags, DistEvent, DistMessage, HandshakeIdentity, HandshakeRole};
-use rizer_erldist::{MonitorTarget, SpawnReplyFlags, SpawnResult};
 use rizer_erldist_blocking::{
     AcceptDecision, AcceptOptions, ConnectOptions, DistBlockingError, DistListener,
     DistListenerNoEpmd, bind, bind_without_epmd, connect, connect_at,
@@ -1164,17 +1164,25 @@ impl NodeCore {
     /// pid is `self_pid` (return it to the client's `Rpc`), vs Node traffic to
     /// route normally.
     ///
-    /// Only the RPC-reply carriers qualify: `AliasSend` (the modern
-    /// `gen_server:call` / `rpc:call` reply -- returned without a target check
-    /// since the alias `Ref` names no pid; safe because at most one alias
-    /// request is outstanding at a time in the single-threaded blocking tier,
-    /// ADR 0025) and the erpc / spawn replies `SpawnReply` / `MonitorPExit` /
-    /// `PayloadMonitorPExit` addressed to `self_pid`. Everything else --
-    /// including `Send` / `MonitorP` to `self_pid` (peer-side IO and real
-    /// monitors, which belong to the Node's mailbox / monitor machinery) --
-    /// routes to the Node.
+    /// Only the RPC-reply carriers qualify: the alias-targeted reply (returned
+    /// without a target check since the alias `Ref` names no pid; safe because
+    /// at most one alias request is outstanding at a time in the single-threaded
+    /// blocking tier, ADR 0025) and the erpc / spawn replies `SpawnReply` /
+    /// `MonitorPExit` / `PayloadMonitorPExit` addressed to `self_pid`.
+    ///
+    /// The alias reply arrives as `AltactSigSend` to an alias target (op 37) on
+    /// a modern `DFLAG_ALTACT_SIG` peer (the default), or as `AliasSend` (op 33)
+    /// on an OTP 24-27 peer; both are RPC replies. An ALTACT *exit* signal is
+    /// not a reply. Everything else -- including `Send` / `MonitorP` to
+    /// `self_pid` (peer-side IO and real monitors, which belong to the Node's
+    /// mailbox / monitor machinery) -- routes to the Node.
     pub(crate) fn is_rpc_reply(m: &DistMessage, self_pid: &Pid) -> bool {
         match m {
+            DistMessage::AltactSigSend {
+                to: AltactTarget::Alias(_),
+                is_exit: false,
+                ..
+            } => true,
             DistMessage::AliasSend { .. } => true,
             DistMessage::SpawnReply { to, .. }
             | DistMessage::MonitorPExit { to, .. }
@@ -2944,6 +2952,30 @@ mod client_split_tests {
             trace_token: None,
         };
         assert!(NodeCore::is_rpc_reply(&m, &pid(1)));
+    }
+
+    #[test]
+    fn altact_alias_reply_goes_to_client_but_exit_does_not() {
+        // Modern OTP-28+ peers deliver the alias reply via ALTACT_SIG_SEND.
+        let reply = DistMessage::AltactSigSend {
+            from: pid(9),
+            to: AltactTarget::Alias(aref()),
+            is_exit: false,
+            prio: false,
+            payload: Term::Nil,
+            trace_token: None,
+        };
+        assert!(NodeCore::is_rpc_reply(&reply, &pid(1)));
+        // An ALTACT exit signal is peer traffic, not an RPC reply.
+        let exit = DistMessage::AltactSigSend {
+            from: pid(9),
+            to: AltactTarget::Alias(aref()),
+            is_exit: true,
+            prio: false,
+            payload: Term::Atom(atom("killed")),
+            trace_token: None,
+        };
+        assert!(!NodeCore::is_rpc_reply(&exit, &pid(1)));
     }
 
     #[test]

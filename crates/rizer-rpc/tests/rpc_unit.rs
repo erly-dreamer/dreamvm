@@ -6,7 +6,9 @@
 //! the next reader can spot drift between the test suite and the wire
 //! shape it claims to validate.
 
-use rizer_erldist::{DistEvent, DistMessage, MonitorTarget, NodeDownReason, SpawnResult};
+use rizer_erldist::{
+    AltactTarget, DistEvent, DistMessage, MonitorTarget, NodeDownReason, SpawnResult,
+};
 use rizer_etf::Term;
 use rizer_rpc::{ErpcReply, GenServerTarget, LocalCaller, Rpc, SpawnNotNegotiated, Status};
 use rizer_symbols::{Atom, NodeName, Pid, Ref};
@@ -477,6 +479,74 @@ fn on_event_alias_send_ignores_unknown_alias() {
     let stranger = Ref::new(atom("rizer@host"), 7, &[999, 0, 1]).unwrap();
     let event = alias_send_reply_event(&rex_pid, &stranger, Term::Nil);
     assert_eq!(r.on_event(&event), None);
+}
+
+/// Build the inbound reply event a modern OTP-28+ peer delivers via
+/// `DOP_ALTACT_SIG_SEND` (op 37) when `DFLAG_ALTACT_SIG` is negotiated -- the
+/// alias-targeted reply path that replaces `DOP_ALIAS_SEND`.
+///
+/// Wire shape: `{37, Flags(ALIAS), FromPid, AliasRef}` + payload
+/// `{[alias|AliasRef], Reply}`.
+fn altact_alias_reply_event(from: &Pid, alias: &Ref, reply: Term) -> DistEvent {
+    let alias_tag = Term::List {
+        elements: vec![Term::Atom(atom("alias"))],
+        tail: Box::new(Term::Reference(alias.clone())),
+    };
+    DistEvent::Message(Box::new(DistMessage::AltactSigSend {
+        from: from.clone(),
+        to: AltactTarget::Alias(alias.clone()),
+        is_exit: false,
+        prio: false,
+        payload: Term::Tuple(vec![alias_tag, reply]),
+        trace_token: None,
+    }))
+}
+
+#[test]
+fn on_event_matches_altact_alias_reply() {
+    let mut r = rpc();
+    let (id, msg) = r.call(atom("erlang"), atom("node"), Term::Nil);
+    let alias = extract_alias(&msg).clone();
+    let rex_pid = Pid::new(atom("target@host"), 100, 0, 1);
+    let event = altact_alias_reply_event(&rex_pid, &alias, Term::Atom(atom("rizer@host")));
+    assert_eq!(r.on_event(&event), Some(id));
+}
+
+#[test]
+fn on_event_altact_alias_reply_transitions_to_ready_with_reply() {
+    let mut r = rpc();
+    let (id, msg) = r.call(atom("erlang"), atom("node"), Term::Nil);
+    let alias = extract_alias(&msg).clone();
+    let rex_pid = Pid::new(atom("target@host"), 100, 0, 1);
+    let reply = Term::Atom(atom("rizer@host"));
+    r.on_event(&altact_alias_reply_event(&rex_pid, &alias, reply.clone()));
+    match r.poll(id) {
+        Status::Ready(t) => assert_eq!(t, reply),
+        other => panic!("expected Ready, got {other:?}"),
+    }
+}
+
+#[test]
+fn on_event_altact_exit_signal_is_not_a_reply() {
+    // An ALTACT exit signal (is_exit=true) to our alias is not a call reply;
+    // on_event must ignore it and leave the pending call unresolved.
+    let mut r = rpc();
+    let (id, msg) = r.call(atom("erlang"), atom("node"), Term::Nil);
+    let alias = extract_alias(&msg).clone();
+    let alias_tag = Term::List {
+        elements: vec![Term::Atom(atom("alias"))],
+        tail: Box::new(Term::Reference(alias.clone())),
+    };
+    let event = DistEvent::Message(Box::new(DistMessage::AltactSigSend {
+        from: Pid::new(atom("target@host"), 100, 0, 1),
+        to: AltactTarget::Alias(alias),
+        is_exit: true,
+        prio: false,
+        payload: Term::Tuple(vec![alias_tag, Term::Atom(atom("killed"))]),
+        trace_token: None,
+    }));
+    assert_eq!(r.on_event(&event), None);
+    assert!(matches!(r.poll(id), Status::Pending));
 }
 
 #[test]

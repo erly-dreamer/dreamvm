@@ -239,9 +239,18 @@ impl Default for DFlags {
     /// - Included: `PUBLISHED`, `DIST_MONITOR`, `DIST_MONITOR_NAME`,
     ///   `NEW_FUN_TAGS`, `BIG_CREATION`, `HANDSHAKE_23`, `UNLINK_ID`,
     ///   `MANDATORY_25_DIGEST`, `EXIT_PAYLOAD`, `SEND_SENDER`, `V4_NC`,
-    ///   `ALIAS`, `DIST_HDR_ATOM_CACHE`, `SPAWN`.
+    ///   `ALIAS`, `ALTACT_SIG`, `DIST_HDR_ATOM_CACHE`, `SPAWN`.
     /// - Excluded: `FRAGMENTS` (fragmentation out of scope v0.1),
     ///   `HIDDEN_ATOM_CACHE`, `NAME_ME`.
+    ///
+    /// `ALTACT_SIG` is part of OTP's `DFLAG_DIST_HOPEFULLY` (and thus
+    /// `DFLAG_DIST_DEFAULT`); negotiating it is what a modern node does.
+    /// Once negotiated, an OTP-28+ peer delivers alias-targeted and
+    /// priority signals as `ALTACT_SIG_SEND` (op 37) rather than
+    /// `ALIAS_SEND` (op 33) -- in particular every `rpc:call` /
+    /// `gen_server:call` reply (which is sent to an alias). Consumers
+    /// that decode replies must handle [`crate::DistMessage::AltactSigSend`]
+    /// accordingly (`rizer-rpc` does).
     fn default() -> Self {
         let bits = DFlag::Published.bits()
             | DFlag::DistMonitor.bits()
@@ -255,6 +264,7 @@ impl Default for DFlags {
             | DFlag::SendSender.bits()
             | DFlag::V4Nc.bits()
             | DFlag::Alias.bits()
+            | DFlag::AltactSig.bits()
             | DFlag::DistHdrAtomCache.bits()
             | DFlag::Spawn.bits();
         Self(bits)
