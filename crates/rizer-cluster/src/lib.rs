@@ -315,6 +315,29 @@ impl<'a, A: Adapter> Session<'a, A> {
         self.drive(id, msg, parser, timeout)
     }
 
+    /// Call `ets:info(Table, fixed)` -- whether the table is currently fixed
+    /// by any process. `Ok(None)` if the table does not exist.
+    pub fn ets_fixed(
+        &mut self,
+        table: ets::EtsTableId,
+        timeout: Duration,
+    ) -> Result<Option<bool>, SessionError<A::Error>> {
+        let (id, msg, parser) = ets::fixed(self.rpc, table).map_err(SessionError::Cluster)?;
+        self.drive(id, msg, parser, timeout)
+    }
+
+    /// Call `ets:info(Table, safe_fixed_monotonic_time)` -- the table's
+    /// fixation state, with the fixation time and per-process hold counts when
+    /// fixed. `Ok(None)` if the table does not exist.
+    pub fn ets_fixation(
+        &mut self,
+        table: ets::EtsTableId,
+        timeout: Duration,
+    ) -> Result<Option<ets::EtsFixation>, SessionError<A::Error>> {
+        let (id, msg, parser) = ets::fixation(self.rpc, table).map_err(SessionError::Cluster)?;
+        self.drive(id, msg, parser, timeout)
+    }
+
     // -------------------------------------------------------------------
     // system verbs
     // -------------------------------------------------------------------

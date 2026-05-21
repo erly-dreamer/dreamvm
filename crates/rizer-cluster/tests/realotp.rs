@@ -454,3 +454,85 @@ fn ets_first_keys_against_real_otp_with_companion() {
         "ac_tab should have at least one key, got: {keys:?}"
     );
 }
+
+/// Test the ETS fixation verbs (`ets_fixed` / `ets_fixation`) against real OTP.
+///
+/// A single `rpc:call` cannot leave a table fixed -- the `rex` worker that runs
+/// the call dies immediately and releases the fixation. So the fixation must be
+/// held by a persistent peer process: the boot `-eval` spawns a holder that
+/// creates a public named table, fixes it with `ets:safe_fixtable/2`, registers
+/// itself, and blocks. This differentially validates the
+/// `{FixationTime, [{Pid, RefCount}]}` wire shape that the unit tests can only
+/// assert against our reading of the OTP docs.
+#[test]
+fn ets_fixation_against_real_otp() {
+    // Holder: create a public named table, fix it, register, block forever.
+    // `register` runs after `safe_fixtable`, so the registered name is a
+    // readiness signal that the table exists and is fixed.
+    let eval = "spawn(fun() -> ets:new(rizer_fix_tab, [named_table, public]), \
+                ets:safe_fixtable(rizer_fix_tab, true), \
+                register(rizer_fix_holder, self()), receive _ -> ok end end), \
+                timer:sleep(infinity).";
+    let fixture = match OtpFixture::start(&OtpNodeSpec::new("clusterfix").eval(eval)) {
+        Some(f) => f,
+        None => return,
+    };
+
+    assert!(
+        fixture.wait_for_registered_name("rizer_fix_holder", Duration::from_secs(10)),
+        "holder process did not register (table not fixed) within 10s"
+    );
+
+    let timeout = Duration::from_secs(5);
+    let (mut conn, mut rpc) = warmed_dist_session(&fixture, "rizer_fix", Duration::from_secs(10));
+    let mut session = Session::new(&mut rpc, &mut conn);
+
+    // The fixed table: ets_fixed -> true, ets_fixation -> Fixed with one holder.
+    let fixed_tab = EtsTableId::Name(atom("rizer_fix_tab"));
+    let fixed = session
+        .ets_fixed(fixed_tab.clone(), timeout)
+        .expect("ets_fixed");
+    assert_eq!(fixed, Some(true), "rizer_fix_tab should be fixed");
+
+    let fixation = session
+        .ets_fixation(fixed_tab, timeout)
+        .expect("ets_fixation");
+    match fixation {
+        Some(rizer_cluster::ets::EtsFixation::Fixed { holders, .. }) => {
+            assert_eq!(holders.len(), 1, "exactly one holder, got: {holders:?}");
+            assert!(
+                holders[0].1 >= 1,
+                "refcount should be >= 1, got: {holders:?}"
+            );
+        }
+        other => panic!("expected Fixed with one holder, got {other:?}"),
+    }
+
+    // An unfixed table (`ac_tab` is always present, never fixed): false /
+    // NotFixed.
+    let ac_tab = EtsTableId::Name(atom("ac_tab"));
+    assert_eq!(
+        session
+            .ets_fixed(ac_tab.clone(), timeout)
+            .expect("ets_fixed"),
+        Some(false),
+        "ac_tab should not be fixed"
+    );
+    assert_eq!(
+        session.ets_fixation(ac_tab, timeout).expect("ets_fixation"),
+        Some(rizer_cluster::ets::EtsFixation::NotFixed)
+    );
+
+    // A non-existent table returns `undefined` -> None for both verbs.
+    let gone = EtsTableId::Name(atom("rizer_no_such_table"));
+    assert_eq!(
+        session.ets_fixed(gone.clone(), timeout).expect("ets_fixed"),
+        None,
+        "missing table -> None"
+    );
+    assert_eq!(
+        session.ets_fixation(gone, timeout).expect("ets_fixation"),
+        None,
+        "missing table -> None"
+    );
+}

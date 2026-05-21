@@ -1,6 +1,6 @@
 # rizer-cluster
 
-Status: anticipated (widened scope)
+Status: ready
 Release: v0.1
 Layer: 6 (see xtask layer map)
 Dependencies: `rizer-symbols`, `rizer-etf`, `rizer-rpc`,
@@ -37,39 +37,47 @@ system_info, statistics, memory), `lib/kernel/src/application.erl`
 The OTP Erlang sources are the canonical reference for every key
 list and reply shape this crate normalises into typed values.
 
-## Currently implemented / Pending implementation
+## Implementation status
 
-The crate has prior implementation work covering the
-previously-narrower scope; the foundation-buildout amendment
-widened the declared domain by routing several submodules
-through new sans-io codec sibling crates (per ADR 0017) and
-adding the `Session` ergonomics layer plus the
+The full v0.1 surface is implemented and `ready`. The
+foundation-buildout amendment widened the declared domain by
+routing several submodules through sans-io codec sibling crates
+(per ADR 0017) and adding the `Session` ergonomics layer plus the
 `rizer-net-kernel` / `rizer-global` integration.
 
-**Currently implemented (extant scope):**
+**Implemented:**
 
-- `process`, `app`, `ets`, `system` submodules built directly
-  against the legacy `rpc` path (encoded inline against `rex`).
-- Per-verb `(DistMessage, ReplyParser)` triple shape.
-- Typed `ProcessInfo`, `ApplicationInfo`, `EtsTableInfo`,
-  `SystemInfo` reply values rooted in `rizer-symbols`.
-- Differential oracle for the in-scope verbs against a real
-  OTP node.
+- `process`, `app`, `ets`, `system` submodules with the per-verb
+  `(DistMessage, ReplyParser)` triple shape.
+- The full OTP-documented key sets for `process_info/2`,
+  `system_info/1`, and `statistics/1` (the typed enums and
+  parsers live in the `ready` codec crates `rizer-process-info`
+  and `rizer-system-info`; cluster delegates). `EtsInfoKey` is
+  complete for the `ets:info/1` proplist; the `ets:info/2`
+  fixation verbs (`fixed`, `fixation`) cover the in-domain
+  fixation keys.
+- The five codec-delegated `Session` methods (`net_kernel_state`,
+  `peer_node_name`, `net_ticktime`, `globally_registered_names`,
+  `whereis_globally`) re-exporting `rizer-net-kernel` /
+  `rizer-global` typed reply shapes, plus `ets_first_keys` via
+  `rizer_companion`.
+- Typed reply values rooted in `rizer-symbols`.
+- Live differential coverage against a real OTP node:
+  `tests/realotp.rs` self-skips when `epmd`/`erl` are absent and
+  runs by default otherwise (every v0.1 verb, including the codec-
+  delegated ones and the ETS fixation verbs against a real fixed
+  table). No committed oracle file at this layer -- the wire-format
+  truth lives in `rizer-rpc` / `rizer-erldist`, which are
+  oracle-backed; ADR-0015 oracle-file generation here stays
+  deferred behind the `rizer-explorer` usage trigger.
 
-**Pending implementation (widened scope):**
+**Deferred (not blocking ready):**
 
-- Oracle refresh covering the codec-delegated verbs
-  (`net_kernel_state`, `peer_node_name`, `net_ticktime`,
-  `globally_registered_names`, `whereis_globally`,
-  `ets_first_keys`): differential test records against the
-  real OTP node. The `#[ignore]`-gated realotp tests form
-  the live-differential surface; oracle-file generation is
-  deferred (ADR 0015 trigger: meaningful usage in
-  `rizer-explorer`).
-- `ets` delegation to a future `rizer-ets` sans-io codec
-  sibling (Open Question 8): the existing `ets::all` and
-  `ets::info` verbs are inline; migration waits for the
-  sibling crate to exist.
+- `ets` delegation to a future `rizer-ets` sans-io codec sibling
+  (Open Question 8): the `ets::all` / `ets::info` verbs are inline
+  today; migration waits for the sibling crate to exist. The
+  current inline shape is complete and correct; this is an
+  internal-structure refactor, not a surface gap.
 
 ## Scope
 
@@ -239,6 +247,11 @@ pub fn all(rpc: &mut Rpc) -> Result<(PendingId, DistMessage, ReplyParser<Vec<Ets
 pub fn info(rpc: &mut Rpc, table: EtsTableId, keys: EtsInfoKeys) -> Result<(PendingId, DistMessage, ReplyParser<EtsInfo>), ClusterError>;
 
 pub fn first_keys(rpc: &mut Rpc, table: EtsTableId, max: usize) -> Result<(PendingId, DistMessage, ReplyParser<Vec<Term>>), ClusterError>;
+
+// ets:info/2 fixation keys (not part of the ets:info/1 proplist).
+pub fn fixed(rpc: &mut Rpc, table: EtsTableId) -> Result<(PendingId, DistMessage, ReplyParser<Option<bool>>), ClusterError>;
+
+pub fn fixation(rpc: &mut Rpc, table: EtsTableId) -> Result<(PendingId, DistMessage, ReplyParser<Option<EtsFixation>>), ClusterError>;
 ```
 
 `EtsTableId` is `Reference(Reference) | Name(Atom)` (the two
@@ -249,27 +262,38 @@ shapes `ets:all/0` returns; the same shapes accepted by
 `size`, `memory`, `owner`, `protection`, `keypos`,
 `heir`, `read_concurrency`, `write_concurrency`, `compressed`.
 
-OTP's full `ets:info/2` key set (`ets.erl:676-679`) also includes
-`binary`, `decentralized_counters`, `fixed`, `id`, `named_table`,
-`node`, `safe_fixed`, `safe_fixed_monotonic_time`, and `stats`.
-Deferred for v0.1 with the following reasoning:
+`EtsInfoKey::ALL` is the complete `ets:info/1` proplist
+(verified against `ets.erl:577-594`): `name`, `type`, `size`,
+`memory`, `owner`, `protection`, `keypos`, `heir`,
+`read_concurrency`, `write_concurrency`, `compressed`, `id`,
+`named_table`, `node`, `decentralized_counters`. The `info` verb
+calls `ets:info/1` once and filters client-side, so the enum
+mirrors exactly what that one round trip returns.
 
-- `binary` returns the per-ref-binary table on the *owner*
-  process, not the table itself; useful for binary-leak hunts
-  but size-unsafe (deferred as a consumer-driven extension).
-- `decentralized_counters` (added OTP 23+) is a boolean useful
-  when diagnosing scalability-counter overhead; mechanical to
-  add when a consumer asks.
-- `fixed`, `safe_fixed`, `safe_fixed_monotonic_time` describe
-  in-traversal fixation state -- typically transient and only
-  meaningful while a consumer holds a fold open. Out-of-domain
-  for the read-only single-snapshot surface.
-- `id`, `named_table`, `node` are static identity bits already
-  implicit in `EtsTableId`. Adding them is duplication unless a
-  consumer specifically asks.
-- `stats` returns a tuple of internal performance counters
-  whose shape changes across OTP versions. Deferred until the
-  shape stabilises or a consumer wants the volatility.
+`ets:info/2` accepts five further keys that `ets:info/1` does
+*not* return; these are covered (or classified out) separately,
+since they need the keyed two-arg call:
+
+- `fixed` and `safe_fixed_monotonic_time` -- **implemented** as
+  the `fixed` and `fixation` verbs (and `Session::ets_fixed` /
+  `Session::ets_fixation`). Fixation state is an in-domain
+  forensic axis: OTP's own docs flag tables "fixed for too long"
+  as a memory-growth symptom. See the *fixation* note below.
+- `safe_fixed` -- **out of domain.** Same shape as
+  `safe_fixed_monotonic_time` but with an `erlang:timestamp/0`
+  fixation time that OTP documents as *not* time-warp-safe
+  (`ets.erl:628-634`: "safe code must use
+  `safe_fixed_monotonic_time` instead"). Modelling the variant
+  OTP tells callers not to use would propagate the footgun.
+- `binary` -- **deferred (engineering reason).** OTP documents
+  the value as `{BinaryId, BinarySize, BinaryRefcCount}` tuples
+  but explicitly reserves the right to change or remove it
+  without notice (`ets.erl:608-613`); a typed parser would
+  encode an unstable shape. Surface it when OTP stabilises it.
+- `stats` -- **out of domain.** OTP: "internal statistics ...
+  used by OTP test suites. Not for production use"
+  (`ets.erl:654-657`). Modelling a non-production internal
+  shape contradicts the production-grade bar.
 
 `first_keys` calls `rizer_companion:ets_first_keys(Table, Max)`
 on the peer (the same operator-deployed `rizer_companion` library
@@ -288,6 +312,20 @@ companion library can still drop down to `rizer-rpc` and pair
 verb is the bounded "give me up to `max` keys in one round
 trip" shape; row-level value access remains deferred (see
 Out of scope).
+
+`fixed` and `fixation` query the keyed `ets:info/2` (one round
+trip each) because the fixation keys are absent from the
+`ets:info/1` proplist. Both return `Option`: `None` maps OTP's
+`undefined` (the table does not exist), distinguishing a missing
+table from an unfixed one. `fixed` returns `Some(bool)` -- whether
+the table is fixed by any process, including the temporary
+fixations `select`/`match` traversals take. `fixation` returns the
+richer `EtsFixation`: `NotFixed`, or `Fixed { since_monotonic_time,
+holders }` where `since_monotonic_time` is the
+`erlang:monotonic_time/0` value at fixation (native units, may be
+negative) and `holders` is one `(Pid, refcount)` per fixing
+process. The shape is differentially validated against a real
+fixed table in `tests/realotp.rs`.
 
 ### `system` submodule
 
@@ -310,43 +348,20 @@ peer's own node name atom. This is the sans-io codec counterpart to
 `Session::probe` (below). It follows the same codec-function shape as the
 rest of the `system` submodule.
 
-`SystemInfoKey` is a typed enum of the v0.1-supported
-`erlang:system_info/1` keys: `system_version`, `otp_release`,
-`process_count`, `process_limit`, `port_count`, `port_limit`,
-`schedulers`, `schedulers_online`, `logical_processors`,
-`atom_count`, `atom_limit`.
-
-OTP's `system_info/1` surface (`erlang.erl:10409-10506`) is much
-larger. The v0.1 11-key set is the curated "uniformly-sized,
-predictably-shaped, no allocator dump" subset. Items that *could*
-be added but are not, by category:
-
-- **Scheduler / dirty-scheduler axes**: `dirty_cpu_schedulers`,
-  `dirty_cpu_schedulers_online`, `dirty_io_schedulers`,
-  `logical_processors_available`, `logical_processors_online`,
-  `multi_scheduling`. Adding these is mechanical; deferred as a
-  consumer-driven extension when explorer surfaces the need.
-- **Identity / build axes**: `creation`, `nif_version`,
-  `driver_version`, `system_architecture`, `wordsize`,
-  `emu_flavor`, `emu_type`, `start_time`, `end_time`. Useful for
-  cluster-version diagnostics; deferred for the same reason.
-- **Size-unsafe / allocator-dump shapes**: `allocated_areas`,
-  `allocator`, `{allocator, _}`, `alloc_util_allocators`,
-  `{allocator_sizes, _}`, `procs`, `info`, `loaded`, `dist`,
-  `dist_ctrl`, `check_io`, `cpu_topology`, `scheduler_bindings`,
-  `os_monotonic_time_source`, `os_system_time_source`. These
-  return either large binaries, deeply-nested allocator state, or
-  per-process / per-port dumps; an explicit deferral applies (a
-  consumer wanting these reaches for `rizer-rpc` directly until
-  a typed parser is earned).
-- **Hardware-query / mutating**: `update_cpu_info` (mutates
-  internal state). Out-of-domain for a read-only crate.
-- **Settings introspection** (constant or rarely-changing):
-  `time_correction`, `time_offset`, `time_warp_mode`,
-  `kernel_poll`, `port_parallelism`, `dist_buf_busy_limit`,
-  `outstanding_system_requests_limit`. Useful as a single
-  one-shot at session start; deferred until a consumer surfaces
-  the need.
+`SystemInfoKey` is `rizer_system_info::SystemInfoKey` (ADR 0017
+codec sibling, `ready`). It covers the **complete** set of OTP's
+plain-atom `erlang:system_info/1` keys (verified against
+`erlang.erl` ~10409-10506): the scheduler / dirty-scheduler axes,
+the identity / build axes (`system_architecture`, `wordsize`,
+`creation`, `nif_version`, ...), the size-unsafe / allocator-dump
+shapes (`allocated_areas`, `allocator`, `procs`, `cpu_topology`,
+...), `update_cpu_info`, and the settings-introspection keys.
+The four *parameterised* forms (`{allocator, Alloc}`,
+`{allocator_sizes, Alloc}`, `{cpu_topology, _}`, `{wordsize, _}`)
+are the only `system_info` keys not modelled; that is a
+`rizer-system-info` scope decision documented in that crate, not a
+`rizer-cluster` gap. `rizer-cluster` exposes the full enum
+unchanged via `Session::system_info` / `system_info_one`.
 
 **Design note**: `system_info` takes a single key per call. Batching
 would require passing an external fun reference across the wire
@@ -360,31 +375,18 @@ latency becomes a problem in practice.
 `total`, `processes`, `processes_used`, `system`, `atom`,
 `atom_used`, `binary`, `code`, `ets`, all in bytes.
 
-`StatisticsKey` enumerates the safe subset:
-`run_queue`, `runtime`, `wall_clock`, `reductions`,
-`scheduler_wall_time`, `garbage_collection`, `io`. Each
-returns a typed `StatisticsValue` shaped per the OTP source
-(some are 2-tuples, some are lists of per-scheduler values).
-
-The full OTP statistics key set (`erlang.erl:9372-9430`) also
-includes `active_tasks`, `active_tasks_all`, `context_switches`,
-`exact_reductions`, `microstate_accounting`, `run_queue_lengths`,
-`run_queue_lengths_all`, `scheduler_wall_time_all`,
-`total_active_tasks`, `total_active_tasks_all`,
-`total_run_queue_lengths`, `total_run_queue_lengths_all`.
-Deferred for v0.1:
-
-- `microstate_accounting` returns a list of per-thread maps with
-  internal-state-name keys whose set is documented but unstable
-  across OTP versions; the typed shape lives next to
-  `rizer-msacc-live` (phase 9.5), not here.
-- `active_tasks*`, `run_queue_lengths*`, `total_*` are per-
-  scheduler arrays that overlap with `run_queue` for the common
-  "is this node overloaded" question; adding them is mechanical
-  once a consumer wants the per-scheduler breakdown.
-- `context_switches`, `exact_reductions` are extra-resolution
-  axes on existing keys; deferred until a profiling-grade
-  consumer surfaces.
+`StatisticsKey` is `rizer_system_info::StatisticsKey` (ADR 0017
+codec sibling, `ready`) and covers the **complete** OTP
+`erlang:statistics/1` key set (verified against
+`erlang.erl` ~9372-9430): `run_queue`, `runtime`, `wall_clock`,
+`reductions`, `scheduler_wall_time(_all)`, `garbage_collection`,
+`io`, `active_tasks(_all)`, `run_queue_lengths(_all)`,
+`total_active_tasks(_all)`, `total_run_queue_lengths(_all)`,
+`context_switches`, `exact_reductions`, and
+`microstate_accounting`. Each returns a typed `StatisticsValue`
+shaped per the OTP source (some are 2-tuples, some are lists of
+per-scheduler values). `rizer-cluster` exposes the full enum
+unchanged via `Session::statistics`.
 
 ### `Session` ergonomics layer
 
@@ -596,6 +598,16 @@ messages do not embed entire decoded terms.
 - **DoS hardening.** Per stewardship trust model, we trust the
   authenticated peer at the dist layer. Reply-size bounds
   inherit from `rizer-erldist`'s caps.
+- **`ets:info(_, safe_fixed)` and `ets:info(_, stats)`.**
+  `safe_fixed` is the wall-clock (`erlang:timestamp/0`) twin of
+  the modelled `safe_fixed_monotonic_time`; OTP documents it as
+  not time-warp-safe and tells callers to use the monotonic form
+  instead (`ets.erl:628-634`), so modelling it would propagate a
+  footgun. `stats` is OTP-internal ("used by OTP test suites. Not
+  for production use", `ets.erl:654-657`); a typed surface for a
+  non-production internal shape contradicts the production-grade
+  bar. The in-domain fixation axis is covered by the `fixed` /
+  `fixation` verbs.
 - **`dets` table introspection on a remote node.** The local
   on-disk file shape is owned by the separate `rizer-dets`
   crate; remote-node `dets:info/1` queries are mechanically
@@ -607,24 +619,39 @@ messages do not embed entire decoded terms.
 
 ### Must build before ready
 
-- **Extended `ProcessInfoKeys` / `SystemInfoKey` /
-  `EtsInfoKey` / `StatisticsKey` variants.** The four typed
-  enums cover a curated subset of the full OTP-supported key
-  axes. The full surfaces (every key OTP documents for
-  `process_info/2`, `system_info/1`, `ets:info/2`, and
-  `statistics/1`) are in-domain: a tool builder reaching for
-  any of these four enums expects the full key set, not a
-  subset chosen for a particular internal consumer. The work
-  to expand them is mechanical -- each variant is one
-  OTP-source-cited atom, one typed reply shape, and one
-  parser match arm -- but there are many of them and the
-  aggregate is a substantial body of type-design work plus
-  reply-parser coverage per variant. Lands before the crate
-  ships ready; the per-submodule notes above enumerate the
-  outstanding variants.
+All resolved. (Kept as a record of what the ready bar required.)
+
+- **Full OTP key-set coverage for the four typed key enums.**
+  Resolved: `ProcessInfoKeys` / `Item` (in `rizer-process-info`),
+  `SystemInfoKey` and `StatisticsKey` (in `rizer-system-info`)
+  cover the complete OTP-documented plain-atom key sets and are
+  oracle-tested in those `ready` codec crates; `rizer-cluster`
+  delegates. Verified against OTP 28 source: `process_info/2`
+  (`erlang.erl` ~8348), `system_info/1` (~10409), `statistics/1`
+  (~9372). `EtsInfoKey` is complete for the `ets:info/1` proplist
+  it models (the 15 keys `ets:info/1` returns, verified against
+  `ets.erl:577-594`). The parameterised `system_info` forms
+  (`{allocator,_}`, `{allocator_sizes,_}`, `{cpu_topology,_}`,
+  `{wordsize,_}`) are a `rizer-system-info` scope decision settled
+  in that crate, not a `rizer-cluster` blocker.
+- **ETS fixation verbs (`ets:info/2`-only keys).** Resolved:
+  `ets::fixed` and `ets::fixation` (plus `Session::ets_fixed` /
+  `Session::ets_fixation`) cover the `fixed` and
+  `safe_fixed_monotonic_time` keys via the two-arg `ets:info/2`
+  (these are not part of the `ets:info/1` proplist `ets::info`
+  reads). The `{FixationTime, [{Pid, RefCount}]}` wire shape is
+  differentially validated against a real fixed table in
+  `tests/realotp.rs::ets_fixation_against_real_otp`. The remaining
+  `ets:info/2` keys are classified in *Out of scope*.
 
 ### Deferred (with engineering reason)
 
+- **`ets:info(_, binary)`.** OTP documents the value as
+  `{BinaryId, BinarySize, BinaryRefcCount}` tuples but explicitly
+  reserves the right to change or remove the item without notice
+  (`ets.erl:608-613`). A typed parser would encode an unstable
+  shape; surface it when OTP stabilises the contract. (See the
+  `ets` submodule note.)
 - **Trace event streaming.** Lives in `rizer-trace-live`
   (phase 9.5), not here. Tool-builder test: an observability
   tool that wants `dbg`-style trace data over the cluster
@@ -681,9 +708,12 @@ messages do not embed entire decoded terms.
   documented reply shape decodes; unexpected shapes return
   `BadReply` with a precise `context`).
 - Real-OTP integration test at
-  `crates/rizer-cluster/tests/realotp.rs`: `#[ignore]`-gated
-  per the adapter-cadence convention. Spins up `epmd` + an
-  OTP node, performs every v0.1 verb against it, asserts
+  `crates/rizer-cluster/tests/realotp.rs`: self-skips via
+  `OtpFixture::start` returning `None` when `epmd`/`erl` are
+  absent, and runs by default otherwise (the project's self-skip
+  discipline, not `#[ignore]`-gating). Spins up `epmd` + an
+  OTP node, performs every v0.1 verb against it (including the
+  ETS fixation verbs against a real fixed table), asserts
   structural shape. Mirrors the
   `rizer-erldist-blocking::tests::realotp` pattern. The
   `OtpFixture` for the `ets::first_keys` and (when present)
@@ -729,11 +759,15 @@ messages do not embed entire decoded terms.
   hand-construct a malformed reply, assert the specific
   error.
 - **Real-OTP integration test (ADR 0016 adapter posture).**
-  `tests/realotp.rs` -- `#[ignore]` by default. Walks every
-  v0.1 verb against a real `erl` node; asserts the typed
-  shape of each result. The integration test is the live
-  differential surface; no oracle file at this layer (the
-  wire-format truth lives in `rizer-rpc` / `rizer-erldist`).
+  `tests/realotp.rs` -- self-skips when `epmd`/`erl` are absent,
+  runs by default otherwise. Walks every v0.1 verb against a real
+  `erl` node; asserts the typed shape of each result. The
+  fixation verbs stand up a real `safe_fixtable`-held table via a
+  boot `-eval` holder process (a single `rpc:call` cannot leave a
+  table fixed -- the `rex` worker dies and releases it). The
+  integration test is the live differential surface; no oracle
+  file at this layer (the wire-format truth lives in `rizer-rpc` /
+  `rizer-erldist`).
 - **Session-layer tests.** A dedicated session-layer test file
   (composed with `rizer-erldist-blocking` as a dev-dep) is in
   flight to exercise the `Session` wrapper against the realotp

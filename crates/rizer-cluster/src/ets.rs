@@ -23,7 +23,8 @@ use crate::{
     ReplyParser,
     error::{ClusterError, ReplyParseError, TermDescription, describe_term},
     parsers::{
-        expect_atom, expect_bool, expect_list, expect_nonneg_integer, expect_pid, expect_tuple,
+        expect_atom, expect_bool, expect_integer, expect_list, expect_nonneg_integer, expect_pid,
+        expect_tuple,
     },
 };
 
@@ -238,6 +239,30 @@ pub struct EtsInfo {
     pub decentralized_counters: Option<bool>,
 }
 
+/// Fixation state of an ETS table.
+///
+/// Returned by `ets:info(Table, safe_fixed_monotonic_time)`. A fixed table
+/// defers reclamation of objects deleted during traversal until every
+/// fixation is released; a table left fixed is a known memory-growth symptom
+/// (OTP's `ets` docs flag tables "fixed for too long"). The
+/// `safe_fixed_monotonic_time` form is the time-warp-safe one OTP recommends;
+/// the legacy `safe_fixed` (wall-clock `erlang:timestamp/0`) form is
+/// deliberately not modelled (see the crate scope doc, Out of scope).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EtsFixation {
+    /// The table is not fixed by any process.
+    NotFixed,
+    /// The table is fixed by one or more processes.
+    Fixed {
+        /// `erlang:monotonic_time/0` (native units) at the moment the table
+        /// last changed from unfixed to fixed. May be negative.
+        since_monotonic_time: i64,
+        /// One `(pid, refcount)` entry per process currently fixing the
+        /// table; `refcount` is how many times that process has fixed it.
+        holders: Vec<(Pid, u64)>,
+    },
+}
+
 // ---------------------------------------------------------------------------
 // Public verb functions
 // ---------------------------------------------------------------------------
@@ -439,6 +464,99 @@ fn apply_ets_info_key(
         }
     }
     Ok(())
+}
+
+/// Build a request for `ets:info(Table, fixed)`.
+///
+/// Reply is `true | false` -- whether the table is currently fixed by any
+/// process, including the temporary fixations that `select`/`match`
+/// traversals take -- or `undefined` if the table does not exist. The parser
+/// maps `undefined` to `Ok(None)` so a missing table is distinguishable from
+/// an unfixed one.
+///
+/// Unlike [`info`], which calls `ets:info/1` (one round trip for the standard
+/// proplist) and filters client-side, `fixed` queries the two-arg
+/// `ets:info/2`: `fixed` is not part of the `ets:info/1` proplist.
+///
+/// Reference: `lib/stdlib/src/ets.erl` `info/2`, `Item=fixed`.
+pub fn fixed(
+    rpc: &mut Rpc,
+    table: EtsTableId,
+) -> Result<(PendingId, DistMessage, ReplyParser<Option<bool>>), ClusterError> {
+    let (id, msg) = info_2_call(rpc, &table, "fixed");
+    Ok((id, msg, ReplyParser::new(parse_fixed)))
+}
+
+/// Build a request for `ets:info(Table, safe_fixed_monotonic_time)`.
+///
+/// Reply is `{FixationTime, [{Pid, RefCount}]}` when the table is fixed, the
+/// atom `false` when it is not, or `undefined` if the table does not exist.
+/// The parser maps `undefined` to `Ok(None)`, `false` to
+/// `Some(EtsFixation::NotFixed)`, and the tuple to `Some(EtsFixation::Fixed)`.
+/// `FixationTime` is an `erlang:monotonic_time/0` value (native units; may be
+/// negative).
+///
+/// Like [`fixed`], this uses the two-arg `ets:info/2`; the fixation keys are
+/// not part of the `ets:info/1` proplist.
+///
+/// Reference: `lib/stdlib/src/ets.erl` `info/2`,
+/// `Item=safe_fixed_monotonic_time`.
+pub fn fixation(
+    rpc: &mut Rpc,
+    table: EtsTableId,
+) -> Result<(PendingId, DistMessage, ReplyParser<Option<EtsFixation>>), ClusterError> {
+    let (id, msg) = info_2_call(rpc, &table, "safe_fixed_monotonic_time");
+    Ok((id, msg, ReplyParser::new(parse_fixation)))
+}
+
+/// Issue `ets:info(Table, Item)` -- the keyed two-arg form.
+fn info_2_call(rpc: &mut Rpc, table: &EtsTableId, item: &str) -> (PendingId, DistMessage) {
+    let ets = known_atom("ets");
+    let info_f = known_atom("info");
+    let args = Term::List {
+        elements: vec![table.to_term(), Term::Atom(known_atom(item))],
+        tail: Box::new(Term::Nil),
+    };
+    rpc.call(ets, info_f, args)
+}
+
+/// `ets:info/2` returns the atom `undefined` when the table does not exist.
+fn is_undefined(t: &Term) -> bool {
+    matches!(t, Term::Atom(a) if a.as_str() == "undefined")
+}
+
+fn parse_fixed(t: Term) -> Result<Option<bool>, ReplyParseError> {
+    if is_undefined(&t) {
+        return Ok(None);
+    }
+    Ok(Some(expect_bool(&t, "ets:info fixed")?))
+}
+
+fn parse_fixation(t: Term) -> Result<Option<EtsFixation>, ReplyParseError> {
+    if is_undefined(&t) {
+        return Ok(None);
+    }
+    // `false` -- the table is not fixed at all.
+    if let Term::Atom(ref a) = t
+        && a.as_str() == "false"
+    {
+        return Ok(Some(EtsFixation::NotFixed));
+    }
+    // `{FixationTime, [{Pid, RefCount}]}`.
+    let elems = expect_tuple(&t, 2, "ets:info safe_fixed_monotonic_time")?;
+    let since_monotonic_time = expect_integer(&elems[0], "ets:info fixation time")?;
+    let holder_terms = expect_list(&elems[1], "ets:info fixation holders")?;
+    let mut holders = Vec::with_capacity(holder_terms.len());
+    for h in holder_terms {
+        let pair = expect_tuple(h, 2, "ets:info fixation holder")?;
+        let pid = expect_pid(&pair[0], "ets:info fixation holder pid")?;
+        let refcount = expect_nonneg_integer(&pair[1], "ets:info fixation holder refcount")?;
+        holders.push((pid, refcount));
+    }
+    Ok(Some(EtsFixation::Fixed {
+        since_monotonic_time,
+        holders,
+    }))
 }
 
 /// Build a request for `rizer_companion:ets_first_keys/2`.

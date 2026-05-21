@@ -34,51 +34,65 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-No item is in progress (everything committed; `just preflight` green).
-The dominant next-work is the **must-build backlog** the deferral-discipline
-scrub surfaced (see *Other active threads* -> "Deferral-discipline scrub"):
-in-domain features that were deferred behind costumes and are now reclassified
-must-build-before-ready. **`rizer-fprof` aggregation is the first one shipped**
-(differential oracle vs `fprof:analyse/1`). Highest-value remaining, by how
-badly each breaks the tool-builder test:
+**Active: rizer-tools Pass-12 upstream needs (Session first).** The rizer-tools
+refactor is close to starting Pass 12 (the `rizer-node` operator tool). Working
+its `UPSTREAM-NEEDS-AUDIT.md`, scoped to Pass-12-related/blocking items only.
+**Key finding (corrects the audit):** the Pass-12 `NodeEngine` consumes
+`rizer-cluster::Session` (borrow-based multi-family surface over one connection),
+NOT `Node::start_X`. The audit's P1.1 `with_node` placement is the *decision*
+(done: ADR 0024+0025); `Node::start_X` is the long-term Mode-C foundation, NOT a
+v1 blocker -- reframed as chunk 2.
 
-- **`rizer-callgraph`** literal `apply/3` + letrec-bound-fun + cross-language
-  edges (stdlib uses `apply` constantly; the crate is incomplete without it).
-- **`rizer-crashdump-diff`** scheduler / allocator / atom-table / stack-trace
-  axes (data already in the parent crate; pick the obvious shape).
-- **`rizer-node`** TLS *listener*; **`rizer-config`** `sys.config` includes;
-  **`rizer-supervisor`** `get_callback_module/1`; **`rizer-code-server-model`**
-  `code:atomic_load/1`; **`rizer-cluster`** extended `*InfoKey` variants;
-  **`rizer-hcr-safety`** supervision-tree findings (unblocked).
-- **Shared `-live` RPC-client base** (architectural; see its own thread) --
-  the per-instance `rpc_timeout` + async-loop + error patterns land there.
+**Chunk 1: `rizer-cluster` Session -> ready. DONE** (see *Last completed*). The
+NodeEngine method list is fully covered: observation verbs via `Session`;
+`port_list`/`code_status` via the `ready` `rizer-port-info-live`/`rizer-code-live`;
+profiling/trace/actions via the `ready` `-live` crates. The engine's
+`session:` field is a doc-shorthand: it owns `(Rpc, DistConnection)` and builds a
+transient `Session` per call (the documented borrow-based usage) -- no owning-Session
+wrapper needed (declined: it would duplicate the API surface for one-line
+ergonomics; simplicity discipline).
 
-Each reclassified item is in its crate's scope doc (pending-implementation /
-must-build), so pull the scope doc when starting one. Lower-priority parked
-candidates (`rizer-cover-report`; anchor-backed destructive-verb wrapper;
-`supervisor:start_child/2`) and the OTP-29 / multi-OTP / serde threads remain
-below.
+**Chunk 2 (NOW ACTIVE): `Node::start_X` foundation.** The
+long-term Mode-C Node-bound construction surface (ADR 0024+0025, decided not
+built). Real design fork: a split-routing `NodePeerHandle: Adapter` (RPC replies
+to the borrowing client, other inbound to Node handlers) + `allocate_client_pid`
+(scope-doc-only today) + the interior-mutability/concurrency model (Daniel:
+research the long-term-best design). Amend ADR-0025 in place (its "short shim,
+no code" framing under-counts; real signatures take `&NodeName`).
+
+**Paused behind this: the must-build backlog** the deferral scrub surfaced
+(`rizer-callgraph` literal `apply/3`; `rizer-crashdump-diff` axes;
+`rizer-node` TLS listener; `rizer-config` `sys.config` includes;
+`rizer-supervisor` `get_callback_module/1`; `rizer-code-server-model`
+`code:atomic_load/1`; `rizer-hcr-safety` supervision-tree findings; shared
+`-live` RPC-client base). `rizer-fprof` aggregation already shipped. Each is in
+its crate's scope doc (pending-implementation / must-build); pull the scope doc
+when starting one. Lower-priority parked candidates (`rizer-cover-report`;
+anchor-backed destructive-verb wrapper; `supervisor:start_child/2`) and the
+OTP-29 / multi-OTP / serde threads remain below.
 
 ## Last completed
 
-**BEAM-fidelity audit round + deferral-discipline steering correction.**
-Triaged a 9-crate / ~39-finding independent audit: ~26 fixes landed (etf
-creation-byte masking -> reject; tls X.509 chain validation in MutualAuth;
-epmd 254-vs-255 cap with upstream-bug filed; erldist am_Empty / atom-cache
-no-evict / Latin-1 cookie / monitor DFlags / not_allowed-status / typed
-handshake errors / `into_connection_with_remainder` / alive-resolution knob;
-erldist-blocking byte-based tick / hidden-peer tick / `send_blocking`
-swallow-fix / canonical challenge + mandatory-flag expansion), 4 declines
-recorded audit-side, all findings files resolved. Mid-round the maintainer
-caught that "no consumer yet / shape uncertain" had become a costume for
-shipping incomplete crates; sharpened `scope-and-completeness.md` +
-`simplicity.md` + `AGENTS.md` + `triage.md`, then scrubbed every scope doc's
-Deferred section (the must-build backlog in *Now* is the output). Two
-follow-on cross-cutting audits: encode-direction oracle gap (erldist + rpc,
-recorded as their Open Qs) and a false-positives re-scan (caught the -live
-timeout flips). `rizer-fprof` aggregation shipped as the first must-build,
-differentially proven. Repo de-referenced from the ephemeral audit space
-(all `F-NNNN` stripped). `just preflight` green throughout.
+**`rizer-cluster` -> ready (Pass-12 upstream, chunk 1).** Research collapsed
+the "extended `*InfoKey` variants" must-build item: three of the four key enums
+(`process_info`/`system_info`/`statistics`) were already complete and
+oracle-tested in the `ready` codec crates `rizer-process-info` /
+`rizer-system-info` (verified against OTP 28 source); `rizer-cluster` delegates.
+`EtsInfoKey` was already complete for the `ets:info/1` proplist it models. The
+genuine remainder was the `ets:info/2`-only fixation axis: added `ets::fixed` +
+`ets::fixation` (typed `EtsFixation`) + `Session::ets_fixed`/`ets_fixation` + an
+`expect_integer` signed-int helper (monotonic time), with the
+`{FixationTime, [{Pid,RefCount}]}` shape differentially validated against a real
+`safe_fixtable`-held table in `tests/realotp.rs`. Classified the other
+`ets:info/2` keys honestly: `safe_fixed` out-of-domain (time-warp-unsafe,
+OTP-discouraged), `binary` deferred (OTP-declared-unstable shape), `stats`
+out-of-domain (OTP "not for production"). Reconciled a scope doc that had been
+overstating undone work (the false "must build extended enums" claim and several
+"deferred until a consumer asks" costumes the scrub was meant to kill), fixed
+stale `#[ignore]` text (realotp self-skips and passes), walked ADR-0005, flipped
+status `anticipated` -> `ready` (+ both roadmap rows). Fresh-eyes review clean
+(no blockers). `just preflight` green (5883 tests). Corrected the audit's
+Node-vs-Session framing in rizer-tools `UPSTREAM-NEEDS-AUDIT.md`.
 
 ## Up next
 

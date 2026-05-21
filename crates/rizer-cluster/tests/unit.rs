@@ -15,7 +15,7 @@
 use rizer_cluster::{
     ClusterError, ReplyParseError, TermDescription,
     app::{ChildKind, SupervisorRef},
-    ets::{EtsInfoKey, EtsInfoKeys, EtsTableId},
+    ets::{EtsFixation, EtsInfoKey, EtsInfoKeys, EtsTableId},
     process::{Item, LinkTarget, MonitorTarget, ProcessInfoKeys, ProcessPriority, ProcessStatus},
     system::{StatisticsKey, StatisticsValue, SystemInfoKey, SystemInfoValue},
 };
@@ -56,8 +56,18 @@ fn int(n: i64) -> Term {
     } else if (i32::MIN as i64..=i32::MAX as i64).contains(&n) {
         Term::Integer(n as i32)
     } else {
-        // BigInt for large values (not needed in tests).
-        Term::Integer(n as i32)
+        // SMALL_BIG_EXT: little-endian magnitude, sign held separately.
+        use rizer_etf::{BigInt, Sign};
+        let (sign, mag) = if n < 0 {
+            (Sign::Negative, (n as i128).unsigned_abs() as u64)
+        } else {
+            (Sign::Positive, n as u64)
+        };
+        let mut digits: Vec<u8> = mag.to_le_bytes().to_vec();
+        while digits.len() > 1 && digits.last() == Some(&0) {
+            digits.pop();
+        }
+        Term::BigInt(BigInt { sign, digits })
     }
 }
 
@@ -910,6 +920,109 @@ fn ets_info_absent_key_leaves_field_none() {
     let result = parser.parse(reply).expect("absent key should not error");
     assert_eq!(result.size, Some(42));
     assert_eq!(result.memory, None);
+}
+
+// ---------------------------------------------------------------------------
+// ets::fixed / ets::fixation (ets:info/2 fixation keys)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ets_fixed_true() {
+    let mut rpc = test_rpc();
+    let (_, _, parser) =
+        rizer_cluster::ets::fixed(&mut rpc, EtsTableId::Name(atom("t"))).expect("ets:fixed");
+    let result = parser.parse(Term::Atom(atom("true"))).expect("parse fixed");
+    assert_eq!(result, Some(true));
+}
+
+#[test]
+fn ets_fixed_false() {
+    let mut rpc = test_rpc();
+    let (_, _, parser) =
+        rizer_cluster::ets::fixed(&mut rpc, EtsTableId::Name(atom("t"))).expect("ets:fixed");
+    let result = parser
+        .parse(Term::Atom(atom("false")))
+        .expect("parse fixed");
+    assert_eq!(result, Some(false));
+}
+
+#[test]
+fn ets_fixed_undefined_is_none() {
+    // `undefined` (table does not exist) maps to Ok(None), distinct from an
+    // unfixed table (Some(false)).
+    let mut rpc = test_rpc();
+    let (_, _, parser) =
+        rizer_cluster::ets::fixed(&mut rpc, EtsTableId::Name(atom("gone"))).expect("ets:fixed");
+    let result = parser
+        .parse(Term::Atom(atom("undefined")))
+        .expect("parse undefined");
+    assert_eq!(result, None);
+}
+
+#[test]
+fn ets_fixation_not_fixed() {
+    let mut rpc = test_rpc();
+    let (_, _, parser) =
+        rizer_cluster::ets::fixation(&mut rpc, EtsTableId::Name(atom("t"))).expect("ets:fixation");
+    let result = parser
+        .parse(Term::Atom(atom("false")))
+        .expect("parse fixation");
+    assert_eq!(result, Some(EtsFixation::NotFixed));
+}
+
+#[test]
+fn ets_fixation_undefined_is_none() {
+    let mut rpc = test_rpc();
+    let (_, _, parser) = rizer_cluster::ets::fixation(&mut rpc, EtsTableId::Name(atom("gone")))
+        .expect("ets:fixation");
+    let result = parser
+        .parse(Term::Atom(atom("undefined")))
+        .expect("parse undefined");
+    assert_eq!(result, None);
+}
+
+#[test]
+fn ets_fixation_fixed_with_holders() {
+    let mut rpc = test_rpc();
+    let (_, _, parser) =
+        rizer_cluster::ets::fixation(&mut rpc, EtsTableId::Name(atom("t"))).expect("ets:fixation");
+    // {FixationTime, [{Pid, RefCount}]} -- monotonic time is large, so a BigInt
+    // exercises the signed-integer path.
+    let reply = tuple2(
+        int(-1_000_000_000_000),
+        make_list(vec![tuple2(Term::Pid(test_pid()), int(2))]),
+    );
+    let result = parser.parse(reply).expect("parse fixation");
+    match result {
+        Some(EtsFixation::Fixed {
+            since_monotonic_time,
+            holders,
+        }) => {
+            assert_eq!(since_monotonic_time, -1_000_000_000_000);
+            assert_eq!(holders.len(), 1);
+            assert_eq!(holders[0].1, 2);
+        }
+        other => panic!("expected Fixed, got {other:?}"),
+    }
+}
+
+#[test]
+fn ets_fixation_malformed_holder_errors() {
+    let mut rpc = test_rpc();
+    let (_, _, parser) =
+        rizer_cluster::ets::fixation(&mut rpc, EtsTableId::Name(atom("t"))).expect("ets:fixation");
+    // Holder entry is not a {Pid, RefCount} 2-tuple.
+    let reply = tuple2(int(0), make_list(vec![Term::Atom(atom("bogus"))]));
+    let err = parser
+        .parse(reply)
+        .expect_err("malformed holder should fail");
+    assert!(matches!(
+        err,
+        ReplyParseError::UnexpectedShape {
+            context: "ets:info fixation holder",
+            ..
+        }
+    ));
 }
 
 // ---------------------------------------------------------------------------
