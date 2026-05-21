@@ -34,52 +34,30 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**The rizer-tools Pass-12 upstream detour is complete** (both repos
-committed). It cleared two things: `rizer-cluster` Session -> `ready` (the
-Pass-12 `NodeEngine`'s actual multi-family surface; the audit's Node-vs-Session
-framing was corrected in `UPSTREAM-NEEDS-AUDIT.md`), and the `Node::start_X`
-Mode-C foundation (start_rpc + NodePeerHandle + a representative
-start_process_info_live; ADR-0025 amended and grounded). Both in *Last
-completed* / one chunk back. The remaining ~17 `start_X_live` families ship
-per-family on demand (ADR-0025 sequencing), not pending work.
+**The must-build backlog** (deferral-discipline scrub's in-domain
+reclassifications). Shipped this run: `rizer-callgraph`, `rizer-cluster`,
+`rizer-crashdump-diff`, and the three small single-feature gaps
+(`rizer-supervisor::get_callback_module/1`,
+`rizer-code-server-model::would_atomic_load`,
+`rizer-config::resolved_with`) -- see *Last completed*. `rizer-fprof`
+aggregation shipped earlier.
 
-**Active: the must-build backlog** the deferral-discipline scrub surfaced --
-in-domain features reclassified must-build-before-ready. Highest-value remaining
-by tool-builder-test impact:
+**Remaining backlog work** (each needs a design pass, not a quick wiring --
+the scope docs over-optimised; corrected details in each crate doc):
 
-- **Small single-feature gaps -- DONE.** `rizer-supervisor`
-  `get_callback_module/1`, `rizer-code-server-model` `code:atomic_load/1`,
-  and `rizer-config` `sys.config` include resolution all shipped (each with an
-  OTP-grounded scope-doc correction -- see the per-crate docs). The
-  verify-scope-doc-against-code discipline paid off every time: crashdump-diff
-  claimed source data the parent crate does not expose; supervisor claimed
-  `{ok, atom()}` when OTP returns a bare atom; code-server framed atomic_load
-  as auto-purging when it is strict/not_purged; config already surfaced
-  include paths and needed only sans-io resolution.
-- **The two remaining "gaps" are NOT small -- both reclassified to
-  design-pass threads** (the scope docs were over-optimistic; details now in
-  each crate doc's must-build entry):
-  - **`rizer-node` TLS listener** is a Node-internals refactor, not a config
-    field + `bind` branch: `NodeListener`/`PeerEntry`/`NodePeerHandle` are
-    concretely `DistConnection`; inbound TLS yields a different concrete
-    `TlsDistConnection`, so it needs a connection-type abstraction threaded
-    through. OTP `proto_dist` is node-wide (homogeneous node), which favours a
-    generic `Node<A: Adapter>` over a per-peer enum. Needs a design pass +
-    a TLS-acceptor realotp test with server-cert fixtures.
-  - **`rizer-hcr-safety` supervision-tree findings** rests on a false premise:
-    child specs are not in `.app` files (they are in `supervisor:init/1`
-    source), and `rizer-app-resource` exposes only `mod_callback`. Split into
-    a buildable slice (module-is-an-app's-root-supervisor-callback, from
-    `mod_callback`) and a genuinely-deferred slice (child-spec-module
-    detection, blocked on a non-existent source-level child-spec extractor).
-- **Shared `-live` RPC-client base** (architectural; its own thread below) --
-  per-instance `rpc_timeout` + async-loop + error patterns land there.
+- **`rizer-node` TLS listener** -- a Node-internals connection-type refactor
+  (Node is concretely `DistConnection`; inbound TLS needs an abstraction
+  threaded through, generic `Node<A: Adapter>` favoured since OTP `proto_dist`
+  is node-wide). + a TLS-acceptor realotp test with cert fixtures.
+- **`rizer-hcr-safety` supervision findings** -- false premise (child specs
+  live in `supervisor:init/1` source, not `.app` files; `rizer-app-resource`
+  exposes only `mod_callback`). Buildable slice: module == an app's root
+  supervisor `mod_callback`. Deferred slice: child-spec-module detection
+  (blocked on a non-existent source-level child-spec extractor).
+- **Shared `-live` RPC-client base** (architectural; thread below).
 
-`rizer-callgraph`, `rizer-cluster`, and `rizer-crashdump-diff` are now done;
-`rizer-fprof` aggregation already shipped. Each remaining reclassified item is in
-its crate's scope doc (pending-implementation / must-build); pull the scope doc
-when starting one. Lower-priority parked candidates (`rizer-cover-report`;
-anchor-backed destructive-verb wrapper; `supervisor:start_child/2`) and the
+Lower-priority parked candidates (`rizer-cover-report`; anchor-backed
+destructive-verb wrapper; `supervisor:start_child/2`) and the
 OTP-29 / multi-OTP / serde threads remain below.
 
 ## Last completed
