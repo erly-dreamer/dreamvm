@@ -1484,6 +1484,31 @@ rather than kept for history.
    bytes-from-OTP; lands alongside the SPAWN reply-side
    probe fabrication when that work happens.
 
+10. **Oracle is decode-direction only; encoder OTP-fidelity is
+    not differentially tested.** The differential oracle drives
+    OTP's captured bytes through our *decoder* and asserts the
+    decoded shape (`wire_from_peer_hex` -> `Handshake`/`Connection`);
+    it never compares our *encoder*'s output to OTP's
+    (`wire_to_peer_hex` is the Erlang probe's bytes, not ours).
+    Encoder fidelity therefore rests on round-trip property tests
+    -- which cannot catch joint encode/decode errors (see
+    `docs/stewardship/test-discipline.md`'s wire-roundtrip-not-
+    sufficient note) -- plus hand-asserted OTP-byte unit tests.
+    This is a real ADR-0008 gap: a decode-only oracle under-
+    delivers for a codec. It surfaced concretely as two encoder
+    divergences that both round-trip and the oracle missed --
+    SEND/REG_SEND encoding `Term::Nil` instead of `am_Empty`, and
+    atom-cache eviction-on-collision producing dist headers OTP
+    never emits. The ADR-0008-faithful close is an encode-
+    direction oracle: re-encode the same logical term OTP emitted
+    (with matching canonical creation / challenge / atom-cache
+    state) and byte-compare. Engineering-bounded: it needs encode-
+    side canonicalization, and the atom-cache encode path is the
+    same stateful path behind the Q8 residual variance. Interim
+    discipline until it lands: every new or changed encoder path
+    ships a hand-asserted OTP-byte test pinning the exact wire
+    shape, not just a round-trip.
+
 ## Notes on design choices
 
 Four load-bearing decisions, surfaced because the
