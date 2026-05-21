@@ -24,6 +24,8 @@ allocators_removed = 0
 atoms_added = 0
 atoms_removed = 0
 stacks_changed = 0
+stacks_added = 0
+stacks_removed = 0
 
 [with_distribution_self]
 memory_count = 0
@@ -48,6 +50,8 @@ allocators_removed = 0
 atoms_added = 0
 atoms_removed = 0
 stacks_changed = 0
+stacks_added = 0
+stacks_removed = 0
 
 [with_many_processes_self]
 memory_count = 0
@@ -72,6 +76,8 @@ allocators_removed = 0
 atoms_added = 0
 atoms_removed = 0
 stacks_changed = 0
+stacks_added = 0
+stacks_removed = 0
 
 [minimal_vs_with_distribution]
 memory_count = 9
@@ -96,6 +102,8 @@ allocators_removed = 337
 atoms_added = 3
 atoms_removed = 9977
 stacks_changed = 0
+stacks_added = 0
+stacks_removed = 43
 
 [minimal_vs_with_many_processes]
 memory_count = 5
@@ -120,6 +128,8 @@ allocators_removed = 0
 atoms_added = 0
 atoms_removed = 0
 stacks_changed = 0
+stacks_added = 1500
+stacks_removed = 0
 
 [with_distribution_vs_with_many_processes]
 memory_count = 9
@@ -144,3 +154,5 @@ allocators_removed = 0
 atoms_added = 9977
 atoms_removed = 3
 stacks_changed = 0
+stacks_added = 1543
+stacks_removed = 0

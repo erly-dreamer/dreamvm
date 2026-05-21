@@ -309,41 +309,38 @@ orders re-sort the slice.
 
 ### Must build before ready
 
-- **Scheduler / dirty-scheduler / run-queue diff.**
-  Tool-builder test: a triage consumer wants to know whether
-  scheduler load shifted between dumps, dirty schedulers grew,
-  or run-queue depth spiked. The data is in the parent crate
-  today (`rizer-crashdump` exposes scheduler-info and dirty-
-  run-queue projections). The obvious shape is a
-  `SchedulerDelta` struct carrying per-scheduler reductions
-  delta and a run-queue-length delta, mirroring the process
-  `HeapDelta` pattern. Lands before the crate ships ready.
-- **Allocator diff.** Tool-builder test: a memory-investigation
-  consumer wants per-allocator size deltas (eheap_alloc,
-  binary_alloc, etc.). The parent crate exposes
-  `Vec<AllocatorInfo>`; the diff is set-keyed by allocator
-  name, each entry carrying mbcs/sbcs size deltas. Obvious
-  shape -- mirrors the `EtsTableDelta` keyed-by-identity
-  pattern. Lands before the crate ships ready.
-- **Atom-table diff.** Tool-builder test: atoms added between
-  dumps point at code that ran (each `list_to_atom/1` or
-  module load adds entries). The `AtomTable`'s `Vec<Atom>` is
-  index-ordered; a useful diff is set-difference over names.
-  The implementation is one screen of code: collect both
-  tables into `BTreeSet<&str>`, emit added/removed vecs.
-  Lands before the crate ships ready.
-- **Stack-trace diff (coarse structural).** A per-process
-  stack-trace comparison that ignores volatile mid-call
-  frames (reduction counts, compiler-generated funs) and
-  focuses on the top-level MFA sequence is useful for triage:
-  "these two crashes have the same call stack shape" vs "the
-  stacks diverged." The coarse form -- normalise each frame to
-  its `{Module, Function, Arity}` and diff the resulting
-  sequences -- does not require a full normalisation policy
-  and the data is in the parent crate. Lands before the crate
-  ships ready. A richer frame-level normalisation (noise
-  removal, OTP-internal frame suppression) is a follow-on
-  once the coarse form has been tested against real dump pairs.
+(None outstanding.) The four axes the deferral-discipline scrub
+reclassified as must-build-before-ready have shipped, built to the
+parent crate's *actual* data shapes (grounding corrected three
+points where the original framing assumed richer source data than
+`rizer-crashdump` exposes):
+
+- **Scheduler / dirty-run-queue diff.** `SchedulerDelta` (keyed by
+  `scheduler_id`) and `DirtyRunQueueDelta` (cpu / io) carry the five
+  run-queue length deltas (`max`/`high`/`normal`/`low`/`port`, as
+  `i64`). **Correction:** `SchedulerInfo` carries *no* per-scheduler
+  reductions field, so the originally-described "reductions delta" is
+  not built -- run-queue lengths are the scheduler-load signal the
+  dump actually provides.
+- **Allocator diff.** `AllocatorDelta` (keyed by allocator instance
+  `name`) diffs the stat lines. **Correction:** `AllocatorInfo.stats`
+  is `Vec<(String, String)>`, deliberately untyped to resist OTP-
+  version skew, so there is no typed `mbcs`/`sbcs` schema to delta.
+  The diff is a key->value map diff: each changed key surfaces as
+  `StatChange::Numeric { from, to }` when the whole value parses as an
+  integer, else `StatChange::Text`; keys present on one side only are
+  `Added`/`Removed`; allocators present in one dump only are reported
+  in `allocators_added` / `allocators_removed`.
+- **Atom-table diff.** `AtomTableDelta { added, removed }` via
+  `BTreeSet` set-difference over `atoms.atoms`.
+- **Stack-trace diff (coarse structural).** `StackTraceDelta` (keyed
+  by pid) with `StackChange::{Diverged, ProcessAdded, ProcessRemoved}`.
+  **Correction:** `StackFrame.mfa` is `Option<String>` (e.g.
+  `"lists:foldl/3 + 24"`), not a typed MFA, so normalisation strips a
+  trailing ` + offset` and drops `None` frames, comparing the
+  resulting `Vec<String>` sequences. Richer frame-level normalisation
+  (OTP-internal frame suppression) remains a follow-on once a triage
+  consumer asks for it.
 
 ### Deferred (with engineering reason)
 

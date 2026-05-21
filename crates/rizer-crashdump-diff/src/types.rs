@@ -291,7 +291,11 @@ pub struct DirtyRunQueueDelta {
 /// Discriminates the two dirty run queues.
 ///
 /// A local 2-variant enum mirroring `rizer_crashdump::DirtySchedulerType`
-/// without pulling that crate's internal enum across the boundary.
+/// (which is public). The diff never inspects `DirtyRunQueue::queue_type`
+/// -- it reads the `dirty_cpu_run_queue` / `dirty_io_run_queue` fields
+/// directly -- so re-exporting the parent type would put it in this
+/// crate's public API for no benefit. The local enum keeps the diff's
+/// surface self-contained; a consumer correlating the two converts.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DirtyRunQueueKind {

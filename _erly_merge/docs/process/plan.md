@@ -47,47 +47,45 @@ per-family on demand (ADR-0025 sequencing), not pending work.
 in-domain features reclassified must-build-before-ready. Highest-value remaining
 by tool-builder-test impact:
 
-- **`rizer-crashdump-diff`** scheduler / allocator / atom-table / stack-trace
-  axes (data already in the parent crate; pick the obvious shape). Recommended
-  next start.
-- Smaller single-feature gaps: `rizer-node` TLS *listener*; `rizer-config`
-  `sys.config` includes; `rizer-supervisor` `get_callback_module/1`;
-  `rizer-code-server-model` `code:atomic_load/1`; `rizer-hcr-safety`
-  supervision-tree findings.
+- Smaller single-feature gaps (recommended next, in roughly ascending ambiguity):
+  `rizer-supervisor` `get_callback_module/1`; `rizer-code-server-model`
+  `code:atomic_load/1`; `rizer-config` `sys.config` includes; `rizer-node`
+  TLS *listener*; `rizer-hcr-safety` supervision-tree findings. Each: verify
+  the scope-doc claim against the code first (the overstatement pattern keeps
+  recurring -- crashdump-diff's scope doc claimed scheduler-reductions /
+  typed-allocator-stats / typed-MFA data the parent crate does not expose),
+  then build to the real data.
 - **Shared `-live` RPC-client base** (architectural; its own thread below) --
   per-instance `rpc_timeout` + async-loop + error patterns land there.
 
-`rizer-callgraph` and `rizer-cluster` are now done; `rizer-fprof` aggregation
-already shipped. Each remaining reclassified item is in its crate's scope doc
-(pending-implementation / must-build); pull the scope doc when starting one.
-Lower-priority parked candidates (`rizer-cover-report`; anchor-backed
-destructive-verb wrapper; `supervisor:start_child/2`) and the OTP-29 / multi-OTP
-/ serde threads remain below.
+`rizer-callgraph`, `rizer-cluster`, and `rizer-crashdump-diff` are now done;
+`rizer-fprof` aggregation already shipped. Each remaining reclassified item is in
+its crate's scope doc (pending-implementation / must-build); pull the scope doc
+when starting one. Lower-priority parked candidates (`rizer-cover-report`;
+anchor-backed destructive-verb wrapper; `supervisor:start_child/2`) and the
+OTP-29 / multi-OTP / serde threads remain below.
 
 ## Last completed
 
-**`rizer-callgraph` apply/`make_fun`/cross-language recovery (must-build chunk).**
-Closed the three in-domain gaps the deferral scrub had reclassified must-build,
-making `Status: ready` truthful. Grounded the cerl shapes against real OTP first
-(`compile` with `no_copt`, which preserves the `apply`/`make_fun` nodes the
-optimiser otherwise folds): (1) literal `erlang:apply/3` target recovery -- a
-new `countable_arity` walks the cons spine (handling literal lists, mixed spines,
-`[]`) so a literal-M/F apply with a statically-countable arg list emits the real
-`from_atom(M):F/len` edge; unrecoverable forms go to `dynamic_count`, not an
-`erlang:apply/3` edge. (2) `erlang:make_fun/3` recovery -- the OTP-faithful capture
-of `fun M:F/A` (a referenced fun is reachable); this subsumes the static `apply/2`
-case (the apply node stays dynamic, the reference is caught at make_fun). (3)
-cross-language labelling via `ModuleRef::from_atom` so `'Elixir.Foo'` targets get
-the `Elixir` variant. The research overturned the scope doc on letrec: the
-compiler routes letrec calls through plain-var `c_let` aliases, so resolution is
-*local alias dataflow* (out-of-domain) gated on an unresolved anonymous-fun
-identity-type fork in `rizer-symbols` -- reclassified must-build -> Deferred with
-the real blocker and trigger, with the key observation that calls *from* letrec
-bodies are already captured (the walker descends them), so reachability consumers
-lose nothing. New oracle input `apply_refs.erl` (regenerated via
-`gen-core-erlang-oracle`); +7 unit tests, +5 real-fixture tests. Fresh-eyes review
-clean (2 test-coverage NITs added). Scope doc + classification rules reconciled.
-`just gate` + `cargo test -p rizer-callgraph` green.
+**`rizer-crashdump-diff` scheduler / allocator / atom-table / stack-trace axes
+(must-build chunk).** Closed the four in-domain diff axes the deferral scrub had
+reclassified must-build, built to the parent crate's *real* data shapes after
+grounding overturned three scope-doc claims: `SchedulerInfo` has no per-scheduler
+reductions (run-queue length deltas only); `AllocatorInfo.stats` is untyped
+`Vec<(String,String)>` (key->value diff with numeric-or-text `StatChange`, not a
+typed mbcs/sbcs schema); `StackFrame.mfa` is `Option<String>` (normalise by
+stripping ` + offset`, sequence-diff per pid). Added `SchedulerDelta`,
+`DirtyRunQueueDelta`, `AllocatorDelta`/`AllocatorStatChange`/`StatChange`,
+`AtomTableDelta`, `StackTraceDelta`/`StackChange` + 9 `CrashDumpDiff` fields,
+mirroring the existing `EtsTableDelta` keyed-by-identity pattern; all outputs
+sorted for determinism. +22 unit tests, +2 proptests, digest regenerated
+(`gen-crashdump-diff-fixtures`). Fresh-eyes review clean (3 NITs fixed: the
+regression digest only counted `Diverged` stacks so `ProcessAdded`/`Removed` were
+invisible on disjoint-pid fixtures -- added `stacks_added`/`stacks_removed` digest
+fields, now guarding the 43<->1543 stack delta; stale crate doc; sharpened the
+`DirtyRunQueueKind` isolation comment). Scope doc reconciled with the three
+corrections noted inline. `just gate` + `cargo test -p rizer-crashdump-diff` green
+(49 unit + 6 realfixture + 6 proptest).
 
 ## Up next
 

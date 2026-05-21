@@ -52,6 +52,8 @@ struct PairDigest {
     atoms_added: usize,
     atoms_removed: usize,
     stacks_changed: usize,
+    stacks_added: usize,
+    stacks_removed: usize,
 }
 
 impl PairDigest {
@@ -79,7 +81,9 @@ impl PairDigest {
              allocators_removed = {}\n\
              atoms_added = {}\n\
              atoms_removed = {}\n\
-             stacks_changed = {}\n",
+             stacks_changed = {}\n\
+             stacks_added = {}\n\
+             stacks_removed = {}\n",
             self.pair,
             self.memory_count,
             self.process_count_delta,
@@ -103,6 +107,8 @@ impl PairDigest {
             self.atoms_added,
             self.atoms_removed,
             self.stacks_changed,
+            self.stacks_added,
+            self.stacks_removed,
         )
     }
 }
@@ -170,6 +176,16 @@ fn compute_digest(name_a: &str, name_b: &str, pair_key: &str) -> PairDigest {
         .iter()
         .filter(|s| matches!(s.change, StackChange::Diverged { .. }))
         .count();
+    let stacks_added = d
+        .stack_trace_deltas
+        .iter()
+        .filter(|s| matches!(s.change, StackChange::ProcessAdded { .. }))
+        .count();
+    let stacks_removed = d
+        .stack_trace_deltas
+        .iter()
+        .filter(|s| matches!(s.change, StackChange::ProcessRemoved { .. }))
+        .count();
 
     PairDigest {
         pair: pair_key.to_string(),
@@ -195,6 +211,8 @@ fn compute_digest(name_a: &str, name_b: &str, pair_key: &str) -> PairDigest {
         atoms_added: d.atom_table_delta.added.len(),
         atoms_removed: d.atom_table_delta.removed.len(),
         stacks_changed,
+        stacks_added,
+        stacks_removed,
     }
 }
 

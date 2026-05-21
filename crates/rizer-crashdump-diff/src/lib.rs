@@ -3,7 +3,8 @@
 //! Input is a pair of already-parsed [`rizer_crashdump::CrashDump`] values;
 //! output is a [`CrashDumpDiff`] enumerating what changed across the header,
 //! process table, loaded modules, ETS tables, spawned-as MFA distribution,
-//! and the memory buckets.
+//! the memory buckets, the schedulers and dirty run queues, the allocator
+//! instances, the atom table, and per-process stack traces.
 //!
 //! The crate decides nothing about whether a delta indicates a *bug*, a
 //! *capacity regression*, or a *misconfiguration*; it surfaces the *shape*

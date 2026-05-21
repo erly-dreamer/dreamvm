@@ -54,6 +54,8 @@ struct PairDigest {
     atoms_added: usize,
     atoms_removed: usize,
     stacks_changed: usize,
+    stacks_added: usize,
+    stacks_removed: usize,
 }
 
 fn run_pair_test(name_a: &str, name_b: &str, key: &str, expected: &PairDigest) {
@@ -107,6 +109,16 @@ fn run_pair_test(name_a: &str, name_b: &str, key: &str, expected: &PairDigest) {
         .stack_trace_deltas
         .iter()
         .filter(|s| matches!(s.change, StackChange::Diverged { .. }))
+        .count();
+    let stacks_added = d
+        .stack_trace_deltas
+        .iter()
+        .filter(|s| matches!(s.change, StackChange::ProcessAdded { .. }))
+        .count();
+    let stacks_removed = d
+        .stack_trace_deltas
+        .iter()
+        .filter(|s| matches!(s.change, StackChange::ProcessRemoved { .. }))
         .count();
 
     assert_eq!(
@@ -200,6 +212,14 @@ fn run_pair_test(name_a: &str, name_b: &str, key: &str, expected: &PairDigest) {
     assert_eq!(
         stacks_changed, expected.stacks_changed,
         "{key}: stacks_changed mismatch"
+    );
+    assert_eq!(
+        stacks_added, expected.stacks_added,
+        "{key}: stacks_added mismatch"
+    );
+    assert_eq!(
+        stacks_removed, expected.stacks_removed,
+        "{key}: stacks_removed mismatch"
     );
 }
 
