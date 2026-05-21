@@ -1056,6 +1056,27 @@ and the connection's lifecycle.
    surface is reworked anyway. ADR-tier API change; touches
    every `Rpc::call` consumer's match arms.
 
+5. **Oracle pins the rpc envelope encoder structurally, not
+   byte-for-byte against OTP.** `our_rpc_envelope_matches_otp_wire_shape`
+   (`tests/rpc_oracle.rs`) asserts the `$gen_call` / `$gen_cast`
+   *shape* (label, 3-tuple, MFA, arg-list) but does not
+   byte-compare `rizer`'s encoded envelope against the OTP
+   capture -- the encoder is structurally pinned, not
+   differentially pinned. Synthesised Pid/Ref identity fields
+   (creation / serial / id differ from OTP's) make naive byte-
+   equality impossible without canonicalisation. This is the
+   same ADR-0008 encode-direction gap recorded for `rizer-erldist`
+   (its Open Q10): a decode-only-plus-structural oracle leaves
+   the encoder differentially untested -- which is how the
+   `rizer-erldist` `am_Empty` / atom-cache encoder bugs survived
+   round-trip + the oracle. The faithful close is encode-direction
+   byte-compare with identity-field canonicalisation; that
+   machinery is shared with `rizer-erldist` (see plan.md encode-
+   oracle work-unit). Interim discipline: the structural assertion
+   must inspect every field the scope doc's wire-shape block names
+   (`test-discipline.md`), and new envelope shapes ship a hand-
+   asserted byte test.
+
 ## Notes on design choices
 
 Five load-bearing decisions:

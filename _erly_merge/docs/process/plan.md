@@ -112,9 +112,30 @@ this loop. See *Last completed*.)
   ALTACT_SIG moved to pending-implementation; FRAGMENTS kept as
   the lone honest expensive-but-bounded deferral; typed
   TraceToken moved out-of-domain -> future `rizer-seqtrace`).
-  Borderline costumes spotted for the sweep: rizer-cookie
-  XDG-fallback, rizer-erldist-tls-blocking native-certs helper,
-  rizer-rpc's consumer-gated accessor entry.
+  The workspace walk is **done** (discovery); reclassification +
+  the must-build work it implies is the remaining program.
+  In-domain COSTUMEs found (deferred on a non-blocker -> reclassify
+  to must-build-before-ready, ship the OTP-faithful obvious shape):
+  rizer-fprof per-MFA aggregation; rizer-callgraph literal `apply/3`
+  + letrec-bound-fun + cross-language-edge resolution; rizer-cluster
+  extended `*InfoKey`/`StatisticsKey` variants; rizer-crashdump-diff
+  scheduler/allocator/atom-table/stack-trace axes; rizer-node TLS
+  *listener*; rizer-config `sys.config` include resolution;
+  rizer-code-server-model `code:atomic_load/1` (+ async
+  `check_process_code/3`); rizer-hcr-safety supervision-tree
+  findings (self-acknowledged unblocked); rizer-supervisor
+  `get_callback_module/1`; rizer-app-resource `api_funs`;
+  rizer-erldist-tls-blocking in-memory PEM + OCSP stapling; and the
+  **-live family per-call RPC timeout** (~19 crates -- see its own
+  thread). Reframe-not-reclassify (real blocker, sloppy wording):
+  -live async drive loop (blocked on a future `rizer-erldist-tokio`);
+  tls-blocking native-certs (platform CI-matrix gap); epmd-blocking
+  auto-reconnect (creation-drift identity blocker). Confirmed
+  out-of-domain: rizer-app-resource-diff (view-over-view, ADR 0010).
+  Confirmed ergonomics (leave): cluster-fanout helpers, rpc
+  `async_call` alias, various accessor/builder sugar. The recurring
+  shape across all of these is template-propagation: the costume
+  spread the same way the decode-only oracle did.
 - **rizer-erldist must-build backlog (toward ready).** The
   scrub reclassified four in-domain features from "deferred" to
   must-build-before-ready (now in the crate's pending-
@@ -130,6 +151,30 @@ this loop. See *Last completed*.)
   set lands; FRAGMENTS stays a legitimate expensive-but-bounded
   deferral, and the typed TraceToken is out-of-domain
   (-> future `rizer-seqtrace`).
+- **Encode-direction differential oracle (rizer-erldist +
+  rizer-rpc).** ADR-0008 audit found these two are the only
+  live-encoder crates whose oracle is decode-direction-only
+  (etf/epmd/dets/disk-log/mnesia byte-compare encode; ~17 others
+  are pure decoders). `test-discipline.md` now mandates both
+  directions for byte-writing crates. The faithful close is an
+  encode-direction oracle that re-encodes the term OTP emitted
+  and byte-compares; both crates need encode-side identity
+  canonicalisation (creation/challenge/atom-cache for erldist;
+  Pid/Ref for rpc), so the canonicalisation helper is shared
+  infrastructure -- build once, apply to both. Engineering-
+  bounded (the canon machinery doesn't exist yet). Interim
+  mitigation: erldist hand-asserted byte tests, rpc structural
+  assertions. Recorded as erldist Open Q10 + rpc Open Q5.
+- **-live family per-call RPC timeout (~19 crates).** The -live
+  RPC clients hardcode `DEFAULT_RPC_TIMEOUT` with no per-call /
+  per-instance override; declined/deferred on "needs a family-
+  wide convention first" -- the shape-uncertainty costume. OTP's
+  RPC contract (`rpc:call/4`, `gen_server:call/3`) takes an
+  explicit timeout, so this is in-domain, not ergonomics; surfaced
+  by the false-positives re-scan (the first scan wrongly held it).
+  Needs a single family-API-shape decision (per-call arg vs
+  per-instance builder vs both) applied across the family --
+  maintainer's call on the shape before the sweep.
 - **OTP 29 adoption (supported range 26-29).** Policy decision:
   rizer supports OTP 26-29 and fixes whatever surfaces from 29.
   Reactive fixes flow from the BEAM-fidelity audit (which now
