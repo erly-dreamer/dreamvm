@@ -314,14 +314,38 @@ The adapter handed to `with_adapter` is a typed `NodePeerHandle`
 (internal to `rizer-node`) implementing `rizer_erldist::Adapter`:
 
 - `send` writes on the target peer's `PeerEntry.connection`.
-- `poll` reads that peer's socket once, then **split-routes**:
-  events that are this client's RPC replies (`AliasSend`;
-  `SpawnReply` / `MonitorPExit` / `PayloadMonitorPExit`; `Send` /
-  `MonitorP` whose target is the client's `self_pid`) are returned
-  to the client's drive loop; every other event is dispatched into
-  the Node's normal routing via the existing
-  `Node::route_dist_event` path (mailboxes, links, monitors,
-  handlers).
+- `poll` reads that peer's socket once, then **split-routes**.
+  Only the RPC-reply carriers go to the client's drive loop:
+  `AliasSend` (the modern `gen_server:call` / `rpc:call` reply
+  shape -- the one variant returned without a target check, since
+  the alias `Ref` does not name a pid and the index is private to
+  the `Rpc`; safe per the invariant below) and `SpawnReply` /
+  `MonitorPExit` / `PayloadMonitorPExit` filtered by
+  `to == self_pid` (erpc / spawn replies). **Everything else** is
+  dispatched into the Node via the existing `Node::route_dist_event`
+  path. Crucially that includes `Send` / `SendSender` *to*
+  `self_pid` (peer-side IO -- the called function's `io:format` via
+  `group_leader = self_pid` -- and other sends, which ADR 0024
+  promised land in the client's mailbox) and `MonitorP` *to*
+  `self_pid` (a real monitor on a now-real pid, which the Node
+  handles correctly -- the standalone `Rpc`'s `noproc` auto-reply is
+  a fabricated-pid fiction that is wrong under a Node-allocated
+  pid). A disconnect (`Closed` / `BadFrame` / a peer-poll error)
+  is returned to the client (so its `Rpc` sees `NodeDown`) *and*
+  triggers the Node's peer cleanup (mailbox routing, link/monitor
+  bookkeeping, handler dispatch).
+
+A consequence of routing `Send`-to-`self_pid` to the Node: a
+Node-hosted client's RPC replies must be **alias-based** (the
+`rpc:call` / `gen_server:call` / `erpc` paths -- which is what all
+the `-live` families and `Rpc::call` use; their replies are
+`AliasSend` / `SpawnReply` / `MonitorPExit`). The legacy
+`rpc:server_call`, whose reply is a bare `Send` to `self_pid`,
+would be routed to the mailbox rather than claimed by the `Rpc`, so
+it is not supported Node-hosted -- use an alias-based call instead.
+This is a deliberate, documented boundary (and reversible: the
+correct-under-all-paths form is the offer-to-rpc-first driver noted
+below).
 
 `route_dist_event` is already a per-event entry point decoupled
 from the read loop (`Node::poll` reads a batch, then calls it
