@@ -777,6 +777,74 @@ fn parse_documentation_absent() {
     );
 }
 
+#[test]
+fn parse_attributes_etf_decode_failure() {
+    // Attr chunk payload: version byte 131 present, but tag 0xFF is unknown.
+    // Verifies that EtfDecode carries chunk id b"Attr".
+    let bad_etf: &[u8] = &[131, 0xFF, 0xFF];
+    let atu8 = build_atu8(&["mymod"]);
+    let beam = build_beam(&[
+        (b"AtU8", &atu8),
+        (b"Code", &[]),
+        (b"ExpT", &[]),
+        (b"ImpT", &[]),
+        (b"StrT", &[]),
+        (b"Attr", bad_etf),
+    ]);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    let result = parsed.attributes().expect("Attr chunk should be present");
+    assert!(
+        matches!(result, Err(BeamError::EtfDecode { chunk, .. }) if &chunk == b"Attr"),
+        "expected EtfDecode with chunk=Attr for malformed ETF, got {result:?}"
+    );
+}
+
+#[test]
+fn parse_compile_info_etf_decode_failure() {
+    // CInf chunk payload: version byte 131 present, but tag 0xFF is unknown.
+    // Verifies that EtfDecode carries chunk id b"CInf".
+    let bad_etf: &[u8] = &[131, 0xFF, 0xFF];
+    let atu8 = build_atu8(&["mymod"]);
+    let beam = build_beam(&[
+        (b"AtU8", &atu8),
+        (b"Code", &[]),
+        (b"ExpT", &[]),
+        (b"ImpT", &[]),
+        (b"StrT", &[]),
+        (b"CInf", bad_etf),
+    ]);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    let result = parsed.compile_info().expect("CInf chunk should be present");
+    assert!(
+        matches!(result, Err(BeamError::EtfDecode { chunk, .. }) if &chunk == b"CInf"),
+        "expected EtfDecode with chunk=CInf for malformed ETF, got {result:?}"
+    );
+}
+
+#[test]
+fn parse_documentation_etf_decode_failure() {
+    // Docs chunk payload: version byte 131 present, but tag 0xFF is unknown.
+    // Verifies that EtfDecode carries chunk id b"Docs".
+    let bad_etf: &[u8] = &[131, 0xFF, 0xFF];
+    let atu8 = build_atu8(&["mymod"]);
+    let beam = build_beam(&[
+        (b"AtU8", &atu8),
+        (b"Code", &[]),
+        (b"ExpT", &[]),
+        (b"ImpT", &[]),
+        (b"StrT", &[]),
+        (b"Docs", bad_etf),
+    ]);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    let result = parsed
+        .documentation()
+        .expect("Docs chunk should be present");
+    assert!(
+        matches!(result, Err(BeamError::EtfDecode { chunk, .. }) if &chunk == b"Docs"),
+        "expected EtfDecode with chunk=Docs for malformed ETF, got {result:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Dbgi chunk decoder
 // ---------------------------------------------------------------------------
