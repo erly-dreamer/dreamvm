@@ -118,6 +118,21 @@ today.
   substitute: it hands off the stream entirely and stops the typed
   observer surface from existing at all.
 
+- **Full mandatory flag set enforcement** (`DFLAG_DIST_MANDATORY_25`
+  expansion plus `DFLAG_V4_NC`). v0.1 enforces
+  `DFLAG_HANDSHAKE_23` and `DFLAG_UNLINK_ID` as mandatory on the
+  main state-machine path; the broader `DFLAG_DIST_MANDATORY_25`
+  bundle (`BIG_CREATION`, `NEW_FUN_TAGS`, `MANDATORY_25_DIGEST`,
+  etc.) and `DFLAG_V4_NC` are checked but not yet enforced at the
+  mandatory-negotiation layer. Completing the enforcement is
+  in-domain protocol fidelity. The two stated reasons are both
+  non-blockers: "no consumer-driven fixtures captured yet" is
+  undone work, and "lock the expansion shape to an OTP source" is
+  undone reading, not genuine ambiguity -- the
+  `DFLAG_DIST_MANDATORY_25` -> `MANDATORY_DFLAGS_25` expansion is
+  plainly enumerated in `dist_util.erl`'s
+  `expand_mandatory_25_flag` and in `dist.h`.
+
 ## Scope
 
 A two-stage state machine: a `Handshake` driver that consumes
@@ -999,6 +1014,20 @@ crate does.
   per-connection `Connection` events. The protocol crate sees
   one connection at a time; fanout and membership tracking are
   a higher-layer concern.
+- **Typed `TraceToken` interpretation.** The dist layer carries
+  every `_TT` sequential-trace token as a raw `Term`
+  (pass-through: decode preserves what arrived, encode emits
+  what the caller supplied), which is complete for the
+  dist-transport domain. Interpreting the token's internal
+  structure -- the canonical 5-tuple
+  `{Flags, Label, Serial, From, LastCnt}` per `seq_trace.erl`
+  decoded into a typed newtype with named fields -- belongs to
+  seq_trace, which is its own OTP subsystem. The natural home is
+  a future focused `rizer-seqtrace` crate, not this transport
+  crate; this is the toolbox's "point at the future focused
+  crate" pattern (cf. node-monitoring fanout above). Consumers
+  that want the decoded shape today re-decode the `Term`
+  themselves.
 - **Salsa, async, logging.** Sans-io per ADR 0002; opt-in
   adapter crates per ADR 0003. This crate stays pure data
   plus state machines, `Send + Sync + 'static`. Adapter
@@ -1019,49 +1048,25 @@ In-domain features a tool builder would reasonably expect,
 deferred for concrete engineering reasons. Each entry names
 the work that makes it honest to ship without it now.
 
-- **Full mandatory flag set enforcement** (`DFLAG_DIST_MANDATORY_25`
-  expansion plus `DFLAG_V4_NC`). v0.1 enforces
-  `DFLAG_HANDSHAKE_23` and `DFLAG_UNLINK_ID` as mandatory;
-  the broader `DFLAG_DIST_MANDATORY_25` bundle
-  (`BIG_CREATION`, `NEW_FUN_TAGS`, `MANDATORY_25_DIGEST`,
-  etc.) and `DFLAG_V4_NC` are checked but not yet enforced
-  at the mandatory-negotiation layer. Engineering reason: no
-  consumer-driven test fixtures showing strict-mandatory
-  failures against OTP 25+ peers have been captured yet;
-  the per-flag rationale and expansion shape need to be
-  locked to a specific OTP source reference before the
-  enforcement is added so the check stays correct across
-  supported peer ranges.
 - **Fragmented messages** (`DFLAG_FRAGMENTS`, `'E'` / `'F'`
   tags). The decoder rejects `'E'` and `'F'` headers via
   `DistError::UnknownTag`; we do not declare `DFLAG_FRAGMENTS`
   in our outgoing flag set, so peers that respect the
   rejection emit non-fragmented `'D'` headers. Per `dist.h`
-  the flag is also rejectable. Engineering reason: requires
-  the fragment reassembler state machine plus probe-side
-  fixture capture of a peer forced to fragment toward us.
-  Real engineering work not yet done; the tool-builder test
-  passes for streaming-large-message consumers. Note: now
-  that atom cache is in scope, the fragment work needs to
-  interact correctly with cache updates spanning fragments;
-  see Open questions.
-- **Typed `TraceToken` shape on the `trace_token: Option<Term>`
-  pass-through fields.** v0.1 carries every `_TT` token as
-  an opaque `Term` so the codec round-trips faithfully
-  without taking a position on the token's internal shape.
-  The canonical wire shape per `seq_trace.erl` is the
-  5-tuple `{Flags, Label, Serial, From, LastCnt}`, but
-  Tracing-tool builders who want that decoded into named
-  fields (rather than re-decoding the `Term` themselves)
-  would reach for a typed `TraceToken` newtype.
-  Engineering reason: the typed surface needs a
-  `TraceToken` shape designed against real probe output
-  from a sequentially-traced OTP run plus a decision about
-  whether it lives here or in a future `rizer-seqtrace`
-  crate (the latter is the natural home given seq_trace
-  has its own subsystem in OTP). The pass-through
-  `Option<Term>` is enough for v0.1: consumers that care
-  decode the term in their own code.
+  the flag is also rejectable. Engineering reason: a fragment
+  reassembler state machine (buffering `'F'` continuation
+  payloads keyed by sequence id until the `'E'` head completes
+  the term) plus a cross-cutting correctness constraint -- atom-
+  cache updates must remain correct across fragment boundaries,
+  since a `DFLAG_DIST_HDR_ATOM_CACHE` header and its cache-update
+  references can span the fragment split. That is a substantial
+  but bounded body of work, and the cross-cutting cache
+  interaction is the kind of correctness hazard that must be
+  designed deliberately rather than bolted on; that bounded cost
+  is the engineering reason. The tool-builder test passes for
+  streaming-large-message consumers without it (peers that
+  respect our declined flag never fragment toward us). See Open
+  questions for the cache-across-fragments interaction.
 
 ## Definition of done
 
