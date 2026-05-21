@@ -23,7 +23,7 @@ use rizer_erldist_tls_blocking::{
 };
 use rizer_symbols::NodeName;
 
-use gen_certs::{TestCerts, generate_test_certs};
+use gen_certs::{TestCerts, generate_rogue_client_cert, generate_test_certs};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -137,11 +137,18 @@ impl ClientCertVerifier for AcceptAllClientVerifier {
 
 /// Build a `TlsServerConfig` for MutualAuth mode with an accept-all verifier.
 ///
-/// The public contract requires a hook for MutualAuth (required, not Option)
-/// so tests exercise the verifier-installed path.
+/// The server trusts the same CA that signed the test client cert, so chain
+/// validation passes. The public contract requires an explicit hook for
+/// MutualAuth (required, not Option) so tests exercise the verifier-installed
+/// path.
 fn mutual_auth_server_config(certs: &TestCerts) -> TlsServerConfig {
+    let mut client_cert_store = rustls::RootCertStore::empty();
+    client_cert_store
+        .add(CertificateDer::from(certs.ca_cert_der.clone()))
+        .expect("add CA cert to client trust store");
     TlsServerConfig {
         mode: TlsServerMode::MutualAuth {
+            client_cert_store: Arc::new(client_cert_store),
             client_cert_verifier: Arc::new(AcceptAllClientVerifier),
         },
         server_cert_chain: vec![CertificateDer::from(certs.server_cert_der.clone())],
@@ -263,6 +270,74 @@ fn mutual_auth_mode_connect_accept() {
 
     assert_eq!(client_conn.peer().name.host(), "127.0.0.1");
     assert_eq!(server_conn.peer().name.host(), "127.0.0.1");
+}
+
+/// Verify that MutualAuth rejects a client cert that does NOT chain to the
+/// server's configured trust anchors.
+///
+/// The rogue cert is signed by a CA that is not in the server's root store.
+/// The consumer hook is `AcceptAllClientVerifier` (returns `Ok` for anything),
+/// so if X.509 chain validation is skipped -- the pre-fix behaviour -- the
+/// handshake succeeds and the test fails. With chain validation in place the
+/// TLS handshake is rejected before the hook is called.
+#[test]
+fn mutual_auth_rejects_client_cert_not_in_trust_store() {
+    let certs = generate_test_certs();
+    let rogue = generate_rogue_client_cert();
+
+    // Server trusts only the original CA, not the rogue CA.
+    let mut client_root_store = rustls::RootCertStore::empty();
+    client_root_store
+        .add(CertificateDer::from(certs.ca_cert_der.clone()))
+        .expect("add CA cert");
+
+    // Client presents a cert signed by the rogue CA.
+    let client_tls = TlsConfig {
+        mode: TlsClientMode::MutualAuth {
+            root_store: Arc::new(client_root_store),
+            client_cert_chain: vec![CertificateDer::from(rogue.client_cert_der.clone())],
+            client_private_key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+                rogue.client_key_der.clone(),
+            )),
+            additional_verifier: None,
+        },
+        server_name_override: Some(
+            rustls::pki_types::ServerName::try_from("localhost".to_owned()).expect("valid SNI"),
+        ),
+        allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+    };
+
+    let port = free_port();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+
+    let server_tls = mutual_auth_server_config(&certs);
+    let opts = accept_opts(server_tls);
+    let acceptor_id = acceptor_identity("server@127.0.0.1");
+
+    let mut listener =
+        TlsListener::bind(addr, acceptor_id, COOKIE.to_owned(), opts).expect("TlsListener::bind");
+    let _server_handle = thread::spawn(move || {
+        // Server accept is expected to fail; that's the intended outcome.
+        let _ = listener.accept();
+    });
+
+    let (local_id, _) = local_identity("client@127.0.0.1");
+    let peer = NodeName::parse("server@127.0.0.1").expect("valid node name");
+
+    let connect_opts = rizer_erldist_tls_blocking::TlsConnectOptions {
+        epmd: Default::default(),
+        connect_timeout: Duration::from_secs(5),
+        address_family: rizer_erldist_tls_blocking::AddressFamily::V4,
+        address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        tick: Default::default(),
+        tls: client_tls,
+    };
+
+    let result = connect_at(addr, &local_id, &peer, COOKIE, &connect_opts);
+    assert!(
+        result.is_err(),
+        "expected connect to fail: server must reject a client cert not in its trust store"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -776,13 +851,16 @@ fn tls_server_config_mutual_auth_from_pem_files_builds_mutual_auth_config() {
     let certs = generate_test_certs();
     let tmp = std::env::temp_dir().join("rizer_tls_helper_sma");
     std::fs::create_dir_all(&tmp).expect("create tmp");
+    let ca_path = tmp.join("ca.pem");
     let cert_path = tmp.join("server.pem");
     let key_path = tmp.join("server.key");
+    write_pem_cert(&ca_path, &certs.ca_cert_der);
     write_pem_cert(&cert_path, &certs.server_cert_der);
     write_pem_key(&key_path, &certs.server_key_der);
 
     let verifier = Arc::new(AcceptAllClientVerifier);
-    let result = tls_server_config_mutual_auth_from_pem_files(&cert_path, &key_path, verifier);
+    let result =
+        tls_server_config_mutual_auth_from_pem_files(&ca_path, &cert_path, &key_path, verifier);
     assert!(result.is_ok(), "expected Ok from server mutual_auth helper");
     let cfg = result.unwrap();
     assert!(

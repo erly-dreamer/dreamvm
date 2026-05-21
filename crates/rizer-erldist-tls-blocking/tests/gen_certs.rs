@@ -21,6 +21,56 @@ pub struct TestCerts {
     pub client_key_der: Vec<u8>,
 }
 
+/// A client cert signed by a different (untrusted) CA.
+///
+/// Used to test that MutualAuth rejects certs that do not chain to the
+/// server's configured trust anchors.
+#[allow(dead_code)]
+pub struct RogueClientCert {
+    /// DER-encoded cert of the rogue (untrusted) CA.
+    pub rogue_ca_cert_der: Vec<u8>,
+    /// DER-encoded client cert signed by the rogue CA.
+    pub client_cert_der: Vec<u8>,
+    /// PKCS#8 DER-encoded private key matching `client_cert_der`.
+    pub client_key_der: Vec<u8>,
+}
+
+/// Generate a client cert signed by a CA that is NOT in the server's root
+/// store from [`generate_test_certs`].
+#[allow(dead_code)]
+pub fn generate_rogue_client_cert() -> RogueClientCert {
+    let rogue_ca_key =
+        KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("generate rogue CA key");
+    let mut rogue_ca_params = CertificateParams::new(vec![]).expect("rogue CA params");
+    rogue_ca_params
+        .distinguished_name
+        .push(DnType::CommonName, "Rogue CA");
+    rogue_ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let rogue_ca_cert = rogue_ca_params
+        .self_signed(&rogue_ca_key)
+        .expect("self-sign rogue CA");
+    let rogue_ca_cert_der = rogue_ca_cert.der().to_vec();
+
+    let client_key =
+        KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("generate rogue client key");
+    let mut client_params =
+        CertificateParams::new(vec!["rogue-client".to_owned()]).expect("rogue client params");
+    client_params
+        .distinguished_name
+        .push(DnType::CommonName, "rogue-client");
+    let client_cert = client_params
+        .signed_by(&client_key, &rogue_ca_cert, &rogue_ca_key)
+        .expect("sign rogue client cert");
+    let client_cert_der = client_cert.der().to_vec();
+    let client_key_der = client_key.serialize_der();
+
+    RogueClientCert {
+        rogue_ca_cert_der,
+        client_cert_der,
+        client_key_der,
+    }
+}
+
 pub fn generate_test_certs() -> TestCerts {
     // CA key and cert.
     let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("generate CA key");

@@ -4,8 +4,9 @@
 //! - [`CatchUnwindServerVerifier`]: client-side, wraps [`ServerCertVerifier`]
 //!   under `catch_unwind` and delegates to rustls's built-in WebPki verifier
 //!   for chain validation first.
-//! - [`CatchUnwindClientVerifier`]: server-side, wraps [`ClientCertVerifier`]
-//!   under `catch_unwind`.
+//! - [`CatchUnwindClientVerifier`]: server-side, delegates chain validation to
+//!   a rustls `WebPkiClientVerifier` first, then calls the consumer's
+//!   [`ConsumerClientVerifier`] hook under `catch_unwind`.
 //!
 //! Both convert caught panics to `rustls::Error::General` carrying a rendered
 //! payload, which the adapter then translates to
@@ -211,10 +212,16 @@ impl ServerCertVerifier for CatchUnwindServerVerifier {
 // CatchUnwindClientVerifier
 // ---------------------------------------------------------------------------
 
-/// rustls [`ClientCertVerifier`] shim that calls the consumer's
-/// [`ConsumerClientVerifier`] hook under `catch_unwind`.
+/// rustls [`ClientCertVerifier`] shim that:
+/// 1. Delegates chain validation to the inner WebPki verifier.
+/// 2. Calls the consumer's [`ConsumerClientVerifier`] hook under `catch_unwind`.
+///
+/// Mirrors [`CatchUnwindServerVerifier`]'s two-step structure so the
+/// documented contract ("called after X.509 chain validation passes") is
+/// genuinely true on both the client and server sides.
 pub(crate) struct CatchUnwindClientVerifier {
-    pub(crate) inner: Arc<dyn ConsumerClientVerifier>,
+    pub(crate) chain: Arc<dyn ClientCertVerifier>,
+    pub(crate) extra: Arc<dyn ConsumerClientVerifier>,
 }
 
 impl fmt::Debug for CatchUnwindClientVerifier {
@@ -226,19 +233,24 @@ impl fmt::Debug for CatchUnwindClientVerifier {
 
 impl ClientCertVerifier for CatchUnwindClientVerifier {
     fn root_hint_subjects(&self) -> &[DistinguishedName] {
-        &[]
+        self.chain.root_hint_subjects()
     }
 
     fn verify_client_cert(
         &self,
         end_entity: &CertificateDer<'_>,
         intermediates: &[CertificateDer<'_>],
-        _now: UnixTime,
+        now: UnixTime,
     ) -> Result<ClientCertVerified, Error> {
+        // Step 1: standard X.509 chain validation.
+        self.chain
+            .verify_client_cert(end_entity, intermediates, now)?;
+
+        // Step 2: consumer hook under catch_unwind.
         let cert_bytes = end_entity.to_vec();
         let intermediates_bytes: Vec<Vec<u8>> = intermediates.iter().map(|c| c.to_vec()).collect();
 
-        call_client_hook_catching_panic(&self.inner, cert_bytes, intermediates_bytes)?;
+        call_client_hook_catching_panic(&self.extra, cert_bytes, intermediates_bytes)?;
 
         Ok(ClientCertVerified::assertion())
     }
@@ -249,7 +261,7 @@ impl ClientCertVerifier for CatchUnwindClientVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        ring_verify_tls12(message, cert, dss)
+        self.chain.verify_tls12_signature(message, cert, dss)
     }
 
     fn verify_tls13_signature(
@@ -258,11 +270,11 @@ impl ClientCertVerifier for CatchUnwindClientVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        ring_verify_tls13(message, cert, dss)
+        self.chain.verify_tls13_signature(message, cert, dss)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        ring_supported_schemes()
+        self.chain.supported_verify_schemes()
     }
 }
 

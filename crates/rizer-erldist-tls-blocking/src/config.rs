@@ -49,10 +49,12 @@ pub trait ServerCertVerifier: Send + Sync {
 
 /// Additional client cert verification hook for the acceptor side.
 ///
-/// Called *after* rustls's built-in X.509 chain validation passes. An `Err`
-/// return or a `panic!` inside the implementation both surface as
-/// [`TlsDistBlockingError::TlsCertVerification`]; the accept attempt fails
-/// cleanly and the listener continues serving subsequent connections.
+/// Called *after* rustls's built-in X.509 chain validation passes (chain
+/// validation is performed by `rizer`'s `WebPkiClientVerifier` layer before
+/// this hook fires). An `Err` return or a `panic!` inside the implementation
+/// both surface as [`TlsDistBlockingError::TlsCertVerification`]; the accept
+/// attempt fails cleanly and the listener continues serving subsequent
+/// connections.
 ///
 /// Mirrors OTP's `verify_client/3` in `inet_tls_dist.erl:482-499`, which
 /// performs `public_key:pkix_verify_hostname/2` against allowed host names.
@@ -148,12 +150,18 @@ pub enum TlsServerMode {
     ServerAuth,
     /// Server presents its cert AND verifies the client's cert.
     ///
-    /// `client_cert_verifier` is required (not `Option`) -- MutualAuth's
-    /// contract requires explicit policy. rustls has no implicit anchor for
-    /// client certs, and silently installing accept-anything would defeat the
-    /// mode. See `docs/by-design.md` for the full asymmetry rationale.
+    /// Both fields are required -- MutualAuth's contract requires explicit
+    /// policy. `client_cert_store` drives X.509 chain validation against
+    /// known trust anchors; `client_cert_verifier` is the operator hook that
+    /// runs after chain validation passes (hostname / SAN match, fingerprint
+    /// pin, etc.). rustls has no implicit anchor for client certs, and
+    /// silently installing accept-anything would defeat the mode. See
+    /// `docs/by-design.md` for the full asymmetry rationale.
     MutualAuth {
-        /// Required client cert verification hook.
+        /// Trust anchor store used to validate the client cert chain.
+        client_cert_store: Arc<rustls::RootCertStore>,
+        /// Required client cert verification hook, called after chain
+        /// validation passes.
         client_cert_verifier: Arc<dyn ClientCertVerifier>,
     },
     /// No client-cert verification.
@@ -167,8 +175,10 @@ impl Clone for TlsServerMode {
         match self {
             Self::ServerAuth => Self::ServerAuth,
             Self::MutualAuth {
+                client_cert_store,
                 client_cert_verifier,
             } => Self::MutualAuth {
+                client_cert_store: Arc::clone(client_cert_store),
                 client_cert_verifier: Arc::clone(client_cert_verifier),
             },
             Self::Insecure => Self::Insecure,
@@ -343,18 +353,22 @@ pub fn tls_server_config_server_auth_from_pem_files(
 
 /// Build a [`TlsServerConfig`] for `MutualAuth` from PEM files.
 ///
-/// Loads the server cert chain from `cert_pem` and the private key from
-/// `key_pem`. `client_cert_verifier` is required; see the `TlsServerMode`
-/// docs and `docs/by-design.md` for why it is not optional.
+/// Loads the CA bundle for client cert chain validation from `ca_pem`, the
+/// server cert chain from `cert_pem`, and the private key from `key_pem`.
+/// `client_cert_verifier` is required; see the `TlsServerMode` docs and
+/// `docs/by-design.md` for why it is not optional.
 pub fn tls_server_config_mutual_auth_from_pem_files(
+    ca_pem: &Path,
     cert_pem: &Path,
     key_pem: &Path,
     client_cert_verifier: Arc<dyn ClientCertVerifier>,
 ) -> Result<TlsServerConfig, ConfigError> {
+    let client_cert_store = Arc::new(load_ca_store(ca_pem)?);
     let chain = load_cert_chain(cert_pem)?;
     let key = load_private_key(key_pem)?;
     Ok(TlsServerConfig {
         mode: TlsServerMode::MutualAuth {
+            client_cert_store,
             client_cert_verifier,
         },
         server_cert_chain: chain,
@@ -552,15 +566,26 @@ pub(crate) fn build_server_config(
                 source: ConfigError::TlsConfig { source: e },
             })?,
         TlsServerMode::MutualAuth {
+            client_cert_store,
             client_cert_verifier,
         } => {
-            // MutualAuth's contract is "both sides authenticate." The verifier
-            // is required by the type (no Option); operators happy with "any
-            // cert that chains to a CA I trust" wire a thin verifier that
-            // returns Ok after their own chain check.
+            // Step 1: build the WebPki chain verifier from the operator's
+            // trust store.  This mirrors what build_client_config does on the
+            // initiator side: chain validation is always delegated to a real
+            // WebPki verifier so the consumer hook truly fires "after chain
+            // validation passes," matching OTP's verify_client/3 model.
+            let chain_verifier = rustls::server::WebPkiClientVerifier::builder(client_cert_store)
+                .build()
+                .map_err(|e| TlsDistBlockingError::TlsConfiguration {
+                    source: ConfigError::VerifierBuild { source: e },
+                })?;
+
+            // Step 2: wrap both in CatchUnwindClientVerifier, which does
+            // chain validation first and then calls the consumer hook.
             let client_verifier: Arc<dyn rustls::server::danger::ClientCertVerifier> =
                 Arc::new(crate::verifier::CatchUnwindClientVerifier {
-                    inner: client_cert_verifier,
+                    chain: chain_verifier,
+                    extra: client_cert_verifier,
                 });
 
             ServerConfig::builder_with_protocol_versions(&versions)
