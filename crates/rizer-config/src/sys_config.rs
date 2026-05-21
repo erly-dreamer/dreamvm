@@ -137,6 +137,145 @@ impl SysConfig {
     }
 }
 
+/// Error returned by [`SysConfig::resolved_with`].
+///
+/// Parameterised by `E`, the error type of the caller-supplied resolver
+/// closure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolveError<E> {
+    /// The caller-supplied resolver failed to produce bytes for `path`.
+    Resolve {
+        /// The include path that the resolver rejected.
+        path: String,
+        /// The resolver's own error.
+        source: E,
+    },
+    /// The resolved include bytes did not parse as a `sys.config`.
+    Parse {
+        /// The include path whose bytes failed to parse.
+        path: String,
+        /// The parse error.
+        source: Box<SysConfigError>,
+    },
+    /// An included file itself contained an include directive.
+    ///
+    /// OTP's `merge_env/2` has no clause for a string element in an
+    /// included file's top-level list, so nested includes would crash
+    /// with `function_clause`. This variant surfaces the shape as a
+    /// typed error rather than recursing or silently dropping.
+    NestedInclude {
+        /// The outer include path whose parsed content contained a
+        /// nested `Include` entry.
+        path: String,
+    },
+}
+
+impl<E: std::fmt::Display> std::fmt::Display for ResolveError<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ResolveError::Resolve { path, source } => {
+                write!(f, "resolver failed for include path {path:?}: {source}")
+            }
+            ResolveError::Parse { path, source } => {
+                write!(
+                    f,
+                    "included file {path:?} did not parse as sys.config: {source}"
+                )
+            }
+            ResolveError::NestedInclude { path } => {
+                write!(
+                    f,
+                    "included file {path:?} contains a nested include directive \
+                     (OTP does not support nested includes)"
+                )
+            }
+        }
+    }
+}
+
+impl<E> std::error::Error for ResolveError<E>
+where
+    E: std::error::Error + 'static,
+{
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            ResolveError::Resolve { source, .. } => Some(source),
+            ResolveError::Parse { source, .. } => Some(source.as_ref()),
+            ResolveError::NestedInclude { .. } => None,
+        }
+    }
+}
+
+impl SysConfig {
+    /// Resolve all `Include` entries using a caller-supplied resolver, returning
+    /// a new `SysConfig` with no `Include` entries remaining.
+    ///
+    /// # OTP semantics
+    ///
+    /// Faithfully mirrors `application_controller.erl::check_conf_sys/4`
+    /// (lines 1979-2005). The function walks the top-level config entries
+    /// **left-to-right**, folding each into an accumulator via `merge_env`:
+    ///
+    /// - An `App` entry is appended to the output at its position.
+    /// - An `Include` entry causes the resolver to be called for its path;
+    ///   the returned bytes are parsed as a plain `sys.config` (a
+    ///   `[{App, Env}, ...]` list) and its `App` entries are spliced into
+    ///   the output **at the include's position**, preserving positional
+    ///   last-wins semantics when the caller subsequently calls
+    ///   [`SysConfig::merged_env`].
+    ///
+    /// Resolution is **one level only** (non-recursive). If an included
+    /// file itself contains an `Include` entry, OTP's `merge_env/2` would
+    /// crash with `function_clause` because it has no clause for a string
+    /// element. This implementation surfaces that shape as
+    /// [`ResolveError::NestedInclude`] rather than recursing or silently
+    /// dropping.
+    ///
+    /// # I/O responsibility
+    ///
+    /// The caller supplies the resolver; this crate performs no I/O
+    /// (sans-io per ADR 0002). Relative-path resolution (typically
+    /// `filename:dirname/1` of the root config path, per OTP) is the
+    /// caller's concern and is most naturally handled in the closure.
+    ///
+    /// # Composing with `merged_env`
+    ///
+    /// The returned config's `merged_env()` reproduces the full positional
+    /// last-wins environment that OTP's `check_conf_sys/4` computes,
+    /// including values contributed by included files.
+    pub fn resolved_with<F, E>(&self, mut resolver: F) -> Result<SysConfig, ResolveError<E>>
+    where
+        F: FnMut(&str) -> Result<Vec<u8>, E>,
+    {
+        let mut entries: Vec<SysConfigEntry> = Vec::with_capacity(self.entries.len());
+        for entry in &self.entries {
+            match entry {
+                SysConfigEntry::App { .. } => {
+                    entries.push(entry.clone());
+                }
+                SysConfigEntry::Include { path } => {
+                    let bytes = resolver(path).map_err(|source| ResolveError::Resolve {
+                        path: path.clone(),
+                        source,
+                    })?;
+                    let included =
+                        parse_sys_config(&bytes).map_err(|source| ResolveError::Parse {
+                            path: path.clone(),
+                            source: Box::new(source),
+                        })?;
+                    for inc_entry in included.entries {
+                        if matches!(inc_entry, SysConfigEntry::Include { .. }) {
+                            return Err(ResolveError::NestedInclude { path: path.clone() });
+                        }
+                        entries.push(inc_entry);
+                    }
+                }
+            }
+        }
+        Ok(SysConfig { entries })
+    }
+}
+
 /// Parse a `sys.config` / `app.config` file into a typed [`SysConfig`].
 ///
 /// Total over the input shape; never panics. Errors are recoverable
@@ -457,5 +596,145 @@ mod tests {
             }
             other => panic!("expected Term::Binary(b\"hello\"), got {other:?}"),
         }
+    }
+
+    // ----- resolved_with tests -------------------------------------------
+
+    #[test]
+    fn resolved_with_single_include() {
+        // Root: one App + one Include; resolved result has two App entries.
+        let root = parse("[{kernel, [{k, 1}]}, \"extra.config\"].").expect("parses root");
+        let included_bytes = b"[{myapp, [{m, 42}]}].";
+        let resolved = root
+            .resolved_with(|path| {
+                assert_eq!(path, "extra.config");
+                Ok::<_, std::convert::Infallible>(included_bytes.to_vec())
+            })
+            .expect("resolves");
+        assert_eq!(resolved.entries.len(), 2);
+        // No Include entries remain.
+        assert!(
+            resolved
+                .entries
+                .iter()
+                .all(|e| matches!(e, SysConfigEntry::App { .. })),
+            "resolved config must contain only App entries"
+        );
+        let merged = resolved.merged_env();
+        let kernel: Atom = "kernel".parse().unwrap();
+        let myapp: Atom = "myapp".parse().unwrap();
+        assert!(merged.contains_key(&kernel), "kernel present");
+        assert!(merged.contains_key(&myapp), "myapp present from include");
+    }
+
+    #[test]
+    fn resolved_with_positional_last_wins_include_after_app() {
+        // root: App{a, k=>1} then Include("x") containing App{a, k=>2}.
+        // Include appears after the App, so the included value (k=>2) wins.
+        let root = parse("[{a, [{k, 1}]}, \"x.config\"].").expect("parses root");
+        let included_bytes = b"[{a, [{k, 2}]}].";
+        let resolved = root
+            .resolved_with(|_path| Ok::<_, std::convert::Infallible>(included_bytes.to_vec()))
+            .expect("resolves");
+        let merged = resolved.merged_env();
+        let a: Atom = "a".parse().unwrap();
+        let k: Atom = "k".parse().unwrap();
+        // Included entry came later in the splice -> last-wins -> 2.
+        assert_eq!(
+            merged.get(&a).and_then(|env| env.get(&k)),
+            Some(&Term::SmallInteger(2)),
+            "include after app: included value (2) must win"
+        );
+    }
+
+    #[test]
+    fn resolved_with_positional_last_wins_include_before_app() {
+        // root: Include("x") containing App{a, k=>2} then App{a, k=>1}.
+        // Include appears before the App, so the App (k=>1) wins.
+        let root = parse("[\"x.config\", {a, [{k, 1}]}].").expect("parses root");
+        let included_bytes = b"[{a, [{k, 2}]}].";
+        let resolved = root
+            .resolved_with(|_path| Ok::<_, std::convert::Infallible>(included_bytes.to_vec()))
+            .expect("resolves");
+        let merged = resolved.merged_env();
+        let a: Atom = "a".parse().unwrap();
+        let k: Atom = "k".parse().unwrap();
+        // Included entry came earlier in the splice -> root App (k=>1) wins.
+        assert_eq!(
+            merged.get(&a).and_then(|env| env.get(&k)),
+            Some(&Term::SmallInteger(1)),
+            "include before app: root app value (1) must win"
+        );
+    }
+
+    #[test]
+    fn resolved_with_resolver_error_propagates() {
+        #[derive(Debug, PartialEq, Eq)]
+        struct FakeIoError(String);
+        impl std::fmt::Display for FakeIoError {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "io error: {}", self.0)
+            }
+        }
+        impl std::error::Error for FakeIoError {}
+
+        let root = parse("[\"missing.config\"].").expect("parses root");
+        let err = root
+            .resolved_with(|path| Err(FakeIoError(format!("file not found: {path}"))))
+            .unwrap_err();
+        match err {
+            ResolveError::Resolve { path, .. } => {
+                assert_eq!(path, "missing.config");
+            }
+            other => panic!("expected ResolveError::Resolve, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolved_with_parse_error_propagates() {
+        // Resolver returns bytes that do not parse as a sys.config.
+        let root = parse("[\"bad.config\"].").expect("parses root");
+        let malformed: &[u8] = b"not_a_list.";
+        let err = root
+            .resolved_with(|_path| Ok::<_, std::convert::Infallible>(malformed.to_vec()))
+            .unwrap_err();
+        match err {
+            ResolveError::Parse { path, .. } => {
+                assert_eq!(path, "bad.config");
+            }
+            other => panic!("expected ResolveError::Parse, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolved_with_nested_include_rejected() {
+        // The included file itself has a string-include entry.
+        // OTP's merge_env has no clause for strings; we surface this as
+        // NestedInclude rather than recursing.
+        let root = parse("[\"outer.config\"].").expect("parses root");
+        // Included file contains another include string.
+        let inner_bytes = b"[{app, []}, \"inner.config\"].";
+        let err = root
+            .resolved_with(|_path| Ok::<_, std::convert::Infallible>(inner_bytes.to_vec()))
+            .unwrap_err();
+        match err {
+            ResolveError::NestedInclude { path } => {
+                assert_eq!(path, "outer.config");
+            }
+            other => panic!("expected ResolveError::NestedInclude, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolved_with_no_includes_is_identity_and_resolver_not_called() {
+        // A config with only App entries; resolver must not be invoked.
+        let root = parse("[{kernel, [{k, 1}]}, {sasl, []}].").expect("parses root");
+        let resolved = root
+            .resolved_with(|_path| -> Result<Vec<u8>, std::convert::Infallible> {
+                panic!("resolver must not be called when there are no includes")
+            })
+            .expect("resolves");
+        assert_eq!(resolved.entries.len(), 2);
+        assert_eq!(resolved.entries, root.entries);
     }
 }

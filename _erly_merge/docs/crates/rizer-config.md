@@ -83,25 +83,54 @@ pub enum SysConfigEntry {
     },
     /// A string literal -- an include directive. OTP resolves it
     /// against the sys.config directory and re-parses; this crate
-    /// does not perform the I/O (sans-io). Consumers that follow
-    /// includes resolve the path and call `parse_sys_config` on
-    /// the included bytes themselves.
+    /// does not perform the I/O (sans-io). Call
+    /// [`SysConfig::resolved_with`] with a caller-supplied resolver
+    /// to flatten includes before merging.
     Include { path: String },
 }
 
 impl SysConfig {
     /// Apply OTP's last-wins merge across all `App` entries. Returns
     /// a `BTreeMap<AppName, BTreeMap<Key, Value>>` with the
-    /// post-merge per-app environment. Includes are skipped (they
-    /// require I/O the crate does not perform); consumers that want
-    /// includes resolved follow the include directives themselves.
+    /// post-merge per-app environment. `Include` entries are skipped;
+    /// call [`SysConfig::resolved_with`] first to flatten them.
     pub fn merged_env(&self)
         -> BTreeMap<rizer_symbols::Atom,
                     BTreeMap<rizer_symbols::Atom, rizer_etf::Term>>;
 
+    /// Resolve all `Include` entries via a caller-supplied resolver
+    /// closure (sans-io), returning a new `SysConfig` with no
+    /// `Include` entries remaining. Mirrors OTP's
+    /// `check_conf_sys/4`: positional, one-level (non-recursive),
+    /// splice App entries at the include's position. Nested includes
+    /// (an included file that itself contains an `Include` entry)
+    /// surface as `ResolveError::NestedInclude` -- OTP's `merge_env/2`
+    /// has no clause for string elements and would crash with
+    /// `function_clause`. The resolved config composes with
+    /// `merged_env` for the full positional last-wins environment.
+    pub fn resolved_with<F, E>(
+        &self,
+        resolver: F,
+    ) -> Result<SysConfig, ResolveError<E>>
+    where
+        F: FnMut(&str) -> Result<Vec<u8>, E>;
+
     /// Iterator over top-level `Include` entries. Convenience for
-    /// consumers walking the include graph.
+    /// consumers inspecting include paths without resolving them.
     pub fn includes(&self) -> impl Iterator<Item = &str>;
+}
+
+/// Error returned by [`SysConfig::resolved_with`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolveError<E> {
+    /// The resolver closure failed to produce bytes for the path.
+    Resolve { path: String, source: E },
+    /// The included file's bytes did not parse as a sys.config.
+    Parse { path: String, source: Box<SysConfigError> },
+    /// An included file contained a nested include directive.
+    /// OTP does not support nested includes; this is a typed error,
+    /// not silently dropped and not recursed.
+    NestedInclude { path: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -242,10 +271,12 @@ OTP's `check_conf_sys/4`:
 
 ### Out of domain
 
-- **Following includes.** The crate is sans-io. Following an
-  include directive requires `std::fs` access; consumers that
-  want to walk the include graph open the file themselves and
-  re-call `parse_sys_config` on the bytes.
+- **Live filesystem I/O for includes.** The crate is sans-io.
+  `SysConfig::resolved_with` accepts a caller-supplied resolver
+  closure for the bytes-in step, keeping the crate itself free
+  of `std::fs`. A thin `std::fs::read` wrapper at the call site
+  covers the common case; the closure may also resolve from an
+  in-memory map, an archive, or a network store.
 - **Schema validation per app.** Whether `kernel` accepts a key
   named `error_logger_format_depth` is an OTP-version-dependent
   schema question. v0.1 validates structure (atom keys, proplist
@@ -269,23 +300,15 @@ OTP's `check_conf_sys/4`:
 
 ### Must build before ready
 
-- **`sys.config` include resolution (`SysConfig::resolved_with`
-  or equivalent).** OTP's `check_conf_sys/4` resolves string-
-  include entries filesystem-relative to the directory that
-  contains the sys.config file (`filename:dirname/1` of the
-  config path, per `~/github/erlang/otp/lib/kernel/src/config.erl`
-  lines 1979-2005). This is load-bearing for any release-config
-  analysis that spans multiple app config files included from a
-  root sys.config: without include resolution the `merged_env`
-  is incomplete and callers cannot correctly compute the full
-  application environment. The resolution shape is dictated by
-  OTP: filesystem-relative includes re-parse the included file
-  via the same `parse_sys_config` path. A sans-io design
-  surfaces the flattened result via a caller-supplied resolver
-  callback (takes a path string, returns bytes), keeping the
-  crate sans-io while making filesystem-based resolution a
-  thin wrapper at the call site. Lands before the crate ships
-  ready.
+(None outstanding.) `SysConfig::resolved_with` shipped:
+positional one-level resolution (OTP-faithful, non-recursive)
+via a caller-supplied sans-io resolver closure; nested includes
+(an OTP-unsupported shape) surface as `ResolveError::NestedInclude`
+rather than recursing or being silently dropped; the resolved
+config composes with `merged_env` to reproduce the full
+positional last-wins environment that `check_conf_sys/4` computes.
+Grounded against `application_controller.erl::check_conf_sys/4`
+lines 1979-2005.
 
 ### Deferred (with engineering reason)
 - **vm.args `-erl_args` boundary.** OTP's `erl` accepts
@@ -338,6 +361,9 @@ OTP's `check_conf_sys/4`:
   `SysConfigEntry`, `VmFlag`, `SysConfigError`, `VmArgsError`
   implemented as documented.
 - `SysConfig::merged_env` implements OTP's last-wins merge.
+- `SysConfig::resolved_with` and `ResolveError` implement OTP's
+  positional one-level include resolution (sans-io, non-recursive,
+  `NestedInclude` typed error).
 - `SysConfig::includes` and `VmArgs::flags_named` query helpers.
 - Real-fixture corpus: at minimum four committed input files
   under `crates/rizer-config/tests/fixtures/`:
