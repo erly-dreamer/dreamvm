@@ -100,12 +100,11 @@ this loop. See *Last completed*.)
   cheap to change -> ship the most OTP-faithful obvious shape
   now). `simplicity.md` and `AGENTS.md` updated to match; the
   costume rule governs speculative ergonomics only, never
-  in-domain functional completeness. The audited crates'
-  `Deferred (with engineering reason)` sections are being
-  reclassified this audit round; the remaining crates need the
-  same walk -- every Deferred entry justified by undone work,
-  shape-uncertainty, or no-anchoring-consumer is either a
-  must-build-before-ready item or honestly out-of-domain.
+  in-domain functional completeness. Every crate's
+  `Deferred (with engineering reason)` section needs a walk --
+  each entry justified by undone work, shape-uncertainty, or
+  no-anchoring-consumer is either a must-build-before-ready
+  item or honestly out-of-domain.
   `scope-and-completeness.md`'s existing "Drift: deferred until
   a consumer surfaces" callout (cprof/eprof control adapters)
   folds into this sweep. **rizer-erldist is done** (mandatory-
@@ -113,18 +112,9 @@ this loop. See *Last completed*.)
   ALTACT_SIG moved to pending-implementation; FRAGMENTS kept as
   the lone honest expensive-but-bounded deferral; typed
   TraceToken moved out-of-domain -> future `rizer-seqtrace`).
-  Borderline costumes spotted in other audited crates and left
-  for the full sweep: rizer-cookie XDG-fallback, rizer-erldist-
-  tls-blocking native-certs helper, rizer-rpc's consumer-gated
-  entry (line ~645). A re-scan of `false-positives.md` against
-  the sharpened test found exactly two prior declines that flip
-  to accept (both outside this audit round, tracked as work):
-  **rizer-app-runtime `get_application(Module)` form** (literal
-  OTP `PidOrModule` BIF surface, one-branch change) and
-  **rizer-hcr-safety `SpecAmbiguous`** dropping the spec-diff
-  payload (carry it -- the obvious shape -- rather than waiting
-  on a consumer). `by-design.md` had no posture-dependent
-  omissions.
+  Borderline costumes spotted for the sweep: rizer-cookie
+  XDG-fallback, rizer-erldist-tls-blocking native-certs helper,
+  rizer-rpc's consumer-gated accessor entry.
 - **OTP 29 adoption (supported range 26-29).** Policy decision:
   rizer supports OTP 26-29 and fixes whatever surfaces from 29.
   Reactive fixes flow from the BEAM-fidelity audit (which now
