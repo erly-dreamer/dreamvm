@@ -326,6 +326,20 @@ node satisfy these invariants by construction.
   No incremental-recomputation adapter at v0.1 (the
   workload is small enough that recomputation is fine).
 
+### Must build before ready
+
+- **`code:atomic_load/1` (multi-module atomic load).** OTP-21+
+  added an atomic loader for sets of modules; this is the
+  standard mechanism for relup-safe hot-code reload since OTP
+  21. Static modelling of the atomic operation requires
+  extending `Snapshot` with a `would_load_atomic` operation
+  that accepts a set of module pairs and computes the combined
+  effect -- no module in the set observes the others mid-load,
+  so the post-condition is: each module transitions as if
+  `would_load` ran, with all transitions succeeding or none
+  applied. The OTP-faithful shape is clear. Lands before the
+  crate ships ready.
+
 ### Deferred (with engineering reason)
 
 - **Multi-node snapshot.** A real production cluster has many
@@ -350,10 +364,6 @@ node satisfy these invariants by construction.
   the supervision-tree fallout is `rizer-hcr-safety`'s job
   (it knows the supervision tree from the appup / release
   context); this crate just reports the directly-killed pids.
-- **`code:atomic_load/1` (multi-module atomic load).** OTP-21+
-  added an atomic loader for sets of modules. v0.1 ships
-  per-module operations; multi-module atomic semantics land
-  if a consumer needs them.
 
 ## Definition of done for v0.1
 
