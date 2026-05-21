@@ -61,8 +61,9 @@ for the **Node-bound** shape (a hosting `rizer-node`'s
   consumers with no `rizer-node` use this path. This is the
   only constructor shipping today.
 
-- **Node-bound** (`Node::start_process_info_live`, anticipated;
-  hosted on `rizer-node` per ADR 0025).
+- **Node-bound** (`Node::start_process_info_live`, **shipped**;
+  hosted on `rizer-node` per ADR 0025 -- the representative
+  Node-hosted `-live` family).
   When a consumer is running a `rizer_node::Node`, the
   Node-bound constructor borrows a real local pid from the
   Node's `ProcessRegistry`, binds this client to it, and

@@ -34,65 +34,63 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Active: rizer-tools Pass-12 upstream needs (Session first).** The rizer-tools
-refactor is close to starting Pass 12 (the `rizer-node` operator tool). Working
-its `UPSTREAM-NEEDS-AUDIT.md`, scoped to Pass-12-related/blocking items only.
-**Key finding (corrects the audit):** the Pass-12 `NodeEngine` consumes
-`rizer-cluster::Session` (borrow-based multi-family surface over one connection),
-NOT `Node::start_X`. The audit's P1.1 `with_node` placement is the *decision*
-(done: ADR 0024+0025); `Node::start_X` is the long-term Mode-C foundation, NOT a
-v1 blocker -- reframed as chunk 2.
+**The rizer-tools Pass-12 upstream detour is complete** (both repos
+committed). It cleared two things: `rizer-cluster` Session -> `ready` (the
+Pass-12 `NodeEngine`'s actual multi-family surface; the audit's Node-vs-Session
+framing was corrected in `UPSTREAM-NEEDS-AUDIT.md`), and the `Node::start_X`
+Mode-C foundation (start_rpc + NodePeerHandle + a representative
+start_process_info_live; ADR-0025 amended and grounded). Both in *Last
+completed* / one chunk back. The remaining ~17 `start_X_live` families ship
+per-family on demand (ADR-0025 sequencing), not pending work.
 
-**Chunk 1: `rizer-cluster` Session -> ready. DONE** (see *Last completed*). The
-NodeEngine method list is fully covered: observation verbs via `Session`;
-`port_list`/`code_status` via the `ready` `rizer-port-info-live`/`rizer-code-live`;
-profiling/trace/actions via the `ready` `-live` crates. The engine's
-`session:` field is a doc-shorthand: it owns `(Rpc, DistConnection)` and builds a
-transient `Session` per call (the documented borrow-based usage) -- no owning-Session
-wrapper needed (declined: it would duplicate the API surface for one-line
-ergonomics; simplicity discipline).
+**Active: the must-build backlog** the deferral-discipline scrub surfaced --
+in-domain features reclassified must-build-before-ready. Highest-value remaining
+by tool-builder-test impact:
 
-**Chunk 2 (NOW ACTIVE): `Node::start_X` foundation.** The
-long-term Mode-C Node-bound construction surface (ADR 0024+0025, decided not
-built). Real design fork: a split-routing `NodePeerHandle: Adapter` (RPC replies
-to the borrowing client, other inbound to Node handlers) + `allocate_client_pid`
-(scope-doc-only today) + the interior-mutability/concurrency model (Daniel:
-research the long-term-best design). Amend ADR-0025 in place (its "short shim,
-no code" framing under-counts; real signatures take `&NodeName`).
+- **`rizer-callgraph`** literal `apply/3` + `apply/2` + letrec-bound funs +
+  cross-language edges (stdlib uses `apply` constantly; the crate is materially
+  incomplete without it). Highest value, lowest ambiguity -- the recommended
+  next start.
+- **`rizer-crashdump-diff`** scheduler / allocator / atom-table / stack-trace
+  axes (data already in the parent crate; pick the obvious shape).
+- Smaller single-feature gaps: `rizer-node` TLS *listener*; `rizer-config`
+  `sys.config` includes; `rizer-supervisor` `get_callback_module/1`;
+  `rizer-code-server-model` `code:atomic_load/1`; `rizer-cluster` is now done;
+  `rizer-hcr-safety` supervision-tree findings.
+- **Shared `-live` RPC-client base** (architectural; its own thread below) --
+  per-instance `rpc_timeout` + async-loop + error patterns land there.
 
-**Paused behind this: the must-build backlog** the deferral scrub surfaced
-(`rizer-callgraph` literal `apply/3`; `rizer-crashdump-diff` axes;
-`rizer-node` TLS listener; `rizer-config` `sys.config` includes;
-`rizer-supervisor` `get_callback_module/1`; `rizer-code-server-model`
-`code:atomic_load/1`; `rizer-hcr-safety` supervision-tree findings; shared
-`-live` RPC-client base). `rizer-fprof` aggregation already shipped. Each is in
-its crate's scope doc (pending-implementation / must-build); pull the scope doc
-when starting one. Lower-priority parked candidates (`rizer-cover-report`;
+`rizer-fprof` aggregation already shipped. Each reclassified item is in its
+crate's scope doc (pending-implementation / must-build); pull the scope doc when
+starting one. Lower-priority parked candidates (`rizer-cover-report`;
 anchor-backed destructive-verb wrapper; `supervisor:start_child/2`) and the
 OTP-29 / multi-OTP / serde threads remain below.
 
 ## Last completed
 
-**`rizer-cluster` -> ready (Pass-12 upstream, chunk 1).** Research collapsed
-the "extended `*InfoKey` variants" must-build item: three of the four key enums
-(`process_info`/`system_info`/`statistics`) were already complete and
-oracle-tested in the `ready` codec crates `rizer-process-info` /
-`rizer-system-info` (verified against OTP 28 source); `rizer-cluster` delegates.
-`EtsInfoKey` was already complete for the `ets:info/1` proplist it models. The
-genuine remainder was the `ets:info/2`-only fixation axis: added `ets::fixed` +
-`ets::fixation` (typed `EtsFixation`) + `Session::ets_fixed`/`ets_fixation` + an
-`expect_integer` signed-int helper (monotonic time), with the
-`{FixationTime, [{Pid,RefCount}]}` shape differentially validated against a real
-`safe_fixtable`-held table in `tests/realotp.rs`. Classified the other
-`ets:info/2` keys honestly: `safe_fixed` out-of-domain (time-warp-unsafe,
-OTP-discouraged), `binary` deferred (OTP-declared-unstable shape), `stats`
-out-of-domain (OTP "not for production"). Reconciled a scope doc that had been
-overstating undone work (the false "must build extended enums" claim and several
-"deferred until a consumer asks" costumes the scrub was meant to kill), fixed
-stale `#[ignore]` text (realotp self-skips and passes), walked ADR-0005, flipped
-status `anticipated` -> `ready` (+ both roadmap rows). Fresh-eyes review clean
-(no blockers). `just preflight` green (5883 tests). Corrected the audit's
-Node-vs-Session framing in rizer-tools `UPSTREAM-NEEDS-AUDIT.md`.
+**`Node::start_X` Mode-C foundation (Pass-12 upstream, chunk 2).** Built the
+Node-bound client-construction surface ADR 0024+0025 decided but never
+implemented. Prerequisite `Rpc::with_self_pid` (rizer-rpc) binds the state
+machine to a Node-allocated pid so the wire `from`/`group_leader` is a real
+registered identity (ADR-0024's "honest identity" claim was previously unmet --
+`Rpc::new` synthesised a counter pid). Extracted `NodeCore` from `Node`
+(behaviour-preserving; shared via `Rc<RefCell<NodeCore>>` so the consumer-facing
+`Node` API stays plain `&mut self`). Built `NodePeerHandle` (an `Adapter` whose
+`poll` split-routes: only this client's RPC-reply carriers -- `AliasSend`,
+`SpawnReply`/`MonitorPExit`/`PayloadMonitorPExit` to `self_pid` -- go to the
+client; everything else, incl. `Send`-to-`self_pid` IO and `MonitorP`, routes to
+the Node via `route_dist_event`, so the Node never loses its own traffic). Shipped
+`Node::start_rpc` + a representative `Node::start_process_info_live` (the
+remaining ~17 families ship per-family on demand per ADR sequencing). Deep design
+pass first (the "no backcompat / overall-best-design" steer): rejected an
+18-crate `RpcDriver` restructure as over-engineering, corrected the ADR's split
+description (Send-to-self_pid -> Node, not client -- IO-honesty), and confirmed
+the AliasSend over-approximation is safe under the single-threaded blocking tier.
+Three realotp differential tests against real OTP: `start_rpc` round-trip
+(asserts the pid carries the Node's real creation), `group_leader`-send-routes-to-
+mailbox (proves the split end-to-end), and a Node-hosted `process_info` query.
+Fresh-eyes review clean (2 NITs fixed). ADR-0025 amended + grounded; scope docs
+synced. `just preflight` green.
 
 ## Up next
 

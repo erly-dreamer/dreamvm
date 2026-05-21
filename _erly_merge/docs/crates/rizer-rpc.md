@@ -101,12 +101,12 @@ for the **Node-bound** shape (a hosting `rizer-node`'s
   (`docs/by-design.md`) is a consequence: IO addressed to the
   fabricated pid is silently discarded.
 
-- **Node-bound** (`Node::start_rpc`, anticipated; hosted on
+- **Node-bound** (`Node::start_rpc`, **shipped**; hosted on
   `rizer-node` per ADR 0025). When a consumer is running a
-  `rizer_node::Node`, the Node-bound constructor borrows a real
-  local pid from the Node's `ProcessRegistry`, binds rizer-rpc
-  to it, and returns the pid to the consumer so they can `recv`
-  on the mailbox. Reply routing lands in a real mailbox;
+  `rizer_node::Node`, the Node-bound constructor allocates a real
+  local pid from the Node's `ProcessRegistry`, binds rizer-rpc to
+  it via [`Rpc::with_self_pid`], and returns the pid + mailbox to
+  the consumer so they can `recv`. Reply routing lands in a real mailbox;
   `group_leader: self_pid` is no longer a no-op (IO arrives as
   messages the consumer can process); peer-side
   `process_info(Pid, ...)` sees a real live pid. The constructor
@@ -160,15 +160,16 @@ on which constructor was used.
   verify which pid will appear in outbound envelopes; not
   required for normal call/cast/poll flow.
 - **Node-bound construction** lives on the host crate as
-  [`Node::start_rpc`](rizer-node.md), per ADR 0025. The
+  [`Node::start_rpc`](rizer-node.md), per ADR 0025 (shipped). The
   signature is
-  `pub fn Node::start_rpc(&self, spawn_negotiated: bool) -> (Rpc, Pid)`.
-  It builds a state machine bound to a real local pid borrowed
-  from the Node's `ProcessRegistry` and returns the configured
-  `Rpc` plus the `Pid` the consumer should `recv` on for reply
+  `pub fn Node::start_rpc(&mut self, peer: &NodeName, spawn_negotiated: bool) -> Result<(Rpc, NodePeerHandle, Pid, Mailbox), NodeError>`.
+  It allocates a real local pid + mailbox from the Node's
+  `ProcessRegistry`, binds the `Rpc` to that pid via
+  [`Rpc::with_self_pid`], and returns the `Rpc`, a `NodePeerHandle`
+  (the `Adapter` to drive it -- a bare `Rpc` has no transport), the
+  `Pid`, and the `Mailbox` the consumer `recv`s on for reply
   traffic and IO arriving via the Gleader slot. The pid is
-  allocated by the Node at construction time and unregistered
-  when the `Rpc` is dropped. The entry point cannot live on
+  unregistered when the `NodePeerHandle` is dropped. The entry point cannot live on
   `Rpc` itself without violating the layer rule (`rizer-node`
   is layer 7, this crate is layer 4); consumers that do not own
   a Node use [`Rpc::new`] instead. The returned `Pid` has a

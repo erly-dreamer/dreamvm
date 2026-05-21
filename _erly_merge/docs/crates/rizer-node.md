@@ -1037,16 +1037,21 @@ pid that nobody listens on. Both shapes are valid; the
 constructor chosen by the consumer determines which one
 applies.
 
-#### Canonical Node-bound construction surface (anticipated)
+#### Canonical Node-bound construction surface
 
-**None of the methods listed below are implemented yet.** The
-v0.1 `Node` surface does not include any `start_X` constructor;
-this subsection declares the shape ADR 0025 commits to, not the
-shape `rizer-node` ships today. The methods land per ADR 0025's
-sequencing -- when the first Node-hosted consumer asks for a
-given family, that family's `start_X` ships. Treat the list
-below as a forward declaration of the API shape; do not read it
-as part of the current Public surface.
+**Shipped:** `Node::start_rpc` (the bare RPC client) and
+`Node::start_process_info_live` (the representative owned-adapter
+`-live` family). Both are part of the current Public surface.
+
+**Forward-declared (ship per-family on demand):** the remaining
+`-live` families listed below. Per ADR 0025's sequencing they land
+one at a time when the first Node-hosted consumer asks for a given
+family -- each is a thin shim over the shared `start_client_parts`
+helper plus a downward dep on that family's crate. They are not
+built up front (no consumer hosts them yet, and ~17 speculative
+deps on `rizer-node` would contradict the ADR's own sequencing).
+The per-family lines below are the forward declaration of the API
+shape, not the current surface.
 
 Per ADR 0025 (and its 2026-05-21 amendment, which grounded the
 design against the code and corrected the original "short shim, no
@@ -1089,7 +1094,8 @@ return the allocated `Mailbox` alongside the `Pid`:
 - `Node::start_persistent_term_live(&self) -> (PersistentTermLive, Pid)`
 - `Node::start_pg_live(&self) -> (PgLive, Pid)`
 - `Node::start_port_info_live(&self) -> (PortInfoLive, Pid)`
-- `Node::start_process_info_live(&self) -> (ProcessInfoLive, Pid)`
+- `Node::start_process_info_live` -- **shipped** (see above);
+  `(&mut self, peer: &NodeName) -> Result<(ProcessInfoLive<NodePeerHandle>, Pid, Mailbox), NodeError>`
 - `Node::start_supervisor_live(&self) -> (SupervisorLive, Pid)`
 - `Node::start_sys_live(&self) -> (SysLive, Pid)`
 - `Node::start_system_info_live(&self) -> (SystemInfoLive, Pid)`
