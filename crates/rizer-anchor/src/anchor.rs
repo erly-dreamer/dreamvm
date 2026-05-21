@@ -222,13 +222,6 @@ fn send_msg<A: Adapter>(adapter: &mut A, msg: DistMessage) -> Result<(), AnchorE
     adapter.send(msg).map_err(AnchorError::Adapter)
 }
 
-fn poll_events<A: Adapter>(
-    adapter: &mut A,
-    timeout: Duration,
-) -> Result<Vec<DistEvent>, AnchorError<A::Error>> {
-    adapter.poll(timeout).map_err(AnchorError::Adapter)
-}
-
 /// Drive a pending RPC to completion within `timeout`.
 ///
 /// Returns:
@@ -243,30 +236,16 @@ fn drive_pending<A: Adapter>(
     pending_id: PendingId,
     timeout: Duration,
 ) -> Result<Term, AnchorError<A::Error>> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        let now = Instant::now();
-        let remaining = deadline.saturating_duration_since(now);
-        if remaining.is_zero() {
-            return Err(AnchorError::Rpc(Status::Pending));
-        }
-        let events = poll_events(adapter, remaining.min(Duration::from_millis(200)))?;
-        for ev in &events {
-            rpc.on_event(ev);
-        }
-        while let Some(out) = rpc.take_outbound() {
-            send_msg(adapter, out)?;
-        }
-        match rpc.poll(pending_id) {
-            Status::Ready(reply) => return Ok(reply),
-            Status::Pending => {
-                if Instant::now() >= deadline {
-                    return Err(AnchorError::Rpc(Status::Pending));
-                }
-            }
-            Status::Unknown => return Err(AnchorError::Rpc(Status::Unknown)),
-        }
-    }
+    // Plain (non-install) drive uses the shared loop; only the orphan-aware
+    // `drive_install_pending` below keeps its own loop. The timeout and
+    // node-down outcomes map back onto the `Rpc(Status::_)` shape this crate's
+    // callers already match (Pending == budget elapsed, Unknown == channel
+    // dropped); the typed adapter error is preserved unboxed.
+    rizer_rpc_blocking::drive(adapter, rpc, pending_id, timeout).map_err(|e| match e {
+        rizer_rpc_blocking::DriveError::Timeout => AnchorError::Rpc(Status::Pending),
+        rizer_rpc_blocking::DriveError::NodeDown => AnchorError::Rpc(Status::Unknown),
+        rizer_rpc_blocking::DriveError::Adapter(e) => AnchorError::Adapter(e),
+    })
 }
 
 /// Drive the install_anchor pending with orphan-aware error semantics.
