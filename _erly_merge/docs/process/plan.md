@@ -34,68 +34,53 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Pool connection-liveness + drive-loop follow-ups (Tier 1/2).** The
-reliability sweep (see *Last completed*) surfaced four follow-ups that the
-cover-live stall fix and the rizer-rpc identity fix only addressed at the
-single point of pain. Doing them properly so the next pool consumer does not
-re-trip the same rakes:
+No item is pulled into *Now*. The Tier 1/2 pool-liveness + drive-loop
+follow-ups are fully landed (see *Last completed*). Next is a maintainer
+decision. Candidates:
 
-1. **Reusable connect-and-verify for pool connectors.** The cover connector
-   now `health_check`s before returning, but `Pool` only *documents* that
-   contract. Add an opt-in liveness-probe hook on `Pool<A>` (parallel to the
-   connector; the sans-io `Adapter` trait cannot health-check generically, so
-   the consumer supplies the probe over the concrete `A`) and run it after a
-   successful connect, routing a failed probe through the reconnect path.
-2. **Align `driver::health_check` identity** with the rizer-rpc fix -- it
-   still synthesises a fixed `<node.0.0>` from-pid. Fidelity, not correctness;
-   the probe is now hot (every pooled connect calls it).
-3. **Pool mid-session liveness probe** (opt-in interval) reusing item 1's
-   hook, so a silently-hung peer is detected before net_ticktime (~60s)
-   without lowering net_ticktime (a proven regression). Off by default.
-4. **Consolidate the ~14 duplicated blocking `drive_pending` loops** into a
-   focused crate; each `-live` crate maps a generic outcome to its own error.
-   Heaviest item; new crate + scope doc; leave anchor's orphan-aware variant.
-
-DoD: items 1-3 land with unit + cover-cluster coverage and scope-doc updates;
-item 4 is behavior-preserving across every `-live` + cover + anchor test.
+- **`rizer-cover-report`** (pullable now; closes the coverage story --
+  renders a `CoverageSnapshot` to lcov/cobertura/coveralls/HTML).
+- Up-next wishlist items below (anchor-backed destructive-verb wrapper;
+  `supervisor:start_child/2`).
+- Other parked threads (phase-9.5 deferrals; multi-OTP CI matrix; serde
+  adoption remainder).
 
 ## Last completed
 
-**Real-OTP test-suite reliability + identity-fidelity sweep.** Resolved every
-flaky/slow `#[ignore]` in the suite to root cause (not symptom workaround),
-and closed two modelling shortcuts that the maintainer's "behave like a real
-node" bar will not tolerate:
+**Pool connection-liveness + drive-loop consolidation (Tier 1/2).** Four
+follow-ups from the reliability sweep, all landed; full `just preflight`
+green (5802 tests):
 
-- **eprof flake** (`manual_named_profiling_observes_workload`,
-  `NothingToAnalyze`): not a quiet window -- the workload generator's fresh
-  Rust-side dist connection got clean-closed by the just-booted peer's
-  net_kernel early-life setup (~15%), killing the generator before the
-  profiling window opened. Fixed by driving the workload peer-side via the
-  boot `-eval`. Surfaced + fixed a real harness bug:
-  `OtpFixture::wait_for_registered_name` returned `false` on the first
-  `undefined` instead of waiting through it.
-- **explorer verb-walk flake**: misdiagnosed as readiness-gating; real causes
-  were same-local-node-name reconnects across 17 in-process subcommands
-  (net_kernel teardown race) + a ~5% post-handshake transient. Fixed
-  test-side (unique `--name` per connecting invocation + transient-retry).
-- **rizer-rpc identity shortcut**: each `Rpc` synthesised an identical
-  `<node.0.0>` self-pid and a reset reference counter -- collisions across
-  pooled per-peer `Rpc`s. Now each claims a unique incarnation slice (unique
-  `self_pid`, non-colliding reference namespace), matching OTP per-incarnation
-  uniqueness.
-- **cover-live cluster 60-120s stall**: root-caused against OTP `net_kernel`
-  `accept_pending` -- a reconnect under a node name the peer still held landed
-  in `up_pending` limbo (handshake OK, never serviced/ticked) until the peer's
-  own net_ticktime evicted the stale entry; the pool marked that
-  dead-on-arrival connection `Up`. Fixed: connector `health_check`s before
-  returning. Four cluster tests un-`#[ignore]`d (suite 8/8, ~20-25s).
-- **`-live` slow timeout tests**: the 11 BIF `-live` wrappers gained a
-  configurable per-call RPC timeout (`set_rpc_timeout`, default 5s), so the
-  `rpc_timeout_surfaces_on_no_reply` tests run by default (~0.05s).
+- **`Pool::with_liveness_probe`** -- opt-in connect-time verification hook on
+  `Pool<A>` (the sans-io `Adapter` can't health-check generically, so the
+  consumer supplies a probe over the concrete `A`). A failed probe routes
+  through the reconnect path, so a handshake-OK-but-dead connection
+  (net_kernel `up_pending`) is retried, not handed out. Dogfooded in
+  cover-live (connector now just connects; the pool runs the probe).
+- **`driver::health_check` identity** -- replaced the fixed `<node.0.0>`
+  from-pid with a per-connection incarnation slice (mirrors the rizer-rpc
+  fix). **Found + fixed a real bug along the way**: the probe sent gleader
+  `none`, which OTP's `rpc.erl` `set_group_leader/1` rejects with a
+  `function_clause` -- crashing a rex worker on *every* probe (it "worked"
+  only because the crash's `badrpc` reply was accepted as any-inbound). Now
+  `user`. Recorded in `docs/upstream-footguns.md`.
+- **`Pool::with_liveness_probe_interval`** -- periodic probing of a silently
+  -wedged `Up` peer, catching it before net_ticktime (~60s) without lowering
+  net_ticktime. Off by default; reuses the probe; `PeerDownReason::
+  LivenessProbeFailed`; a `last_activity` silence timer (added
+  `MockAdapter::ticking()`).
+- **`rizer-rpc-blocking`** -- new layer-5 crate holding the blocking RPC
+  drive loop once (`drive` + `DriveError<A::Error>`), the rizer-rpc analogue
+  of the rizer-erldist/-blocking split. Migrated all 23 duplicated copies
+  (18 `-live` crates + 3 cover-live + anchor's plain drive) to delegate to
+  it, each mapping `DriveError` into its own error type verbatim; anchor's
+  orphan-aware `drive_install_pending` stays local (different algorithm).
 
-Net: the only `#[ignore]`s left are the two crashdump `gen_digest` fixture
-*generators* (correctly gated -- running them in CI overwrites committed
-fixtures). The follow-ups this sweep surfaced are the *Now* item.
+Each chunk fresh-eyes reviewed (Tier-1 diff; periodic probe; the new crate);
+the 18-crate mechanical migration was delegated and verified by preflight +
+grep audit + spot-checks rather than a separate review. (Preceding chunk: the
+real-OTP reliability + identity-fidelity sweep that resolved every flaky/slow
+`#[ignore]` and surfaced these follow-ups -- see git history.)
 
 ## Up next
 
