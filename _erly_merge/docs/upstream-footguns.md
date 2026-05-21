@@ -97,6 +97,38 @@ lives in our code (or "N/A: documented only").
   semantics). The footgun is the synthesised-self_pid default in
   rizer-rpc, not anything OTP could change.
 
+### The `rpc:call` `Gleader` slot accepts only a pid, `{send_stdout_to_caller,_}`, or `user` -- a wrong value crashes the worker but a `badrpc` reply still comes back
+
+- **Audit:** are you hand-building a `{call, M, F, A, Gleader}` envelope to
+  `rex` (rather than going through `rizer-rpc`)? Is the `Gleader` slot one of
+  the three values `rpc.erl`'s `set_group_leader/1` actually matches?
+- **What bit us (verified against `lib/kernel/src/rpc.erl`, OTP 28.3):**
+  `rizer-erldist-blocking`'s `health_check` probe hand-built
+  `{call, erlang, node, [], none}`. `rex`'s `handle_call({call, ...})` spawns
+  a worker that first runs `set_group_leader(Gleader)`, and that function has
+  exactly three clauses: `is_pid(GL)`, `{send_stdout_to_caller, _}`, and the
+  atom `user`. Any other value (`none`, an arbitrary atom, a tuple) is a
+  `function_clause` that crashes the spawned worker **before** the target MFA
+  runs. The insidious part: rex `spawn_monitor`s the worker, so the crash
+  becomes a `{badrpc, {'EXIT', ...}}` reply delivered to the caller's
+  alias/ref. Code that accepts "any inbound reply" as success (the probe did)
+  sees a reply and concludes the call worked -- while leaving a
+  `function_clause` ERROR REPORT on the peer for every single call and never
+  actually executing the requested MFA.
+- **Mitigation (shipped):** use the atom `user` for the `Gleader` slot when
+  you want a clean call with no IO routed back -- it is OTP's documented
+  "no IO wanted" choice (hidden C nodes use it) and falls back to
+  `proxy_user/0` when `user` is unregistered. See
+  `crates/rizer-erldist-blocking/src/driver.rs::health_check`. If you DO want
+  IO routed to a real process, pass that pid (and see the dead-pid footgun
+  above). `rizer-rpc` consumers are insulated: `Rpc` only ever puts a pid or
+  the bootstrapped `user` pid in the slot, never a bare atom like `none`.
+- **Filed upstream?** No -- `set_group_leader/1`'s narrow contract is
+  by-design. The genuinely surprising part worth recording is that a wrong
+  value does not surface as a clean call error: the worker-crash-to-`badrpc`
+  path means a malformed `Gleader` looks like a working call to any caller
+  that does not inspect the reply body.
+
 ### Synthesised `self_pid` + peer monitor: auto-reply `MONITOR_P_EXIT/noproc`, do not assume the wire signal arrives
 
 - **Audit:** are you running an RPC over a connection where the local
