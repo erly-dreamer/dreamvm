@@ -601,6 +601,26 @@ fn export_ext() {
 }
 
 #[test]
+fn export_ext_integer_ext_arity() {
+    // EXPORT_EXT where arity is encoded as INTEGER_EXT (tag 98) carrying a
+    // small non-negative value. OTP decodes arity via the generic term
+    // decoder then validates is_small + arity >= 0; INTEGER_EXT is accepted.
+    let mut v = vec![113]; // EXPORT_EXT
+    v.extend_from_slice(&make_node_utf8_atom("erlang")); // module
+    v.extend_from_slice(&make_node_utf8_atom("abs")); // function
+    v.extend_from_slice(&[98]); // INTEGER_EXT tag
+    v.extend_from_slice(&3u32.to_be_bytes()); // arity = 3 as i32
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)).unwrap(),
+        Term::Export(Export {
+            module: atom("erlang"),
+            function: atom("abs"),
+            arity: 3,
+        })
+    );
+}
+
+#[test]
 fn new_fun_ext_basic() {
     // Build a minimal NEW_FUN_EXT with 0 free vars.
     // Layout: tag(1) size(4) arity(1) uniq(16) index(4) num_free(4)
@@ -931,16 +951,21 @@ fn decode_with_prefix_accepts_no_trailing() {
 }
 
 // ---------------------------------------------------------------------------
-// BigInt sign byte validation (must be exactly 0 or 1)
+// BigInt sign byte: OTP treats any non-zero byte as negative
 // ---------------------------------------------------------------------------
 
 #[test]
-fn bigint_invalid_sign_byte_rejected() {
-    // SMALL_BIG_EXT with sign byte = 2 (not 0 or 1).
+fn bigint_sign_byte_nonzero_decodes_as_negative() {
+    // OTP reads the sign as raw int8 and treats any non-zero value as
+    // negative (external.c: neg = get_int8(ep); no further validation).
+    // Sign byte 2 must decode to Sign::Negative, not an error.
     let bytes = with_prefix(vec![110, 1, 2, 0xFF]);
     assert_eq!(
-        decode_with_prefix(&bytes).unwrap_err(),
-        DecodeError::InvalidBigIntSign(2),
+        decode_with_prefix(&bytes).unwrap(),
+        Term::BigInt(BigInt {
+            sign: Sign::Negative,
+            digits: vec![0xFF],
+        }),
     );
 }
 

@@ -53,9 +53,6 @@ pub enum DecodeError {
     /// mistake or concatenated payload that the caller should
     /// handle via [`decode_term`] instead.
     TrailingBytes(usize),
-    /// A `SMALL_BIG_EXT` or `LARGE_BIG_EXT` sign byte was not 0
-    /// (positive) or 1 (negative). OTP validates exactly 0 or 1.
-    InvalidBigIntSign(u8),
     /// A `COMPRESSED` term's decompressed byte count exceeded the
     /// 32 MiB cap that OTP enforces.
     CompressedTooLarge,
@@ -85,6 +82,11 @@ pub enum DecodeError {
         /// The out-of-range creation byte value.
         value: u8,
     },
+    /// An `EXPORT_EXT` arity field decoded to a non-integer term, a negative
+    /// integer, or an integer exceeding 255 (OTP's `MAX_ARG` cap). OTP
+    /// decodes arity via the generic term decoder then validates
+    /// `is_small(temp) && arity >= 0` (external.c).
+    InvalidExportArity,
 }
 
 impl fmt::Display for DecodeError {
@@ -112,12 +114,6 @@ impl fmt::Display for DecodeError {
             Self::TrailingBytes(n) => {
                 write!(f, "{n} trailing byte(s) after decoded term")
             }
-            Self::InvalidBigIntSign(b) => {
-                write!(
-                    f,
-                    "big-integer sign byte {b} is not 0 (positive) or 1 (negative)"
-                )
-            }
             Self::CompressedTooLarge => {
                 f.write_str("COMPRESSED term declared uncompressed size exceeds 32 MiB cap")
             }
@@ -139,6 +135,9 @@ impl fmt::Display for DecodeError {
                     "legacy identity term (tag {tag}) has creation byte {value} outside the \
                      tiny-creation range 0..=3"
                 )
+            }
+            Self::InvalidExportArity => {
+                f.write_str("EXPORT_EXT arity is not a non-negative integer in 0..=255")
             }
         }
     }

@@ -415,10 +415,12 @@ impl<'a, 'b> Decoder<'a, 'b> {
 
     fn decode_bigint(&mut self, n: usize) -> Result<Term, DecodeError> {
         let sign_byte = self.read_u8()?;
-        let sign = match sign_byte {
-            0 => Sign::Positive,
-            1 => Sign::Negative,
-            other => return Err(DecodeError::InvalidBigIntSign(other)),
+        // OTP reads the sign as raw int8 with no further validation:
+        // `neg = get_int8(ep)` in external.c. Any non-zero value is negative.
+        let sign = if sign_byte == 0 {
+            Sign::Positive
+        } else {
+            Sign::Negative
         };
         let digits = self.read_bytes_owned(n)?;
         Ok(Term::BigInt(BigInt { sign, digits }))
@@ -623,12 +625,18 @@ impl<'a, 'b> Decoder<'a, 'b> {
     fn decode_export(&mut self) -> Result<Term, DecodeError> {
         let module = self.read_atom_term()?;
         let function = self.read_atom_term()?;
-        // Arity is encoded as a SMALL_INTEGER_EXT on the wire.
-        let arity_tag = self.read_u8()?;
-        if arity_tag != tag::SMALL_INTEGER_EXT {
-            return Err(DecodeError::UnknownTag(arity_tag));
+        // OTP decodes arity via the generic term decoder, then validates
+        // `is_small(temp) && arity >= 0` (external.c). SMALL_INTEGER_EXT and
+        // INTEGER_EXT are both accepted; any non-integer or negative value is
+        // rejected. The OTP arity cap is 255 (MAX_ARG); values > 255 are also
+        // rejected.
+        let arity_i32 = self
+            .read_integer_term()
+            .map_err(|_| DecodeError::InvalidExportArity)?;
+        if !(0..=255).contains(&arity_i32) {
+            return Err(DecodeError::InvalidExportArity);
         }
-        let arity = self.read_u8()?;
+        let arity = arity_i32 as u8;
         Ok(Term::Export(Export {
             module,
             function,
