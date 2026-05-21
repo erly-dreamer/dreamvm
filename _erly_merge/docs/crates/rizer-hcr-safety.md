@@ -449,6 +449,16 @@ or add new variants (per the additive-evolution discipline).
   An incremental adapter (`rizer-hcr-safety-salsa`) lands
   if a real LSP-shaped consumer needs it.
 
+### Must build before ready
+
+- **Supervision-tree-aware findings.** When a child spec's
+  `Module` is the module being upgraded, the supervisor
+  needs to be told. Detecting this requires walking the
+  release's `.app` files for child specs via `rizer-app-resource`.
+  That external dependency ships at v0.1; the blocker is
+  resolved. This is unfinished wiring work in this crate.
+  Lands before the crate ships ready.
+
 ### Deferred (with engineering reason)
 
 - **Multi-module analysis.** v0.1 analyzes one module pair
@@ -460,13 +470,6 @@ or add new variants (per the additive-evolution discipline).
   settles. Engineering reason: the per-module shape is the
   natural unit; multi-module aggregation is bookkeeping
   that can live in the consumer or be added additively.
-- **Supervision-tree-aware findings.** When a child spec's
-  `Module` is the module being upgraded, the supervisor
-  needs to be told. Detecting this requires walking the
-  release's `.app` files for child specs and is a layer of
-  release-shape interpretation. `rizer-app-resource` now ships at
-  v0.1; the external blocker is resolved. This finding is deferred
-  pending rizer-hcr-safety's own follow-on work to wire it in.
 - **Records-with-typed-fields lifting into spec-diff.** A
   `-record(point, {x :: integer(), y :: float()})` change
   to `{x :: float(), y :: integer()}` is a state-shape
