@@ -1101,3 +1101,62 @@ Q9 more transitions" guidance (now removed from `loop.md`) was
 the wrong reaction to a related concern; it produced fragments
 without functional cohesion. The current shape is functional
 slices, not arbitrary slices.
+
+## rizer models OTP's *observable* behavior, not its internal process topology
+
+**Question.** rizer doesn't reproduce some things a real BEAM node
+does internally -- it doesn't answer `net_kernel`'s `get_status`
+request to a dist controller, and it doesn't carry the exact
+`net_kernel`/`dist_util`/port process split. Isn't "behave like a
+real Erlang node" violated?
+
+**Answer.** No -- the fidelity target is what a *peer on the wire*
+or a *consumer of the crate's API* can observe, not OTP's internal
+process architecture. rizer speaks the distribution protocol; it
+does not reimplement BEAM's `net_kernel` / `dist_util` con_loop /
+port topology, and it should not. Two concrete consequences:
+
+- **`get_status` is not answered, by design.** `net_kernel` sends
+  `{From, get_status}` to its *own* dist controller process
+  (`dist_util.erl` con_loop) and reports `get_status_failed` if no
+  reply comes. That exchange is intra-node and never crosses the
+  wire -- a peer cannot observe whether the thing it is connected
+  to answers its own `get_status`. rizer collapses
+  net_kernel+controller into one Rust implementation, so there is
+  no separate process to query and nothing observable to be
+  unfaithful to. Reproducing the split would copy OTP's internal
+  structure for zero observable benefit (and fail the simplicity
+  bar). `get_status_failed` is therefore not in
+  `NodeDownReason` -- it is unreachable here, not omitted.
+
+- **`NodeDownReason` granularity is a deliberate, consumer-facing
+  choice (not a floor).** `net_kernel` passes the dist controller's
+  *exit reason* through to `monitor_nodes`'s `nodedown_reason`
+  verbatim (`connection_closed` is never assigned in
+  `net_kernel.erl`; it is the controller's exit reason on a clean
+  close). rizer *is* the controller, so it can emit any reason
+  vocabulary it likes. It folds peer-EOF, transport reset, and
+  post-handshake decode failure into `ConnectionClosed` -- matching
+  OTP's documented consumer vocabulary (the nine `nodedown_reason`
+  values), with the precise typed cause still on the follow-up
+  `Err`. Finer granularity (distinguishing a reset from a clean
+  FIN) is a free knob to turn if a consumer needs it, not a missing
+  feature. See ADR 0026.
+
+The general rule for "is this an OTP-fidelity gap?": rizer must
+**behave like a regular OTP node from the rest of the cluster's
+point of view** -- a good citizen. Anything another node, a peer's
+`net_kernel`, or the wire protocol can observe, and any side
+effect rizer produces or consumes in the cluster, must match what
+a real OTP node does. Diverge there and it is a gap.
+
+The exception is **introspection of the rizer node itself**:
+`process_info` on a rizer process, a process list, scheduler or
+memory internals, the dist-controller process identity -- these
+can legitimately differ, because rizer is not a BEAM VM inside.
+Those differences are by design, not findings. The line is
+outward citizen behavior (must match) vs inward node internals
+(may differ). Internal process topology and intra-node protocols
+(`get_status`, the `net_kernel`/controller/port split) fall on the
+"may differ" side unless they leak into observable citizen
+behavior.
