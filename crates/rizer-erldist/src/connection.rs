@@ -77,7 +77,8 @@ pub enum NodeDownReason {
     /// OTP `nodedown_reason`: `net_tick_timeout`.
     NetTickTimeout,
     /// Sending a keepalive tick to the peer failed (the transport write
-    /// errored). OTP `nodedown_reason`: `send_net_tick_failed`.
+    /// errored). OTP `nodedown_reason`: `{send_net_tick_failed, Error}` (a
+    /// 2-tuple in OTP; this variant is the rizer-side flattening of it).
     SendNetTickFailed,
 }
 

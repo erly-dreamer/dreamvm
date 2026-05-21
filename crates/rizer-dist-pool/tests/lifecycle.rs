@@ -244,6 +244,11 @@ fn tick_timeout_adapter() -> MockAdapter {
     MockAdapter::closing_with_reason(rizer_erldist::NodeDownReason::NetTickTimeout).0
 }
 
+/// Build a `MockAdapter` that emits `DistEvent::Closed { SendNetTickFailed }`.
+fn send_tick_failed_adapter() -> MockAdapter {
+    MockAdapter::closing_with_reason(rizer_erldist::NodeDownReason::SendNetTickFailed).0
+}
+
 /// PeerDown fires before any ReconnectAttempt when a poll Closed event arrives.
 #[test]
 fn peer_down_before_reconnect_attempt() {
@@ -767,6 +772,43 @@ fn peer_down_reason_net_tick_timeout_maps_to_not_responding() {
         assert!(
             matches!(reason, PeerDownReason::PeerNotResponding),
             "net tick timeout should map to PeerNotResponding, got {reason:?}"
+        );
+    }
+}
+
+/// A `Closed { SendNetTickFailed }` event maps to `PeerDownReason::AdapterError`
+/// (a failed tick write is a transport error, not a clean close or silence).
+#[test]
+fn peer_down_reason_send_net_tick_failed_maps_to_adapter_error() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let adapters: Rc<RefCell<Vec<MockAdapter>>> =
+        Rc::new(RefCell::new(vec![send_tick_failed_adapter()]));
+    let a2 = adapters.clone();
+    let config = PoolConfig {
+        reconnect: ReconnectPolicy::None,
+        tick_interval: SHORT,
+        max_pending_events: 128,
+        fan_out_wait_connecting: false,
+        jitter_rng: None,
+    };
+    let mut pool: Pool<MockAdapter> = Pool::with_connector(config, move |_| {
+        a2.borrow_mut()
+            .pop()
+            .ok_or(ConnectError::Underlying(String::from("empty")))
+    });
+
+    pool.add_peer(node("target@127.0.0.1"));
+    assert!(pool.tick(SHORT).iter().any(is_peer_up));
+
+    let e2 = pool.tick(SHORT);
+    let down = e2.iter().find(|e| matches!(e, PoolEvent::PeerDown { .. }));
+    assert!(down.is_some(), "expected PeerDown: {e2:?}");
+    if let Some(PoolEvent::PeerDown { reason, .. }) = down {
+        assert!(
+            matches!(reason, PeerDownReason::AdapterError(_)),
+            "send net tick failed should map to AdapterError, got {reason:?}"
         );
     }
 }

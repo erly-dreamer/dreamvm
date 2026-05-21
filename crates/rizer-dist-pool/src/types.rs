@@ -198,7 +198,11 @@ pub enum PeerDownReason {
     /// [`Pool::with_liveness_probe_interval`](crate::Pool::with_liveness_probe_interval))
     /// failed on a peer that had gone silent. Carries the stringified detail.
     LivenessProbeFailed(String),
-    /// Some other adapter-level error. Carries the stringified detail.
+    /// An adapter-level error broke the connection. Carries the stringified
+    /// detail. This also covers a failed keepalive-tick send (OTP's
+    /// `send_net_tick_failed`): the transport write errored, which the pool
+    /// reports here rather than as `Closed` (the peer did not close) or
+    /// `PeerNotResponding` (that is the missed-tick silence path).
     AdapterError(String),
 }
 

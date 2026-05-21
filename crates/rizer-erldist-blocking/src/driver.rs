@@ -317,11 +317,20 @@ impl BlockingDistState {
     /// First-time-closure helper used at every peer-drop detection site in
     /// `poll`.
     ///
-    /// On the first call, sets `closed_signaled`, appends `DistEvent::Closed`
-    /// to the event queue, and returns `Ok` with all buffered events plus the
-    /// close signal. On subsequent calls returns `Err(err)`.
+    /// On the first call, sets `closed_signaled`, appends
+    /// `DistEvent::Closed { reason }`, and returns `Ok` with all buffered
+    /// events plus the close signal. On subsequent calls returns `Err(err)`.
+    ///
+    /// `reason` is the OTP-`nodedown_reason`-faithful cause; the caller passes
+    /// it explicitly because it cannot be derived from `err` alone -- a
+    /// `DriverError::Write` arises both from a failed *tick* send
+    /// (`send_net_tick_failed`) and from a failed flush of queued *user* data
+    /// (a dying connection, `connection_closed`), and the two are
+    /// indistinguishable by error shape. The typed `err` still rides on the
+    /// follow-up `Err(..)` for consumers that want the precise cause.
     pub(crate) fn signal_closed_or_err(
         &mut self,
+        reason: NodeDownReason,
         err: DriverError,
     ) -> Result<Vec<DistEvent>, DriverError> {
         if self.closed_signaled {
@@ -329,34 +338,8 @@ impl BlockingDistState {
         }
         self.closed_signaled = true;
         self.push_lifecycle(DistConnectionEvent::Closed);
-        self.event_queue.push_back(DistEvent::Closed {
-            reason: node_down_reason(&err),
-        });
+        self.event_queue.push_back(DistEvent::Closed { reason });
         Ok(self.event_queue.drain(..).collect())
-    }
-}
-
-/// Map the `DriverError` that triggered closure to the OTP-faithful
-/// [`NodeDownReason`] carried on [`DistEvent::Closed`].
-///
-/// Only four `DriverError` shapes reach `signal_closed_or_err` (the closure-
-/// detection sites in `poll`): a missed-tick deadline, a tick/flush write
-/// failure, a read EOF/error, and a post-handshake decode failure. The first
-/// maps to `net_tick_timeout`, the second to `send_net_tick_failed` (the only
-/// writes `poll` performs are keepalive ticks / queued-tick flushes), and the
-/// last two to `connection_closed` -- OTP folds a transport reset and a
-/// corrupt frame into the same `connection_closed` reason; the precise typed
-/// cause survives on the `Err(..)` returned on the next poll. The catch-all is
-/// defensive: any other `DriverError` reaching here still means the link is
-/// going down.
-fn node_down_reason(err: &DriverError) -> NodeDownReason {
-    match err {
-        DriverError::PeerNotResponding => NodeDownReason::NetTickTimeout,
-        DriverError::Write { .. } => NodeDownReason::SendNetTickFailed,
-        DriverError::Read { .. } | DriverError::DecodeAfterHandshake { .. } => {
-            NodeDownReason::ConnectionClosed
-        }
-        _ => NodeDownReason::ConnectionClosed,
     }
 }
 
@@ -437,7 +420,10 @@ pub fn poll<T: BlockingTransport>(
         // Step 2: dead-peer detection.
         let now = state.tick.clock_now();
         if now > state.last_read_at + state.tick.net_ticktime {
-            return state.signal_closed_or_err(DriverError::PeerNotResponding);
+            return state.signal_closed_or_err(
+                NodeDownReason::NetTickTimeout,
+                DriverError::PeerNotResponding,
+            );
         }
 
         // Step 3: flush write buffer opportunistically.
@@ -456,7 +442,13 @@ pub fn poll<T: BlockingTransport>(
                 }
                 Err(e) if is_timeout_error(&e) => {}
                 Err(e) => {
-                    return state.signal_closed_or_err(DriverError::Write { source: e });
+                    // A flush failure on `write_buf` (which can hold queued
+                    // user data, not just ticks) means the connection is
+                    // dying: connection_closed, not send_net_tick_failed.
+                    return state.signal_closed_or_err(
+                        NodeDownReason::ConnectionClosed,
+                        DriverError::Write { source: e },
+                    );
                 }
             }
         }
@@ -481,7 +473,11 @@ pub fn poll<T: BlockingTransport>(
                     state.write_buf.extend_from_slice(&tick_bytes);
                 }
                 Err(e) => {
-                    return state.signal_closed_or_err(DriverError::Write { source: e });
+                    // A dedicated keepalive-tick send failed.
+                    return state.signal_closed_or_err(
+                        NodeDownReason::SendNetTickFailed,
+                        DriverError::Write { source: e },
+                    );
                 }
             }
         }
@@ -513,12 +509,15 @@ pub fn poll<T: BlockingTransport>(
         let n = match transport.read(&mut state.read_buf) {
             Ok(0) => {
                 // Peer closed the TCP connection cleanly.
-                return state.signal_closed_or_err(DriverError::Read {
-                    source: io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "peer closed the connection",
-                    ),
-                });
+                return state.signal_closed_or_err(
+                    NodeDownReason::ConnectionClosed,
+                    DriverError::Read {
+                        source: io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "peer closed the connection",
+                        ),
+                    },
+                );
             }
             Ok(n) => n,
             Err(e) if is_timeout_error(&e) => {
@@ -528,7 +527,10 @@ pub fn poll<T: BlockingTransport>(
                 continue;
             }
             Err(e) => {
-                return state.signal_closed_or_err(DriverError::Read { source: e });
+                return state.signal_closed_or_err(
+                    NodeDownReason::ConnectionClosed,
+                    DriverError::Read { source: e },
+                );
             }
         };
 
@@ -552,8 +554,13 @@ pub fn poll<T: BlockingTransport>(
         for event in events {
             match event {
                 DistEvent::BadFrame { source } => {
-                    return state
-                        .signal_closed_or_err(DriverError::DecodeAfterHandshake { source });
+                    // OTP folds a post-handshake decode failure into
+                    // connection_closed (the connection process dies); the
+                    // typed DistError survives on the follow-up Err.
+                    return state.signal_closed_or_err(
+                        NodeDownReason::ConnectionClosed,
+                        DriverError::DecodeAfterHandshake { source },
+                    );
                 }
                 DistEvent::Tick => {
                     state.ticks_received += 1;

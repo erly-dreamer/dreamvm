@@ -23,16 +23,23 @@ boundary.
 
 OTP already has the vocabulary for this. `net_kernel`'s
 `monitor_nodes(true, #{nodedown_reason => true})` reports a
-`nodedown_reason`, and for the standard TCP distribution the
-post-handshake link-level values are `connection_closed`,
-`net_tick_timeout`, and `send_net_tick_failed` (the others --
-`connection_setup_failed`, `no_network`, `net_kernel_terminated`,
-`shutdown`, `disconnect`, `get_status_failed` -- are
-handshake-phase, whole-node, or local-initiated, none of which a
-post-handshake dist link in rizer produces). `dist_util.erl`
-fires exactly these via `?shutdown2(Data, net_tick_timeout)` and
-`?shutdown2(Data, {send_net_tick_failed, _})`, with a generic
-`connection_closed` for a dropped/garbled connection. Matching
+`nodedown_reason`, and the post-handshake link-level values that
+rizer can produce are `connection_closed`, `net_tick_timeout`,
+and `send_net_tick_failed`. The others are excluded for concrete
+reasons: `connection_setup_failed` is handshake-phase;
+`no_network` / `net_kernel_terminated` are whole-node; `shutdown`
+/ `disconnect` are local-initiated teardown (which rizer surfaces
+by the consumer calling `close`, not as an inbound `Closed`
+event); and `get_status_failed`, though post-handshake, fires
+only when `net_kernel` cannot get a status reply from the
+*Erlang* `dist_util` `con_loop` -- rizer is a Rust-side dist
+controller that does not run that loop or answer `get_status`, so
+the reason is unreachable here. `dist_util.erl` fires the three
+we keep via `?shutdown2(Data, net_tick_timeout)` (line 659) and
+`?shutdown2(Data, {send_net_tick_failed, Error})` (line 661;
+note the OTP term is a 2-tuple, not a bare atom), and a clean TCP
+close exits the dist port `normal`, which the emulator maps to
+`connection_closed` (`dist.c`). Matching
 that vocabulary means a tool builder who knows OTP recognises
 rizer's reasons immediately, and rizer does not invent a parallel
 taxonomy -- the project's standing "model OTP faithfully" bar.
@@ -44,22 +51,34 @@ taxonomy -- the project's standing "model OTP faithfully" bar.
 a plain `Copy` enum whose variants mirror OTP's post-handshake
 `nodedown_reason` set:
 
-- `ConnectionClosed` -- peer EOF, transport reset, or a
-  post-handshake decode failure requiring socket teardown. OTP
-  folds all three into `connection_closed`; we do too. The
-  precise typed cause (`io::Error` / `DistError`), where one
-  exists, still rides on the `Err(...)` returned by the next
-  poll/operation -- the event reason is the *coarse* cause OTP
-  itself surfaces, not a replacement for the typed error.
+- `ConnectionClosed` -- peer EOF, transport reset, a
+  write-buffer-flush failure, or a post-handshake decode failure
+  requiring socket teardown. rizer maps all of these to the one
+  coarse reason OTP surfaces for "the connection died" on a clean
+  close (`connection_closed`); rizer is a process-based dist
+  controller, so it does not reproduce OTP's exact port-exit
+  mapping (where a reset can show as `tcp_closed`) -- it aligns
+  conceptually on `connection_closed`. The precise typed cause
+  (`io::Error` / `DistError`), where one exists, still rides on
+  the `Err(...)` returned by the next poll/operation -- the event
+  reason is the coarse cause, not a replacement for the typed
+  error.
 - `NetTickTimeout` -- no inbound traffic within `net_ticktime`.
 - `SendNetTickFailed` -- a keepalive-tick write failed.
 
-The reason is derived once, at the single closure chokepoint
-(`rizer-erldist-blocking`'s `driver::signal_closed_or_err`), from
-the `DriverError` that triggered it: `PeerNotResponding ->
-NetTickTimeout`, a poll-path `Write` failure (the only writes
-`poll` performs are ticks) `-> SendNetTickFailed`, and `Read` /
-`DecodeAfterHandshake -> ConnectionClosed`. No call site changes.
+The reason is set at the single closure chokepoint
+(`rizer-erldist-blocking`'s `driver::signal_closed_or_err`), which
+takes the `NodeDownReason` explicitly because the closure-detection
+sites in `poll` know it but it cannot be derived from the
+`DriverError` alone: a `DriverError::Write` arises both from a
+failed dedicated *tick* send (`SendNetTickFailed`) and from a
+failed flush of the write buffer, which can hold queued *user*
+data (a dying connection -> `ConnectionClosed`). The sites map:
+missed-tick deadline -> `NetTickTimeout`; tick-send failure ->
+`SendNetTickFailed`; write-buffer-flush failure, read EOF/error,
+and post-handshake decode failure -> `ConnectionClosed` (OTP folds
+reset / EOF / bad-frame into `connection_closed`; the typed cause
+survives on the follow-up `Err`).
 
 `rizer-dist-pool` maps `NodeDownReason` onto its consumer-facing
 `PeerDownReason`: `NetTickTimeout -> PeerNotResponding`,
