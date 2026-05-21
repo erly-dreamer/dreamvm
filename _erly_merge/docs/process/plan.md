@@ -93,6 +93,17 @@ this loop. See *Last completed*.)
 
 ### Other active threads (parked behind the buildout)
 
+- **OTP 29 adoption (supported range 26-29).** Policy decision:
+  rizer supports OTP 26-29 and fixes whatever surfaces from 29.
+  Reactive fixes flow from the BEAM-fidelity audit (which now
+  scopes findings to 26-29). The proactive deliberate-bump work
+  is outstanding per the no-silent-OTP-drift discipline:
+  `mise.toml` still pins 28.3, `rizer-companion-beams` ships only
+  26/27/28 (needs an OTP-29 `.beam`), and oracles/fixtures are
+  generated against 28. Bump the toolchain, add the OTP-29
+  companion beam, and regenerate oracles when starting the
+  adoption pass; until then 29 support is declared but not yet
+  exercised in CI.
 - **Phase 9.5 sequence.** Nine ADR-0017 BIF-query pairs +
   three lifecycle wrappers shipped. Two BIFs deferred with
   documented unblock triggers (`supervisor:which_child/2` --
