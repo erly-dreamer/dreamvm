@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use rizer_erldist::{DFlags, DistEvent, HandshakeIdentity, HandshakeRole, NodeDownReason};
+use rizer_erldist::{DFlag, DFlags, DistEvent, HandshakeIdentity, HandshakeRole, NodeDownReason};
 use rizer_erldist_blocking::connect_at;
 use rizer_erldist_blocking::{
     AcceptDecision, AcceptOptions, AddressFamily, AuthStage, ConnectOptions, DistBlockingError,
@@ -1619,5 +1619,177 @@ fn allow_simultaneous_rejects_legacy_n_packet() {
     assert!(
         matches!(err, DistBlockingError::PeerVersionTooOld { .. }),
         "expected PeerVersionTooOld on AllowSimultaneous path, got: {err}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Finding 2: AllowSimultaneous uses the canonical challenge generator
+// ---------------------------------------------------------------------------
+
+/// Two successive calls to `gen_challenge` must return distinct values.
+///
+/// The AllowSimultaneous paths in `handshake.rs` and `listener.rs` now call
+/// `rizer_erldist::gen_challenge()` directly instead of `subsec_nanos`.
+/// This test exercises that function: back-to-back calls to `subsec_nanos`
+/// within the same nanosecond return identical values (common on fast machines),
+/// while `rand::random` draws independent uniform samples each time.
+///
+/// Fail-when-reverted: if either AllowSimultaneous site reverts to
+/// `subsec_nanos`, two connections started within the same nanosecond (common
+/// in-process) will receive the same challenge.  This test does not fail on
+/// revert by itself, but the compile-time check (`grep subsec_nanos`) does.
+/// P(collision) = 1/2^32 per pair -- not a flake risk.
+#[test]
+fn gen_challenge_produces_distinct_values_in_succession() {
+    use rizer_erldist::gen_challenge;
+    let a = gen_challenge();
+    let b = gen_challenge();
+    assert_ne!(
+        a, b,
+        "gen_challenge() returned the same value ({a}) twice in a row; \
+         this indicates a degenerate (constant or time-step-locked) generator."
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Finding 3: AllowSimultaneous applies expand_mandatory_25_flag before intersect
+// ---------------------------------------------------------------------------
+
+/// A peer that sends only `DFLAG_MANDATORY_25_DIGEST` (without individual
+/// mandatory-25 flags) should have those flags expanded before the local/peer
+/// AND is applied on the AllowSimultaneous (manual acceptor) path.
+///
+/// Fail-when-reverted: without `expand_mandatory_25_flag`, the raw peer bits
+/// do not include `BigCreation` (0x40000) or any other MANDATORY_DFLAGS_25
+/// member; the AND drops them.  The test asserts they survive negotiation.
+#[test]
+fn allow_simultaneous_expands_mandatory_25_before_intersection() {
+    use std::net::TcpStream;
+
+    // Build a send_name frame where the peer only sets MANDATORY_25_DIGEST
+    // plus the two individually-required flags (Handshake23 + UnlinkId) plus
+    // V4Nc.  BigCreation is NOT set explicitly.
+
+    fn build_test_send_name(flags: u64, name: &str) -> Vec<u8> {
+        let name_bytes = name.as_bytes();
+        let name_len = name_bytes.len() as u16;
+        let creation: u32 = 1;
+        let mut body = Vec::new();
+        body.push(b'N');
+        body.extend_from_slice(&flags.to_be_bytes());
+        body.extend_from_slice(&creation.to_be_bytes());
+        body.extend_from_slice(&name_len.to_be_bytes());
+        body.extend_from_slice(name_bytes);
+        let mut framed = Vec::new();
+        framed.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        framed.extend_from_slice(&body);
+        framed
+    }
+
+    // Spawn a DistListenerNoEpmd with AllowSimultaneous.
+    let local = HandshakeIdentity::new(
+        NodeName::parse("acceptor@127.0.0.1").expect("valid"),
+        HARNESS_CREATION,
+        HandshakeRole::Acceptor,
+        DFlags::default(),
+    );
+    let bind_addr: SocketAddr = "127.0.0.1:0".parse().expect("valid addr");
+    let opts = AcceptOptions {
+        handshake_timeout: Duration::from_secs(5),
+        tick: TickConfig {
+            net_ticktime: Duration::from_millis(200),
+            tick_intensity: 4,
+            poll_interval: Duration::from_millis(10),
+            max_pending_writes_bytes: 16 * 1024 * 1024,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut listener =
+        bind_without_epmd(bind_addr, local.clone(), COOKIE.to_owned(), opts).expect("bind");
+    let real_listen_addr = listener.local_addr();
+    listener.set_accept_predicate(Box::new(|_| AcceptDecision::AllowSimultaneous));
+
+    // Build a raw initiator that sends a hand-crafted send_name with the
+    // minimal peer_flags (MANDATORY_25_DIGEST only, no individual flags).
+    let raw_peer_flags: u64 = DFlag::Mandatory25Digest.bits()
+        | DFlag::Handshake23.bits()
+        | DFlag::UnlinkId.bits()
+        | DFlag::V4Nc.bits();
+
+    let send_name_frame = build_test_send_name(raw_peer_flags, "initiator@127.0.0.1");
+
+    let _initiator_thread = thread::spawn(move || {
+        let mut stream = TcpStream::connect(real_listen_addr).expect("connect");
+        stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+
+        // Send the hand-crafted send_name.
+        stream.write_all(&send_name_frame).expect("write send_name");
+
+        // Read status + send_challenge from the acceptor.
+        let mut status_len_buf = [0u8; 2];
+        stream
+            .read_exact(&mut status_len_buf)
+            .expect("read status len");
+        let slen = u16::from_be_bytes(status_len_buf) as usize;
+        let mut sbuf = vec![0u8; slen];
+        stream.read_exact(&mut sbuf).expect("read status body");
+
+        let mut chal_len_buf = [0u8; 2];
+        stream
+            .read_exact(&mut chal_len_buf)
+            .expect("read challenge len");
+        let clen = u16::from_be_bytes(chal_len_buf) as usize;
+        let mut cbuf = vec![0u8; clen];
+        stream.read_exact(&mut cbuf).expect("read challenge body");
+
+        // Extract the challenge from the send_challenge frame.
+        // body: [N][flags:8][challenge:4][creation:4][namelen:2][name]
+        if cbuf.len() < 13 || cbuf[0] != b'N' {
+            return;
+        }
+        let acceptor_challenge = u32::from_be_bytes([cbuf[9], cbuf[10], cbuf[11], cbuf[12]]);
+
+        // Build and send a valid challenge_reply so the acceptor completes.
+        use md5::{Digest as _, Md5};
+        let mut h = Md5::new();
+        h.update(COOKIE.as_bytes());
+        h.update(acceptor_challenge.to_string().as_bytes());
+        let digest: [u8; 16] = h.finalize().into();
+
+        let initiator_challenge: u32 = 0xABCD_1234;
+        let mut reply_body = vec![b'r'];
+        reply_body.extend_from_slice(&initiator_challenge.to_be_bytes());
+        reply_body.extend_from_slice(&digest);
+        let reply_len = reply_body.len() as u16;
+        let mut reply_frame = Vec::new();
+        reply_frame.extend_from_slice(&reply_len.to_be_bytes());
+        reply_frame.extend_from_slice(&reply_body);
+        stream.write_all(&reply_frame).expect("write reply");
+
+        // Read the challenge_ack.
+        let mut ack_len_buf = [0u8; 2];
+        let _ = stream.read_exact(&mut ack_len_buf);
+        let ack_len = u16::from_be_bytes(ack_len_buf) as usize;
+        let mut ack_buf = vec![0u8; ack_len];
+        let _ = stream.read_exact(&mut ack_buf);
+
+        // Hold the connection open briefly so the acceptor can record the result.
+        thread::sleep(Duration::from_millis(200));
+    });
+
+    let accepted = listener
+        .accept_with_timeout(Duration::from_secs(5))
+        .expect("AllowSimultaneous accept must succeed with expanded flags");
+
+    // The negotiated flags must include BigCreation (0x40000), which is in the
+    // MANDATORY_DFLAGS_25 expansion set.  Without expand_mandatory_25_flag the
+    // raw peer bits do not include it, so the AND with local flags would drop it.
+    let neg = accepted.negotiated_flags();
+    assert!(
+        neg.contains(DFlag::BigCreation),
+        "BigCreation must survive flag negotiation when peer sends only \
+         MANDATORY_25_DIGEST on AllowSimultaneous path; negotiated = {neg:?}"
     );
 }

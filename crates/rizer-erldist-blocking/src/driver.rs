@@ -168,8 +168,15 @@ pub struct BlockingDistState {
     pub(crate) tick: TickConfig,
     /// Bumped after any successful flush of non-tick bytes (or after a tick).
     pub(crate) last_write_at: Instant,
-    /// Bumped after any successful inbound read that produces at least one event.
+    /// Bumped after any successful inbound read (any non-zero bytes received).
     pub(crate) last_read_at: Instant,
+    /// `bytes_received` snapshot taken when the most recent tick was sent.
+    ///
+    /// Used to detect "nothing read since last tick" for hidden-peer tick
+    /// logic (OTP's `need_to_tick(hidden, RDiff=0, _, _) -> true`): when
+    /// this equals `bytes_received`, no OS-level bytes have arrived since
+    /// the last tick firing.
+    pub(crate) bytes_received_at_last_tick: u64,
     /// Events buffered between `poll` calls.
     pub(crate) event_queue: VecDeque<DistEvent>,
     /// Bounded lifecycle event queue (max 4096 entries).
@@ -234,6 +241,7 @@ impl BlockingDistState {
             closed_signaled: false,
             bytes_sent: 0,
             bytes_received: 0,
+            bytes_received_at_last_tick: 0,
             messages_sent: 0,
             messages_received: 0,
             ticks_sent: 0,
@@ -454,9 +462,34 @@ pub fn poll<T: BlockingTransport>(
         }
 
         // Step 4: tick if needed.
+        //
+        // Tick condition mirrors OTP's `need_to_tick` (dist_util.erl ~1231):
+        //
+        //   need_to_tick(_, _, 0, 0)      -> true  % nothing written, empty queue
+        //   need_to_tick(_, _, 0, false)  -> true  % nothing written, empty queue
+        //   need_to_tick(hidden, 0, _, _) -> true  % nothing read from hidden peer
+        //   need_to_tick(_, _, _, _)      -> false
+        //
+        // The first two clauses: tick when nothing has been written (write_buf
+        // empty). The third clause: tick a HIDDEN peer even during active writes
+        // when nothing new has been read since the last tick -- because a hidden
+        // node only generates ticks when it RECEIVES one (dist_util.erl ~1171).
+        // Skipping the tick while writes are in flight is safe for visible peers
+        // (they tick on their own schedule); for hidden peers it risks the hidden
+        // node declaring rizer dead before the writes complete.
+        //
+        // publish_type derives from `DFLAG_PUBLISHED` (dist_util.erl ~915-921):
+        //   hidden = DFLAG_PUBLISHED not set in negotiated flags.
+        use rizer_erldist::DFlag;
         let tick_interval = state.tick.tick_interval();
         let now2 = state.tick.clock_now();
-        if now2 >= state.last_write_at + tick_interval && state.write_buf.is_empty() {
+        let tick_due = now2 >= state.last_write_at + tick_interval;
+        let peer_is_hidden = !state.negotiated_flags.contains(DFlag::Published);
+        let nothing_read_since_last_tick =
+            state.bytes_received == state.bytes_received_at_last_tick;
+        let should_tick = tick_due
+            && (state.write_buf.is_empty() || (peer_is_hidden && nothing_read_since_last_tick));
+        if should_tick {
             let tick_bytes = state
                 .connection
                 .as_mut()
@@ -464,13 +497,21 @@ pub fn poll<T: BlockingTransport>(
                 .send_tick();
             match transport.write_all(&tick_bytes) {
                 Ok(()) => {
-                    state.last_write_at = state.tick.clock_now();
+                    let tick_now = state.tick.clock_now();
+                    state.last_write_at = tick_now;
+                    state.bytes_received_at_last_tick = state.bytes_received;
                     state.ticks_sent += 1;
                     state.push_lifecycle(DistConnectionEvent::TickSent);
                 }
                 Err(e) if is_timeout_error(&e) => {
-                    // Could not send tick; queue it.
+                    // Could not send the tick directly; queue it in write_buf
+                    // for the next flush.  Advance last_write_at anyway so the
+                    // tick condition does not re-fire on the very next loop
+                    // iteration (we already decided this tick interval needs a
+                    // tick; queuing it counts).
                     state.write_buf.extend_from_slice(&tick_bytes);
+                    state.last_write_at = state.tick.clock_now();
+                    state.bytes_received_at_last_tick = state.bytes_received;
                 }
                 Err(e) => {
                     // A dedicated keepalive-tick send failed.
@@ -534,10 +575,22 @@ pub fn poll<T: BlockingTransport>(
             }
         };
 
-        // Step 6: feed bytes. Bump `last_read_at` only when `feed_bytes`
-        // produces at least one decoded event, so a peer dribbling single-byte
-        // garbage (no complete frame, no tick) still triggers dead-peer detection.
+        // Step 6: feed bytes.
+        //
+        // `last_read_at` is bumped on ANY successful non-zero read.  OTP's
+        // `send_tick` (dist_util.erl ~1195) resets the tick counter when the
+        // OS-level byte count advances at all (`RDiff = R - Read; RDiff > 0`),
+        // regardless of whether a complete dist frame has been decoded.  A peer
+        // dripping a large message over a high-latency link keeps the OS byte
+        // counter moving even though no frame decodes yet; rizer must honour
+        // the same invariant.
+        //
+        // `last_event_at` remains tied to decoded events (complete frames,
+        // ticks) because it tracks application-layer activity, not transport
+        // liveness.
+        let clock_now = state.tick.clock_now();
         state.bytes_received += n as u64;
+        state.last_read_at = clock_now;
 
         let events = state
             .connection
@@ -546,8 +599,6 @@ pub fn poll<T: BlockingTransport>(
             .feed_bytes(&state.read_buf[..n]);
 
         if !events.is_empty() {
-            let clock_now = state.tick.clock_now();
-            state.last_read_at = clock_now;
             state.last_event_at = Some(clock_now);
         }
 
@@ -696,11 +747,20 @@ pub fn send_blocking<T: BlockingTransport>(
             }
             Ok(()) => {
                 // Partial flush; keep looping with a short poll.
+                // Propagate connection-down signals immediately rather than
+                // spinning to the write deadline: OTP's con_loop exits on
+                // `not_responding` without waiting (dist_util.erl ~655-659).
+                // CAUTION: use SEPARATE match arms -- `Ok(()) | Err(_) if cond`
+                // applies the guard to the whole |-pattern and would swallow
+                // real I/O errors.
                 let poll_dur = state
                     .tick
                     .poll_interval
                     .min(deadline.saturating_duration_since(Instant::now()));
-                let _ = poll(state, transport, poll_dur);
+                match poll(state, transport, poll_dur) {
+                    Ok(_events) => {}
+                    Err(e) => return Err(e),
+                }
             }
             Err(e) if is_timeout_error(&e) => {
                 if Instant::now() >= deadline {
@@ -708,11 +768,15 @@ pub fn send_blocking<T: BlockingTransport>(
                         stage: TimeoutStage::Write,
                     });
                 }
+                // Same: propagate connection-down signals from the poll call.
                 let poll_dur = state
                     .tick
                     .poll_interval
                     .min(deadline.saturating_duration_since(Instant::now()));
-                let _ = poll(state, transport, poll_dur);
+                match poll(state, transport, poll_dur) {
+                    Ok(_events) => {}
+                    Err(e) => return Err(e),
+                }
             }
             Err(e) => return Err(DriverError::Write { source: e }),
         }
@@ -972,13 +1036,401 @@ pub fn close<T: BlockingTransport>(
 
 #[cfg(test)]
 mod tests {
-    use super::{health_reply_matches, probe_identity};
-    use rizer_erldist::DistMessage;
+    use super::{BlockingDistState, health_reply_matches, poll, probe_identity, send_blocking};
+    use crate::clock::ClockSource;
+    use crate::tick::TickConfig;
+    use crate::transport::BlockingTransport;
+    use rizer_erldist::{Connection, DFlag, DFlags, DistMessage, PeerInfo};
     use rizer_etf::Term;
-    use rizer_symbols::{Atom, Pid, Ref};
+    use rizer_symbols::{Atom, NodeName, Pid, Ref};
+    use std::cell::{Cell, RefCell};
+    use std::collections::VecDeque;
+    use std::io;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
     fn local() -> Atom {
         "me@127.0.0.1".parse().expect("valid atom")
+    }
+
+    // -----------------------------------------------------------------------
+    // Shared test infrastructure
+    // -----------------------------------------------------------------------
+
+    /// A controllable clock for injecting into `TickConfig`.
+    ///
+    /// Tests drive time forward by calling `advance(delta)` rather than
+    /// sleeping; the driver reads time through `TickConfig::clock_now()`.
+    #[derive(Clone)]
+    struct FakeClock {
+        now: Arc<Mutex<Instant>>,
+    }
+
+    impl FakeClock {
+        fn new(now: Instant) -> (Self, Arc<Mutex<Instant>>) {
+            let shared = Arc::new(Mutex::new(now));
+            (
+                Self {
+                    now: shared.clone(),
+                },
+                shared,
+            )
+        }
+
+        fn advance(shared: &Arc<Mutex<Instant>>, delta: Duration) {
+            *shared.lock().unwrap() += delta;
+        }
+    }
+
+    impl ClockSource for FakeClock {
+        fn now(&self) -> Instant {
+            *self.now.lock().unwrap()
+        }
+    }
+
+    /// A scripted `BlockingTransport` for driver unit tests.
+    ///
+    /// Reads return queued byte slices one at a time; writes are silently
+    /// accepted. Timeout-setting calls are no-ops.
+    struct ScriptedTransport {
+        /// Bytes to return from successive `read` calls. Each `read`
+        /// returns at most one entry from the front of the queue.
+        read_queue: RefCell<VecDeque<io::Result<Vec<u8>>>>,
+        /// Accumulated written bytes (for assertions on tick emission).
+        written: RefCell<Vec<u8>>,
+        /// Whether `write_all` calls should fail.
+        write_fail: bool,
+        /// Whether `write` calls (try_flush) should timeout.
+        write_timeout_all: bool,
+        saved_write_timeout: Cell<Option<Duration>>,
+    }
+
+    impl ScriptedTransport {
+        /// No reads queued, writes succeed.
+        fn idle() -> Self {
+            Self {
+                read_queue: RefCell::new(VecDeque::new()),
+                written: RefCell::new(Vec::new()),
+                write_fail: false,
+                write_timeout_all: false,
+                saved_write_timeout: Cell::new(None),
+            }
+        }
+
+        /// Queue a single successful read that returns `bytes`.
+        fn with_read(bytes: Vec<u8>) -> Self {
+            let mut q = VecDeque::new();
+            q.push_back(Ok(bytes));
+            // After the scripted bytes, any further reads timeout.
+            Self {
+                read_queue: RefCell::new(q),
+                written: RefCell::new(Vec::new()),
+                write_fail: false,
+                write_timeout_all: false,
+                saved_write_timeout: Cell::new(None),
+            }
+        }
+    }
+
+    impl io::Read for ScriptedTransport {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let mut q = self.read_queue.borrow_mut();
+            match q.pop_front() {
+                Some(Ok(bytes)) => {
+                    let n = bytes.len().min(buf.len());
+                    buf[..n].copy_from_slice(&bytes[..n]);
+                    Ok(n)
+                }
+                Some(Err(e)) => Err(e),
+                None => {
+                    // No more scripted reads: simulate a read timeout so
+                    // `poll` exits gracefully after deadline.
+                    Err(io::Error::from(io::ErrorKind::TimedOut))
+                }
+            }
+        }
+    }
+
+    impl io::Write for ScriptedTransport {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.write_fail {
+                return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+            }
+            if self.write_timeout_all {
+                return Err(io::Error::from(io::ErrorKind::TimedOut));
+            }
+            self.written.borrow_mut().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl BlockingTransport for ScriptedTransport {
+        fn set_read_timeout(&mut self, _t: Option<Duration>) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn set_write_timeout(&mut self, t: Option<Duration>) -> io::Result<()> {
+            self.saved_write_timeout.set(t);
+            Ok(())
+        }
+
+        fn write_timeout(&self) -> io::Result<Option<Duration>> {
+            Ok(self.saved_write_timeout.get())
+        }
+
+        fn shutdown_write(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Build a minimal `BlockingDistState` with an injectable clock.
+    ///
+    /// `peer_flags` are the negotiated flags; pass flags WITH `Published`
+    /// for a visible peer, WITHOUT for a hidden peer.
+    fn make_state(peer_flags: DFlags, clock: FakeClock, now: Instant) -> BlockingDistState {
+        let connection = Connection::establish(peer_flags, 1, 7);
+        let peer_info = PeerInfo {
+            name: NodeName::parse("peer@127.0.0.1").expect("valid"),
+            creation: 7,
+        };
+        let tick = TickConfig {
+            net_ticktime: Duration::from_millis(200),
+            tick_intensity: 4,
+            poll_interval: Duration::from_millis(5),
+            max_pending_writes_bytes: 16 * 1024 * 1024,
+            clock_source: Some(Arc::new(clock)),
+            ..Default::default()
+        };
+        BlockingDistState::new(
+            connection,
+            peer_info,
+            peer_flags,
+            tick,
+            now,
+            NodeName::parse("local@127.0.0.1").expect("valid"),
+            1,
+        )
+    }
+
+    // -----------------------------------------------------------------------
+    // FAILING TEST -- Finding 1
+    //
+    // Before the fix: `last_read_at` is only bumped when `feed_bytes`
+    // produces at least one event. With partial bytes (no complete frame),
+    // `last_read_at` stays at its initial value, so the dead-peer deadline
+    // fires prematurely.
+    //
+    // After the fix: any successful non-zero read must bump `last_read_at`,
+    // independent of whether events were decoded.
+    // -----------------------------------------------------------------------
+
+    /// A peer dripping partial-frame bytes is not declared dead: `last_read_at`
+    /// advances on any non-zero read, even when no complete dist frame decodes.
+    ///
+    /// Fail-when-reverted: if `last_read_at` is only bumped on events,
+    /// `state.last_read_at == before` after feeding partial bytes, and the
+    /// assert fails.
+    #[test]
+    fn partial_read_advances_last_read_at() {
+        let t0 = Instant::now();
+        let (clock, shared) = FakeClock::new(t0);
+        let flags = DFlags::default(); // visible peer, Published included
+        let mut state = make_state(flags, clock, t0);
+
+        // The last_read_at is initialised to `now` at construction; record it.
+        let before = state.last_read_at;
+
+        // Advance the fake clock slightly so the clock reading is strictly
+        // after construction; then deliver 3 bytes that do NOT form a
+        // complete dist frame (a dist frame header is 4 bytes: 4-byte length
+        // prefix then payload; 3 bytes cannot decode even the header).
+        FakeClock::advance(&shared, Duration::from_millis(10));
+        let partial_bytes = vec![0x00, 0x00, 0x10]; // 3 bytes, incomplete header
+
+        let mut transport = ScriptedTransport::with_read(partial_bytes);
+
+        // Run one poll iteration with a short timeout. The scripted read
+        // returns the 3 partial bytes, then times out (no more data).
+        let _ = poll(&mut state, &mut transport, Duration::from_millis(20));
+
+        // After receiving ANY bytes, `last_read_at` must have advanced past
+        // the initial value -- even though no event was decoded.
+        assert!(
+            state.last_read_at > before,
+            "partial bytes must advance last_read_at (dead-peer deadline pushed out); \
+             last_read_at is still at before={before:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // FAILING TEST -- Finding 2
+    //
+    // Before the fix: ticks are only sent when
+    //   `now >= last_write_at + tick_interval && write_buf.is_empty()`.
+    // A hidden peer under sustained writes (write_buf non-empty) never gets
+    // a tick, so the hidden peer declares rizer dead.
+    //
+    // After the fix: when the peer is hidden (negotiated flags do NOT
+    // contain DFlag::Published) AND nothing has been read this cycle
+    // (`bytes_received` hasn't advanced since last tick check / last_read_at
+    // is old), send a tick even when write_buf is non-empty.
+    // -----------------------------------------------------------------------
+
+    /// A hidden peer under sustained writes still receives ticks.
+    ///
+    /// The tick-send attempt may itself timeout (the transport is
+    /// write-stalled), in which case the tick bytes are queued into write_buf
+    /// rather than sent immediately -- but crucially, the tick path IS entered
+    /// for a hidden peer even when write_buf was already non-empty.  The test
+    /// verifies this by checking that write_buf grew by 4 bytes (the queued
+    /// tick frame `[0,0,0,0]`) after the poll.
+    ///
+    /// Fail-when-reverted: if the tick condition still requires
+    /// `write_buf.is_empty()`, the hidden-peer branch is never reached and
+    /// write_buf stays at its initial 3-byte length.
+    #[test]
+    fn hidden_peer_gets_tick_during_active_writes() {
+        let t0 = Instant::now();
+        let (clock, shared) = FakeClock::new(t0);
+        // Hidden peer: flags WITHOUT DFlag::Published.
+        let flags = DFlags::default().clear(DFlag::Published);
+        let mut state = make_state(flags, clock, t0);
+
+        // Put bytes in the write buffer to simulate active writes.
+        state.write_buf.extend_from_slice(&[0x00, 0x01, 0x02]);
+        let write_buf_before = state.write_buf.len(); // 3
+
+        // Advance the clock past tick_interval (200ms / 4 = 50ms).
+        FakeClock::advance(&shared, Duration::from_millis(60));
+
+        // Transport: writes always timeout so the flush stalls and
+        // write_buf stays non-empty. The tick write_all will also timeout,
+        // causing the tick bytes to be queued into write_buf.
+        let mut transport = ScriptedTransport::idle();
+        transport.write_timeout_all = true;
+
+        // Run a poll iteration (very short -- we just want the tick-send step).
+        let _ = poll(&mut state, &mut transport, Duration::from_millis(10));
+
+        // For a hidden peer, the tick-send branch was entered: tick bytes
+        // (4 zero bytes) were queued into write_buf when the direct write
+        // timed out. write_buf must have grown by 4 from its initial size.
+        let write_buf_after = state.write_buf.len();
+        assert_eq!(
+            write_buf_after,
+            write_buf_before + 4,
+            "hidden peer tick must queue 4 bytes into write_buf when direct write \
+             stalls; before={write_buf_before}, after={write_buf_after}"
+        );
+        // The queued tick is the last 4 bytes and must be all-zero.
+        let tail = &state.write_buf[write_buf_before..];
+        assert_eq!(
+            tail,
+            &[0u8, 0, 0, 0],
+            "queued tick frame must be 4 zero bytes; got: {tail:?}"
+        );
+    }
+
+    /// A visible peer under sustained writes does NOT get a spurious tick.
+    ///
+    /// Confirms the hidden-peer special case is not applied to visible peers
+    /// (the existing behavior for visible peers is preserved).
+    #[test]
+    fn visible_peer_no_tick_during_active_writes() {
+        let t0 = Instant::now();
+        let (clock, shared) = FakeClock::new(t0);
+        // Visible peer: flags WITH DFlag::Published.
+        let flags = DFlags::default(); // Published is included in default
+        let mut state = make_state(flags, clock, t0);
+
+        // Put bytes in write_buf and set write_timeout so flush stalls.
+        state.write_buf.extend_from_slice(&[0x00, 0x01, 0x02]);
+        let write_buf_before = state.write_buf.len(); // 3
+
+        // Advance past tick interval.
+        FakeClock::advance(&shared, Duration::from_millis(60));
+
+        let mut transport = ScriptedTransport::idle();
+        transport.write_timeout_all = true;
+
+        let _ = poll(&mut state, &mut transport, Duration::from_millis(10));
+
+        // For a visible peer, the hidden-peer special case must NOT fire:
+        // write_buf must not have grown by a tick frame.
+        let write_buf_after = state.write_buf.len();
+        assert_eq!(
+            write_buf_after, write_buf_before,
+            "visible peer must NOT get a tick queued when write_buf is non-empty; \
+             before={write_buf_before}, after={write_buf_after}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // FAILING TEST -- Finding 3
+    //
+    // Before the fix: `send_blocking` discards `poll`'s result with `let _ =`.
+    // When `poll` returns `PeerNotResponding` the loop spins until its own
+    // deadline fires and returns `Timeout { stage: Write }`.
+    //
+    // After the fix: `send_blocking` captures `poll`'s result; if it indicates
+    // the peer is down, that error is propagated immediately.
+    // -----------------------------------------------------------------------
+
+    /// `send_blocking` to a peer that goes not-responding mid-send surfaces
+    /// `PeerNotResponding`, not `Timeout { stage: Write }`.
+    ///
+    /// Fail-when-reverted: the old `let _ = poll(...)` drops the error and
+    /// the loop returns `Timeout(Write)` instead.
+    #[test]
+    fn send_blocking_propagates_peer_not_responding() {
+        let t0 = Instant::now();
+        let (clock, shared) = FakeClock::new(t0);
+        let flags = DFlags::default();
+        let mut state = make_state(flags, clock, t0);
+
+        // Make the peer appear dead: advance the clock past net_ticktime
+        // (200ms). The next `poll` call inside `send_blocking` will hit
+        // the dead-peer detection branch and emit PeerNotResponding.
+        FakeClock::advance(&shared, Duration::from_millis(250));
+
+        // Transport: write always times out so the flush in send_blocking
+        // stalls and we enter the poll branch.
+        let mut transport = ScriptedTransport::idle();
+        transport.write_timeout_all = true;
+
+        // Build a minimal message.
+        let from_pid = Pid::new(local(), 0, 0, 1);
+        let msg = DistMessage::RegSend {
+            from: from_pid,
+            to_name: "rex".parse::<Atom>().expect("atom"),
+            message: Term::Nil,
+            trace_token: None,
+        };
+
+        // Use a generous deadline so the test would definitely timeout
+        // via write-deadline if the fix is absent, not via the send_blocking
+        // deadline.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let result = send_blocking(&mut state, &mut transport, msg, deadline);
+
+        // Must propagate PeerNotResponding (or the Closed variant that
+        // wraps it), NOT Timeout { stage: Write }.
+        match &result {
+            Err(crate::driver::DriverError::PeerNotResponding) => {
+                // Expected.
+            }
+            Err(crate::driver::DriverError::Closed) => {
+                // Also acceptable: the first poll call emits Closed +
+                // PeerNotResponding; subsequent calls return Closed.
+            }
+            other => {
+                panic!("expected PeerNotResponding or Closed from send_blocking, got: {other:?}")
+            }
+        }
     }
 
     fn a_ref(id: u32) -> Ref {

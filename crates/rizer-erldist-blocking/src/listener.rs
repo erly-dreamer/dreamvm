@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use rizer_erldist::{
     CloseReason, Connection, DFlags, Framing, Handshake, HandshakeEvent, HandshakeIdentity,
-    PeerInfo,
+    PeerInfo, expand_mandatory_25_flag, gen_challenge,
 };
 use rizer_symbols::NodeName;
 
@@ -286,9 +286,9 @@ impl DistListener {
             }
         };
 
-        let connection = handshake.into_connection().expect(
-            "Handshake::into_connection invariant: HandshakeComplete was observed in the loop",
-        );
+        let (connection, remainder) = handshake
+            .into_connection_with_remainder()
+            .expect("Handshake::into_connection_with_remainder invariant: HandshakeComplete was observed in the loop");
 
         stream
             .set_read_timeout(Some(self.options.tick.poll_interval))
@@ -298,7 +298,7 @@ impl DistListener {
             .map_err(|source| DistBlockingError::Write { source })?;
 
         let now = self.options.tick.clock_now();
-        Ok(build_dist_connection(
+        let mut dist_conn = build_dist_connection(
             stream,
             connection,
             peer_info,
@@ -307,7 +307,18 @@ impl DistListener {
             now,
             self.local.node_name.clone(),
             self.local.creation(),
-        ))
+        );
+
+        // Feed any bytes the peer pipelined after the final challenge_reply frame.
+        if !remainder.is_empty()
+            && let Some(conn) = dist_conn.state.connection.as_mut()
+        {
+            for event in conn.feed_bytes(&remainder) {
+                dist_conn.state.event_queue.push_back(event);
+            }
+        }
+
+        Ok(dist_conn)
     }
 
     /// Dispatch initial handshake events from `feed_bytes` back to the stream.
@@ -391,17 +402,19 @@ impl DistListener {
         } else {
             DFlags::default().bits()
         };
-        let peer_flags = DFlags::from_bits(peer_flags_bits);
+        // Apply expand_mandatory_25_flag before intersecting, mirroring the main
+        // state-machine path (dist_util.erl:expand_mandatory_25_flag/1 ~248-256).
+        // A peer that sets DFLAG_MANDATORY_25_DIGEST without the individual flags
+        // is asserting they are all set; skipping expansion silently drops them.
+        let expanded_peer_flags_bits = expand_mandatory_25_flag(peer_flags_bits);
+        let peer_flags = DFlags::from_bits(expanded_peer_flags_bits);
 
         // Negotiate flags: intersection with local flags.
         let local_flags = self.local.dflags;
         let negotiated_flags = DFlags::from_bits(local_flags.bits() & peer_flags.bits());
 
-        // Generate a challenge from system time subsec nanos.
-        let challenge: u32 = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .subsec_nanos();
+        // Use the canonical challenge generator, matching the main state-machine path.
+        let challenge: u32 = gen_challenge();
 
         let local_name = self.local.node_name.to_string();
         // Send send_challenge.

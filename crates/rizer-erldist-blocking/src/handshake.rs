@@ -5,7 +5,7 @@ use std::time::Instant;
 use rizer_epmd_blocking::{AddressFamily, PortResponse};
 use rizer_erldist::{
     CloseReason, Connection, DFlags, DistError, Framing, Handshake, HandshakeEvent,
-    HandshakeIdentity, PeerInfo,
+    HandshakeIdentity, PeerInfo, expand_mandatory_25_flag, gen_challenge,
 };
 use rizer_symbols::NodeName;
 
@@ -232,12 +232,15 @@ fn run_handshake(
         }
     };
 
-    // `into_connection` only fails before `HandshakeComplete` is observed;
-    // we just observed that event in the loop above, so this is unreachable
-    // by construction. Document the invariant via expect().
-    let connection = handshake.into_connection().expect(
-        "Handshake::into_connection invariant: HandshakeComplete was observed in the loop above",
-    );
+    // Use `into_connection_with_remainder` so any bytes the peer pipelined
+    // immediately after the final `challenge_ack` -- read into the same
+    // 4096-byte chunk -- are not silently dropped.  The returned `remainder`
+    // holds post-handshake bytes buffered inside the Handshake; they are fed
+    // into the Connection before the first steady-state poll so the pipelined
+    // message is delivered rather than lost.
+    let (connection, remainder) = handshake
+        .into_connection_with_remainder()
+        .expect("Handshake::into_connection_with_remainder invariant: HandshakeComplete was observed in the loop above");
 
     // Steady-state timeouts.
     socket
@@ -248,7 +251,7 @@ fn run_handshake(
         .map_err(|source| DistBlockingError::Write { source })?;
 
     let now = options.tick.clock_now();
-    Ok(build_dist_connection(
+    let mut dist_conn = build_dist_connection(
         socket,
         connection,
         peer_info,
@@ -257,7 +260,19 @@ fn run_handshake(
         now,
         local.node_name.clone(),
         local.creation(),
-    ))
+    );
+
+    // If the peer pipelined post-handshake bytes, process them now so they
+    // are available on the first poll rather than waiting for the next read.
+    if !remainder.is_empty()
+        && let Some(conn) = dist_conn.state.connection.as_mut()
+    {
+        for event in conn.feed_bytes(&remainder) {
+            dist_conn.state.event_queue.push_back(event);
+        }
+    }
+
+    Ok(dist_conn)
 }
 
 /// Acceptor handshake logic shared between [`crate::DistListener`] and
@@ -446,9 +461,9 @@ pub(crate) fn run_acceptor_state_machine_inner(
         }
     };
 
-    let connection = handshake
-        .into_connection()
-        .expect("Handshake::into_connection invariant: HandshakeComplete was observed in the loop");
+    let (connection, remainder) = handshake
+        .into_connection_with_remainder()
+        .expect("Handshake::into_connection_with_remainder invariant: HandshakeComplete was observed in the loop");
 
     stream
         .set_read_timeout(Some(options.tick.poll_interval))
@@ -458,7 +473,7 @@ pub(crate) fn run_acceptor_state_machine_inner(
         .map_err(|source| DistBlockingError::Write { source })?;
 
     let now = options.tick.clock_now();
-    Ok(build_dist_connection(
+    let mut dist_conn = build_dist_connection(
         stream,
         connection,
         peer_info,
@@ -467,7 +482,18 @@ pub(crate) fn run_acceptor_state_machine_inner(
         now,
         local.node_name.clone(),
         local.creation(),
-    ))
+    );
+
+    // Feed any bytes the peer pipelined after the final challenge_reply frame.
+    if !remainder.is_empty()
+        && let Some(conn) = dist_conn.state.connection.as_mut()
+    {
+        for event in conn.feed_bytes(&remainder) {
+            dist_conn.state.event_queue.push_back(event);
+        }
+    }
+
+    Ok(dist_conn)
 }
 
 pub(crate) fn run_manual_acceptor_handshake_inner(
@@ -507,13 +533,16 @@ pub(crate) fn run_manual_acceptor_handshake_inner(
     } else {
         DFlags::default().bits()
     };
-    let peer_flags = DFlags::from_bits(peer_flags_bits);
+    // Apply expand_mandatory_25_flag before intersecting, mirroring the main
+    // state-machine path (dist_util.erl:expand_mandatory_25_flag/1 ~248-256).
+    // A peer that sets DFLAG_MANDATORY_25_DIGEST without the individual flags
+    // is asserting they are all set; skipping expansion silently drops them.
+    let expanded_peer_flags_bits = expand_mandatory_25_flag(peer_flags_bits);
+    let peer_flags = DFlags::from_bits(expanded_peer_flags_bits);
     let negotiated_flags = DFlags::from_bits(local.dflags.bits() & peer_flags.bits());
 
-    let challenge: u32 = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .subsec_nanos();
+    // Use the canonical challenge generator, matching the main state-machine path.
+    let challenge: u32 = gen_challenge();
 
     let local_name = local.node_name.to_string();
     let challenge_frame = build_send_challenge_frame(
