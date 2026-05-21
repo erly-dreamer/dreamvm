@@ -82,7 +82,10 @@ pub struct LineEntry {
 /// Decoded `Line` chunk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LineTable {
-    /// Line-table layout version (`0`, `1`, or `2` per OTP).
+    /// Line-table layout version. OTP emits version `0` exclusively
+    /// (hardcoded in `build_line_table/2` in `beam_asm.erl`; the
+    /// second clause in `beam_disasm.erl` is dead). Versions `1`+
+    /// are reserved and not emitted; this decoder rejects them.
     pub version: u32,
     /// Layout-specific flag bits.
     pub flags: u32,
