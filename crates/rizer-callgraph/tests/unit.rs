@@ -465,6 +465,37 @@ fn apply3_with_variable_tail_arg_list_is_dynamic() {
 }
 
 #[test]
+fn apply3_with_improper_literal_tail_is_dynamic() {
+    // erlang:apply('lists', 'reverse', [X | 'foo']) -- the cons spine
+    // terminates in a literal that is neither nil nor a proper list, so
+    // the arg-list length is not statically countable.
+    let arglist = cons(var_atom("X"), lit_atom("foo"));
+    let body = erlang_apply3(lit_atom("lists"), lit_atom("reverse"), arglist);
+    let m = mk_module("m", vec![(fname("f", 0), body)]);
+    let g = build(&m);
+    let f = fref("m", "f", 0);
+    assert_eq!(g.dynamic_count(&f), 1);
+    assert!(g.remote_calls.is_empty());
+}
+
+#[test]
+fn apply2_is_always_dynamic() {
+    // erlang:apply(Fun, Args) applies a fun value; the target is not
+    // statically recoverable from the apply node -> always dynamic. (A
+    // `fun M:F/A` reference is captured separately at its make_fun node.)
+    let body = call(
+        lit_atom("erlang"),
+        lit_atom("apply"),
+        vec![var_atom("Fun"), var_atom("Args")],
+    );
+    let m = mk_module("m", vec![(fname("f", 0), body)]);
+    let g = build(&m);
+    let f = fref("m", "f", 0);
+    assert_eq!(g.dynamic_count(&f), 1);
+    assert!(g.remote_calls.is_empty());
+}
+
+#[test]
 fn apply3_with_cons_spine_counts_correctly() {
     // erlang:apply('lists', 'reverse', [A, B]) -> lists:reverse/2.
     // Arg list is cons(A, cons(B, nil)) -- spine of two cons cells.

@@ -407,6 +407,33 @@ lives in our code (or "N/A: documented only").
 
 ---
 
+## Core Erlang and the compiler
+
+### Core-Erlang optimisation folds `apply/3` and `make_fun` into direct calls; only `no_copt` preserves them
+
+- **Audit:** building or testing analysis over Core Erlang
+  (`+to_core`)? Confirm whether your input is *optimised* or
+  *unoptimised* core. Code that pattern-matches `c_call erlang:apply`
+  / `c_call erlang:make_fun` nodes is dead against optimised core --
+  and any test fixture compiled with the default pipeline will make
+  it *look* dead.
+- **What bit us:** `apply(lists, reverse, [...])` with literal M/F and
+  `fun lists:map/2` both survive as `c_call erlang:apply` /
+  `c_call erlang:make_fun` nodes under `[to_core, binary, no_copt]`
+  (the flags the `rizer-core-erlang` oracle uses), but the default
+  `erlc +to_core` runs `sys_core_fold` and folds them into direct
+  `call 'lists':'reverse'(...)` calls. A scope doc was written
+  assuming the `apply` node always survives; grounding it against the
+  default pipeline first would have shown zero apply nodes and led to
+  the wrong conclusion that the recovery code was unreachable.
+- **Mitigation:** `rizer-callgraph`'s apply/3 + make_fun recovery is
+  tested against the `no_copt` oracle corpus
+  (`crates/xtask/oracles/core-erlang/inputs/apply_refs.erl`); the
+  classification rules in `docs/crates/rizer-callgraph.md` note the
+  `no_copt` dependency explicitly.
+
+---
+
 ## Elixir debug-info (`Dbgi`) shapes
 
 ### `@macrocallback` is NOT a `:macrocallback` debug-info kind -- it folds into the `:callback` stream with a `MACRO-` prefixed name and arity+1

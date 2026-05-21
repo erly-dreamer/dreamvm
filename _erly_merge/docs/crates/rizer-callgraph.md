@@ -181,9 +181,11 @@ For each function body in `Module.defs`, walk the cerl tree.
 Every `Cerl::Call` and `Cerl::Apply` node classifies as
 exactly one of:
 
-- **Static remote.** `Cerl::Call { module: Cerl::Literal(CLiteral { val: Term::Atom(m) }), name: Cerl::Literal(CLiteral { val: Term::Atom(n) }), args }` -- target is `FunctionRef::new(ModuleRef::Erlang(m), n, args.len() as u8)`.
-- **Static local.** `Cerl::Apply { op: Cerl::Var(CVar { name: VarName::FunctionName(fname) }), args }` where `fname` matches a top-level def in this module *or* a letrec-bound function whose body itself binds within this module's def set. v0.1 resolves only the top-level case; letrec-bound local funs are treated as dynamic (engineering reason in *Deferred*).
-- **Dynamic.** Anything else: computed module / name in `Call`, non-fname `op` in `Apply`, calls via fun values, calls to letrec-bound nested funs.
+- **Static remote.** `Cerl::Call { module: Cerl::Literal(CLiteral { val: Term::Atom(m) }), name: Cerl::Literal(CLiteral { val: Term::Atom(n) }), args }` -- target is `FunctionRef::new(ModuleRef::from_atom(m), n, args.len() as u8)`. `from_atom` (not `ModuleRef::Erlang`) so a target like `'Elixir.Foo':bar` is labelled `ModuleRef::Elixir` and `gleam@list`-style atoms `ModuleRef::Gleam`; pure Erlang atoms (`erlang`, `lists`, ...) remain `Erlang`.
+- **Recovered `erlang:apply/3`.** `Cerl::Call` to `erlang:apply` with three args where the module and name args are literal atoms and the argument-list arg has a statically-countable spine (a cons chain terminating in `[]` or a proper-list literal, possibly with variable *elements*) -- target is the recovered `from_atom(M):F/len`. The argument *values* need not be literal; only the spine length (the call arity) must be known. Unrecoverable forms (computed module/name, variable-tailed or improper arg list) classify as *dynamic*, not as an edge to `erlang:apply/3`. The compiler preserves these `apply` nodes only because the oracle compiles with `no_copt`; under optimisation they fold to direct calls.
+- **Recovered `erlang:make_fun/3`.** `Cerl::Call` to `erlang:make_fun` with literal atom module/name and a literal small-integer arity -- the lowering of a `fun M:F/A` reference. Emits a static-remote edge to `from_atom(M):F/A`. A referenced function is reachable, so this is recorded as an edge regardless of whether the fun value is later applied. This subsumes the static `erlang:apply/2` case (the apply node itself is a fun-value application -> dynamic; the static reference is captured here at the `make_fun` node).
+- **Static local.** `Cerl::Apply { op: Cerl::Var(CVar { name: VarName::FunctionName(fname) }), args }` where `fname` matches a top-level def in this module. Letrec-bound local funs are *dynamic* (engineering reason in *Deferred*).
+- **Dynamic.** Anything else: computed module / name in `Call`, unrecoverable `erlang:apply`, non-fname `op` in `Apply`, calls via fun values, calls to letrec-bound nested funs.
 
 Arity is taken from the call site's `args.len()` (truncated to
 `u8::MAX` for the `FunctionRef.arity` field; in practice
@@ -230,46 +232,46 @@ without a consumer.
 
 ### Must build before ready
 
-- **Literal `apply/3` / `apply/2` recognition.** When
-  `erlang:apply/3` or `erlang:apply/2` is called with literal
-  atom arguments and a literal argument list, the call is
-  structurally static and the underlying target is recoverable.
-  v0.1 surfaces these as `Cerl::Call(erlang, apply, ...)` and
-  counts them as edges to `erlang:apply/3` rather than
-  recovering the target MFA. This is in-domain for any
-  callgraph consumer (dead-code detection, HCR impact, language
-  servers all care about these edges); the most OTP-faithful
-  shape is to recognise the literal-arg form and emit the real
-  target edge. The work is self-contained: literal-arg matching
-  in the `Cerl::Call` arm of the tree walk, then emit a
-  `CallEdge::Static` to the recovered `FunctionRef`. Lands
-  before the crate ships ready.
-- **Letrec-bound local-fun resolution.** Core Erlang's
-  `Cerl::Letrec` binds local functions inside an expression;
-  calls to those are `Cerl::Apply` of a `c_var` whose name is
-  a `FunctionName` scoped to the letrec. v0.1 treats them as
-  dynamic. The most OTP-faithful shape is: letrec-bound funs
-  appear as module-private nodes (not exported, not in the
-  top-level `defs` set), edges into them are static, and the
-  walker maintains a name-to-binding stack while descending
-  letrec bodies. The design question ("module-private nodes or
-  anonymous edges?") has an obvious OTP-canonical answer --
-  these are named funs with a lexical scope, so module-private
-  nodes is correct. The work is a lexical-scope walker added to
-  the tree-walk pass. Lands before the crate ships ready.
-- **Cross-language remote-call edge labelling.** A Core Erlang
-  `Cerl::Call` to `'Elixir.Foo':bar` is structurally
-  distinguishable: OTP convention is that Elixir module atoms
-  start with `Elixir.`. v0.1 builds `ModuleRef::Erlang` for
-  every static target, losing the language-level distinction.
-  The most OTP-faithful shape is to call
-  `rizer_symbols::ModuleRef::from_atom` on the target module
-  atom (which already encodes the Erlang/Elixir/Gleam
-  distinction) and emit the resolved `ModuleRef` on the edge.
-  The work is a one-line change in the static-remote arm of
-  the tree walk. Lands before the crate ships ready.
+(None outstanding.) Three in-domain features the deferral-discipline
+scrub reclassified as must-build-before-ready have shipped: literal
+`erlang:apply/3` target recovery, `erlang:make_fun/3` external-fun-
+reference recovery (the OTP-faithful capture of `fun M:F/A`, which
+subsumes the static `apply/2` case), and cross-language remote-edge
+labelling via `ModuleRef::from_atom`. See *Call-classification rules*.
+Letrec-bound local-fun resolution, originally listed here, was
+reclassified to *Deferred* once the cerl shapes were grounded against
+OTP -- see below.
 
 ### Deferred (with engineering reason)
+- **Letrec-bound local-fun resolution.** Calls to `Cerl::Letrec`-bound
+  funs (list/binary-comprehension generators, named funs `fun F(...)
+  -> F(...) end`, nested funs) are classified *dynamic*. Grounding the
+  cerl against OTP (`compile` with `no_copt`) showed the original
+  must-build framing -- "maintain a name-to-binding stack while
+  descending letrec bodies" -- understated the work: the compiler
+  routes both the call site and the self/sibling recursion through
+  *plain-variable `c_let` aliases* (`let Dbl = letrec 'F'/1=... in
+  'F'/1` then `apply Dbl(L)`, and an inner `let F = 'F'/1`), so a
+  call resolves only via *local alias dataflow* over let-bindings, not
+  a lexical-scope stack. Two real blockers, not a costume:
+  *(1) it is dataflow*, which this crate lists as out-of-domain
+  (`-> rizer-dataflow`); *(2) the node identity is an unresolved
+  identity-type fork* -- letrec funs have no top-level/exported
+  identity and the cerl gives them only generated ids
+  (`-lrec/1-fun-0-`), so representing them as nodes needs an
+  anonymous-fun identity in `rizer-symbols` (ADR 0004 territory) with
+  no OTP-canonical shape. That is the legitimate form of "shape
+  uncertain": an identity-type decision, not API ergonomics, and one
+  that genuinely wants a consumer to anchor. Crucially, **the crate's
+  stated consumers lose nothing today**: reachability/dead-code/HCR-
+  impact operate at function/module granularity, and calls *from*
+  letrec bodies to real (top-level/remote) functions are already
+  captured -- the walker descends into letrec def bodies and
+  attributes their calls to the enclosing top-level caller. What is
+  deferred is only intra-function fun-call granularity, which is a
+  dataflow concern. *Trigger:* a dataflow or intra-function analysis
+  consumer (`rizer-dataflow` / `rizer-types`) that anchors the
+  anonymous-fun identity shape.
 - **Cached reverse-edge index.** `direct_callers` and
   `reverse_reachable_from` scan every edge per query; on a deep
   graph the latter is O(V * E). The natural fix is a lazy
@@ -322,9 +324,14 @@ without a consumer.
   `map`, `receive_block`, `records`). The callgraph tests
   load each, build the graph, and assert per-fixture
   expected edges (e.g. `arith:add/2 -> erlang:+/2`,
-  `funs:apply_twice/2` records two dynamic-call sites). No
-  new oracle inputs are added; per ADR 0010 the upstream
-  oracle covers correctness of the typed `Module` values.
+  `funs:apply_twice/2` records two dynamic-call sites). One
+  oracle input (`apply_refs.erl`) was added for the
+  apply/`make_fun`/cross-language recovery paths, which the
+  original eight-fixture corpus does not exercise; it is
+  compiled by the same `gen-core-erlang-oracle` xtask and, per
+  ADR 0010, the upstream oracle still covers correctness of the
+  typed `Module` value -- the callgraph assertions select over
+  it. No callgraph-specific oracle is introduced.
 - Hand-constructed `Module` unit tests cover the call-graph
   shapes the existing real fixtures do not exercise:
   - **mutual-recursion**: two functions calling each other
@@ -444,12 +451,17 @@ typed input; the walker is total.
 
 ## Open questions
 
-1. **Letrec-scope handling.** v0.1 treats letrec-bound local
-   funs as dynamic. The natural shape (a third call kind:
-   `letrec_calls: BTreeMap<FunctionRef, BTreeSet<LetrecFnId>>`)
-   needs a consumer to validate. The forcing function is
-   probably `rizer-types` or a dataflow analyzer, neither of
-   which exists yet.
+1. **Letrec-scope handling.** Letrec-bound local funs are
+   classified dynamic; the *Deferred* section records the two
+   engineering blockers (it is local alias dataflow, and the
+   node-identity shape is an unresolved `rizer-symbols`
+   identity-type fork) and the trigger (a dataflow / intra-
+   function consumer such as `rizer-types`). The open design
+   axis is the representation that consumer will want: a third
+   call kind (`letrec_calls: BTreeMap<FunctionRef,
+   BTreeSet<LetrecFnId>>`) versus module-private synthetic
+   nodes -- resolved on contact with the first consumer, not
+   speculatively.
 2. **Behaviour-callback edges.** A `gen_server`'s
    `handle_call/3` is reachable from `gen_server:call/3` via
    the OTP runtime, not via static call. v0.1 does not
