@@ -17,14 +17,18 @@
 /// A bare atom:
 /// - is non-empty,
 /// - starts with a lowercase ASCII letter (`a`-`z`) or a Latin-1
-///   supplement character in U+00DF (`ß`) through U+00FF (`ÿ`),
+///   lowercase supplement character in U+00DF (`ß`) through U+00FF (`ÿ`),
 ///   excluding U+00F7 (`÷`),
-/// - continues with ASCII alphanumerics, `_`, `@`, or any character
-///   in the same Latin-1 supplement range (U+00DF..=U+00FF, minus `÷`),
+/// - continues with ASCII alphanumerics, `_`, `@`, or any character in
+///   the Latin-1 lowercase supplement range (U+00DF..=U+00FF, minus `÷`)
+///   OR the Latin-1 uppercase supplement range (U+00C0..=U+00DE, minus `×`),
 /// - is not a reserved keyword per [`is_reserved_word`].
 ///
-/// The Latin-1 supplement range matches OTP's `erl_scan` rules:
-/// `erl_scan.erl:638-639` (start) and `erl_scan.erl:836` (continuation).
+/// The Latin-1 supplement ranges match OTP's `erl_scan` rules:
+/// `erl_scan.erl:638` starts atoms with U+00DF..=U+00FF (minus `÷`);
+/// `erl_scan.erl:640` starts variables (not atoms) with U+00C0..=U+00DE
+/// (minus `×`); `erl_scan.erl:836-839` (`scan_name`) accepts BOTH ranges
+/// as continuation characters for both atoms and variables.
 ///
 /// Atom names that fail any of these conditions must be quoted with
 /// single-quotes when emitted as source.
@@ -34,20 +38,39 @@ pub fn is_bare_atom_name(s: &str) -> bool {
     }
     let mut chars = s.chars();
     match chars.next() {
-        Some(c) if c.is_ascii_lowercase() || is_latin1_atom_char(c) => {}
+        Some(c) if c.is_ascii_lowercase() || is_latin1_atom_start_char(c) => {}
         _ => return false,
     }
-    chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '@' || is_latin1_atom_char(c))
+    chars.all(|c| {
+        c.is_ascii_alphanumeric()
+            || c == '_'
+            || c == '@'
+            || is_latin1_atom_start_char(c)
+            || is_latin1_uppercase_supplement_char(c)
+    })
 }
 
-/// Returns `true` for Latin-1 supplement characters that OTP's `erl_scan`
-/// accepts as bare-atom start and continuation characters: the range
+/// Returns `true` for Latin-1 lowercase supplement characters that OTP's
+/// `erl_scan` accepts as bare-atom START and CONTINUATION characters:
 /// U+00DF (`ß`) through U+00FF (`ÿ`), excluding U+00F7 (`÷`).
 ///
-/// Reference: `erl_scan.erl:638-639` (start), `erl_scan.erl:836` (continuation).
+/// Reference: `erl_scan.erl:638` (atom start), `erl_scan.erl:836`
+/// (scan_name continuation).
 #[inline]
-fn is_latin1_atom_char(c: char) -> bool {
+fn is_latin1_atom_start_char(c: char) -> bool {
     ('\u{00df}'..='\u{00ff}').contains(&c) && c != '\u{00f7}'
+}
+
+/// Returns `true` for Latin-1 uppercase supplement characters that OTP's
+/// `erl_scan` accepts as bare-atom (and variable) CONTINUATION characters
+/// only: U+00C0 (`À`) through U+00DE (`Þ`), excluding U+00D7 (`×`).
+///
+/// These characters START variables (not atoms) per `erl_scan.erl:640`,
+/// but `scan_name` (erl_scan.erl:838) accepts them in every non-first
+/// position for both atoms and variables.
+#[inline]
+fn is_latin1_uppercase_supplement_char(c: char) -> bool {
+    ('\u{00c0}'..='\u{00de}').contains(&c) && c != '\u{00d7}'
 }
 
 /// Returns `true` if `s` is one of Erlang's reserved keywords (which
@@ -163,17 +186,37 @@ mod tests {
     }
 
     #[test]
-    fn latin1_range_chars_are_bare_per_otp() {
+    fn latin1_lowercase_range_chars_are_bare_per_otp() {
         // OTP's erl_scan accepts U+00DF (ß) through U+00FF (ÿ), excluding
-        // U+00F7 (÷), as valid bare-atom start AND continuation characters.
-        // erl_scan.erl:638-639 (start), erl_scan.erl:836 (continuation).
+        // U+00F7 (÷), as valid bare-atom START characters (erl_scan.erl:638)
+        // and as bare-atom CONTINUATION characters (erl_scan.erl:836).
         assert!(is_bare_atom_name("\u{00df}foo")); // ß as start
         assert!(is_bare_atom_name("\u{00e9}foo")); // é as start
         assert!(is_bare_atom_name("foo\u{00e9}")); // é as continuation
-        // U+00F7 (÷) is excluded by OTP: must be quoted.
+        // U+00F7 (÷) is excluded by OTP from both positions: must be quoted.
         assert!(!is_bare_atom_name("\u{00f7}foo")); // ÷ start -- excluded
-        // Chars just below ß (U+00DE = Þ) are also outside the valid range.
-        assert!(!is_bare_atom_name("\u{00de}foo")); // Þ -- below ß, not bare
+        assert!(!is_bare_atom_name("foo\u{00f7}")); // ÷ continuation -- excluded
+    }
+
+    #[test]
+    fn latin1_uppercase_range_chars_are_bare_continuation_per_otp() {
+        // OTP's erl_scan:scan_name (erl_scan.erl:838) accepts U+00C0 (À)
+        // through U+00DE (Þ), excluding U+00D7 (×), as bare-atom CONTINUATION
+        // characters. This range is NOT valid at start position for atoms
+        // (erl_scan.erl:640 routes it to scan_variable, not scan_atom).
+        //
+        // Examples: fooÉ (U+00C9), fooÀ (U+00C0), fooÞ (U+00DE) are all
+        // valid bare atoms; foo× (U+00D7) must be quoted.
+        assert!(is_bare_atom_name("foo\u{00c9}")); // É in continuation -- bare
+        assert!(is_bare_atom_name("foo\u{00c0}")); // À in continuation -- bare
+        assert!(is_bare_atom_name("foo\u{00de}")); // Þ in continuation -- bare
+        // U+00D7 (×) is excluded by OTP: must be quoted.
+        assert!(!is_bare_atom_name("foo\u{00d7}")); // × continuation -- excluded
+        // U+00C0..=U+00DE minus U+00D7 may NOT start a bare atom (they start
+        // variables in OTP); check the boundary: Þ as first char is NOT bare.
+        assert!(!is_bare_atom_name("\u{00de}foo")); // Þ at start -- variable, not atom
+        assert!(!is_bare_atom_name("\u{00c0}foo")); // À at start -- variable, not atom
+        assert!(!is_bare_atom_name("\u{00c9}foo")); // É at start -- variable, not atom
     }
 
     #[test]
