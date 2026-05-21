@@ -114,37 +114,19 @@ this loop. See *Last completed*.)
 
 ### Other active threads (parked behind the buildout)
 
-- **Deferral-discipline scrub (full workspace).** The
-  steering correction sharpened `scope-and-completeness.md`:
-  "the API shape is uncertain / we need a consumer to anchor
-  the design" is now an explicit non-blocker (pre-1.0 shape is
-  cheap to change -> ship the most OTP-faithful obvious shape
-  now). `simplicity.md` and `AGENTS.md` updated to match; the
-  costume rule governs speculative ergonomics only, never
-  in-domain functional completeness. Every crate's
-  `Deferred (with engineering reason)` section needs a walk --
-  each entry justified by undone work, shape-uncertainty, or
-  no-anchoring-consumer is either a must-build-before-ready
-  item or honestly out-of-domain.
-  `scope-and-completeness.md`'s existing "Drift: deferred until
-  a consumer surfaces" callout (cprof/eprof control adapters)
-  folds into this sweep. **rizer-erldist is done** (mandatory-
-  flags flipped to must-build; dynamic-names/inflight-hook/
-  ALTACT_SIG moved to pending-implementation; FRAGMENTS kept as
-  the lone honest expensive-but-bounded deferral; typed
-  TraceToken moved out-of-domain -> future `rizer-seqtrace`).
-  The workspace walk is **done**; every in-domain COSTUME is
-  reclassified must-build-before-ready in its crate's scope doc
-  (the highest-value ones are listed in *Now*; `rizer-fprof`
-  aggregation already shipped). The remaining program is building
-  them. Reframe-not-reclassify (real blocker, wording fixed):
-  `-live` async drive loop (blocked on a future `rizer-erldist-tokio`);
-  tls-blocking native-certs (platform CI-matrix gap); epmd-blocking
-  auto-reconnect (creation-drift identity blocker). Out-of-domain:
-  rizer-app-resource-diff (view-over-view, ADR 0010). Ergonomics
-  (leave): cluster-fanout helpers, rpc `async_call` alias, accessor
-  sugar. The recurring shape is template-propagation -- the costume
-  spread the same way the decode-only oracle did, which is why a
+- **Deferral-discipline scrub (full workspace) -- DONE.** The
+  steering correction sharpened `scope-and-completeness.md` /
+  `simplicity.md` / `AGENTS.md` ("shape uncertain / no anchoring
+  consumer" is now an explicit non-blocker; the costume rule
+  governs speculative ergonomics only). The workspace walk is
+  done: every in-domain costume is reclassified
+  must-build-before-ready in its crate's scope doc (the
+  highest-value ones are the *Now* backlog). Honest deferrals kept
+  with real blockers: `-live` async drive loop (future
+  `rizer-erldist-tokio`); tls-blocking native-certs (platform
+  CI-matrix); epmd-blocking auto-reconnect (creation-drift
+  identity). Out-of-domain: rizer-app-resource-diff (ADR 0010).
+  The recurring shape is template-propagation -- which is why the
   periodic cross-cutting audit (below) is the real fix.
 - **Periodic cross-cutting audits (discipline to establish).**
   Three template-propagated holes surfaced in one session -- decode-
@@ -188,35 +170,19 @@ this loop. See *Last completed*.)
   bounded (the canon machinery doesn't exist yet). Interim
   mitigation: erldist hand-asserted byte tests, rpc structural
   assertions. Recorded as erldist Open Q10 + rpc Open Q5.
-- **-live family per-call RPC timeout (~19 crates).** The -live
-  RPC clients hardcode `DEFAULT_RPC_TIMEOUT` with no per-call /
-  per-instance override; declined/deferred on "needs a family-
-  wide convention first" -- the shape-uncertainty costume. OTP's
-  RPC contract (`rpc:call/4`, `gen_server:call/3`) takes an
-  explicit timeout, so this is in-domain, not ergonomics; surfaced
-  by the false-positives re-scan (the first scan wrongly held it).
-  **Decided shape:** a per-instance configurable default --
-  `rpc_timeout: Duration`, builder-set, defaulting to the existing
-  `DEFAULT_RPC_TIMEOUT`. The complete usable floor (OTP's
-  per-call-with-default idiom minus the per-call arg); per-call
-  override (`rpc:call/5` parity) is a documented refinement,
-  deferred with a real trigger (a consumer needing mixed timeouts
-  on one client). **But the research found the deeper issue:** all
-  ~18 -live crates DUPLICATE the RPC-client pattern -- each defines
-  its own `DEFAULT_RPC_TIMEOUT`, its own client struct, its own
-  options -- with NO shared base. The timeout gap exists 18x
-  because the pattern was copied 18x (the same template-propagation
-  behind the decode-only oracle and the deferral costumes -- third
-  instance this session). So the timeout fix should NOT be a blind
-  18x field-add (entrenches the duplication, double-work later); it
-  belongs in a **shared -live RPC-client base** that also absorbs
-  the duplicated async-drive-loop and error-mapping patterns. That
-  base is a real architectural decision (what abstraction: a
-  `LiveClient` core + per-crate typed wrappers? how do typed
-  methods compose with shared RPC plumbing?) -- forcing function is
-  met (18x dup + multiple cross-cutting gaps), but it needs a design
-  pass, not a rushed extraction. NEXT: design the shared -live base;
-  land `rpc_timeout` + the async-loop + error patterns there.
+- **Shared `-live` RPC-client base (~18 crates).** The `-live`
+  clients each duplicate the RPC-client pattern (own
+  `DEFAULT_RPC_TIMEOUT`, own client struct/options) with no shared
+  base -- template-propagation. Two in-domain gaps land there
+  rather than as blind 18x field-adds: a per-instance configurable
+  `rpc_timeout: Duration` (decided shape; OTP's
+  per-call-with-default idiom -- `rpc:call/5` per-call override is a
+  deferred refinement with a real trigger), and the duplicated
+  async-drive-loop + error-mapping. Forcing function met; needs a
+  design pass (what abstraction: a `LiveClient` core + per-crate
+  typed wrappers?), not a rushed extraction. NB: `NodePeerHandle`
+  (ADR-0025) is the *Node-bound* driver; this base is the
+  *standalone* one -- relate the two when designing.
 - **OTP 29 adoption (supported range 26-29).** Policy decision:
   rizer supports OTP 26-29 and fixes whatever surfaces from 29.
   Reactive fixes flow from the BEAM-fidelity audit (which now
