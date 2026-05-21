@@ -156,13 +156,30 @@ namespace), matching OTP's per-incarnation pid/ref uniqueness. This was
 a real modelling shortcut, not just cosmetic.
 
 The `rizer-cover-live` cluster form-patch tests' 60-120s stall is
-now fully root-caused (stale-adapter reuse in `rizer-dist-pool`'s
-`fan_out`/`begin` retry -> net_ticktime dead-detection on a corpse);
-detail and the recommended foundation fix are in
-`docs/crates/rizer-cover-live.md` Open question 0. The fix is a
-deliberate `rizer-dist-pool` change (do not hand out a dead adapter),
-deferred from this session to keep it design-first and verified across
-pool consumers rather than rushed.)
+fixed and the four cluster tests are un-`#[ignore]`d (full suite 8/8,
+~20-25s). Root cause (confirmed against OTP `net_kernel` `accept_pending`):
+the pool connector reconnected under one local node name per peer, so a
+reconnect to a peer still holding our prior `up` connection landed in
+`up_pending` limbo (handshake OK, never serviced/ticked) until the peer's
+own net_ticktime (~60s) evicted the stale entry; the pool marked that
+dead-on-arrival connection `Up` and the first RPC ate net_ticktime. Fix:
+the connector `health_check`s each connection before returning it (rejects
+a dead one in microseconds so the pool retries fresh), and
+`Pool::with_connector`'s contract now documents that connectors must
+return a live connection. Detail in `docs/crates/rizer-cover-live.md`
+Open question 0.
+
+The 11 phase-9.5 BIF `-live` wrappers now expose a configurable per-call
+RPC timeout (`set_rpc_timeout` / `rpc_timeout`, default still 5s) -- a
+production-toolbox completeness gap (tool builders could not tune it) and
+the reason the `rpc_timeout_surfaces_on_no_reply` tests were `#[ignore]`d
+as slow. With the timeout injectable those tests run by default (~0.05s).
+
+Net: every flaky/slow `#[ignore]` in the suite is resolved. The only
+`#[ignore]`s left are the two crashdump `gen_digest` fixture *generators*,
+which are correctly gated (invoked via `cargo xtask ... -- generate
+--ignored`; running them in CI would overwrite committed fixtures). Full
+`just preflight` green.)
 
 ## Eventually
 
