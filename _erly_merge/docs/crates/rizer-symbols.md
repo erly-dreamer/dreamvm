@@ -75,9 +75,12 @@ Identity types and their construction / conversion helpers:
   (tag 90) under `DFLAG_V4_NC`. Fields private; construct via
   `Ref::new(node: Atom, creation: u32, ids: &[u32]) -> Result<Self,
   ConstructionError>`. `ids` length must be `1..=REF_MAX_IDS` (5);
-  all creation values including 0 are accepted (ADR 0012). Trailing zero words in `ids` are
-  normalised away so `Ref::new(n, c, &[1, 2])` and
-  `Ref::new(n, c, &[1, 2, 0, 0, 0])` produce equal values.
+  all creation values including 0 are accepted (ADR 0012). The
+  supplied `ids.len()` is preserved exactly; trailing zero words are
+  NOT stripped. This is load-bearing for OTP alias-pid-refs: OTP's
+  `erts_pid_ref_lookup` rejects refs whose word count differs from
+  `ERTS_PID_REF_NUMBERS`, so `Ref::new(n, c, &[1, 2])` and
+  `Ref::new(n, c, &[1, 2, 0, 0, 0])` produce DIFFERENT (unequal) refs.
   Accessors: `node()`, `creation() -> u32`, `ids() -> &[u32]`
   (returns only the significant slice). The fixed-size internal
   array keeps the type allocation-free.
@@ -134,7 +137,7 @@ per ADR 0004:
   `erl_scan`'s rules: lowercase ASCII first character, ASCII
   alphanumerics / `_` / `@` continuation, not a reserved keyword.
 - `is_reserved_word(name: &str) -> bool` -- the OTP-canonical
-  twenty-eight-keyword set per `erl_scan.erl::reserved_word/1`.
+  twenty-nine-keyword set per `erl_scan.erl::reserved_word/1`.
 - `push_atom_name(out: &mut String, name: &str)` -- canonical
   source-form printer: bare if safe, otherwise single-quoted with
   the standard `\\`, `\'`, `\n`, `\r`, `\t`, `\x{...}` escape
@@ -442,12 +445,12 @@ alternatives are tempting:
   (RFC 952, RFC 5952) is out of scope: OTP's distribution protocol
   carries node names as atoms with no structural constraint on the
   host beyond "it was a valid atom."
-- **`Ref` trailing-zero normalisation.** `Ref::new` strips trailing
-  zero words from the `ids` input so that `&[1, 2]` and
-  `&[1, 2, 0, 0, 0]` produce identical `Ref` values. This makes
-  equality and hashing correct regardless of whether the caller
-  passes a padded or compact slice. A single all-zero word (`&[0]`)
-  is preserved as the minimum valid ref.
+- **`Ref` trailing-zero normalisation.** `Ref::new` preserves input
+  length exactly; trailing zero words are NOT stripped. `&[1, 2]` and
+  `&[1, 2, 0, 0, 0]` produce DIFFERENT `Ref` values with different
+  wire representations. This is load-bearing for OTP alias-pid-refs
+  (`ERTS_PID_REF_NUMBERS = 5` on 64-bit); `erts_pid_ref_lookup` rejects
+  refs whose word count does not match.
 - **Canonical OTP-26 wide forms for `Pid` / `Port` / `Ref`.**
   Once an identity reaches this crate it is in canonical shape;
   consumers never branch on encoding age.

@@ -8,11 +8,14 @@ use crate::ConstructionError;
 
 /// Maximum number of `id` words a [`Ref`] can carry.
 ///
-/// OTP 23-25 used `NEW_REFERENCE_EXT` (tag 114) with a maximum of 4
-/// id words.  OTP 26 made `DFLAG_V4_NC` mandatory, switching to
-/// `NEWER_REFERENCE_EXT` (tag 90) which carries up to 5 words.
-/// The constant is set to 5 to accommodate the expanded OTP 26+ shape;
-/// valid refs from OTP 23-25 will have `len <= 4` and fit within it.
+/// History (verified against OTP source):
+/// - OTP 19: `NEWER_REFERENCE_EXT` (tag 90) and `DFLAG_BIG_CREATION`
+///   introduced (conditional); `ERTS_MAX_REF_NUMBERS` was 3.
+/// - OTP 23: `DFLAG_BIG_CREATION` made mandatory; encoding always uses
+///   tag 90. `ERTS_MAX_REF_NUMBERS` still 3 (external.c:66).
+/// - OTP 24: `DFLAG_V4_NC` introduced; `ERTS_MAX_REF_NUMBERS` raised
+///   from 3 to 5 to support alias-pid-refs.
+/// - OTP 26: `DFLAG_V4_NC` made mandatory (`DFLAG_DIST_MANDATORY_26`).
 pub const REF_MAX_IDS: usize = 5;
 
 /// An Erlang reference in the canonical OTP-26
