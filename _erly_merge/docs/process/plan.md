@@ -47,16 +47,17 @@ per-family on demand (ADR-0025 sequencing), not pending work.
 in-domain features reclassified must-build-before-ready. Highest-value remaining
 by tool-builder-test impact:
 
-- Smaller single-feature gaps (recommended next, in roughly ascending ambiguity):
-  `rizer-config` `sys.config` includes; `rizer-node` TLS *listener*;
+- Smaller single-feature gaps remaining: `rizer-node` TLS *listener*;
   `rizer-hcr-safety` supervision-tree findings. (Done: `rizer-supervisor`
-  `get_callback_module/1`; `rizer-code-server-model` `code:atomic_load/1`.)
-  Each: verify the scope-doc claim against the code first (the overstatement
-  pattern keeps recurring -- crashdump-diff claimed scheduler-reductions /
-  typed-allocator-stats / typed-MFA data the parent crate does not expose; the
-  supervisor doc claimed `get_callback_module` returns `{ok, atom()}` when OTP
-  returns a bare atom; the code-server doc framed atomic_load as auto-purging
-  `would_load` when it is strict / not_purged), then build to the real data.
+  `get_callback_module/1`; `rizer-code-server-model` `code:atomic_load/1`;
+  `rizer-config` `sys.config` include resolution.) Each: verify the scope-doc
+  claim against the code first (the overstatement pattern keeps recurring --
+  crashdump-diff claimed scheduler-reductions / typed-allocator-stats /
+  typed-MFA data the parent crate does not expose; the supervisor doc claimed
+  `get_callback_module` returns `{ok, atom()}` when OTP returns a bare atom;
+  the code-server doc framed atomic_load as auto-purging `would_load` when it
+  is strict / not_purged; rizer-config already surfaced include *paths* and
+  needed only sans-io *resolution*), then build to the real data.
 - **Shared `-live` RPC-client base** (architectural; its own thread below) --
   per-instance `rpc_timeout` + async-loop + error patterns land there.
 
