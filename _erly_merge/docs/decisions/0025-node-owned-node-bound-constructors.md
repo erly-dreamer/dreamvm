@@ -285,3 +285,145 @@ wish depends on the `Node::start_X` surface, not on a per-crate
 - **`docs/stewardship/live-family-shape.md`** -- the shared
   shape every `-live` crate follows; gains the Node-bound
   cross-reference clarification in the scope-doc sweep.
+
+## Amendment (2026-05-21): adapter-borrow shape, real signatures, the `Rpc::self_pid` prerequisite
+
+The original Decision framed each `start_X` as "a short shim:
+allocate a pid, borrow the Node-owned adapter, hand both to the
+family's `with_adapter`," and deferred the adapter-borrow shape to
+"the rizer-node buildout." Grounding the design against the code
+(`node.rs`, `rizer-rpc/src/state.rs`, the `-live` `client.rs`
+files, `rizer-rpc-blocking/src/drive.rs`) surfaced facts the
+"short shim, no code prerequisites" framing missed. The Option-3
+decision (the entry point lives on `Node`) is unchanged; the shim
+is real but it sits on top of three things the original text did
+not name.
+
+### 1. The adapter borrow is a typed `NodePeerHandle`, not a bare borrow
+
+A single dist connection's event stream has exactly one reader.
+A Node-hosted client cannot read the peer socket directly: the
+blocking drive loop (`rizer-rpc-blocking::drive`) feeds *every*
+polled event to its `Rpc`, which silently drops events it does
+not recognise. A Node-hosted client reading the socket would
+therefore consume the Node's own inbound traffic (link/monitor
+signals, sends to the Node's registered pids) and drop it -- the
+Node would lose its own messages during every RPC.
+
+The adapter handed to `with_adapter` is a typed `NodePeerHandle`
+(internal to `rizer-node`) implementing `rizer_erldist::Adapter`:
+
+- `send` writes on the target peer's `PeerEntry.connection`.
+- `poll` reads that peer's socket once, then **split-routes**:
+  events that are this client's RPC replies (`AliasSend`;
+  `SpawnReply` / `MonitorPExit` / `PayloadMonitorPExit`; `Send` /
+  `MonitorP` whose target is the client's `self_pid`) are returned
+  to the client's drive loop; every other event is dispatched into
+  the Node's normal routing via the existing
+  `Node::route_dist_event` path (mailboxes, links, monitors,
+  handlers).
+
+`route_dist_event` is already a per-event entry point decoupled
+from the read loop (`Node::poll` reads a batch, then calls it
+once per event), so split-routing reuses it without rewriting the
+router. The buildout groups the routed-over Node state into an
+internal `NodeCore` (the registries, mailbox manager, peer
+registry, handlers) so both `Node::poll` and `NodePeerHandle::poll`
+can drive it; `Node` retains the lifecycle-only bits (`listener`,
+EPMD, accept/tick) and an `Rc<RefCell<NodeCore>>`. This is a
+field-grouping move, not a logic change.
+
+**Known limitation (test it):** because the handle cannot read the
+client `Rpc`'s private alias index, it returns *all* `AliasSend`
+events to the client. This is sound under the single-threaded,
+one-call-at-a-time model (a client call runs to completion before
+the next; the only interleaved inbound is the Node's own non-alias
+traffic). The edge case is a Node that initiates its own
+alias-based `gen_server:call`s whose replies arrive interleaved
+with a client RPC poll -- those `AliasSend`s would be handed to the
+client `Rpc` (which drops them) instead of routed to the Node. The
+buildout adds a test exercising Node-traffic interleaving and
+documents the constraint; a smarter split (a `Rpc::would_claim`
+predicate, or a rizer-node-side drive loop replacing the generic
+one) is the escape hatch if a consumer hits it.
+
+### 2. Interior mutability: `Rc<RefCell<NodeCore>>`, single-threaded
+
+`with_adapter(adapter: A, ...)` takes the adapter by value and the
+client owns it for its lifetime, so the handle cannot hold
+`&mut Node` (that would exclusively borrow the Node for the whole
+client lifetime, blocking `Node::poll` and any second client).
+The stack is single-threaded by design (`Node::poll(&mut self)`;
+ADR 0002 bans async in this tier; the documented `NodeEngine`
+consumer is single-threaded per instance). The handle therefore
+holds `Rc<RefCell<NodeCore>>`; Node-hosted clients are `!Send`,
+matching BEAM's "message the scheduler, do not lock the node"
+model. Cross-thread use is the actor pattern (a channel to the
+Node's thread), not shared locking.
+
+`Arc<Mutex<Node>>` (serialises everything for false concurrency)
+and per-peer `Arc<Mutex>` + a shared mailbox manager (a
+speculative redesign of a `ready` crate with no consumer demand)
+are both rejected. No re-entrant `RefCell` panic: the handle never
+holds a cell borrow across a blocking socket read or across a
+`route_dist_event` call (each is a discrete `borrow_mut` scope),
+and `route_dist_event` touches only `NodeCore` fields -- it never
+calls back out through an adapter handle.
+
+### 3. Real signatures, and the `Rpc::self_pid` prerequisite
+
+The original `start_rpc(&self, spawn_negotiated) -> (Rpc, Pid)`
+named no peer; a Node is multi-peer. The corrected surface:
+
+```rust
+impl Node {
+    pub fn start_rpc(&mut self, peer: &NodeName, spawn_negotiated: bool)
+        -> Result<(Rpc, NodePeerHandle, Pid, Mailbox), NodeError>;
+
+    pub fn start_process_info_live(&mut self, peer: &NodeName)
+        -> Result<(ProcessInfoLive<NodePeerHandle>, Pid, Mailbox), NodeError>;
+    // ... one per family; `spawn_negotiated` derived from the
+    //     peer's negotiated DFlags for the `-live` families ...
+}
+```
+
+Changes from the original: `peer: &NodeName` added; fallible
+(the peer may not be connected -- `NodeError::PeerNotConnected`);
+the allocated `Mailbox` returned alongside the `Pid` (the
+constructor already creates it). `start_rpc` returns the
+`NodePeerHandle` too, since a bare `Rpc` has no adapter to drive;
+the `-live` families bundle handle + rpc inside the client, so
+they return only `(Client, Pid, Mailbox)`.
+
+**Prerequisite (`rizer-rpc`, layer 4, additive): `Rpc::with_self_pid`.**
+`Rpc::new` synthesises `self_pid` from a process-global
+`NEXT_RPC_INSTANCE` counter (`state.rs:352`); there is no way to
+bind it to a Node-allocated pid. ADR 0022/0024's promise that the
+Node-bound pid is "real" for peer-side `process_info` and
+`group_leader`-based IO routing is therefore **unmet by the
+current `Rpc`** -- the wire `from`/`group_leader` is an
+instance-counter pid the Node never registered. The buildout adds
+`Rpc::with_self_pid(local, spawn_negotiated, self_pid)` so the
+Node-bound path sets `Rpc::self_pid == allocate_client_pid()`'s
+pid, making the wire identity a real registered pid and the
+split-routing key (`self_pid`) coherent.
+
+### 4. `allocate_client_pid` placement
+
+`allocate_client_pid` is a composite over the process registry
+*and* the mailbox manager (allocate a pid, create its mailbox), so
+it lives on `NodeCore`, not on `ProcessRegistry` alone (the
+registry cannot see the mailbox manager). `MailboxManager` gains an
+`unsubscribe` for the client-drop path (`impl Drop for
+NodePeerHandle` unregisters the pid). `docs/crates/rizer-node.md`'s
+"the registry exposes `allocate_client_pid()`" is corrected to
+name `NodeCore`.
+
+### 5. Scope correction
+
+`rizer-cover-live` is borrow-based (`&mut Adapter`, like
+`rizer-cluster::Session`), not an owned-adapter `XLive`; it has no
+`with_adapter(A, Rpc, PeerInfo)` seat and is **out of scope** for
+`start_X` (consistent with this ADR's existing exclusion of
+`Session`). The `start_X` sweep covers `rizer-rpc` and the
+owned-adapter `-live` families only.

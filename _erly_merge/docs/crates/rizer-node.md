@@ -1048,15 +1048,33 @@ given family, that family's `start_X` ships. Treat the list
 below as a forward declaration of the API shape; do not read it
 as part of the current Public surface.
 
-Per ADR 0025, `rizer-node` will expose one constructor method
-per hostable client family. Each method will be a short shim:
-allocate a client pid via the process registry, borrow the
-Node-owned adapter, hand both to the family's `with_adapter`
-entry point, and return the configured client plus the
-allocated pid.
+Per ADR 0025 (and its 2026-05-21 amendment, which grounded the
+design against the code and corrected the original "short shim, no
+prerequisites" framing), `rizer-node` exposes one constructor
+method per hostable owned-adapter client family. Each method:
+allocate a client pid + mailbox via `NodeCore::allocate_client_pid`,
+build the family's `Rpc` with that pid via the new
+`Rpc::with_self_pid` (so the wire identity is a real registered
+pid), construct a `NodePeerHandle` (an internal `Adapter` impl over
+`Rc<RefCell<NodeCore>>` that split-routes inbound -- RPC replies to
+the client, all other events to the Node's `route_dist_event`), and
+hand it to the family's existing `with_adapter`. See the ADR
+amendment for the full driving-model, interior-mutability, and
+split-routing rationale.
 
-- `Node::start_rpc(&self, spawn_negotiated: bool) -> (Rpc, Pid)`
-  -- the canonical RPC client.
+The real signatures take a target `&NodeName` (a Node is
+multi-peer), are fallible (the peer may not be connected), and
+return the allocated `Mailbox` alongside the `Pid`:
+
+- `Node::start_rpc(&mut self, peer: &NodeName, spawn_negotiated: bool)
+  -> Result<(Rpc, NodePeerHandle, Pid, Mailbox), NodeError>`
+  -- the canonical RPC client (returns the handle too, since a bare
+  `Rpc` has no adapter to drive).
+- The `-live` families return
+  `Result<(XLive<NodePeerHandle>, Pid, Mailbox), NodeError>` and
+  derive `spawn_negotiated` from the peer's negotiated DFlags. The
+  per-family lines below show the family shape, not the literal
+  full signature:
 - `Node::start_app_runtime_live(&self) -> (AppRuntimeLive, Pid)`
 - `Node::start_cluster_live(&self) -> (ClusterLive, Pid)`
 - `Node::start_code_live(&self) -> (CodeLive, Pid)`
@@ -1077,15 +1095,21 @@ allocated pid.
 - `Node::start_system_info_live(&self) -> (SystemInfoLive, Pid)`
 - `Node::start_trace_live(&self) -> (TraceLive, Pid)`
 
-The exact extra arguments per family (peer, cookie, adapter
-options, family-specific config) follow each family's
-`with_adapter` signature; the methods above are the canonical
-surface shape, not the literal full signatures. The adapter-
-borrow primitive each method uses is internal to `rizer-node`
-(per ADR 0025; the shape -- `&mut Adapter`, `Rc<RefCell<...>>`,
-typed handle -- is settled in this crate's buildout). New
-client families adopt the same `Node::start_X[_live]` pattern
-from day one in their scope docs.
+The adapter-borrow shape ADR 0025 deferred is resolved (amendment):
+`NodePeerHandle`, an `Adapter` impl over `Rc<RefCell<NodeCore>>`,
+internal to `rizer-node`. Node-hosted clients are `!Send`
+(single-threaded by design; cross-thread use is the actor pattern,
+not shared locking). New owned-adapter client families adopt the
+same `Node::start_X[_live]` pattern from day one.
+
+**Out of scope for `start_X`:** borrow-based, `Session`-style
+crates that take `&mut Adapter` rather than owning one (no
+`with_adapter(A, Rpc, PeerInfo)` seat) -- confirmed for
+`rizer-cover-live`, and the same test applies to
+`rizer-cluster-live` when it ships. These follow `rizer-cluster`'s
+borrow model, which ADR 0024/0025 already exclude. The
+`start_cluster_live` line above is provisional pending that crate's
+shape.
 
 ### Internal subsystems
 
