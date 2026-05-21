@@ -724,6 +724,39 @@ fn drop_after_peer_closed_does_not_panic() {
     drop(conn);
 }
 
+/// A peer EOF (clean socket close after handshake) surfaces on the next poll
+/// as `DistEvent::Closed { reason: ConnectionClosed }` -- the OTP
+/// `connection_closed` analogue. Pins the driver's read-EOF -> reason mapping;
+/// `dead_peer_detection` pins the `NetTickTimeout` (silence) path separately.
+#[test]
+fn peer_eof_surfaces_connection_closed() {
+    let (addr, _handle) = spawn_harness(|mut stream| {
+        do_harness_handshake(&mut stream, "peer@127.0.0.1");
+        drop(stream); // clean close immediately after the handshake
+        Vec::new()
+    });
+
+    let opts = fast_tick_opts(addr);
+    let mut conn =
+        connect_at(addr, &local_identity(), &peer_name(), COOKIE, &opts).expect("connect");
+
+    // The first poll that observes the EOF emits Closed { ConnectionClosed }.
+    // The read returns 0 well before net_ticktime, so this is the read path,
+    // not the dead-peer path.
+    let events = conn
+        .poll(Duration::from_secs(2))
+        .expect("first poll should emit Closed event");
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            DistEvent::Closed {
+                reason: NodeDownReason::ConnectionClosed
+            }
+        )),
+        "peer EOF should surface DistEvent::Closed {{ ConnectionClosed }}; got: {events:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Test 12: per-error-variant coverage
 // Tests for DistBlockingError variants not covered above.
