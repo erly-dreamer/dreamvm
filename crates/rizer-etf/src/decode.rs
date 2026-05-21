@@ -216,7 +216,9 @@ impl<'a, 'b> Decoder<'a, 'b> {
             tag::ATOM_CACHE_REF => {
                 // ATOM_CACHE_REF in an atom position inside a compound term
                 // (Pid node, Port node, Ref node, NewFun module/function).
-                // Resolve inline when an attab is available; otherwise error.
+                // Resolve inline when an attab is available; otherwise surface
+                // AtomCacheRef so callers see the same error from any ATOM_CACHE_REF
+                // path (top-level in decode_for_tag or nested here).
                 let tix = self.read_u8()? as usize;
                 if let Some(attab) = self.attab {
                     attab
@@ -224,7 +226,7 @@ impl<'a, 'b> Decoder<'a, 'b> {
                         .cloned()
                         .ok_or(DecodeError::InvalidAtomCacheRef { tix: tix as u8 })
                 } else {
-                    Err(DecodeError::UnknownTag(t))
+                    Err(DecodeError::AtomCacheRef)
                 }
             }
             tag::ATOM_UTF8_EXT => {

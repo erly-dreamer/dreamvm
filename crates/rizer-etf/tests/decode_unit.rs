@@ -653,6 +653,26 @@ fn new_fun_ext_basic() {
 }
 
 // ---------------------------------------------------------------------------
+// AtomCacheRef in node-atom position of an identity term (no attab)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pid_ext_node_atom_cache_ref_without_attab_returns_atom_cache_ref_error() {
+    // PID_EXT where the node position uses ATOM_CACHE_REF (tag 82) with no
+    // attab present. Must surface AtomCacheRef, not UnknownTag(82).
+    let mut v = vec![103]; // PID_EXT
+    v.push(82); // ATOM_CACHE_REF tag
+    v.push(0); // tix byte
+    v.extend_from_slice(&5u32.to_be_bytes()); // id
+    v.extend_from_slice(&0u32.to_be_bytes()); // serial
+    v.push(1u8); // creation
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)).unwrap_err(),
+        DecodeError::AtomCacheRef
+    );
+}
+
+// ---------------------------------------------------------------------------
 // COMPRESSED wrapper
 // ---------------------------------------------------------------------------
 
