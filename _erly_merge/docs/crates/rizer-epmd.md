@@ -388,7 +388,7 @@ registration; `accepted()` must be checked.
 
 ## Test strategy
 
-- **Unit tests.** `tests/epmd_unit.rs` (38 tests). Per-message
+- **Unit tests.** `tests/epmd_unit.rs` (50 tests). Per-message
   encode-success and decode-success with hand-constructed
   canonical bytes for every variant in scope: `ALIVE2_REQ` with
   default and custom version fields, `ALIVE2_X_RESP` (modern)
@@ -404,8 +404,10 @@ registration; `accepted()` must be checked.
   name, name byte length exceeded, name character count exceeded
   (multibyte CJK), name containing nul, unknown NodeType, unknown
   Protocol, malformed names line, unknown kill response, oversized
-  request body. Plus a positive test asserting multibyte names
-  within the two-tier cap are accepted.
+  extra (MAXSYMLEN), oversized request body. Plus positive tests
+  asserting 254-char names pass `PORT_PLEASE2_REQ`, 255-char names
+  pass `ALIVE2_REQ`, max-extra (1020 bytes) passes `ALIVE2_REQ`, and
+  multibyte names within the two-tier cap are accepted.
 - **Captured-bytes real fixtures.** Folded into the differential
   oracle (`tests/fixtures/epmd_oracle.toml`). Each oracle entry
   carries the captured request and response bytes; the oracle
