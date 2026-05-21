@@ -58,6 +58,19 @@ template-propagated classes surface; prune ones that stop recurring.
    claiming work *undone* when it is *done* -- the inverse of normal
    stale-docs. Grep the code; do not take the prose at face value.
 
+   **Now partly mechanized:** the *ready/must-build coherence* half --
+   a `Status: ready` crate must not still list pending "Must build
+   before ready" items -- is enforced by `cargo xtask
+   check-roadmap-status` (part of `preflight`). So this axis no longer
+   needs to hand-check that; focus the sweep on the parts tooling
+   *cannot* catch: must-build items that are secretly already-done
+   (in this crate or a dep), and -- the subtler flavor -- must-build
+   entries whose *described shape* assumes source data or a dependency
+   capability that does not actually exist (e.g. a diff over fields the
+   parent crate doesn't expose; a finding over data that lives in
+   source, not the cited `.app`/`.beam`). Those are judgment calls the
+   gate can't make.
+
 2. **ADR property-claims vs code.** ADRs safely assert *decisions*, but
    when an ADR asserts a *runtime property of the system* (e.g.
    ADR 0024's "the Node-bound pid makes peer-side `process_info` and IO

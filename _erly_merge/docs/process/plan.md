@@ -34,27 +34,27 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**The must-build backlog** (deferral-discipline scrub's in-domain
-reclassifications). Shipped this run: `rizer-callgraph`, `rizer-cluster`,
-`rizer-crashdump-diff`, and the three small single-feature gaps
-(`rizer-supervisor::get_callback_module/1`,
-`rizer-code-server-model::would_atomic_load`,
-`rizer-config::resolved_with`) -- see *Last completed*. `rizer-fprof`
-aggregation shipped earlier.
+**The must-build backlog is cleared, and the `ready` bar is now mechanically
+enforced.** Every `Status: ready` crate's "Must build before ready" section is
+empty/`(None outstanding)`, verified by the new `check-roadmap-status`
+coherence gate (97 crates). The whole-session arc -- ~10 crates that were
+`ready` while carrying outstanding must-build items, all swept honest -- is in
+*Last completed*.
 
-**Remaining backlog work** (each needs a design pass, not a quick wiring --
-the scope docs over-optimised; corrected details in each crate doc):
+**Next major piece: `rizer-rpc-live`** (phase 9.5 candidate, on the roadmap) --
+extract the shared `-live` client base. The survey measured 17 of 19 `-live`
+crates as byte-identical except their error type: a `LiveClient<A: Adapter>`
+core + a `LiveError` trait (`from_connect`/`from_adapter`/`from_rpc_timeout`/
+`from_node_down`) hosts the duplicated `connect`/`with_adapter`/`peer`/`close`/
+`run_rpc` plumbing while each crate keeps its typed error. Drives
+`DistConnection` and `NodePeerHandle` alike. `cover-live` (borrow-based) and the
+`TraceSession`/`CoverSession` lifecycle wrappers stay separate. Forcing function
+met; needs a design pass, then a 17-crate migration -- its own focused effort.
+Per-instance `rpc_timeout` lands here, not as 17 blind field-adds.
 
-- **`rizer-node` TLS listener** -- a Node-internals connection-type refactor
-  (Node is concretely `DistConnection`; inbound TLS needs an abstraction
-  threaded through, generic `Node<A: Adapter>` favoured since OTP `proto_dist`
-  is node-wide). + a TLS-acceptor realotp test with cert fixtures.
-- **`rizer-hcr-safety` supervision findings** -- false premise (child specs
-  live in `supervisor:init/1` source, not `.app` files; `rizer-app-resource`
-  exposes only `mod_callback`). Buildable slice: module == an app's root
-  supervisor `mod_callback`. Deferred slice: child-spec-module detection
-  (blocked on a non-existent source-level child-spec extractor).
-- **Shared `-live` RPC-client base** (architectural; thread below).
+Also on the roadmap as a candidate: **`rizer-childspec`** (phase 10) -- the
+supervisor child-spec source extractor that unblocks hcr-safety's deferred
+child-spec-module finding.
 
 Lower-priority parked candidates (`rizer-cover-report`; anchor-backed
 destructive-verb wrapper; `supervisor:start_child/2`) and the
@@ -62,22 +62,25 @@ OTP-29 / multi-OTP / serde threads remain below.
 
 ## Last completed
 
-**Small single-feature must-build gaps (chunk: 3 crates).** Closed three
-in-domain must-build items, each with an OTP-grounded scope-doc correction
-caught by verifying the doc against code/OTP source before building:
-`rizer-supervisor::get_callback_module/1` (codec + live + realotp; OTP returns
-a *bare atom* via a `sys:get_status/1` wrapper, not `{ok, atom()|undefined}`),
-`rizer-code-server-model::would_atomic_load` (`code:atomic_load/1` is *strict* /
-`not_purged`, not auto-purging -- it aborts where `would_load` would
-auto-purge), and `rizer-config::SysConfig::resolved_with` (sans-io
-caller-supplied resolver; OTP `check_conf_sys/4` is positional, one-level /
-non-recursive, last-wins -- nested includes surface as a typed `NestedInclude`
-error). The two remaining backlog "gaps" (rizer-node TLS listener,
-rizer-hcr-safety supervision-tree) were investigated and **reclassified out of
-the small-gaps bucket** -- both scope docs were over-optimistic (a Node
-connection-type refactor; a false "child specs are in .app files" premise) and
-now carry corrected must-build entries describing the real design work. All
-gates green; full `just preflight` green earlier in the session (5938 tests).
+**Must-build backlog sweep + the ready/must-build coherence gate (multi-chunk
+session).** Closed every in-domain must-build item across the workspace and
+made `ready` honest, mechanically:
+- **Builds:** `rizer-callgraph` (apply/3 + make_fun + cross-language),
+  `rizer-crashdump-diff` (4 diff axes), `rizer-supervisor::get_callback_module/1`,
+  `rizer-code-server-model::would_atomic_load`, `rizer-config::resolved_with`,
+  `rizer-app-resource` (typed `ApiSurface`), `rizer-erldist-tls-blocking`
+  (in-memory PEM + OCSP stapling), `rizer-hcr-safety`
+  (`ApplicationCallbackModuleUpgraded` finding), and `rizer-node` (inbound TLS
+  via the `PeerConn` enum + node-side EPMD).
+- **The pattern:** verifying each scope doc against code/OTP-source *before*
+  building caught a wrong premise on *every* item -- in two flavors (work
+  already done; a claimed data-shape/dependency that doesn't exist). Each was
+  reconciled in its crate doc with the OTP grounding.
+- **The integrity gate:** `cargo xtask check-roadmap-status` now fails any
+  `ready` crate with a pending must-build section. ~10 crates had violated this
+  silently; all now honest. ADR 0005's prose discipline finally has teeth.
+- **Roadmap:** added `rizer-childspec` + `rizer-rpc-live` candidates.
+All gates green; full `just preflight` green (5938+ tests).
 
 ## Up next
 
