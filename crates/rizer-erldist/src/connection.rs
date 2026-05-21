@@ -1135,14 +1135,22 @@ fn encode_dist_message(msg: DistMessage) -> (Term, Option<Term>) {
             (tuple, None)
         }
 
-        // Op 2/12: SEND / SEND_TT -- {op, nil, ToPid[, Token]} + payload
+        // Op 2/12: SEND / SEND_TT -- {op, am_Empty, ToPid[, Token]} + payload
+        //
+        // OTP uses `am_Empty` (the empty atom `''`) for the Unused sentinel
+        // field in DOP_SEND / DOP_SEND_TT.  See dist.c:1692 where OTP sets
+        // `sender_id = am_Empty` for the DOP_SEND path.  NIL_EXT (tag 106,
+        // the empty list) is the wrong encoding; OTP asserts `tuple[2] ==
+        // am_Empty` on receive (dist.c:2534).
         DistMessage::Send {
             to,
             message,
             trace_token,
         } => {
             let op = if trace_token.is_some() { 12u8 } else { 2u8 };
-            let mut fields = vec![Term::SmallInteger(op), Term::Nil, Term::Pid(to)];
+            let am_empty =
+                Term::Atom(rizer_symbols::Atom::from_utf8(b"").expect("empty atom is valid"));
+            let mut fields = vec![Term::SmallInteger(op), am_empty, Term::Pid(to)];
             if let Some(token) = trace_token {
                 fields.push(token);
             }
@@ -1177,7 +1185,10 @@ fn encode_dist_message(msg: DistMessage) -> (Term, Option<Term>) {
             (Term::Tuple(fields), None)
         }
 
-        // Op 6/16: REG_SEND / REG_SEND_TT -- {op, FromPid, nil, ToName[, Token]} + payload
+        // Op 6/16: REG_SEND / REG_SEND_TT -- {op, FromPid, am_Empty, ToName[, Token]} + payload
+        //
+        // OTP uses `am_Empty` for the Cookie sentinel field in DOP_REG_SEND /
+        // DOP_REG_SEND_TT.  See dist.c:1672-1673 `TUPLE4(..., am_Empty, remote)`.
         DistMessage::RegSend {
             from,
             to_name,
@@ -1185,10 +1196,12 @@ fn encode_dist_message(msg: DistMessage) -> (Term, Option<Term>) {
             trace_token,
         } => {
             let op = if trace_token.is_some() { 16u8 } else { 6u8 };
+            let am_empty =
+                Term::Atom(rizer_symbols::Atom::from_utf8(b"").expect("empty atom is valid"));
             let mut fields = vec![
                 Term::SmallInteger(op),
                 Term::Pid(from),
-                Term::Nil,
+                am_empty,
                 Term::Atom(to_name),
             ];
             if let Some(token) = trace_token {

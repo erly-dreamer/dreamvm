@@ -3315,3 +3315,187 @@ fn two_in_flight_calls_replies_arrive_reversed_no_cross_talk() {
     // Suppress unused warning if DFlags / DFlag drift removes the import.
     let _ = DFlags::default().contains(DFlag::Alias);
 }
+
+// ---------------------------------------------------------------------------
+// Wire-fidelity: SEND / REG_SEND unused field must encode as am_Empty
+// ---------------------------------------------------------------------------
+
+/// OTP encodes the Unused/Cookie sentinel field in SEND (op 2 / 12) as
+/// `am_Empty` -- the empty atom `''` (SMALL_ATOM_UTF8_EXT tag 119, length 0).
+/// This test pins the encoder output: the second element of the control tuple
+/// must be the empty atom, not NIL_EXT (tag 106, the empty list).
+///
+/// Reference: dist.c:1692 `sender_id = am_Empty` for the DOP_SEND path.
+///
+/// Fails before the fix because the encoder uses `Term::Nil` there.
+#[test]
+fn send_unused_field_is_empty_atom_not_nil() {
+    use rizer_erldist::{DFlag, DFlags, HandshakeIdentity, HandshakeRole};
+
+    // Build a no-cache connection so the encoded control tuple is a plain
+    // ETF term without atom-cache substitution -- easier to inspect raw bytes.
+    fn make_no_cache_identity(name: &str, creation: u32, role: HandshakeRole) -> HandshakeIdentity {
+        let flags = DFlags::default().clear(DFlag::DistHdrAtomCache);
+        HandshakeIdentity::new(
+            rizer_symbols::NodeName::parse(name).expect("valid"),
+            creation,
+            role,
+            flags,
+        )
+    }
+
+    let init_id = make_no_cache_identity("a@localhost", 1, HandshakeRole::Initiator);
+    let peer_name = rizer_symbols::NodeName::parse("b@localhost").expect("valid");
+    let cookie = "testcookie";
+    let (mut initiator, init_bytes) =
+        Handshake::with_initiate_challenge(init_id, peer_name, cookie, 2, 12345678);
+    let acc_id = make_no_cache_identity("b@localhost", 2, HandshakeRole::Acceptor);
+    let mut acceptor = Handshake::with_accept_challenge(acc_id, cookie, 87654321);
+    let acc_evts = acceptor.feed_bytes(&init_bytes);
+    let mut acc_write: Vec<u8> = Vec::new();
+    for e in &acc_evts {
+        if let HandshakeEvent::WriteBytes(b) = e {
+            acc_write.extend_from_slice(b);
+        }
+    }
+    let init_evts = initiator.feed_bytes(&acc_write);
+    let mut init_write: Vec<u8> = Vec::new();
+    for e in &init_evts {
+        if let HandshakeEvent::WriteBytes(b) = e {
+            init_write.extend_from_slice(b);
+        }
+    }
+    let acc_evts2 = acceptor.feed_bytes(&init_write);
+    let mut acc_write2: Vec<u8> = Vec::new();
+    for e in &acc_evts2 {
+        if let HandshakeEvent::WriteBytes(b) = e {
+            acc_write2.extend_from_slice(b);
+        }
+    }
+    let _ = initiator.feed_bytes(&acc_write2);
+    let mut conn = initiator.into_connection().expect("handshake complete");
+
+    let pid = make_pid("a@host", 1, 0, 1);
+    let msg = DistMessage::Send {
+        to: pid,
+        message: Term::SmallInteger(42),
+        trace_token: None,
+    };
+    let frame = conn.send(msg).expect("encode");
+
+    // Frame layout: [len:u32]['p'][131][ETF control tuple bytes...]
+    // Control tuple is SMALL_TUPLE_EXT {104, 3} followed by 3 elements.
+    // Element 0: op 2 as SMALL_INTEGER_EXT {97, 2}
+    // Element 1: Unused -- must be SMALL_ATOM_UTF8_EXT {119, 0}, NOT NIL_EXT {106}
+    let body = &frame[4..]; // strip length prefix
+    assert_eq!(body[0], b'p', "expect PASS_THROUGH tag");
+    assert_eq!(body[1], 131, "expect VERSION_MAGIC after 'p'");
+    // ETF bytes start at body[2]: SMALL_TUPLE_EXT 104, arity 3
+    assert_eq!(body[2], 104, "control must be SMALL_TUPLE_EXT (104)");
+    assert_eq!(body[3], 3, "control arity must be 3 for SEND");
+    // Element 0: SMALL_INTEGER_EXT (97) value 2
+    assert_eq!(body[4], 97, "op must be SMALL_INTEGER_EXT (97)");
+    assert_eq!(body[5], 2, "op value must be 2 (DOP_SEND)");
+    // Element 1: the Unused sentinel -- must be SMALL_ATOM_UTF8_EXT (119), not NIL_EXT (106)
+    assert_ne!(
+        body[6], 106,
+        "Unused sentinel must NOT be NIL_EXT (106) -- OTP uses am_Empty (empty atom)"
+    );
+    assert_eq!(
+        body[6], 119,
+        "Unused sentinel must be SMALL_ATOM_UTF8_EXT (119)"
+    );
+    assert_eq!(body[7], 0, "empty atom must have length 0");
+}
+
+/// OTP encodes the Cookie sentinel in REG_SEND (op 6 / 16) as `am_Empty`.
+/// This test pins the encoder output: the third element of the control tuple
+/// must be the empty atom, not NIL_EXT.
+///
+/// Reference: dist.c:1672-1673 `TUPLE4(..., am_Empty, remote)`.
+///
+/// Fails before the fix because the encoder uses `Term::Nil` there.
+#[test]
+fn reg_send_cookie_field_is_empty_atom_not_nil() {
+    use rizer_erldist::{DFlag, DFlags, HandshakeIdentity, HandshakeRole};
+
+    fn make_no_cache_identity(name: &str, creation: u32, role: HandshakeRole) -> HandshakeIdentity {
+        let flags = DFlags::default().clear(DFlag::DistHdrAtomCache);
+        HandshakeIdentity::new(
+            rizer_symbols::NodeName::parse(name).expect("valid"),
+            creation,
+            role,
+            flags,
+        )
+    }
+
+    let init_id = make_no_cache_identity("a@localhost", 1, HandshakeRole::Initiator);
+    let peer_name = rizer_symbols::NodeName::parse("b@localhost").expect("valid");
+    let cookie = "testcookie";
+    let (mut initiator, init_bytes) =
+        Handshake::with_initiate_challenge(init_id, peer_name, cookie, 2, 12345678);
+    let acc_id = make_no_cache_identity("b@localhost", 2, HandshakeRole::Acceptor);
+    let mut acceptor = Handshake::with_accept_challenge(acc_id, cookie, 87654321);
+    let acc_evts = acceptor.feed_bytes(&init_bytes);
+    let mut acc_write: Vec<u8> = Vec::new();
+    for e in &acc_evts {
+        if let HandshakeEvent::WriteBytes(b) = e {
+            acc_write.extend_from_slice(b);
+        }
+    }
+    let init_evts = initiator.feed_bytes(&acc_write);
+    let mut init_write: Vec<u8> = Vec::new();
+    for e in &init_evts {
+        if let HandshakeEvent::WriteBytes(b) = e {
+            init_write.extend_from_slice(b);
+        }
+    }
+    let acc_evts2 = acceptor.feed_bytes(&init_write);
+    let mut acc_write2: Vec<u8> = Vec::new();
+    for e in &acc_evts2 {
+        if let HandshakeEvent::WriteBytes(b) = e {
+            acc_write2.extend_from_slice(b);
+        }
+    }
+    let _ = initiator.feed_bytes(&acc_write2);
+    let mut conn = initiator.into_connection().expect("handshake complete");
+
+    let from = make_pid("a@host", 1, 0, 1);
+    let to_name = make_atom("my_server");
+    let msg = DistMessage::RegSend {
+        from,
+        to_name,
+        message: Term::SmallInteger(1),
+        trace_token: None,
+    };
+    let frame = conn.send(msg).expect("encode");
+
+    // Frame: [len:u32]['p'][131][SMALL_TUPLE_EXT 104, 4, <elems>...]
+    // Element 0: op 6 (SMALL_INTEGER_EXT 97, 6)
+    // Element 1: FromPid (NEW_PID_EXT 88, ...)
+    // Element 2: Cookie -- must be SMALL_ATOM_UTF8_EXT (119), not NIL_EXT (106)
+    let body = &frame[4..];
+    assert_eq!(body[0], b'p', "expect PASS_THROUGH tag");
+    assert_eq!(body[1], 131, "expect VERSION_MAGIC");
+    assert_eq!(body[2], 104, "control must be SMALL_TUPLE_EXT (104)");
+    assert_eq!(body[3], 4, "control arity must be 4 for REG_SEND");
+    // Op is SMALL_INTEGER_EXT (97), value 6
+    assert_eq!(body[4], 97, "op tag");
+    assert_eq!(body[5], 6, "op value must be 6 (DOP_REG_SEND)");
+    // Element 1 is a NewPID (tag 88). Skip past it to find element 2.
+    // NEW_PID_EXT layout: tag(1) + node_atom(var) + id(4) + serial(4) + creation(4)
+    // node_atom: SMALL_ATOM_UTF8_EXT(119) + len(1) + bytes
+    assert_eq!(body[6], 88, "FromPid must be NEW_PID_EXT (88)");
+    let pid_atom_len = body[8] as usize; // body[7] is tag 119, body[8] is len
+    let pid_end = 6 + 1 + 1 + 1 + pid_atom_len + 4 + 4 + 4;
+    let cookie_tag_pos = pid_end;
+    assert_ne!(
+        body[cookie_tag_pos], 106,
+        "Cookie sentinel must NOT be NIL_EXT (106) -- OTP uses am_Empty (empty atom)"
+    );
+    assert_eq!(
+        body[cookie_tag_pos], 119,
+        "Cookie sentinel must be SMALL_ATOM_UTF8_EXT (119)"
+    );
+    assert_eq!(body[cookie_tag_pos + 1], 0, "empty atom must have length 0");
+}
