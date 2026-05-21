@@ -124,8 +124,16 @@ reasons). "No internal rizer crate consumes this yet" is
 **not** a sufficient reason to leave an in-domain feature out
 of a release; that polls the wrong audience. "We will get to
 it later" is also **not** sufficient; without an engineering
-blocker, do the work before the crate ships ready. The bar is
-the **tool-builder test**: would a reasonable third-party tool
+blocker, do the work before the crate ships ready. "The API
+shape is uncertain / we need a consumer to anchor the design"
+is the same costume in a different cut and is **not** a
+blocker: pre-1.0, shape is the cheapest thing to change, so
+uncertainty resolves to shipping the most OTP-faithful obvious
+shape now, not waiting for a consumer that an incomplete crate
+will never attract. "No consumer yet" stays valid only for
+speculative ergonomics (a `Display` impl, convenience sugar on
+an already-complete surface), never for in-domain
+functionality. The bar is the **tool-builder test**: would a reasonable third-party tool
 builder writing a tool in this crate's domain expect this? If
 yes, in scope unless there is a real engineering blocker. The
 toolbox grows by adding focused crates with clear shape and
@@ -238,6 +246,10 @@ docs and bumped deliberately with regenerated fixtures. See
   like `rizer-trace-live` stay single-crate.)
 - "This out-of-scope item is just because no rizer crate
   consumes it" -> wrong reason; run the tool-builder test.
+- "Defer this in-domain feature until a consumer anchors the
+  API shape" -> wrong reason; pre-1.0 shape is cheap to change,
+  so ship the most OTP-faithful obvious shape now and refine on
+  contact. Waiting deadlocks adoption.
 - "Add a new crate without a named external consumer"
   -> welcome if it has clear shape and purpose; declined only
   if shapeless or overlapping.

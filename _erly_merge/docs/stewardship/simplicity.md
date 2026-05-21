@@ -53,6 +53,18 @@ Working rules:
 - **Generic where specific would do is harder to read.** A
   concrete type beats a parameterized one when the
   parameterization does not have at least two real uses.
+- **These rules govern abstraction and ergonomics, not domain
+  completeness.** "One user is a costume" and "we might need
+  this someday" are about speculative *indirection* and
+  convenience sugar -- not about the OTP / format / protocol
+  surface a crate is supposed to cover. Omitting in-domain
+  functionality because "no consumer yet" or "the shape is
+  unclear until a consumer arrives" is the costume rule turned
+  against the toolbox. That call belongs to
+  `scope-and-completeness.md`'s tool-builder test, which says
+  ship it -- pre-1.0, shape is the cheapest thing to change, so
+  uncertainty resolves to the most OTP-faithful obvious shape
+  now, not a deferral.
 
 These are working positions, not absolute rules. The burden is
 on the proposed abstraction to push against them.

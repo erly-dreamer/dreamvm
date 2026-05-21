@@ -124,6 +124,36 @@ The bar a deferred reason does **not** clear:
   as out-of-domain with the reasoning. If it is in-domain,
   the entry needs an engineering reason or it does not
   belong out of scope.
+- "The API shape is uncertain; we need a consumer to anchor
+  the design choice." This is the deadlock the toolbox exists
+  to break, not a reason to defer. An incomplete crate
+  attracts no consumer, and no consumer means the shape stays
+  unanchored forever -- the library with one stub function
+  that never grows. Pre-1.0, shape is the *cheapest* thing to
+  change (no backcompat; ADR 0007 names the 1.0 trigger), so
+  design uncertainty resolves to "ship the most OTP-faithful,
+  most obvious shape now and refine on contact," never "wait
+  for a consumer to pick it." Picking a shape and being wrong
+  costs a rename later; shipping nothing costs the crate its
+  reason to exist. When two shapes are genuinely defensible
+  and the choice is reversible, pick the one closest to how
+  OTP exposes the same thing and move on.
+
+#### Where "no consumer yet" *is* a valid wait
+
+The non-blockers above govern **in-domain functionality** --
+the OTP / format / protocol surface the tool-builder test
+covers. They do not govern **speculative ergonomics**: a
+`Display` impl, a convenience iterator, a serde feature, an
+adapter layer with no domain-completeness basis. There,
+`simplicity.md`'s "single-user abstraction = costume, zero-user
+is worse" rule holds, and "no consumer yet" is a fine reason
+to wait. The line: if a third-party tool builder in this
+domain would expect the capability to *exist* (tool-builder
+test), it is in-domain and ships; if it is sugar layered on
+an already-complete surface, it waits for a consumer to
+justify its shape. Completeness of the functional surface is
+never a costume.
 
 A deferred entry is honest backlog. It tells a future
 contributor (and a tool builder or service developer reading

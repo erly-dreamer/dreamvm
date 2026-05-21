@@ -93,6 +93,22 @@ this loop. See *Last completed*.)
 
 ### Other active threads (parked behind the buildout)
 
+- **Deferral-discipline scrub (full workspace).** The
+  steering correction sharpened `scope-and-completeness.md`:
+  "the API shape is uncertain / we need a consumer to anchor
+  the design" is now an explicit non-blocker (pre-1.0 shape is
+  cheap to change -> ship the most OTP-faithful obvious shape
+  now). `simplicity.md` and `AGENTS.md` updated to match; the
+  costume rule governs speculative ergonomics only, never
+  in-domain functional completeness. The audited crates'
+  `Deferred (with engineering reason)` sections are being
+  reclassified this audit round; the remaining crates need the
+  same walk -- every Deferred entry justified by undone work,
+  shape-uncertainty, or no-anchoring-consumer is either a
+  must-build-before-ready item or honestly out-of-domain.
+  `scope-and-completeness.md`'s existing "Drift: deferred until
+  a consumer surfaces" callout (cprof/eprof control adapters)
+  folds into this sweep.
 - **OTP 29 adoption (supported range 26-29).** Policy decision:
   rizer supports OTP 26-29 and fixes whatever surfaces from 29.
   Reactive fixes flow from the BEAM-fidelity audit (which now
