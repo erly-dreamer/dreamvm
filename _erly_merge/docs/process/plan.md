@@ -172,9 +172,15 @@ this loop. See *Last completed*.)
   RPC contract (`rpc:call/4`, `gen_server:call/3`) takes an
   explicit timeout, so this is in-domain, not ergonomics; surfaced
   by the false-positives re-scan (the first scan wrongly held it).
-  Needs a single family-API-shape decision (per-call arg vs
-  per-instance builder vs both) applied across the family --
-  maintainer's call on the shape before the sweep.
+  **Decided shape:** a per-instance configurable default --
+  `rpc_timeout: Duration` on each client's options (builder-set,
+  defaulting to the existing `DEFAULT_RPC_TIMEOUT`), applied
+  family-wide. The complete usable floor (OTP's
+  per-call-with-default idiom minus the per-call arg). A per-call
+  override (full `rpc:call/5` parity) is a documented refinement,
+  deferred with a real trigger: a consumer needing mixed timeouts
+  on one client (until then, instantiate two clients). The sweep
+  applies this one shape; no per-method churn.
 - **OTP 29 adoption (supported range 26-29).** Policy decision:
   rizer supports OTP 26-29 and fixes whatever surfaces from 29.
   Reactive fixes flow from the BEAM-fidelity audit (which now
