@@ -228,41 +228,48 @@ without a consumer.
   crate.
 - **Salsa, async, logging.** ADR 0002 / 0003.
 
-### Deferred (with engineering reason)
+### Must build before ready
 
-- **Letrec-bound local-fun resolution.** Cerl's `Cerl::Letrec`
-  binds local functions inside an expression. Calls to those
-  are `Cerl::Apply` of a `c_var` whose name is a `FunctionName`
-  scoped to the letrec, not the module. Resolving them means
-  walking enclosing letrec scopes during the tree walk and
-  maintaining a name -> binding stack. v0.1 treats them as
-  dynamic; the engineering reason is that the lexical-scope
-  walker is meaningful work that needs at least one consumer
-  to validate the design (does it want letrec funs as
-  module-private nodes? as anonymous edges? as a third call
-  kind?). *Engineering reason:* design validation requires a
-  consumer; v0.1 ships the static module-level case which is
-  the load-bearing one.
-- **`erlang:apply/3` / `erlang:apply/2` recognition.** When the
-  arguments to `apply/3` are literal atoms and a literal list,
-  the call is structurally static. v0.1 surfaces these as
-  `Cerl::Call(erlang, apply, ...)` and counts them as remote
-  calls to `erlang:apply/3` rather than recovering the
-  underlying target. *Engineering reason:* arg-list literal
-  matching is straightforward but introduces a precedent
-  (recognising specific stdlib intrinsics) that needs a
-  policy decision before becoming a feature; we do not have
-  a forcing consumer that needs it yet.
-- **Cross-language remote calls.** A Core Erlang `Cerl::Call`
-  to `'Elixir.Foo':bar` is an Elixir target. v0.1 builds an
-  `ModuleRef::Erlang` for every static target (matching
-  Core Erlang's atom level), losing the Erlang/Elixir/Gleam
-  distinction at the edge. Consumers wanting per-language
-  edges resolve via `rizer_symbols::ModuleRef::from_atom_*`
-  helpers. *Engineering reason:* the ModuleRef rebracketing
-  is straightforward but needs a consumer to validate the
-  ergonomics (does the call graph want the Erlang-level atom
-  identity or the language-level identity?).
+- **Literal `apply/3` / `apply/2` recognition.** When
+  `erlang:apply/3` or `erlang:apply/2` is called with literal
+  atom arguments and a literal argument list, the call is
+  structurally static and the underlying target is recoverable.
+  v0.1 surfaces these as `Cerl::Call(erlang, apply, ...)` and
+  counts them as edges to `erlang:apply/3` rather than
+  recovering the target MFA. This is in-domain for any
+  callgraph consumer (dead-code detection, HCR impact, language
+  servers all care about these edges); the most OTP-faithful
+  shape is to recognise the literal-arg form and emit the real
+  target edge. The work is self-contained: literal-arg matching
+  in the `Cerl::Call` arm of the tree walk, then emit a
+  `CallEdge::Static` to the recovered `FunctionRef`. Lands
+  before the crate ships ready.
+- **Letrec-bound local-fun resolution.** Core Erlang's
+  `Cerl::Letrec` binds local functions inside an expression;
+  calls to those are `Cerl::Apply` of a `c_var` whose name is
+  a `FunctionName` scoped to the letrec. v0.1 treats them as
+  dynamic. The most OTP-faithful shape is: letrec-bound funs
+  appear as module-private nodes (not exported, not in the
+  top-level `defs` set), edges into them are static, and the
+  walker maintains a name-to-binding stack while descending
+  letrec bodies. The design question ("module-private nodes or
+  anonymous edges?") has an obvious OTP-canonical answer --
+  these are named funs with a lexical scope, so module-private
+  nodes is correct. The work is a lexical-scope walker added to
+  the tree-walk pass. Lands before the crate ships ready.
+- **Cross-language remote-call edge labelling.** A Core Erlang
+  `Cerl::Call` to `'Elixir.Foo':bar` is structurally
+  distinguishable: OTP convention is that Elixir module atoms
+  start with `Elixir.`. v0.1 builds `ModuleRef::Erlang` for
+  every static target, losing the language-level distinction.
+  The most OTP-faithful shape is to call
+  `rizer_symbols::ModuleRef::from_atom` on the target module
+  atom (which already encodes the Erlang/Elixir/Gleam
+  distinction) and emit the resolved `ModuleRef` on the edge.
+  The work is a one-line change in the static-remote arm of
+  the tree walk. Lands before the crate ships ready.
+
+### Deferred (with engineering reason)
 - **Cached reverse-edge index.** `direct_callers` and
   `reverse_reachable_from` scan every edge per query; on a deep
   graph the latter is O(V * E). The natural fix is a lazy
