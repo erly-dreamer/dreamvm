@@ -15,10 +15,11 @@ pub enum CookieError {
         /// Underlying IO error.
         source: io::Error,
     },
-    /// File exists but is not a regular file (any symlink, FIFO,
-    /// directory, etc. -- `FileKind::Symlink` covers all symlinks,
-    /// not only those pointing at directories). Mirrors OTP's
-    /// `check_attributes` regular-file guard.
+    /// File exists but the resolved target is not a regular file
+    /// (directory, FIFO, etc.). Symlinks are followed before this
+    /// check -- a symlink pointing at a regular file with owner-only
+    /// permissions is accepted. Mirrors OTP's `check_attributes`
+    /// regular-file guard, which operates on the stat-resolved type.
     NotRegularFile {
         /// What kind of non-regular file was found.
         kind: FileKind,
@@ -51,10 +52,12 @@ pub enum CookieError {
 }
 
 /// Diagnostic enum for the [`CookieError::NotRegularFile`] variant.
+///
+/// Describes the resolved target type seen after following any symlinks.
+/// The `Symlink` variant does not appear here because symlinks are resolved
+/// via `fs::metadata` (stat) before the type check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileKind {
-    /// Symbolic link.
-    Symlink,
     /// Directory.
     Directory,
     /// Named pipe / FIFO.

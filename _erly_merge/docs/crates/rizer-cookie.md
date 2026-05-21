@@ -59,11 +59,13 @@ from the type):
 - `NotFound` -- cookie file did not exist (`io::ErrorKind::NotFound`).
 - `Io { source: io::Error }` -- any other filesystem error opening,
   reading, writing, or changing permissions on the file.
-- `NotRegularFile { kind: FileKind }` -- file exists but is not
-  a regular file (any symlink, FIFO, directory, ...).
-  `FileKind::Symlink` covers every symlink, not only those
-  pointing at directories. Mirrors OTP's `check_attributes`
-  regular-file check.
+- `NotRegularFile { kind: FileKind }` -- the resolved target is not
+  a regular file (directory, FIFO, etc.). Symlinks are followed
+  before this check (OTP uses `file:raw_read_file_info`, which is
+  stat, not lstat); a symlink pointing at a valid regular cookie
+  file with owner-only permissions is accepted. Mirrors OTP's
+  `check_attributes` regular-file guard, which sees the
+  stat-resolved type.
 - `BadPermissions { mode: u32 }` -- on Unix, `mode & 0o077 != 0`.
   Group or other access bits are set, which OTP refuses.
   Windows skips this variant per OTP's `os:type()` branch in
@@ -78,9 +80,10 @@ from the type):
   cookie body validates per OTP rules but `Atom::from_utf8`
   rejects (atom-name length cap from `rizer-symbols`).
 
-The `FileKind` type is a small enum with variants `Symlink`,
-`Directory`, `Fifo`, `Other(String)` -- enough for the error
-message without pulling in a full `std::fs::FileType` re-export.
+The `FileKind` type is a small enum with variants `Directory`,
+`Fifo`, `Other(String)` -- enough for the error message without
+pulling in a full `std::fs::FileType` re-export. There is no
+`Symlink` variant: symlinks are resolved before the type check.
 
 ## Out of scope
 

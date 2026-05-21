@@ -68,38 +68,26 @@ pub fn read_default() -> Result<Cookie, CookieError> {
 /// path. Used by tests and by callers that already have the path
 /// (release deployments, container setups, override flags).
 pub fn read_from_path(path: &Path) -> Result<Cookie, CookieError> {
-    // 1. Stat the path WITHOUT following symlinks first, so a symlink
-    //    is reported as `FileKind::Symlink` rather than silently
-    //    resolved to its target. (`fs::metadata` follows symlinks,
-    //    which would make `is_symlink()` always false on the result.)
-    let lmeta = std::fs::symlink_metadata(path).map_err(|e| {
+    // 1. Stat the path, following symlinks. OTP uses
+    //    `file:raw_read_file_info` (stat, not lstat) so symlinks are
+    //    resolved before any type or permission check -- a symlink
+    //    pointing at a valid regular cookie file is accepted. The
+    //    `check_attributes` guard (`Type =/= regular`) then applies to
+    //    the resolved target, not the link itself.
+    let metadata = std::fs::metadata(path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             CookieError::NotFound
         } else {
             CookieError::Io { source: e }
         }
     })?;
-    if lmeta.file_type().is_symlink() {
-        return Err(CookieError::NotRegularFile {
-            kind: FileKind::Symlink,
-        });
-    }
-
-    // 2. Now follow symlinks (there are none, after the above check)
-    //    and verify the target is a regular file. Note: there is a
-    //    small TOCTOU window here -- the file could be swapped between
-    //    the symlink_metadata and metadata calls. In practice the
-    //    cookie file is owned by the user running our process, and an
-    //    attacker who can swap it can already do worse, so we accept
-    //    the window.
-    let metadata = std::fs::metadata(path).map_err(|e| CookieError::Io { source: e })?;
     let ft = metadata.file_type();
     if !ft.is_file() {
         let kind = classify_file_type(ft);
         return Err(CookieError::NotRegularFile { kind });
     }
 
-    // 3. Unix: validate owner-only permissions.
+    // 2. Unix: validate owner-only permissions on the resolved target.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -109,16 +97,16 @@ pub fn read_from_path(path: &Path) -> Result<Cookie, CookieError> {
         }
     }
 
-    // 4. Read file contents.
+    // 3. Read file contents.
     let bytes = std::fs::read(path).map_err(|e| CookieError::Io { source: e })?;
 
-    // 5. Validate body per OTP check_cookie/check_cookie1 rules.
+    // 4. Validate body per OTP check_cookie/check_cookie1 rules.
     let body = validate_cookie_bytes(&bytes)?;
 
-    // 6. Construct Atom from body bytes.
+    // 5. Construct Atom from body bytes.
     let atom = Atom::from_utf8(&body).map_err(|source| CookieError::AtomConstruction { source })?;
 
-    // 7. Wrap and return.
+    // 6. Wrap and return.
     Ok(Cookie(atom))
 }
 
@@ -202,10 +190,10 @@ fn write_cookie_file(path: &Path, content: &[u8]) -> Result<(), CookieError> {
 }
 
 /// Classify a non-regular file type for error reporting.
+///
+/// Called only with metadata from `fs::metadata` (stat), which has already
+/// followed symlinks; `ft.is_symlink()` is always false here.
 fn classify_file_type(ft: std::fs::FileType) -> FileKind {
-    if ft.is_symlink() {
-        return FileKind::Symlink;
-    }
     if ft.is_dir() {
         return FileKind::Directory;
     }

@@ -511,12 +511,18 @@ impl<'a, 'b> Decoder<'a, 'b> {
 
     fn decode_pid_ext(&mut self) -> Result<Term, DecodeError> {
         // PID_EXT: node + 4-byte id + 4-byte serial + 1-byte creation
-        // Widen: only the low 2 bits of the creation byte are significant.
+        // OTP rejects creation > 3 via is_tiny_creation (external.c).
         let node = self.read_atom_term()?;
         let id = self.read_u32()?;
         let serial = self.read_u32()?;
         let creation_byte = self.read_u8()?;
-        let creation = (creation_byte & 0x03) as u32;
+        if creation_byte > 3 {
+            return Err(DecodeError::InvalidCreation {
+                tag: tag::PID_EXT,
+                value: creation_byte,
+            });
+        }
+        let creation = creation_byte as u32;
         Ok(Term::Pid(Pid::new(node, id, serial, creation)))
     }
 
@@ -540,10 +546,17 @@ impl<'a, 'b> Decoder<'a, 'b> {
 
     fn decode_port_ext(&mut self) -> Result<Term, DecodeError> {
         // PORT_EXT (102): node + 4-byte id + 1-byte creation
+        // OTP rejects creation > 3 via is_tiny_creation (external.c).
         let node = self.read_atom_term()?;
         let id32 = self.read_u32()?;
         let creation_byte = self.read_u8()?;
-        let creation = (creation_byte & 0x03) as u32;
+        if creation_byte > 3 {
+            return Err(DecodeError::InvalidCreation {
+                tag: tag::PORT_EXT,
+                value: creation_byte,
+            });
+        }
+        let creation = creation_byte as u32;
         let id = id32 as u64;
         Ok(Term::Port(Port::new(node, id, creation)))
     }
@@ -566,12 +579,19 @@ impl<'a, 'b> Decoder<'a, 'b> {
 
     fn decode_new_reference_ext(&mut self) -> Result<Term, DecodeError> {
         // NEW_REFERENCE_EXT: 2-byte Len + node + 1-byte creation + Len*4-byte ids
+        // OTP rejects creation > 3 via is_tiny_creation (external.c).
         let len = self.read_u16()? as usize;
         if len > 5 {
             return Err(DecodeError::RefTooManyIds);
         }
         let node = self.read_atom_term()?;
         let creation_byte = self.read_u8()?;
+        if creation_byte > 3 {
+            return Err(DecodeError::InvalidCreation {
+                tag: tag::NEW_REFERENCE_EXT,
+                value: creation_byte,
+            });
+        }
         let creation = creation_byte as u32;
         let mut ids = Vec::with_capacity(len);
         for _ in 0..len {
@@ -582,9 +602,16 @@ impl<'a, 'b> Decoder<'a, 'b> {
 
     fn decode_reference_ext(&mut self) -> Result<Term, DecodeError> {
         // REFERENCE_EXT (101): node + 4-byte single id + 1-byte creation
+        // OTP rejects creation > 3 via is_tiny_creation (external.c).
         let node = self.read_atom_term()?;
         let id = self.read_u32()?;
         let creation_byte = self.read_u8()?;
+        if creation_byte > 3 {
+            return Err(DecodeError::InvalidCreation {
+                tag: tag::REFERENCE_EXT,
+                value: creation_byte,
+            });
+        }
         let creation = creation_byte as u32;
         map_construction(Ref::new(node, creation, &[id]).map(Term::Reference))
     }
@@ -636,15 +663,6 @@ impl<'a, 'b> Decoder<'a, 'b> {
         let mut free_vars = Vec::with_capacity(num_free as usize);
         for _ in 0..num_free {
             free_vars.push(self.read_term(next_depth)?);
-        }
-        // Guard: the loop iterates exactly num_free times and pushes once per
-        // iteration, so the counts must agree. A mismatch here indicates a
-        // logic bug in the decoder, not a wire error.
-        if free_vars.len() != num_free as usize {
-            return Err(DecodeError::NewFunFreeMismatch {
-                declared: num_free,
-                decoded: free_vars.len(),
-            });
         }
         // num_free is derived from free_vars.len() in the NewFun struct; the
         // wire value is dropped here because free_vars.len() is authoritative.

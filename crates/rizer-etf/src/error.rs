@@ -74,15 +74,16 @@ pub enum DecodeError {
         /// The tag byte observed at the Pid position.
         observed_tag: u8,
     },
-    /// A `NEW_FUN_EXT` `num_free` field on the wire did not match the
-    /// number of free variables actually decoded. Indicates a logic
-    /// invariant violation (the loop decoded a different count than
-    /// the declared bound).
-    NewFunFreeMismatch {
-        /// `num_free` as declared on the wire.
-        declared: u32,
-        /// Number of free variables actually decoded.
-        decoded: usize,
+    /// A legacy identity term (`PID_EXT`, `PORT_EXT`, `REFERENCE_EXT`, or
+    /// `NEW_REFERENCE_EXT`) carried a 1-byte creation value outside the
+    /// tiny-creation range 0..=3. OTP rejects these via `is_tiny_creation`
+    /// in `external.c`; creation > 3 means the peer is using a format that
+    /// cannot exist in a legal legacy encoding.
+    InvalidCreation {
+        /// The ETF tag byte of the enclosing identity term.
+        tag: u8,
+        /// The out-of-range creation byte value.
+        value: u8,
     },
 }
 
@@ -132,10 +133,11 @@ impl fmt::Display for DecodeError {
                     "NEW_FUN_EXT Pid position contained a non-Pid term (tag {observed_tag})"
                 )
             }
-            Self::NewFunFreeMismatch { declared, decoded } => {
+            Self::InvalidCreation { tag, value } => {
                 write!(
                     f,
-                    "NEW_FUN_EXT num_free {declared} != decoded free-var count {decoded}"
+                    "legacy identity term (tag {tag}) has creation byte {value} outside the \
+                     tiny-creation range 0..=3"
                 )
             }
         }

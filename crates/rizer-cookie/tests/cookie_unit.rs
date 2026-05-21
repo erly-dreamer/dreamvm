@@ -359,25 +359,41 @@ fn read_directory_path_is_not_regular_file() {
 
 #[cfg(unix)]
 #[test]
-fn read_symlink_path_is_not_regular_file() {
-    use rizer_cookie::FileKind;
-    // Make a symlink that points at a (valid) cookie file. The decoder
-    // refuses symlinks even when the target itself is fine -- OTP rejects
-    // anything `Type =/= regular` and we follow that contract via
-    // symlink_metadata-first.
+fn read_symlink_to_valid_cookie_accepted() {
+    // OTP follows symlinks (file:raw_read_file_info is stat, not lstat);
+    // check_attributes only sees the target type. A symlink pointing at a
+    // regular file with owner-only permissions must succeed.
     let target = write_temp_with_mode(b"cookieval", 0o600);
     let link_dir = tempfile::tempdir().expect("create temp dir");
     let link_path = link_dir.path().join("link.cookie");
     std::os::unix::fs::symlink(target.path(), &link_path).expect("create symlink");
-    let err = read_from_path(&link_path).expect_err("symlink should be rejected");
+    let cookie = read_from_path(&link_path).expect("symlink to valid cookie should be accepted");
+    assert_eq!(
+        cookie.as_atom().as_str(),
+        "cookieval",
+        "cookie value should be read through symlink"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn read_symlink_to_directory_rejected_as_not_regular_file() {
+    use rizer_cookie::FileKind;
+    // A symlink pointing at a directory is still not a regular file;
+    // the target-type check (via stat) must reject it as Directory.
+    let target_dir = tempfile::tempdir().expect("create temp dir");
+    let link_dir = tempfile::tempdir().expect("create link dir");
+    let link_path = link_dir.path().join("link_to_dir");
+    std::os::unix::fs::symlink(target_dir.path(), &link_path).expect("create symlink");
+    let err = read_from_path(&link_path).expect_err("symlink to dir should be rejected");
     assert!(
         matches!(
             err,
             CookieError::NotRegularFile {
-                kind: FileKind::Symlink
+                kind: FileKind::Directory
             }
         ),
-        "expected NotRegularFile{{Symlink}}, got {err:?}"
+        "expected NotRegularFile{{Directory}}, got {err:?}"
     );
 }
 

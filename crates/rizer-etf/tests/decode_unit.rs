@@ -412,16 +412,70 @@ fn new_pid_ext() {
 }
 
 #[test]
-fn pid_ext_widens_creation() {
+fn pid_ext_creation_in_range() {
     // tag 103 + node + id u32 + serial u32 + creation u8
-    // PID_EXT uses only low 2 bits of creation byte.
+    // PID_EXT creation byte must be 0..=3 (OTP is_tiny_creation).
     let mut v = vec![103];
     v.extend_from_slice(&make_node_utf8_atom("nonode@nohost"));
     v.extend_from_slice(&5u32.to_be_bytes()); // id
     v.extend_from_slice(&0u32.to_be_bytes()); // serial
-    v.push(0b11111101u8); // creation byte; low 2 bits = 0b01 = 1
-    let pid = Pid::new(atom("nonode@nohost"), 5, 0, 1);
+    v.push(3u8); // creation byte = 3 (maximum valid tiny creation)
+    let pid = Pid::new(atom("nonode@nohost"), 5, 0, 3);
     assert_eq!(decode_with_prefix(&with_prefix(v)).unwrap(), Term::Pid(pid));
+}
+
+#[test]
+fn pid_ext_creation_out_of_range_rejected() {
+    // creation byte = 4 exceeds the tiny-creation range; OTP rejects it.
+    let mut v = vec![103];
+    v.extend_from_slice(&make_node_utf8_atom("nonode@nohost"));
+    v.extend_from_slice(&5u32.to_be_bytes()); // id
+    v.extend_from_slice(&0u32.to_be_bytes()); // serial
+    v.push(4u8); // creation = 4 > 3, invalid
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)).unwrap_err(),
+        DecodeError::InvalidCreation { tag: 103, value: 4 }
+    );
+}
+
+#[test]
+fn port_ext_creation_out_of_range_rejected() {
+    // PORT_EXT (tag 102): creation byte = 4 must be rejected.
+    let mut v = vec![102];
+    v.extend_from_slice(&make_node_utf8_atom("nonode@nohost"));
+    v.extend_from_slice(&1u32.to_be_bytes()); // id
+    v.push(4u8); // creation = 4 > 3, invalid
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)).unwrap_err(),
+        DecodeError::InvalidCreation { tag: 102, value: 4 }
+    );
+}
+
+#[test]
+fn new_reference_ext_creation_out_of_range_rejected() {
+    // NEW_REFERENCE_EXT (tag 114): creation byte = 4 must be rejected.
+    let mut v = vec![114];
+    v.extend_from_slice(&1u16.to_be_bytes()); // len = 1 id word
+    v.extend_from_slice(&make_node_utf8_atom("nonode@nohost"));
+    v.push(4u8); // creation = 4 > 3, invalid
+    v.extend_from_slice(&77u32.to_be_bytes()); // id word
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)).unwrap_err(),
+        DecodeError::InvalidCreation { tag: 114, value: 4 }
+    );
+}
+
+#[test]
+fn reference_ext_creation_out_of_range_rejected() {
+    // REFERENCE_EXT (tag 101): creation byte = 4 must be rejected.
+    let mut v = vec![101];
+    v.extend_from_slice(&make_node_utf8_atom("nonode@nohost"));
+    v.extend_from_slice(&55u32.to_be_bytes()); // id
+    v.push(4u8); // creation = 4 > 3, invalid
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)).unwrap_err(),
+        DecodeError::InvalidCreation { tag: 101, value: 4 }
+    );
 }
 
 /// `creation = 0` is accepted per ADR 0012. OTP emits it for
