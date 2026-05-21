@@ -1771,7 +1771,7 @@ fn peer_pid(node: &str, id: u32, serial: u32) -> Pid {
 }
 
 fn fresh_ref_for(node: &str) -> Ref {
-    Ref::new(atom(node), 1, &[42, 0, 1]).expect("creation non-zero and ids slice length 3")
+    Ref::new(atom(node), 1, &[42, 0, 1]).expect("ids slice has length 3")
 }
 
 #[test]

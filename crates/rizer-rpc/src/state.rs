@@ -1388,7 +1388,7 @@ impl Rpc {
             self.self_creation,
             &[lo, hi, self.ref_instance_word],
         )
-        .expect("creation non-zero and ids slice length 3")
+        .expect("ids slice has length 3")
     }
 }
 
