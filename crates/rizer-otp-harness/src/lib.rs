@@ -32,7 +32,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rizer_etf::Term;
-use rizer_rpc::{LocalCaller, Rpc, Status};
+use rizer_rpc::{LocalCaller, Rpc};
 
 // Serialise fixture start across threads within the same test binary.
 //
@@ -626,46 +626,22 @@ impl OtpFixture {
                 thread::sleep(READINESS_POLL_INTERVAL);
                 continue;
             }
-            // Poll for the reply, tolerating transient timeouts.
-            let poll_deadline = (Instant::now() + Duration::from_secs(1)).min(deadline);
-            loop {
-                let now = Instant::now();
-                if now >= poll_deadline {
-                    break; // reconnect
-                }
-                let remaining = poll_deadline.saturating_duration_since(now);
-                let events = match DistConnection::poll(
-                    &mut conn,
-                    remaining.min(Duration::from_millis(200)),
-                ) {
-                    Ok(v) => v,
-                    Err(_) => break, // reconnect
-                };
-                for ev in &events {
-                    rpc.on_event(ev);
-                }
-                while let Some(out) = rpc.take_outbound() {
-                    if DistConnection::send(&mut conn, out).is_err() {
-                        break;
-                    }
-                }
-                match rpc.poll(pending_id) {
-                    Status::Ready(reply) => {
-                        // `whereis` returns a Pid once registered, `undefined`
-                        // until then. The whole point of this helper is to
-                        // *wait* for the `-eval` to register the name, and
-                        // `-eval` runs after net_kernel is already accepting
-                        // connections -- so an early lookup legitimately sees
-                        // `undefined`. Retry until the budget is spent rather
-                        // than reporting failure on the first miss.
-                        if matches!(reply, Term::Pid(_)) {
-                            return true;
-                        }
-                        break; // not registered yet; reconnect and retry
-                    }
-                    Status::Pending => continue,
-                    Status::Unknown => break, // reconnect
-                }
+            // Drive the whereis RPC for up to ~1s via the shared loop.
+            // `whereis` returns a Pid once the name is registered, `undefined`
+            // until then. The whole point of this helper is to *wait* for the
+            // `-eval` to register the name, and `-eval` runs after net_kernel
+            // is already accepting connections -- so an early lookup
+            // legitimately sees `undefined`. A Pid means registered; anything
+            // else (`undefined`, or a drive timeout / node-down / adapter
+            // error) is just "not yet" -- reconnect and retry until the budget
+            // is spent rather than failing on the first miss.
+            let attempt_budget = (Instant::now() + Duration::from_secs(1))
+                .min(deadline)
+                .saturating_duration_since(Instant::now());
+            if let Ok(Term::Pid(_)) =
+                rizer_rpc_blocking::drive(&mut conn, &mut rpc, pending_id, attempt_budget)
+            {
+                return true;
             }
             thread::sleep(READINESS_POLL_INTERVAL);
         }
@@ -895,34 +871,14 @@ impl OtpFixture {
                 continue;
             }
 
-            let attempt_deadline = (Instant::now() + Duration::from_secs(5)).min(overall_deadline);
-            let result = loop {
-                let now = Instant::now();
-                if now >= attempt_deadline {
-                    break None;
-                }
-                let remaining = attempt_deadline.saturating_duration_since(now);
-                let events = match DistConnection::poll(
-                    &mut conn,
-                    remaining.min(Duration::from_millis(200)),
-                ) {
-                    Ok(v) => v,
-                    Err(_) => break None,
-                };
-                for ev in &events {
-                    rpc.on_event(ev);
-                }
-                while let Some(out) = rpc.take_outbound() {
-                    if DistConnection::send(&mut conn, out).is_err() {
-                        break;
-                    }
-                }
-                match rpc.poll(pending_id) {
-                    Status::Ready(reply) => break Some(reply),
-                    Status::Pending => continue,
-                    Status::Unknown => break None,
-                }
-            };
+            // Drive the load_binary RPC for up to ~5s via the shared loop. A
+            // reply (Ok) is decoded below; a drive timeout / node-down /
+            // adapter error (Err) reconnects and retries.
+            let attempt_budget = (Instant::now() + Duration::from_secs(5))
+                .min(overall_deadline)
+                .saturating_duration_since(Instant::now());
+            let result =
+                rizer_rpc_blocking::drive(&mut conn, &mut rpc, pending_id, attempt_budget).ok();
 
             match result {
                 Some(reply) => return decode_load_binary_reply(reply, module_atom),
