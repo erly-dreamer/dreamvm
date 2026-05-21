@@ -333,19 +333,44 @@ can drive it; `Node` retains the lifecycle-only bits (`listener`,
 EPMD, accept/tick) and an `Rc<RefCell<NodeCore>>`. This is a
 field-grouping move, not a logic change.
 
-**Known limitation (test it):** because the handle cannot read the
-client `Rpc`'s private alias index, it returns *all* `AliasSend`
-events to the client. This is sound under the single-threaded,
-one-call-at-a-time model (a client call runs to completion before
-the next; the only interleaved inbound is the Node's own non-alias
-traffic). The edge case is a Node that initiates its own
-alias-based `gen_server:call`s whose replies arrive interleaved
-with a client RPC poll -- those `AliasSend`s would be handed to the
-client `Rpc` (which drops them) instead of routed to the Node. The
-buildout adds a test exercising Node-traffic interleaving and
-documents the constraint; a smarter split (a `Rpc::would_claim`
-predicate, or a rizer-node-side drive loop replacing the generic
-one) is the escape hatch if a consumer hits it.
+**Why the over-approximation is sound (not a limitation).** The
+handle cannot read the client `Rpc`'s private alias index, so it
+returns *all* `AliasSend` events to the client and routes the rest.
+The concern would be a stray `AliasSend` -- a reply to some *other*
+outstanding alias request -- being handed to this client's `Rpc`,
+which would drop it. Under the single-threaded blocking model that
+stray cannot exist: an `AliasSend` is a reply to an outstanding
+alias-tagged request, and every operation (the client RPC *and* any
+Node-initiated RPC) drives to completion before the next begins, so
+at most one alias request is outstanding at any instant -- the one
+this client is driving. The only `AliasSend` reachable on the
+socket during the drive is therefore this client's own reply.
+Unsolicited peer traffic is never `AliasSend` (it is `RegSend` /
+`Send` to a named or pid target, which the split routes to the
+Node), and the Node answers *incoming* requests inline inside
+`route_dist_event` (the `dispatch_*` helpers call
+`connection.send`), so the Node stays responsive during a long
+client RPC and its consumer-facing events buffer in
+`pending_events` rather than being lost.
+
+The invariant this rests on -- at most one alias request
+outstanding at a time -- is intrinsic to the sans-io blocking tier
+(ADR 0002). It is violated only by genuine concurrency (multiple
+clients driving one Node at once) or non-blocking / pipelined
+Node-initiated requests, neither of which is reachable without a
+concurrent-Node redesign (thread-safe registries + per-peer
+drivers) that is a separate effort with its own forcing function.
+**If that redesign ever lands, revisit the split:** the
+correct-under-concurrency form is a rizer-node-side drive loop
+(replacing the generic `rizer-rpc-blocking::drive`) that owns both
+the `Rpc` and the routing target and keys the split on
+`Rpc::on_event`'s return value. We deliberately do *not* build that
+now -- it would mean restructuring the ~18 owned-adapter `-live`
+clients to be generic over a driver trait, buying correctness only
+for a concurrency model the tier does not support: the
+over-engineering the simplicity stewardship warns against. A
+buildout test still exercises Node-traffic interleaving during a
+client RPC to lock the routing behaviour in.
 
 ### 2. Interior mutability: `Rc<RefCell<NodeCore>>`, single-threaded
 
