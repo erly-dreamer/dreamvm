@@ -21,6 +21,10 @@ rizer-epmd-blocking = { path = "../rizer-epmd-blocking" }
 # Node-bound RPC client construction (`Node::start_rpc` returns `rizer_rpc::Rpc`
 # bound to a Node-allocated pid via `Rpc::with_self_pid`). Layer 4, downward.
 rizer-rpc = { path = "../rizer-rpc" }
+# Representative Node-hosted `-live` family (`Node::start_process_info_live`,
+# ADR 0025). Layer 5, downward. The remaining families ship per-family on
+# demand per ADR 0025's sequencing; each adds its own dep when built.
+rizer-process-info-live = { path = "../rizer-process-info-live" }
 thiserror.workspace = true
 
 [dev-dependencies]

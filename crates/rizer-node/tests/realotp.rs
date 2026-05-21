@@ -1879,3 +1879,69 @@ fn start_rpc_routes_self_pid_send_to_mailbox() {
     outcome.expect("group_leader send should route to the client's mailbox");
     node.shutdown().ok();
 }
+
+/// `Node::start_process_info_live` round-trip: host the representative `-live`
+/// family on the Node and drive a real `erlang:process_info/2` query (ADR
+/// 0025). Gets a target pid Node-hosted too (start_rpc -> erlang:whereis(init)),
+/// then queries it via the typed `ProcessInfoLive` client -- proving both the
+/// bare-`Rpc` and the `with_adapter` family-hosting paths on one Node.
+#[test]
+fn start_process_info_live_queries_real_otp() {
+    if !epmd_available() || !erl_available() {
+        return;
+    }
+    let _lock = TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let fixture = match OtpFixture::start(&OtpNodeSpec::new("nodetest_pilive")) {
+        Some(f) => f,
+        None => return,
+    };
+    let fixture_peer = fixture.peer_node_name();
+    let config = node_config_for_fixture("rizer_pil", &fixture, NodeMode::Visible);
+    let mut node = Node::start(config).expect("Node::start failed");
+
+    let outcome: Result<(), String> = try_with_retry(
+        5,
+        Duration::from_millis(300),
+        |_e: &String| true,
+        || {
+            if !node.peers().contains(&fixture_peer) {
+                node.connect(&fixture_peer)
+                    .map_err(|e| format!("connect: {e}"))?;
+            }
+            drain_node(&mut node, Duration::from_millis(400));
+
+            // Resolve `init`'s pid on the peer, Node-hosted via start_rpc.
+            let init_pid = {
+                let (mut rpc, mut handle, _, _) = node
+                    .start_rpc(&fixture_peer, false)
+                    .map_err(|e| format!("start_rpc: {e}"))?;
+                let args = Term::List {
+                    elements: vec![Term::Atom(atom("init"))],
+                    tail: Box::new(Term::Nil),
+                };
+                let reply =
+                    drive_handle_rpc(&mut handle, &mut rpc, atom("erlang"), atom("whereis"), args)?;
+                match reply {
+                    Term::Pid(p) => p,
+                    other => return Err(format!("whereis(init) returned {other:?}, expected pid")),
+                }
+            };
+
+            // Query that pid's process_info via the Node-hosted typed client.
+            let (mut pi, _pid, _mailbox) = node
+                .start_process_info_live(&fixture_peer)
+                .map_err(|e| format!("start_process_info_live: {e}"))?;
+            let info = pi
+                .info(&init_pid)
+                .map_err(|e| format!("process_info(init): {e:?}"))?;
+            match info {
+                Some(_) => Ok(()),
+                None => Err("process_info(init) returned None -- init should be alive".to_string()),
+            }
+        },
+    );
+
+    outcome.expect("Node-hosted process_info query failed");
+    node.shutdown().ok();
+}

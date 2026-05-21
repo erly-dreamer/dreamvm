@@ -5,6 +5,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use rizer_erldist::PeerInfo;
 use rizer_erldist::{DFlag, DFlags, DistEvent, DistMessage, HandshakeIdentity, HandshakeRole};
 use rizer_erldist::{MonitorTarget, SpawnReplyFlags, SpawnResult};
 use rizer_erldist_blocking::{
@@ -12,6 +13,7 @@ use rizer_erldist_blocking::{
     DistListenerNoEpmd, bind, bind_without_epmd, connect, connect_at,
 };
 use rizer_etf::Term;
+use rizer_process_info_live::ProcessInfoLive;
 use rizer_rpc::{LocalCaller, Rpc};
 use rizer_symbols::{Atom, NodeName, Pid, Ref};
 
@@ -1224,18 +1226,60 @@ impl Node {
         peer: &NodeName,
         spawn_negotiated: bool,
     ) -> Result<(Rpc, NodePeerHandle, Pid, Mailbox), NodeError> {
-        let (pid, mailbox) = {
+        let (rpc, handle, pid, mailbox, _peer_info) =
+            self.start_client_parts(peer, spawn_negotiated)?;
+        Ok((rpc, handle, pid, mailbox))
+    }
+
+    /// Start a Node-bound `rizer-process-info-live` client targeting `peer`
+    /// (ADR 0025). The representative phase-9.5 `-live` family hosted on the
+    /// Node; the remaining families ship per-family on demand under the same
+    /// pattern (see `docs/crates/rizer-node.md`).
+    ///
+    /// Like [`Node::start_rpc`] but wraps the `Rpc` + [`NodePeerHandle`] in the
+    /// family's typed client via its `with_adapter` entry point, so the
+    /// consumer calls `ProcessInfoLive::info(..)` directly. `process_info`
+    /// uses the rex `gen_server:call` path (no spawn negotiation), matching
+    /// `ProcessInfoLive::connect`.
+    ///
+    /// Returns [`NodeError::PeerNotConnected`] if `peer` has no live
+    /// connection.
+    pub fn start_process_info_live(
+        &mut self,
+        peer: &NodeName,
+    ) -> Result<(ProcessInfoLive<NodePeerHandle>, Pid, Mailbox), NodeError> {
+        let (rpc, handle, pid, mailbox, peer_info) = self.start_client_parts(peer, false)?;
+        Ok((
+            ProcessInfoLive::with_adapter(handle, rpc, peer_info),
+            pid,
+            mailbox,
+        ))
+    }
+
+    /// Shared Node-bound construction for `start_rpc` / `start_X_live`:
+    /// validates the peer is connected, allocates a real local pid + mailbox,
+    /// binds a fresh [`Rpc`] to that pid via [`Rpc::with_self_pid`], and builds
+    /// a [`NodePeerHandle`] sharing this Node's connection. Returns the peer's
+    /// [`PeerInfo`] too (the `-live` families' `with_adapter` takes it).
+    fn start_client_parts(
+        &mut self,
+        peer: &NodeName,
+        spawn_negotiated: bool,
+    ) -> Result<(Rpc, NodePeerHandle, Pid, Mailbox, PeerInfo), NodeError> {
+        let (pid, mailbox, peer_info) = {
             let mut core = self.core.borrow_mut();
-            if !core.peer_registry.contains(peer) {
-                return Err(NodeError::PeerNotConnected { node: peer.clone() });
-            }
-            core.allocate_client_pid()
+            let peer_info = match core.peer_registry.get_mut(peer) {
+                Some(entry) => entry.connection.peer().clone(),
+                None => return Err(NodeError::PeerNotConnected { node: peer.clone() }),
+            };
+            let (pid, mailbox) = core.allocate_client_pid();
+            (pid, mailbox, peer_info)
         };
         let local = LocalCaller::try_from_raw(self.name.clone(), self.creation)
             .expect("Node creation is non-zero by construction");
         let rpc = Rpc::with_self_pid(local, spawn_negotiated, pid.clone());
         let handle = NodePeerHandle::new(Rc::clone(&self.core), peer.clone(), pid.clone());
-        Ok((rpc, handle, pid, mailbox))
+        Ok((rpc, handle, pid, mailbox, peer_info))
     }
 
     /// Close the listener and drop all peer connections.
