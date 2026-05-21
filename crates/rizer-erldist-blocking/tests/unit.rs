@@ -1214,13 +1214,12 @@ fn health_check_timeout_when_peer_silent() {
 /// `health_check` emits the OTP-canonical gen_call Tag shape
 /// `[alias|Mref]` (per `gen.erl:251-262`) rather than a bare Reference.
 ///
-/// Today the response loop in `health_check` accepts any inbound message,
-/// so a bare-ref tag happens to work against rex; but when ref-matching
-/// is added (scope doc Open Q4), the Tag must match OTP's shape exactly
-/// or the alias-based reply path on OTP-26+ will not match. Regression
-/// pin: the bytes must contain the LIST_EXT improper-list encoding of
-/// `[alias|Ref]` -- i.e., LIST_EXT(0x6C) len=1, atom "alias", then a
-/// Reference tail.
+/// `health_check` matches the reply against this exact alias (see
+/// `health_reply_matches`), so the Tag must carry the real `[alias|Mref]`
+/// shape or rex's `ALIAS_SEND` reply would not match and the probe would
+/// time out. Regression pin: the bytes must contain the LIST_EXT
+/// improper-list encoding of `[alias|Ref]` -- i.e., LIST_EXT(0x6C) len=1,
+/// atom "alias", then a Reference tail.
 #[test]
 fn health_check_probe_uses_alias_mref_tag_shape() {
     let received: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));

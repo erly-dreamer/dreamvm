@@ -860,12 +860,21 @@ pub fn health_check<T: BlockingTransport>(
 /// Does `msg` look like the rex reply to a health-check probe tagged with
 /// `[alias | expected_alias]`?
 ///
-/// Matches the canonical `DOP_ALIAS_SEND` addressed to our alias, and the
-/// legacy `Send`-to-pid `{[alias|Mref], Reply}` shape an older peer that does
-/// not honour the alias tag would use. Mirrors `rizer-rpc`'s reply matching so
-/// the probe verifies it received *its own* reply rather than any inbound
-/// message (which is how a crashed-worker `badrpc` reply previously read as
-/// success).
+/// Recognises the reply the same two ways `rizer-rpc`'s `on_event` does: the
+/// canonical `DOP_ALIAS_SEND` addressed to our alias, and the legacy
+/// pid-addressed `{[alias|Mref], Reply}` shape a pre-alias peer would use. (The
+/// `AliasSend` arm is intentionally simpler than `rizer-rpc`'s -- it matches on
+/// the alias alone, no body validation or index lookup, because a liveness
+/// probe has exactly one outstanding alias and only needs "did rex reply to
+/// *this* probe.") The point is to verify the probe got *its own* reply rather
+/// than any inbound message -- which is how a crashed-worker `badrpc` reply
+/// previously read as success.
+///
+/// The legacy arm covers both `Send` and `SendSender` (a pre-alias peer that
+/// negotiated `DFLAG_SEND_SENDER` would use the latter). Against any
+/// alias-aware peer the reply is always `AliasSend` -- OTP routes a message to
+/// an external ref via `DOP_ALIAS_SEND` regardless of `SEND_SENDER` -- so the
+/// legacy arms only matter for peers older than OTP 24.
 fn health_reply_matches(
     msg: &DistMessage,
     expected_alias: &rizer_symbols::Ref,
@@ -875,10 +884,11 @@ fn health_reply_matches(
     use rizer_etf::Term;
 
     match msg {
-        // Canonical OTP-26+ alias reply: ALIAS_SEND addressed to our alias.
+        // Canonical OTP-24+ alias reply: ALIAS_SEND addressed to our alias.
         DistMessage::AliasSend { alias, .. } => alias == expected_alias,
-        // Legacy: a plain Send to our pid carrying `{[alias|Mref], Reply}`.
-        DistMessage::Send { to, message, .. } => {
+        // Legacy pre-alias peer: a pid-addressed Send / SendSender carrying
+        // `{[alias|Mref], Reply}`.
+        DistMessage::Send { to, message, .. } | DistMessage::SendSender { to, message, .. } => {
             if to != self_pid {
                 return false;
             }
@@ -929,11 +939,104 @@ pub fn close<T: BlockingTransport>(
 
 #[cfg(test)]
 mod tests {
-    use super::probe_identity;
-    use rizer_symbols::Atom;
+    use super::{health_reply_matches, probe_identity};
+    use rizer_erldist::DistMessage;
+    use rizer_etf::Term;
+    use rizer_symbols::{Atom, Pid, Ref};
 
     fn local() -> Atom {
         "me@127.0.0.1".parse().expect("valid atom")
+    }
+
+    fn a_ref(id: u32) -> Ref {
+        Ref::new(local(), 1, &[id, 0, 0x8000_0000]).expect("valid ref")
+    }
+
+    fn a_pid(id: u32) -> Pid {
+        Pid::new(local(), id, 0, 1)
+    }
+
+    #[test]
+    fn reply_matcher_accepts_alias_send_to_our_alias() {
+        let alias = a_ref(1);
+        let me = a_pid(1);
+        let alias_atom: Atom = "alias".parse().unwrap();
+        let reply = DistMessage::AliasSend {
+            from: a_pid(99),
+            alias: alias.clone(),
+            message: Term::Atom("peer@host".parse().unwrap()),
+            trace_token: None,
+        };
+        assert!(health_reply_matches(&reply, &alias, &me, &alias_atom));
+    }
+
+    #[test]
+    fn reply_matcher_ignores_alias_send_to_a_different_alias() {
+        let alias = a_ref(1);
+        let me = a_pid(1);
+        let alias_atom: Atom = "alias".parse().unwrap();
+        // Same shape, different alias -- not our probe's reply.
+        let other = DistMessage::AliasSend {
+            from: a_pid(99),
+            alias: a_ref(2),
+            message: Term::Atom("peer@host".parse().unwrap()),
+            trace_token: None,
+        };
+        assert!(!health_reply_matches(&other, &alias, &me, &alias_atom));
+    }
+
+    #[test]
+    fn reply_matcher_ignores_unrelated_messages() {
+        let alias = a_ref(1);
+        let me = a_pid(1);
+        let alias_atom: Atom = "alias".parse().unwrap();
+        // A RegSend (e.g. unrelated traffic) is not the probe's reply: the
+        // probe must ignore it and keep waiting, not treat it as success.
+        let unrelated = DistMessage::RegSend {
+            from: a_pid(99),
+            to_name: "some_server".parse().unwrap(),
+            message: Term::Atom("noise".parse().unwrap()),
+            trace_token: None,
+        };
+        assert!(!health_reply_matches(&unrelated, &alias, &me, &alias_atom));
+        // A Send addressed to a *different* pid is also not ours.
+        let to_other = DistMessage::Send {
+            to: a_pid(2),
+            message: Term::Atom("noise".parse().unwrap()),
+            trace_token: None,
+        };
+        assert!(!health_reply_matches(&to_other, &alias, &me, &alias_atom));
+    }
+
+    #[test]
+    fn reply_matcher_accepts_legacy_send_and_send_sender() {
+        let alias = a_ref(1);
+        let me = a_pid(1);
+        let alias_atom: Atom = "alias".parse().unwrap();
+        // Legacy pre-alias reply: `{[alias|Mref], Reply}` to our pid.
+        let tag = Term::List {
+            elements: vec![Term::Atom(alias_atom.clone())],
+            tail: Box::new(Term::Reference(alias.clone())),
+        };
+        let payload = Term::Tuple(vec![tag, Term::Atom("peer@host".parse().unwrap())]);
+        let legacy_send = DistMessage::Send {
+            to: me.clone(),
+            message: payload.clone(),
+            trace_token: None,
+        };
+        assert!(health_reply_matches(&legacy_send, &alias, &me, &alias_atom));
+        let legacy_send_sender = DistMessage::SendSender {
+            from: a_pid(99),
+            to: me.clone(),
+            message: payload,
+            trace_token: None,
+        };
+        assert!(health_reply_matches(
+            &legacy_send_sender,
+            &alias,
+            &me,
+            &alias_atom
+        ));
     }
 
     #[test]
