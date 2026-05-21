@@ -963,11 +963,13 @@ impl NodeCore {
         for ev in events {
             match &ev {
                 DistEvent::Message(m) if Self::is_rpc_reply(m, self_pid) => for_client.push(ev),
-                // A disconnect is terminal: clean up the Node and surface a
-                // `Closed` to the client's drive loop (-> Rpc Status::Unknown).
-                DistEvent::Closed { .. } => {
-                    self.peer_down_cleanup(peer, NodeDownReason::Closed);
-                    for_client.push(ev); // preserve the original reason payload
+                // A disconnect is terminal: clean up the Node (mapping the wire
+                // reason onto the event reason faithfully, ADR 0026) and
+                // surface the original `Closed` to the client's drive loop
+                // (-> Rpc Status::Unknown), preserving its reason payload.
+                DistEvent::Closed { reason } => {
+                    self.peer_down_cleanup(peer, (*reason).into());
+                    for_client.push(ev);
                 }
                 DistEvent::BadFrame { .. } => {
                     self.peer_down_cleanup(peer, NodeDownReason::Closed);

@@ -26,6 +26,23 @@ pub enum NodeDownReason {
     Error(String),
 }
 
+impl From<rizer_erldist::NodeDownReason> for NodeDownReason {
+    /// Map the wire-level (`rizer-erldist`) disconnect reason onto the
+    /// consumer-facing event reason, preserving OTP's `nodedown_reason`
+    /// fidelity (ADR 0026) at the `rizer-node` boundary rather than
+    /// coarsening every disconnect to `Closed`.
+    fn from(reason: rizer_erldist::NodeDownReason) -> Self {
+        use rizer_erldist::NodeDownReason as Wire;
+        match reason {
+            Wire::ConnectionClosed => NodeDownReason::Closed,
+            Wire::NetTickTimeout => NodeDownReason::TickTimeout,
+            // No dedicated event variant; keep the OTP reason name as the
+            // typed-error string (it is a transport write failure).
+            Wire::SendNetTickFailed => NodeDownReason::Error("send_net_tick_failed".to_string()),
+        }
+    }
+}
+
 /// Which consumer-supplied handler callback panicked.
 pub enum HandlerKind {
     /// The `SpawnHandler`.
@@ -169,4 +186,26 @@ pub enum NodeEvent {
         /// The panic payload as a string.
         payload: String,
     },
+}
+
+#[cfg(test)]
+mod node_down_reason_tests {
+    use super::NodeDownReason;
+
+    #[test]
+    fn maps_wire_reason_faithfully() {
+        use rizer_erldist::NodeDownReason as Wire;
+        assert!(matches!(
+            NodeDownReason::from(Wire::ConnectionClosed),
+            NodeDownReason::Closed
+        ));
+        assert!(matches!(
+            NodeDownReason::from(Wire::NetTickTimeout),
+            NodeDownReason::TickTimeout
+        ));
+        assert!(matches!(
+            NodeDownReason::from(Wire::SendNetTickFailed),
+            NodeDownReason::Error(ref s) if s == "send_net_tick_failed"
+        ));
+    }
 }
