@@ -188,6 +188,26 @@ pub enum DistError {
         /// The raw status bytes from the wire (after the `'s'` tag).
         bytes: Vec<u8>,
     },
+
+    /// The acceptor reported `nok`: the connection was rejected because a
+    /// conflicting pending connection already exists.
+    ///
+    /// Maps to OTP `{recv_status_failed, nok}` (dist_util.erl ~1050-1053).
+    PeerStatusNok,
+
+    /// The acceptor reported `not_allowed`: the initiator is not permitted to
+    /// connect to this node (e.g. missing mandatory flags on the acceptor's
+    /// side, or an explicit deny policy).
+    ///
+    /// Maps to OTP `{recv_status_failed, not_allowed}` (dist_util.erl ~1055-1057).
+    PeerStatusNotAllowed,
+
+    /// The acceptor reported `alive` and this node auto-declined the takeover.
+    ///
+    /// An existing connection to the same node is already up.  Per the
+    /// `erl_dist_protocol.md` `alive` branch, the initiator replies `false` to
+    /// decline and the handshake ends.
+    ConnectionAliveDeclined,
 }
 
 /// Which Erlang identity type was expected at a control-tuple position.
@@ -307,6 +327,18 @@ impl fmt::Display for DistError {
             }
             Self::UnknownStatus { bytes } => {
                 write!(f, "peer sent unrecognised recv_status bytes: {:?}", bytes)
+            }
+            Self::PeerStatusNok => {
+                write!(f, "acceptor rejected connection with status 'nok'")
+            }
+            Self::PeerStatusNotAllowed => {
+                write!(f, "acceptor rejected connection with status 'not_allowed'")
+            }
+            Self::ConnectionAliveDeclined => {
+                write!(
+                    f,
+                    "acceptor reported existing connection alive; auto-declined takeover"
+                )
             }
         }
     }

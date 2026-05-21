@@ -611,23 +611,20 @@ impl Handshake {
                 vec![]
             }
             b"nok" => {
-                self.state = HandshakeState::Failed(DistError::BadFraming {
-                    reason: "peer sent 'nok' status",
-                });
+                // Acceptor rejected with nok: conflicting pending connection.
+                // Reference: dist_util.erl ~1050-1053, {recv_status_failed, nok}.
+                self.state = HandshakeState::Failed(DistError::PeerStatusNok);
                 vec![HandshakeEvent::Closed {
-                    reason: CloseReason::ProtocolError(Box::new(DistError::BadFraming {
-                        reason: "peer sent 'nok' status",
-                    })),
+                    reason: CloseReason::ProtocolError(Box::new(DistError::PeerStatusNok)),
                 }]
             }
             b"not_allowed" => {
-                self.state = HandshakeState::Failed(DistError::BadFraming {
-                    reason: "peer sent 'not_allowed' status",
-                });
+                // Acceptor rejected with not_allowed: initiator lacks mandatory flags
+                // or is denied by policy.
+                // Reference: dist_util.erl ~1055-1057, {recv_status_failed, not_allowed}.
+                self.state = HandshakeState::Failed(DistError::PeerStatusNotAllowed);
                 vec![HandshakeEvent::Closed {
-                    reason: CloseReason::ProtocolError(Box::new(DistError::BadFraming {
-                        reason: "peer sent 'not_allowed' status",
-                    })),
+                    reason: CloseReason::ProtocolError(Box::new(DistError::PeerStatusNotAllowed)),
                 }]
             }
             b"alive" => {
@@ -639,9 +636,7 @@ impl Handshake {
                     .expect("initiator always knows peer_name");
                 // Emit decline bytes and fail.
                 let decline = self.framed(&encode_send_status_body(b"false"));
-                self.state = HandshakeState::Failed(DistError::BadFraming {
-                    reason: "peer reported existing connection alive; declined",
-                });
+                self.state = HandshakeState::Failed(DistError::ConnectionAliveDeclined);
                 vec![
                     HandshakeEvent::StatusAlive { peer: peer_name },
                     HandshakeEvent::WriteBytes(decline),

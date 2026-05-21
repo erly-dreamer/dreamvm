@@ -4,7 +4,8 @@ use std::time::Instant;
 
 use rizer_epmd_blocking::{AddressFamily, PortResponse};
 use rizer_erldist::{
-    Connection, DFlags, Framing, Handshake, HandshakeEvent, HandshakeIdentity, PeerInfo,
+    CloseReason, Connection, DFlags, DistError, Framing, Handshake, HandshakeEvent,
+    HandshakeIdentity, PeerInfo,
 };
 use rizer_symbols::NodeName;
 
@@ -114,6 +115,26 @@ pub fn connect_at(
     run_handshake(socket, local, peer, cookie, options, 0)
 }
 
+/// Map a `CloseReason` from a handshake `Closed` event to a `DistBlockingError`.
+///
+/// The typed `DistError` variants for handshake-status rejections (`PeerStatusNok`,
+/// `PeerStatusNotAllowed`, `ConnectionAliveDeclined`) surface explicit blocking
+/// variants so callers can match them without digging through `CloseReason`.
+/// All other close reasons forward as `ClosedDuringHandshake`.
+fn map_close_reason(reason: CloseReason) -> DistBlockingError {
+    if let CloseReason::ProtocolError(err) = &reason {
+        match err.as_ref() {
+            DistError::PeerStatusNok => return DistBlockingError::PeerStatusNok,
+            DistError::PeerStatusNotAllowed => return DistBlockingError::PeerStatusNotAllowed,
+            DistError::ConnectionAliveDeclined => {
+                return DistBlockingError::ConnectionAliveDeclined;
+            }
+            _ => {}
+        }
+    }
+    DistBlockingError::ClosedDuringHandshake { reason }
+}
+
 /// Run the initiator handshake over an already-connected `TcpStream`.
 fn run_handshake(
     mut socket: TcpStream,
@@ -189,7 +210,7 @@ fn run_handshake(
                     return Err(DistBlockingError::MissingMandatoryFlag { flag });
                 }
                 HandshakeEvent::Closed { reason } => {
-                    return Err(DistBlockingError::ClosedDuringHandshake { reason });
+                    return Err(map_close_reason(reason));
                 }
                 // StatusAlive: state machine already emitted decline WriteBytes; loop.
                 HandshakeEvent::StatusAlive { .. } => {}
@@ -346,7 +367,7 @@ pub(crate) fn run_acceptor_state_machine_inner(
                 })?;
             }
             HandshakeEvent::Closed { reason } => {
-                return Err(DistBlockingError::ClosedDuringHandshake { reason });
+                return Err(map_close_reason(reason));
             }
             HandshakeEvent::AuthFailed { stage } => {
                 return Err(DistBlockingError::AuthFailed { stage });
@@ -408,7 +429,7 @@ pub(crate) fn run_acceptor_state_machine_inner(
                     return Err(DistBlockingError::MissingMandatoryFlag { flag });
                 }
                 HandshakeEvent::Closed { reason } => {
-                    return Err(DistBlockingError::ClosedDuringHandshake { reason });
+                    return Err(map_close_reason(reason));
                 }
                 HandshakeEvent::StatusAlive { .. } => {}
                 HandshakeEvent::DynamicNameAssigned { .. } => {}

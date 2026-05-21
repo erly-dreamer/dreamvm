@@ -139,6 +139,23 @@ pub enum DistBlockingError {
         /// The decision that caused the refusal.
         decision: AcceptDecision,
     },
+
+    /// The acceptor reported `nok`: the connection was rejected because a
+    /// conflicting pending connection already exists.
+    ///
+    /// Surface of `DistError::PeerStatusNok` at the blocking adapter boundary.
+    PeerStatusNok,
+
+    /// The acceptor reported `not_allowed`: this node is not permitted to
+    /// connect (missing mandatory flags or explicit deny policy).
+    ///
+    /// Surface of `DistError::PeerStatusNotAllowed` at the blocking adapter boundary.
+    PeerStatusNotAllowed,
+
+    /// The acceptor reported `alive` and we auto-declined the takeover.
+    ///
+    /// Surface of `DistError::ConnectionAliveDeclined` at the blocking adapter boundary.
+    ConnectionAliveDeclined,
 }
 
 impl fmt::Display for DistBlockingError {
@@ -222,6 +239,18 @@ impl fmt::Display for DistBlockingError {
                 write!(
                     f,
                     "accept predicate refused connection from {peer} ({decision:?})"
+                )
+            }
+            Self::PeerStatusNok => {
+                write!(f, "acceptor rejected connection with status 'nok'")
+            }
+            Self::PeerStatusNotAllowed => {
+                write!(f, "acceptor rejected connection with status 'not_allowed'")
+            }
+            Self::ConnectionAliveDeclined => {
+                write!(
+                    f,
+                    "acceptor reported existing connection alive; auto-declined takeover"
                 )
             }
         }

@@ -10,8 +10,8 @@
 //!   - `erts/emulator/beam/dist.h` -- DFLAG_* values
 
 use rizer_erldist::{
-    AuthStage, DFlag, DFlags, Handshake, HandshakeEvent, HandshakeIdentity, HandshakeRole,
-    HandshakeState,
+    AuthStage, CloseReason, DFlag, DFlags, DistError, Handshake, HandshakeEvent, HandshakeIdentity,
+    HandshakeRole, HandshakeState,
 };
 use rizer_symbols::NodeName;
 
@@ -1533,5 +1533,112 @@ fn dist_monitor_flag_bits_match_otp_defines() {
         DFlag::DistMonitorName.bits(),
         0x20,
         "DFLAG_DIST_MONITOR_NAME must be 0x20"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Finding 1: typed DistError variants for nok / not_allowed / alive status
+// Each test asserts the specific typed variant, not BadFraming { reason }.
+// ---------------------------------------------------------------------------
+
+/// Receiving "nok" must produce a Closed event carrying
+/// DistError::PeerStatusNok, not BadFraming.
+#[test]
+fn initiator_recv_status_nok_typed_error() {
+    let (mut hs, _) = Handshake::with_initiate_challenge(
+        local_identity("local@host", 1, HandshakeRole::Initiator),
+        node("peer@host"),
+        "cookie",
+        1,
+        42,
+    );
+    let events = hs.feed_bytes(&build_status(b"nok"));
+    let closed = events
+        .iter()
+        .find_map(|e| match e {
+            HandshakeEvent::Closed { reason } => Some(reason),
+            _ => None,
+        })
+        .expect("Closed event must be emitted on nok status");
+    match closed {
+        CloseReason::ProtocolError(err) => match err.as_ref() {
+            DistError::PeerStatusNok => {}
+            other => panic!("expected DistError::PeerStatusNok for 'nok' status, got {other:?}"),
+        },
+        other => panic!("expected ProtocolError, got {other:?}"),
+    }
+    assert!(matches!(
+        hs.state(),
+        HandshakeState::Failed(DistError::PeerStatusNok)
+    ));
+}
+
+/// Receiving "not_allowed" must produce a Closed event carrying
+/// DistError::PeerStatusNotAllowed, not BadFraming.
+#[test]
+fn initiator_recv_status_not_allowed_typed_error() {
+    let (mut hs, _) = Handshake::with_initiate_challenge(
+        local_identity("local@host", 1, HandshakeRole::Initiator),
+        node("peer@host"),
+        "cookie",
+        1,
+        42,
+    );
+    let events = hs.feed_bytes(&build_status(b"not_allowed"));
+    let closed = events
+        .iter()
+        .find_map(|e| match e {
+            HandshakeEvent::Closed { reason } => Some(reason),
+            _ => None,
+        })
+        .expect("Closed event must be emitted on not_allowed status");
+    match closed {
+        CloseReason::ProtocolError(err) => match err.as_ref() {
+            DistError::PeerStatusNotAllowed => {}
+            other => panic!(
+                "expected DistError::PeerStatusNotAllowed for 'not_allowed' status, got {other:?}"
+            ),
+        },
+        other => panic!("expected ProtocolError, got {other:?}"),
+    }
+    assert!(matches!(
+        hs.state(),
+        HandshakeState::Failed(DistError::PeerStatusNotAllowed)
+    ));
+}
+
+/// Receiving "alive" and auto-declining must transition to Failed with
+/// DistError::ConnectionAliveDeclined, not BadFraming.
+#[test]
+fn initiator_recv_status_alive_typed_error() {
+    let (mut hs, _) = Handshake::with_initiate_challenge(
+        local_identity("local@host", 1, HandshakeRole::Initiator),
+        node("peer@host"),
+        "cookie",
+        1,
+        42,
+    );
+    let events = hs.feed_bytes(&build_status(b"alive"));
+    // StatusAlive event must still fire.
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, HandshakeEvent::StatusAlive { .. })),
+        "alive status must still emit StatusAlive"
+    );
+    // WriteBytes decline must still fire.
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, HandshakeEvent::WriteBytes(_))),
+        "alive status must still emit WriteBytes(decline)"
+    );
+    assert!(
+        matches!(
+            hs.state(),
+            HandshakeState::Failed(DistError::ConnectionAliveDeclined)
+        ),
+        "alive auto-decline must land in Failed(ConnectionAliveDeclined), got {:?}",
+        hs.state()
     );
 }
