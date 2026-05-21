@@ -149,6 +149,19 @@ pub enum EpmdError {
     /// `ALIVE2_REQ` with `bsize <= 13` (zero-length name). Rejected at
     /// encode time so a bad input never reaches the wire.
     EmptyNodeName,
+    /// The encoder rejected a `RegisterRequest` because `extra` exceeded
+    /// the daemon's MAXSYMLEN (1020 bytes; `epmd_int.h:262`).
+    ///
+    /// The daemon's `node_reg2` rejects `extralen > MAXSYMLEN` and returns
+    /// a generic rejection (`creation=99, result=1`) indistinguishable from
+    /// a duplicate-name error. Rejected at encode time so the opaque
+    /// daemon rejection is never observed.
+    ExtraLengthExceeded {
+        /// The byte length of the rejected `extra` field.
+        len: usize,
+        /// The maximum permitted byte length (1020).
+        max: usize,
+    },
 }
 
 impl fmt::Display for EpmdError {
@@ -211,6 +224,10 @@ impl fmt::Display for EpmdError {
             Self::EmptyNodeName => write!(
                 f,
                 "node name must not be empty; EPMD rejects zero-length names"
+            ),
+            Self::ExtraLengthExceeded { len, max } => write!(
+                f,
+                "extra field is {len} bytes; EPMD MAXSYMLEN limit is {max} bytes"
             ),
         }
     }

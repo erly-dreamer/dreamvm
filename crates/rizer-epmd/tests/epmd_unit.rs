@@ -126,8 +126,11 @@ fn encode_register_custom_versions() {
 
 #[test]
 fn encode_register_rejects_oversized_request() {
-    // body_len overflow: 13 (fixed) + 255 (max name) + extra = 65535 means
-    // extra <= 65267. A 65268-byte extra trips the u16-length-prefix cap.
+    // An extra of 65268 bytes exceeds both the MAXSYMLEN cap (1020) and the
+    // u16-length-prefix cap. The MAXSYMLEN check fires first and returns
+    // ExtraLengthExceeded, not RequestTooLong: with extra bounded to <= 1020
+    // and name bounded to <= 1020, the max body_len is 13 + 1020 + 1020 = 2053,
+    // which fits in u16, so RequestTooLong is no longer reachable for valid inputs.
     let req = RegisterRequest {
         name: "a".repeat(255),
         port: 1,
@@ -137,13 +140,13 @@ fn encode_register_rejects_oversized_request() {
         lowest_version: 6,
         extra: vec![0u8; 65268],
     };
-    let err = encode_register(&req).expect_err("should reject");
+    let err = encode_register(&req).expect_err("should reject oversized extra");
     match err {
-        EpmdError::RequestTooLong { body_len, max } => {
-            assert_eq!(body_len, 13 + 255 + 65268);
-            assert_eq!(max, u16::MAX as usize);
+        EpmdError::ExtraLengthExceeded { len, max } => {
+            assert_eq!(len, 65268);
+            assert_eq!(max, 1020);
         }
-        other => panic!("expected RequestTooLong, got {other:?}"),
+        other => panic!("expected ExtraLengthExceeded, got {other:?}"),
     }
 }
 
@@ -768,6 +771,99 @@ fn decode_kill_response_trailing_bytes() {
         ),
         "expected TrailingBytes{{decoder:KILL_RESP, expected:2, actual:3}}, got {err:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// F-0002: PORT_PLEASE2_REQ effective char cap is 254, not 255
+// ---------------------------------------------------------------------------
+
+#[test]
+fn encode_port_please_rejects_255_char_name() {
+    // epmd_srv.c PORT2_REQ handler calls verify_utf8(name, bsize, 0) passing
+    // bsize which still counts the tag byte (name = &buf[1] but bsize is the
+    // full frame body size). verify_utf8 returns nsz = namelen + 1 because of
+    // the extra tag byte, and the check `255 < nsz` rejects at 255 chars
+    // (effective cap 254). A 255-char ASCII name therefore passes rizer's
+    // shared validate_name but is silently rejected by the daemon.
+    let name_255 = "a".repeat(255);
+    assert_eq!(name_255.chars().count(), 255);
+    let err = encode_port_please(&name_255)
+        .expect_err("255-char name should be rejected for PORT_PLEASE2_REQ (daemon cap is 254)");
+    assert!(
+        matches!(
+            err,
+            EpmdError::NameLengthExceeded {
+                kind: NameLimitKind::Chars,
+                len: 255,
+                max: 254
+            }
+        ),
+        "expected NameLengthExceeded{{kind:Chars, len:255, max:254}}, got {err:?}"
+    );
+}
+
+#[test]
+fn encode_port_please_accepts_254_char_name() {
+    // 254 chars is the effective daemon cap for PORT_PLEASE2_REQ; must succeed.
+    let name_254 = "a".repeat(254);
+    assert_eq!(name_254.chars().count(), 254);
+    encode_port_please(&name_254).expect("254-char name should be accepted for PORT_PLEASE2_REQ");
+}
+
+#[test]
+fn encode_register_accepts_255_char_name() {
+    // ALIVE2_REQ passes exact namelen (no tag byte) to verify_utf8; its cap
+    // is correctly 255. A 255-char name must still succeed for encode_register.
+    let name_255 = "a".repeat(255);
+    assert_eq!(name_255.chars().count(), 255);
+    let req = RegisterRequest::new(name_255, 5555);
+    encode_register(&req).expect("255-char name should be accepted for ALIVE2_REQ");
+}
+
+// ---------------------------------------------------------------------------
+// F-0003: extra field not validated against MAXSYMLEN in encode_register
+// ---------------------------------------------------------------------------
+
+#[test]
+fn encode_register_rejects_oversized_extra() {
+    // epmd_srv.c node_reg2 rejects extralen > MAXSYMLEN (1020 bytes).
+    // An extra of 1021 bytes must be rejected at encode time so the daemon
+    // never sees it and returns an opaque rejection.
+    let req = RegisterRequest {
+        name: "foo".to_owned(),
+        port: 5555,
+        node_type: NodeType::Normal,
+        protocol: Protocol::TcpIpv4,
+        highest_version: 6,
+        lowest_version: 6,
+        extra: vec![0u8; 1021],
+    };
+    let err = encode_register(&req).expect_err("extra of 1021 bytes should be rejected");
+    assert!(
+        matches!(
+            err,
+            EpmdError::ExtraLengthExceeded {
+                len: 1021,
+                max: 1020
+            }
+        ),
+        "expected ExtraLengthExceeded{{len:1021, max:1020}}, got {err:?}"
+    );
+}
+
+#[test]
+fn encode_register_accepts_max_extra() {
+    // 1020 bytes is the MAXSYMLEN ceiling; must be accepted.
+    let req = RegisterRequest {
+        name: "foo".to_owned(),
+        port: 5555,
+        node_type: NodeType::Normal,
+        protocol: Protocol::TcpIpv4,
+        highest_version: 6,
+        lowest_version: 6,
+        extra: vec![0u8; 1020],
+    };
+    encode_register(&req).expect("extra of 1020 bytes should be accepted");
 }
 
 // ---------------------------------------------------------------------------

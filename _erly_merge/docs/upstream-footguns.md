@@ -253,6 +253,38 @@ lives in our code (or "N/A: documented only").
 
 ---
 
+## EPMD wire protocol
+
+### `PORT_PLEASE2_REQ` silently caps node names at 254 chars, not 255
+
+- **Audit:** are you encoding a `PORT_PLEASE2_REQ` (epmd query) with a
+  name that is exactly 255 chars but under 1020 bytes? Does your
+  validator use the same cap as `ALIVE2_REQ`?
+- **What bit us:** `epmd_srv.c`'s PORT2_REQ handler does
+  `name = &buf[1]` (advances past the tag byte) but then calls
+  `verify_utf8(name, bsize, 0)` passing `bsize`, which is the full
+  frame body size including the tag byte. `verify_utf8` counts up from
+  the pointer and returns `nsz = namelen + 1` (off by one due to the
+  extra byte in the `bsize` argument). The guard `255 < nsz` therefore
+  fires at 255 chars, making the effective cap 254. The ALIVE2_REQ path
+  (`epmd_srv.c:1378`) passes the exact `namelen` to `verify_utf8`, so
+  its cap is correctly 255. A 255-char node name passes a naive
+  `validate_name` check shared between the two encoders, produces a
+  well-formed frame, and the daemon silently rejects it (no
+  `PORT2_RESP`; the connection closes). The consumer sees an unexpected
+  close rather than a typed encode-time error.
+- **Mitigation (shipped):** `rizer-epmd` uses separate validators:
+  `validate_name_register` (char cap 255, for `ALIVE2_REQ`) and
+  `validate_name_port_please` (char cap 254, for `PORT_PLEASE2_REQ`).
+  `encode_port_please` now rejects 255-char names with
+  `EpmdError::NameLengthExceeded { kind: Chars, len: 255, max: 254 }`
+  before any bytes are written. See
+  `crates/rizer-epmd/src/encode.rs::validate_name_port_please`.
+- **Filed upstream?** Yes -- `docs/upstream-issues.md` (EPMD
+  `verify_utf8` off-by-one in `PORT2_REQ` handler).
+
+---
+
 ## File formats
 
 ### `start.boot` == `start_clean.boot` byte-identity at current OTP

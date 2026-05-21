@@ -48,6 +48,44 @@ or `fixed: <release>` (merged + shipped).
 
 ---
 
+## EPMD `verify_utf8` counts the tag byte in `PORT2_REQ`, giving an effective name cap of 254 chars instead of 255
+
+- **Project / module:** `erlang/otp`, `erts/epmd/src/epmd_srv.c`
+- **Found while:** building `rizer-epmd` encode validation.
+- **Status:** noted
+- **Body:**
+
+  The `ALIVE2_REQ` handler (`epmd_srv.c` around line 1378) passes the
+  exact `namelen` to `verify_utf8`. The resulting `nsz = namelen` is
+  checked against `255 < nsz`, so the effective cap is 255 chars as
+  documented.
+
+  The `PORT2_REQ` handler does `name = &buf[1]` (advances the pointer
+  past the tag byte), but then calls `verify_utf8(name, bsize, 0)`
+  passing `bsize`, which is the full frame body size and still includes
+  the tag byte. Inside `verify_utf8` the byte count starts from zero and
+  increments while scanning the UTF-8 sequence; the surplus byte causes
+  it to return `nsz = namelen + 1`. The same `255 < nsz` guard then
+  fires when the name is exactly 255 chars, so the effective cap for
+  `PORT_PLEASE2_REQ` is 254, not 255.
+
+  The asymmetry between the two handlers is unintentional -- both are
+  documented as accepting names up to `MAXSYMLEN` chars, and there is no
+  reason a name accepted by `ALIVE2_REQ` should be rejected by
+  `PORT_PLEASE2_REQ`. The fix would be to pass `bsize - 1` (or
+  equivalently `namelen`) to `verify_utf8` in the `PORT2_REQ` handler,
+  matching the `ALIVE2_REQ` call.
+
+  Tool builders querying epmd for a 255-char node name will receive no
+  `PORT2_RESP`; the connection closes silently. The error is not
+  distinguishable at the protocol level from "node not registered."
+
+  **Recommended upstream patch:** change `verify_utf8(name, bsize, 0)`
+  in the `PORT2_REQ` handler to `verify_utf8(name, bsize - 1, 0)` (or
+  use `namelen` directly, as the `ALIVE2_REQ` path does).
+
+---
+
 ## OTP `'receive'` trace: timeout-path event indistinguishable from real `timeout` consumption
 
 - **Project / module:** `erlang/otp`, ERTS trace machinery
