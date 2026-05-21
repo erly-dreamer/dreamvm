@@ -247,6 +247,34 @@ Ok(app.clone())`. Atom quoting follows `rizer_symbols::push_atom_name`.
   per-OTP-version diff modelling is a separate axis.
 - **Salsa, async runtimes, logging.** Sans-io per ADR 0002.
   No incremental-recomputation adapter at v0.1.
+- **`.app` resource diff (`rizer-app-resource-diff`).** A
+  `diff_apps(left: &App, right: &App) -> AppDiff` analogue
+  to `rizer-beam-diff::diff_modules` is a view crate over
+  this view crate. Per ADR 0010, that shape lives in its own
+  focused crate (`rizer-app-resource-diff`), not here. The
+  future crate has a clear responsibility and notional
+  consumer profile (HCR-safety analysis, release comparison
+  tooling); it is out of domain for this parser crate.
+
+### Must build before ready
+
+- **`api_funs` property semantics.** OTP-26+ added the
+  `api_funs` property for cross-application call-surface
+  declaration. The property is currently parsed as
+  `Vec<(Atom, u8)>` (function name + arity) and carried
+  opaquely. OTP documentation is sparse, but the intent is
+  clear from the OTP source (`~/github/erlang/otp/lib/tools/
+  src/xref_parser.erl` and the `application_controller` code
+  that processes `.app` files): `api_funs` names the stable
+  external-call surface that cross-application callers are
+  expected to use. The OTP-faithful typed shape is a newtype
+  over `Vec<(Atom, u8)>` with a dedicated `ApiSurface` name
+  rather than a raw vec, allowing consumers to pattern-match
+  on presence and iterate the declared MFA pairs. If OTP docs
+  remain sparse after reading the source, document the gap in
+  the Open questions section with a cite; do not leave the
+  field opaque when the structural intent is known. Lands
+  before the crate ships ready.
 
 ### Deferred (with engineering reason)
 
@@ -258,12 +286,6 @@ Ok(app.clone())`. Atom quoting follows `rizer_symbols::push_atom_name`.
   reason: SemVer comparison rules in this slot are OTP-specific
   (`erlang:check_app_versions/1` defines them); pulling that
   in deserves its own focused commit.
-- **`.app` resource diff.** A `diff_apps(left: &App, right: &App)
-  -> AppDiff` analogue to `rizer-beam-diff::diff_modules` would
-  let `rizer-hcr-safety` answer "did the supervision tree change
-  between releases?". Scoped as a separate `rizer-app-resource-diff`
-  crate -- view crates over views, ADR 0010 territory. Lands when
-  a real consumer surfaces the need.
 - **Constructed-input round-trip beyond OTP-shipped corpus.**
   v0.1 round-trips against the OTP-shipped `.app.src` corpus and
   hand-crafted fixtures; broad property-driven generation over
@@ -375,10 +397,11 @@ input.
    referenced module exists.
 2. **`api_funs` property semantics.** OTP-26+ added this property
    for cross-application call-surface declaration. Documentation
-   is sparse; v0.1 parses the `(Atom, u8)` pair shape and
-   carries it. Refinement (e.g. tracking which functions are
-   *actually* exported in the corresponding BEAM) lands when a
-   consumer surfaces the need.
+   is sparse; v0.1 parses the `(Atom, u8)` pair shape. If OTP
+   source research (see `~/github/erlang/otp`) does not fully
+   resolve the semantics, document the open question here with
+   a source cite before shipping. See *Must build before ready*
+   for the shape decision.
 3. **Round-trip stability of comments and whitespace.** The
    `render` function emits canonical output; it does not
    preserve source comments or original whitespace. A
