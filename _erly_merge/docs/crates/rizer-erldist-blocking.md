@@ -592,13 +592,17 @@ impl DistConnection {
 }
 ```
 
-The probe uses an internal one-shot ref-counted reply slot; it
-does *not* require the consumer to construct a `rizer-rpc::Rpc`
+The probe uses an internal one-shot alias (`[alias|Mref]` tag);
+it does *not* require the consumer to construct a `rizer-rpc::Rpc`
 instance, and it does *not* interfere with other in-flight RPCs
-the consumer is driving through `send` / `poll`. Reply mismatch
-(an unexpected message arriving before the probe's reply)
-surfaces as `DistBlockingError::HealthCheckMismatch`; timeout as
-`DistBlockingError::Timeout { stage: HealthCheck }`.
+the consumer is driving through `send` / `poll`. The reply is
+matched against that alias: an inbound message that is not the
+probe's own reply is ignored and the probe keeps waiting, so
+unrelated traffic does not read as success. A reply addressed to
+our alias counts as alive regardless of its payload. No matching
+reply within the budget surfaces as `DistBlockingError::Timeout
+{ stage: HealthCheck }`; a `Closed` event as the corresponding
+channel-down error.
 
 The probe targets `erlang:node/0` over the legacy
 `rex`-`RegSend` path rather than the modern `erpc:call` /
@@ -716,8 +720,11 @@ fires when the consumer's accept-predicate returns `Refuse`
 (or `NotAllowed`) for an inbound peer; the adapter still drives
 the protocol-level `send_status` exchange before surfacing the
 error, so the peer learns of the refusal cleanly.
-`HealthCheckMismatch` fires when an unexpected message arrives
-on the probe's reply slot.
+`HealthCheckMismatch` is retained defensively for a malformed
+frame on the probe's reply slot; in practice `poll` converts
+that to `Closed` first, and `health_check` ignores non-matching
+messages rather than failing on them, so the variant is
+effectively unreachable today (see Open question 4).
 
 ## Out of scope
 
@@ -937,9 +944,11 @@ deferred for concrete engineering reasons.
   - `health_check`: round-trip against the harness
     completing in well under `timeout` returns
     `Ok(rtt)`; harness that drops the probe returns
-    `Err(Timeout { stage: HealthCheck })`; unexpected
-    inbound message before the probe reply returns
-    `HealthCheckMismatch`.
+    `Err(Timeout { stage: HealthCheck })`; a peer that
+    closes returns the channel-down error. A non-matching
+    inbound message is ignored (the probe waits for its own
+    alias-matched reply). The reply matching is also exercised
+    end-to-end against a live OTP node in `tests/realotp.rs`.
   - `stats` accuracy: scripted scenario sends N messages,
     receives M, observes K ticks; `stats()` returns the
     expected counts; `connected_at` is set at handshake
@@ -1057,16 +1066,22 @@ removed rather than kept for history.
    `Connection::establish(negotiated_flags, local_creation,
    peer_creation)` as a public constructor in `rizer-erldist`,
    then replace the in-memory pair with a direct call.
-4. **`HealthCheckMismatch` reachability.** The `health_check`
-   implementation accepts any `DistEvent::Message` as health
-   evidence (no ref matching). `DistEvent::BadFrame` -- the
-   only other non-tick event that maps to `HealthCheckMismatch`
-   -- is intercepted by `poll`'s `signal_closed_or_err` path
-   and becomes `DistEvent::Closed` before `health_check` sees
-   it. In practice `HealthCheckMismatch` is unreachable via the
-   current code path. Trigger: add ref matching to
-   `health_check` so it can distinguish "reply with wrong tag"
-   from "connection closed before reply."
+4. **`HealthCheckMismatch` reachability.** *Resolved (ref
+   matching added).* `health_check` now matches each inbound
+   reply against the probe's own alias (canonical `ALIAS_SEND`
+   to our alias, or the legacy `Send`-to-pid `{[alias|Mref],
+   Reply}` shape); a message that is not our reply is ignored
+   and the probe keeps waiting, so unrelated traffic can no
+   longer read as success (the prior accept-any behaviour let a
+   crashed-worker `badrpc` reply masquerade as health). A reply
+   to our alias counts as alive regardless of its payload (a
+   liveness probe measures "connection + rex responding," not
+   "erlang:node/0 succeeded"). `HealthCheckMismatch` is now
+   reached only via the defensive `BadFrame` arm, which `poll`
+   intercepts and converts to `Closed` first -- so it remains
+   effectively unreachable, retained defensively rather than as
+   a live signal. A direct real-OTP `health_check` round-trip
+   assertion lives in `tests/realotp.rs`.
 5. **Acceptor-side real-OTP integration test.** The
    `tests/realotp.rs` acceptor half (OTP node initiates
    `net_kernel:connect_node/1` against our `DistListener`) is

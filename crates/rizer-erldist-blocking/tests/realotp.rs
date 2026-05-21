@@ -259,9 +259,13 @@ fn connect_and_rpc_call_returns_node_name() {
     // setup. Retry the whole connect+RPC sequence up to 5 times with a
     // brief backoff; each attempt is its own fresh connection. Once `rex`
     // is up, attempts succeed in well under a second.
+    let mut rpc_ok = false;
     for attempt in 1..=5 {
         match try_rpc_call_node(&local, &peer, cookie, &opts, &local_node, node_name) {
-            Ok(()) => return,
+            Ok(()) => {
+                rpc_ok = true;
+                break;
+            }
             Err(reason) if attempt == 5 => {
                 panic!(
                     "5 attempts at connect + erlang:node/0 round trip failed; \
@@ -271,6 +275,45 @@ fn connect_and_rpc_call_returns_node_name() {
             Err(_) => thread::sleep(Duration::from_millis(100)),
         }
     }
+    assert!(rpc_ok, "rpc:call phase did not succeed");
+
+    // Phase 2: `health_check` round trip against the same live node. This is
+    // the direct real-OTP validation of the probe's reply matching -- the
+    // probe must recognise rex's `erlang:node/0` reply as its own (matched on
+    // the alias), not accept any inbound message. rex is up by now (phase 1
+    // succeeded), so this normally passes on the first attempt; retry guards
+    // the rare residual race.
+    for attempt in 1..=5 {
+        match try_health_check_node(&local, &peer, cookie, &opts) {
+            Ok(rtt) => {
+                assert!(
+                    rtt <= Duration::from_secs(2),
+                    "health_check round-trip should be well under the 2s probe \
+                     timeout, got {rtt:?}"
+                );
+                return;
+            }
+            Err(reason) if attempt == 5 => {
+                panic!("5 attempts at health_check failed; last failure: {reason}");
+            }
+            Err(_) => thread::sleep(Duration::from_millis(100)),
+        }
+    }
+}
+
+/// One `health_check` attempt against the booted node: connect, probe, return
+/// the observed round-trip duration. Returns `Err(reason)` on transient
+/// failures (connection closed before the reply during the rex-startup race)
+/// so the caller can retry.
+fn try_health_check_node(
+    local: &HandshakeIdentity,
+    peer: &NodeName,
+    cookie: &str,
+    opts: &ConnectOptions,
+) -> Result<Duration, String> {
+    let mut conn = connect(local, peer, cookie, opts).map_err(|e| format!("connect: {e}"))?;
+    conn.health_check(Duration::from_secs(2))
+        .map_err(|e| format!("health_check: {e}"))
 }
 
 /// One end-to-end attempt: connect, send `rpc:call(erlang, node, [])`,

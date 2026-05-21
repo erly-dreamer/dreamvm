@@ -777,10 +777,14 @@ pub fn health_check<T: BlockingTransport>(
     let alias_atom: Atom = "alias".parse().expect("static valid atom");
 
     // OTP-canonical gen:call Tag is the improper list `[alias|Mref]`
-    // (gen.erl:251-262); a bare Ref happens to work today against rex
-    // because the receive loop below accepts any inbound message, but
-    // when ref-matching is added (scope doc Open Q4) the Tag must match
-    // OTP's shape exactly. Encode it correctly from the start.
+    // (gen.erl:251-262). The receive loop below matches the reply against
+    // this exact alias, so the Tag must be the real shape.
+    //
+    // Keep copies of the alias ref, our pid, and the `alias` atom: the probe
+    // term consumes the originals, and the reply matcher needs them.
+    let expected_alias = ref_id.clone();
+    let probe_self_pid = from_pid.clone();
+    let alias_atom_match = alias_atom.clone();
     let tag = Term::List {
         elements: vec![Term::Atom(alias_atom)],
         tail: Box::new(Term::Reference(ref_id)),
@@ -821,19 +825,28 @@ pub fn health_check<T: BlockingTransport>(
 
         for event in events {
             match event {
-                DistEvent::Message(_) => {
-                    // Any message reply is accepted as health evidence.
-                    // Strict tag matching would require ETF round-trip on the
-                    // reply; accept first message as health signal.
-                    return Ok(start.elapsed());
+                DistEvent::Message(msg) => {
+                    // Only *our* probe's reply counts as health evidence -- a
+                    // reply addressed to this probe's alias. Accepting any
+                    // inbound message (the prior behaviour) let unrelated
+                    // traffic, and even a crashed-worker `badrpc` reply,
+                    // masquerade as success. Unrelated messages are ignored;
+                    // keep polling for the matching reply.
+                    if health_reply_matches(
+                        &msg,
+                        &expected_alias,
+                        &probe_self_pid,
+                        &alias_atom_match,
+                    ) {
+                        return Ok(start.elapsed());
+                    }
                 }
                 DistEvent::Tick => continue,
                 DistEvent::UnsupportedOp { .. } => continue,
                 DistEvent::BadFrame { .. } => {
                     // `poll` intercepts BadFrame via signal_closed_or_err and
                     // converts it to DistEvent::Closed before this arm is
-                    // reached. Unreachable in practice; retained for when
-                    // ref-matching is added (scope doc Open Q4).
+                    // reached. Unreachable in practice; retained defensively.
                     return Err(DriverError::HealthCheckMismatch);
                 }
                 DistEvent::Closed => {
@@ -841,6 +854,52 @@ pub fn health_check<T: BlockingTransport>(
                 }
             }
         }
+    }
+}
+
+/// Does `msg` look like the rex reply to a health-check probe tagged with
+/// `[alias | expected_alias]`?
+///
+/// Matches the canonical `DOP_ALIAS_SEND` addressed to our alias, and the
+/// legacy `Send`-to-pid `{[alias|Mref], Reply}` shape an older peer that does
+/// not honour the alias tag would use. Mirrors `rizer-rpc`'s reply matching so
+/// the probe verifies it received *its own* reply rather than any inbound
+/// message (which is how a crashed-worker `badrpc` reply previously read as
+/// success).
+fn health_reply_matches(
+    msg: &DistMessage,
+    expected_alias: &rizer_symbols::Ref,
+    self_pid: &rizer_symbols::Pid,
+    alias_atom: &rizer_symbols::Atom,
+) -> bool {
+    use rizer_etf::Term;
+
+    match msg {
+        // Canonical OTP-26+ alias reply: ALIAS_SEND addressed to our alias.
+        DistMessage::AliasSend { alias, .. } => alias == expected_alias,
+        // Legacy: a plain Send to our pid carrying `{[alias|Mref], Reply}`.
+        DistMessage::Send { to, message, .. } => {
+            if to != self_pid {
+                return false;
+            }
+            let Term::Tuple(elements) = message else {
+                return false;
+            };
+            if elements.len() != 2 {
+                return false;
+            }
+            let Term::List {
+                elements: head,
+                tail,
+            } = &elements[0]
+            else {
+                return false;
+            };
+            head.len() == 1
+                && matches!(&head[0], Term::Atom(a) if a == alias_atom)
+                && matches!(tail.as_ref(), Term::Reference(r) if r == expected_alias)
+        }
+        _ => false,
     }
 }
 
