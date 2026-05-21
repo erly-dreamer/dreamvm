@@ -9,6 +9,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use rizer_erldist::{Connection, DFlags, DistEvent, DistMessage, PeerInfo};
@@ -21,6 +22,19 @@ use crate::tick::TickConfig;
 use crate::transport::BlockingTransport;
 
 pub(crate) const LIFECYCLE_QUEUE_CAPACITY: usize = 4096;
+
+/// Process-unique incarnation counter for blocking dist connections.
+///
+/// Each [`BlockingDistState`] claims one value at construction. The
+/// `health_check` probe uses it to synthesise a `from_pid` and reference that
+/// are unique across connections, the way a real Erlang node never reuses a
+/// pid or reference across process incarnations. The probe is synchronous
+/// (one in-flight per connection, and the receive loop accepts the sole
+/// inbound reply), so distinct identities are not required for correctness --
+/// this keeps the wire identity faithful to a real node rather than reusing a
+/// fixed `<node.0.0>` across every probe. Mirrors `rizer-rpc`'s
+/// `NEXT_RPC_INSTANCE`.
+static NEXT_DIST_INSTANCE: AtomicU64 = AtomicU64::new(0);
 
 // ---------------------------------------------------------------------------
 // DriverError
@@ -177,6 +191,10 @@ pub struct BlockingDistState {
     /// the reply is addressed back to us, not to the peer's own node.
     pub(crate) local_node_name: NodeName,
     pub(crate) local_creation: u32,
+    /// Process-unique incarnation slice, claimed from [`NEXT_DIST_INSTANCE`]
+    /// at construction. Gives the `health_check` probe a `from_pid` /
+    /// reference identity that is unique across connections.
+    pub(crate) instance: u64,
 }
 
 impl BlockingDistState {
@@ -225,6 +243,7 @@ impl BlockingDistState {
             backpressure_warned: false,
             local_node_name,
             local_creation,
+            instance: NEXT_DIST_INSTANCE.fetch_add(1, Ordering::Relaxed),
         }
     }
 
@@ -667,6 +686,41 @@ pub fn send_blocking<T: BlockingTransport>(
     }
 }
 
+/// Build the `(from_pid, tag_ref)` identity for a health-check probe from a
+/// connection's incarnation slice and a per-call counter.
+///
+/// Factored out so the uniqueness property is unit-testable without a live
+/// connection. `instance` is the connection's [`BlockingDistState::instance`]
+/// (unique across connections); `counter` is a per-call value (unique within
+/// the connection). The pid's `id`/`serial` split the 64-bit instance; the
+/// reference's first two id words carry the counter and the third carries the
+/// instance with its high bit forced on (kept non-zero so `Ref::new`'s
+/// zero-stripping cannot collapse it). Mirrors `rizer-rpc`'s `Rpc::new` /
+/// `fresh_ref`.
+fn probe_identity(
+    local: &rizer_symbols::Atom,
+    creation: u32,
+    instance: u64,
+    counter: u64,
+) -> (rizer_symbols::Pid, rizer_symbols::Ref) {
+    use rizer_symbols::{Pid, Ref};
+
+    let from_pid = Pid::new(
+        local.clone(),
+        instance as u32,
+        (instance >> 32) as u32,
+        creation,
+    );
+    let ref_instance_word = (instance as u32) | 0x8000_0000;
+    let tag_ref = Ref::new(
+        local.clone(),
+        creation,
+        &[counter as u32, (counter >> 32) as u32, ref_instance_word],
+    )
+    .expect("creation non-zero and ids slice length 3");
+    (from_pid, tag_ref)
+}
+
 /// Send a health-check probe to the peer's `rex` server and wait for a reply.
 ///
 /// Sends a `{$gen_call, {FromPid, Tag}, {call, erlang, node, [], none}}`
@@ -679,27 +733,25 @@ pub fn health_check<T: BlockingTransport>(
     timeout: Duration,
 ) -> Result<Duration, DriverError> {
     use rizer_etf::Term;
-    use rizer_symbols::{Atom, Pid, Ref};
+    use rizer_symbols::Atom;
 
     let deadline = deadline_after(timeout);
     let start = Instant::now();
 
-    // Build a local Pid for the from field. Use our own node name and
-    // creation so the reply is addressed back to us over the dist connection,
-    // not to the peer's own node.
+    // Build a local atom for our node name so the reply is addressed back to
+    // us over the dist connection, not to the peer's own node.
     let local_atom: Atom = state
         .local_node_name
         .to_string()
         .parse()
         .unwrap_or_else(|_| "nonode@nohost".parse().expect("static valid atom"));
     let creation = state.local_creation;
-    let from_pid = Pid::new(local_atom.clone(), 0, 0, creation);
-
-    // Build a unique reference as the call tag. Use a simple counter derived
-    // from stats for uniqueness.
-    let tag_id = (state.messages_sent.wrapping_add(1) & 0xFFFF_FFFF) as u32;
-    let ref_id = Ref::new(local_atom.clone(), creation, &[tag_id, 1])
-        .expect("Ref::new invariant: ids has 2 elements");
+    // Synthesise a from-pid / tag-ref unique across connections (this
+    // connection's incarnation slice) and across calls (the message counter),
+    // so the probe identity is faithful to a real node rather than a fixed
+    // `<node.0.0>`. See `probe_identity`.
+    let counter = state.messages_sent.wrapping_add(1);
+    let (from_pid, ref_id) = probe_identity(&local_atom, creation, state.instance, counter);
 
     let rex_atom: Atom = "rex".parse().expect("static valid atom");
     let call_atom: Atom = "call".parse().expect("static valid atom");
@@ -799,4 +851,49 @@ pub fn close<T: BlockingTransport>(
     transport
         .shutdown_write()
         .map_err(|source| DriverError::Write { source })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::probe_identity;
+    use rizer_symbols::Atom;
+
+    fn local() -> Atom {
+        "me@127.0.0.1".parse().expect("valid atom")
+    }
+
+    #[test]
+    fn distinct_connections_get_distinct_probe_pids() {
+        // Two connections (distinct incarnation slices) must not synthesise
+        // the same from-pid -- the fixed `<node.0.0>` shortcut this replaced
+        // gave every probe an identical identity.
+        let (pid0, _) = probe_identity(&local(), 1, 0, 1);
+        let (pid1, _) = probe_identity(&local(), 1, 1, 1);
+        assert_ne!(
+            pid0, pid1,
+            "distinct instances must yield distinct from-pids"
+        );
+    }
+
+    #[test]
+    fn distinct_connections_get_distinct_probe_refs() {
+        // Even at the same per-call counter, the incarnation slice keeps the
+        // tag reference unique across connections.
+        let (_, ref0) = probe_identity(&local(), 1, 0, 1);
+        let (_, ref1) = probe_identity(&local(), 1, 1, 1);
+        assert_ne!(
+            ref0, ref1,
+            "distinct instances must yield distinct tag references"
+        );
+    }
+
+    #[test]
+    fn successive_probes_on_one_connection_get_distinct_refs() {
+        // Within a connection the per-call counter keeps each probe's tag
+        // reference unique; the from-pid is stable (one process identity).
+        let (pid_a, ref_a) = probe_identity(&local(), 1, 7, 1);
+        let (pid_b, ref_b) = probe_identity(&local(), 1, 7, 2);
+        assert_eq!(pid_a, pid_b, "same connection keeps one from-pid");
+        assert_ne!(ref_a, ref_b, "successive probes get distinct references");
+    }
 }
