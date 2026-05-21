@@ -179,6 +179,27 @@ not:
   `docs/upstream-footguns.md` "spawn_request/4 BIF strips
   local-control options before the wire" for the bug that
   earned this entry.
+- **"The oracle covers this crate, so the codec is
+  differentially tested."** An oracle that only drives the
+  *decoder* (feeds OTP-captured bytes into our parser / state
+  machine) leaves the *encoder* differentially untested. For a
+  crate that emits bytes to OTP -- a protocol crate, or any crate
+  that *constructs* wire terms -- the oracle must also exercise
+  the encode direction: encode a value with rizer and byte-compare
+  against OTP's capture of the same value (or, where identity
+  fields make byte-equality impractical, canonicalize both sides
+  first, as the post-handshake capture path already does). Decode-
+  only is ADR-0008-incomplete for a live encoder. This is exactly
+  how the `rizer-erldist` SEND/REG_SEND `Term::Nil`-vs-`am_Empty`
+  and atom-cache eviction-on-collision encoder bugs survived:
+  round-trip agreed with itself and the decode-only oracle never
+  read rizer's *emitted* bytes. The asymmetry matters: a pure
+  parser with no encoder (`beam_lib`-style readers, crash-dump /
+  profiler decoders) has nothing to encode-test and is not a hole
+  -- the rule is about crates that *write* bytes. `rizer-erldist`
+  (Open Q10) and `rizer-rpc` (structural-only encode assertion)
+  carry this gap today; both are engineering-bounded on encode-
+  side identity canonicalization, not costumes.
 
 The honest reasons to defer an oracle scenario are
 engineering-bounded ("OTP no longer emits this opcode at the
