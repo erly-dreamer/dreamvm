@@ -1642,3 +1642,73 @@ fn initiator_recv_status_alive_typed_error() {
         hs.state()
     );
 }
+
+// ---------------------------------------------------------------------------
+// Finding 2: acceptor sends not_allowed before closing on missing mandatory flags
+// OTP dist_util.erl ~282-294: when OtherStarted=true and mandatory flags are
+// missing, send_status(HSData, not_allowed) before shutdown.
+// The acceptor path always has the initiator as the sender (OtherStarted=true).
+// ---------------------------------------------------------------------------
+
+/// When the acceptor detects missing mandatory flags in the initiator's
+/// send_name, it must emit WriteBytes carrying the `not_allowed` status
+/// frame BEFORE the failure event, so the initiator receives a clean
+/// rejection rather than an unexpected EOF.
+///
+/// Verifies OTP dist_util.erl ~282-294: `send_status(HSData, not_allowed)`
+/// when `OtherStarted` is true and mandatory flags are missing.
+#[test]
+fn acceptor_missing_mandatory_flag_sends_not_allowed_before_failure() {
+    let local = local_identity("acceptor@host", 3, HandshakeRole::Acceptor);
+    let mut hs = Handshake::with_accept_challenge(local, "cookie", 1);
+
+    // Initiator flags missing DFLAG_UNLINK_ID (a mandatory flag).
+    let bad_flags = DFlags::default().clear(DFlag::UnlinkId).bits();
+    let send_name = build_send_name(bad_flags, 9, "initiator@host");
+    let events = hs.feed_bytes(&send_name);
+
+    // A WriteBytes event must appear carrying the "not_allowed" status frame.
+    let not_allowed_write = events.iter().find(|e| {
+        if let HandshakeEvent::WriteBytes(bytes) = e {
+            // Frame: [len:u16][s][not_allowed]
+            // body starts at index 2 (after 2-byte length prefix)
+            bytes.len() >= 3 && bytes[2] == b's' && &bytes[3..] == b"not_allowed"
+        } else {
+            false
+        }
+    });
+    assert!(
+        not_allowed_write.is_some(),
+        "acceptor must emit WriteBytes with 'not_allowed' status when mandatory flags missing; \
+         got events: {events:?}"
+    );
+
+    // WriteBytes(not_allowed) must appear BEFORE the failure events.
+    let write_pos = events
+        .iter()
+        .position(|e| {
+            if let HandshakeEvent::WriteBytes(bytes) = e {
+                bytes.len() >= 3 && bytes[2] == b's' && &bytes[3..] == b"not_allowed"
+            } else {
+                false
+            }
+        })
+        .unwrap();
+    let failure_pos = events
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                HandshakeEvent::MissingMandatoryFlag { .. }
+                    | HandshakeEvent::FlagNegotiationFailed { .. }
+            )
+        })
+        .expect("MissingMandatoryFlag or FlagNegotiationFailed must fire");
+    assert!(
+        write_pos < failure_pos,
+        "WriteBytes(not_allowed) must precede the failure events; \
+         write_pos={write_pos}, failure_pos={failure_pos}"
+    );
+
+    assert!(matches!(hs.state(), HandshakeState::Failed(_)));
+}

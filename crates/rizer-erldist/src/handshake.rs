@@ -1017,15 +1017,26 @@ impl Handshake {
         let mut first_missing: Option<DFlag> = None;
 
         for &flag in MANDATORY_FLAGS {
-            if !peer_flags.contains(flag) {
-                events.push(HandshakeEvent::MissingMandatoryFlag { flag });
-                if first_missing.is_none() {
-                    first_missing = Some(flag);
-                }
+            if !peer_flags.contains(flag) && first_missing.is_none() {
+                first_missing = Some(flag);
             }
         }
 
         if let Some(missing) = first_missing {
+            // OTP dist_util.erl ~282-294: when the initiator started the
+            // connection (OtherStarted=true, which is always true on the
+            // acceptor path) and mandatory flags are missing, the acceptor
+            // sends `not_allowed` before shutting down.  This gives the
+            // initiator a clean typed rejection instead of an unexpected EOF.
+            let not_allowed_bytes = self.framed(&encode_send_status_body(b"not_allowed"));
+            events.push(HandshakeEvent::WriteBytes(not_allowed_bytes));
+            // Emit per-flag events after the WriteBytes so the wire message
+            // precedes the diagnostic events in the output sequence.
+            for &flag in MANDATORY_FLAGS {
+                if !peer_flags.contains(flag) {
+                    events.push(HandshakeEvent::MissingMandatoryFlag { flag });
+                }
+            }
             // Emit FlagNegotiationFailed once as a finer-grained companion to
             // the per-flag MissingMandatoryFlag events above.
             events.push(HandshakeEvent::FlagNegotiationFailed {
