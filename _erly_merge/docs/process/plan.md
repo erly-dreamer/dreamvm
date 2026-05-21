@@ -34,42 +34,51 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-No item is pulled into *Now*. The Tier 1/2 pool-liveness + drive-loop
-follow-ups are fully landed (see *Last completed*). Next is a maintainer
-decision. Candidates:
+No item is in progress (everything committed; `just preflight` green).
+The dominant next-work is the **must-build backlog** the deferral-discipline
+scrub surfaced (see *Other active threads* -> "Deferral-discipline scrub"):
+in-domain features that were deferred behind costumes and are now reclassified
+must-build-before-ready. **`rizer-fprof` aggregation is the first one shipped**
+(differential oracle vs `fprof:analyse/1`). Highest-value remaining, by how
+badly each breaks the tool-builder test:
 
-- **`rizer-cover-report`** (pullable now; closes the coverage story --
-  renders a `CoverageSnapshot` to lcov/cobertura/coveralls/HTML).
-- Up-next wishlist items below (anchor-backed destructive-verb wrapper;
-  `supervisor:start_child/2`).
-- Other parked threads (phase-9.5 deferrals; multi-OTP CI matrix; serde
-  adoption remainder).
+- **`rizer-callgraph`** literal `apply/3` + letrec-bound-fun + cross-language
+  edges (stdlib uses `apply` constantly; the crate is incomplete without it).
+- **`rizer-crashdump-diff`** scheduler / allocator / atom-table / stack-trace
+  axes (data already in the parent crate; pick the obvious shape).
+- **`rizer-node`** TLS *listener*; **`rizer-config`** `sys.config` includes;
+  **`rizer-supervisor`** `get_callback_module/1`; **`rizer-code-server-model`**
+  `code:atomic_load/1`; **`rizer-cluster`** extended `*InfoKey` variants;
+  **`rizer-hcr-safety`** supervision-tree findings (unblocked).
+- **Shared `-live` RPC-client base** (architectural; see its own thread) --
+  the per-instance `rpc_timeout` + async-loop + error patterns land there.
+
+Each reclassified item is in its crate's scope doc (pending-implementation /
+must-build), so pull the scope doc when starting one. Lower-priority parked
+candidates (`rizer-cover-report`; anchor-backed destructive-verb wrapper;
+`supervisor:start_child/2`) and the OTP-29 / multi-OTP / serde threads remain
+below.
 
 ## Last completed
 
-**`DistEvent::Closed` carries an OTP-faithful `NodeDownReason` (ADR 0026).**
-`Closed` was payload-free; consumers needed a second `poll` to learn why a
-link went down, and the pool could not take it (it always reported
-`PeerDownReason::Closed`, even for a missed-tick death). Now
-`Closed { reason: NodeDownReason }` carries the coarse cause OTP itself
-surfaces -- `ConnectionClosed` / `NetTickTimeout` / `SendNetTickFailed`,
-mirroring `net_kernel`'s `nodedown_reason` (post-handshake subset). Derived
-once at `driver::signal_closed_or_err` from the triggering `DriverError`; the
-pool maps it onto `PeerDownReason` faithfully (missed-tick -> `PeerNotResponding`,
-not generic `Closed`). ~12 match sites updated (rpc/pool/anchor/mock/tests);
-`MockAdapter::closing_with_reason` added; dead-peer + pool-mapping tests pin
-the reasons. Deliberately NOT collapsing `DistBlockingError` post-handshake
-variants (they carry typed sources, used outside closure) nor threading the
-reason through `rizer-rpc` to `-live` `NodeDown` (deep ripple, marginal value)
--- both recorded in ADR 0026 and the plan open question. `just preflight` green.
-
-Preceding chunks (git history), same pool/RPC thread: health_check
-reply-matching + bad-gleader audit + OtpFixture drive-loop migration; before
-that, the Tier 1/2 pool-liveness + drive-loop consolidation
-(`Pool::with_liveness_probe` / `with_liveness_probe_interval`, the
-`health_check` per-connection identity + gleader fix, and the new
-**`rizer-rpc-blocking`** crate holding the drive loop once, 23 copies migrated).
-Each chunk fresh-eyes reviewed.
+**BEAM-fidelity audit round + deferral-discipline steering correction.**
+Triaged a 9-crate / ~39-finding independent audit: ~26 fixes landed (etf
+creation-byte masking -> reject; tls X.509 chain validation in MutualAuth;
+epmd 254-vs-255 cap with upstream-bug filed; erldist am_Empty / atom-cache
+no-evict / Latin-1 cookie / monitor DFlags / not_allowed-status / typed
+handshake errors / `into_connection_with_remainder` / alive-resolution knob;
+erldist-blocking byte-based tick / hidden-peer tick / `send_blocking`
+swallow-fix / canonical challenge + mandatory-flag expansion), 4 declines
+recorded audit-side, all findings files resolved. Mid-round the maintainer
+caught that "no consumer yet / shape uncertain" had become a costume for
+shipping incomplete crates; sharpened `scope-and-completeness.md` +
+`simplicity.md` + `AGENTS.md` + `triage.md`, then scrubbed every scope doc's
+Deferred section (the must-build backlog in *Now* is the output). Two
+follow-on cross-cutting audits: encode-direction oracle gap (erldist + rpc,
+recorded as their Open Qs) and a false-positives re-scan (caught the -live
+timeout flips). `rizer-fprof` aggregation shipped as the first must-build,
+differentially proven. Repo de-referenced from the ephemeral audit space
+(all `F-NNNN` stripped). `just preflight` green throughout.
 
 ## Up next
 
