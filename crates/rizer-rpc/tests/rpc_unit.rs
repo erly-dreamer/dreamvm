@@ -1674,6 +1674,102 @@ fn cancel_erpc_pending_is_silently_dropped_on_monitor_p_exit() {
     assert_eq!(r.poll(id), Status::Unknown);
 }
 
+#[test]
+fn cancelled_erpc_spawned_reply_preserves_tombstone_through_monitor_exit() {
+    // Regression: the SpawnResult::Spawned arm used `if let` to match
+    // AwaitingSpawn. When the pending entry was Cancelled, the `if let` failed
+    // silently and the tombstone was removed without being re-inserted. A later
+    // MonitorPExit for the same pending then hit the defensive "vanished entry"
+    // None arm instead of the Cancelled arm, silently losing the tombstone.
+    //
+    // Contract (cancel method doc): the Cancelled tombstone must persist so
+    // that all subsequent inbound events for the same pending are silently
+    // dropped. The sibling SpawnResult::Error arm and handle_monitor_exit
+    // already preserve the tombstone; this test pins that Spawned does too.
+    //
+    // Observable consequence of the bug: after cancel + Spawned + MonitorPExit,
+    // the tombstone is gone from the pending map. on_disconnect therefore does
+    // not include the id in the drained set (the Cancelled tombstone is the
+    // only remaining entry for the id at that point). The correct behaviour is
+    // that on_disconnect drains the tombstone and returns the id.
+    let mut r = rpc_with_spawn();
+    let (id, msg) = r
+        .erpc_call(atom("erlang"), atom("node"), vec![])
+        .expect("spawn negotiated");
+
+    let DistMessage::SpawnRequest {
+        request_id,
+        arg_list,
+        ..
+    } = &msg
+    else {
+        panic!("expected SpawnRequest");
+    };
+    let Term::List { elements, .. } = arg_list else {
+        panic!("arg_list must be a list");
+    };
+    let result_ref = elements[0].clone();
+
+    // Cancel before any reply arrives.
+    assert_eq!(r.cancel(id), Status::Pending);
+
+    // SpawnResult::Spawned arrives (buggy code drops the Cancelled tombstone
+    // here; fixed code re-inserts it).
+    use rizer_erldist::SpawnReplyFlags;
+    let worker_pid = Pid::new(atom("fake_node@host"), 99, 0, 1);
+    let spawned_event = DistEvent::Message(Box::new(DistMessage::SpawnReply {
+        request_id: request_id.clone(),
+        to: r.self_pid().clone(),
+        flags: SpawnReplyFlags::from_raw(0),
+        result: SpawnResult::Spawned(worker_pid.clone()),
+        trace_token: None,
+    }));
+    let matched = r.on_event(&spawned_event);
+    assert_eq!(
+        matched, None,
+        "SpawnReply::Spawned for cancelled erpc must not resolve"
+    );
+
+    // MonitorPExit arrives (the worker exit that would normally resolve the
+    // call). On fixed code this hits the Cancelled arm and re-inserts the
+    // tombstone. On buggy code it hits the None arm and the tombstone remains
+    // absent.
+    use rizer_erldist::MonitorTarget;
+    let reason = Term::Tuple(vec![
+        result_ref,
+        Term::Atom(atom("return")),
+        Term::Atom(atom("ok")),
+    ]);
+    let monitor_event = DistEvent::Message(Box::new(DistMessage::MonitorPExit {
+        from: MonitorTarget::Pid(worker_pid),
+        to: r.self_pid().clone(),
+        ref_: request_id.clone(),
+        reason,
+    }));
+    let matched = r.on_event(&monitor_event);
+    assert_eq!(
+        matched, None,
+        "MonitorPExit for cancelled erpc must not resolve"
+    );
+
+    // The Cancelled tombstone must have survived through both arms. on_disconnect
+    // drains all pending entries including Cancelled tombstones; the id must
+    // appear in the drained set. Check this before polling -- poll() consumes
+    // the tombstone entry from the map and would hide its presence.
+    let drained = r.on_disconnect();
+    assert!(
+        drained.contains(&id),
+        "on_disconnect must include the cancelled id; tombstone was dropped by the Spawned arm"
+    );
+
+    // After disconnect, poll returns Unknown (tombstone was drained).
+    assert_eq!(
+        r.poll(id),
+        Status::Unknown,
+        "cancelled pending stays Unknown after disconnect"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // ErpcReply::parse
 // ---------------------------------------------------------------------------

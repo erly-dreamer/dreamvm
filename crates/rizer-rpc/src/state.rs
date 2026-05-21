@@ -954,20 +954,30 @@ impl Rpc {
                         }
                     }
                     SpawnResult::Spawned(worker_pid) => {
-                        // Success: advance from AwaitingSpawn to AwaitingExecute.
-                        if let Some(PendingEntry::AwaitingSpawn {
-                            request_id: req,
-                            result_ref,
-                        }) = self.pending.remove(&pending_id)
-                        {
-                            self.pending.insert(
-                                pending_id,
-                                PendingEntry::AwaitingExecute {
-                                    request_id: req,
-                                    result_ref,
-                                    worker: worker_pid.clone(),
-                                },
-                            );
+                        // Advance AwaitingSpawn -> AwaitingExecute, or preserve
+                        // the Cancelled tombstone if the call was cancelled.
+                        match self.pending.remove(&pending_id) {
+                            Some(PendingEntry::AwaitingSpawn {
+                                request_id: req,
+                                result_ref,
+                            }) => {
+                                self.pending.insert(
+                                    pending_id,
+                                    PendingEntry::AwaitingExecute {
+                                        request_id: req,
+                                        result_ref,
+                                        worker: worker_pid.clone(),
+                                    },
+                                );
+                            }
+                            Some(PendingEntry::Cancelled) => {
+                                // Cancelled: drop the Spawned reply silently and
+                                // re-insert the tombstone so the subsequent
+                                // MonitorPExit hits the Cancelled arm too.
+                                self.pending.insert(pending_id, PendingEntry::Cancelled);
+                            }
+                            // Forward-compat / unexpected: no entry to advance.
+                            _ => {}
                         }
                         None // not yet ready
                     }
