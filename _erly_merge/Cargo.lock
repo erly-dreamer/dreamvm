@@ -1999,6 +1999,7 @@ dependencies = [
  "rizer-erldist-blocking",
  "rizer-etf",
  "rizer-otp-harness",
+ "rizer-process-info-live",
  "rizer-rpc",
  "rizer-symbols",
  "thiserror",
