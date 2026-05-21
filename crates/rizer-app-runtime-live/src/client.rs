@@ -1,6 +1,6 @@
 //! `AppRuntimeLive` connection type and BIF wrappers.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rizer_app_runtime::{
     AppKeys, ApplicationEntry, ApplicationKey, ApplicationKeyValue, RpcEnvelope,
@@ -9,10 +9,10 @@ use rizer_app_runtime::{
     parse_get_all_key_reply, parse_get_application_reply, parse_get_key_reply,
     parse_which_applications_reply,
 };
-use rizer_erldist::{DistEvent, DistMessage, HandshakeIdentity, PeerInfo};
+use rizer_erldist::{DistMessage, HandshakeIdentity, PeerInfo};
 use rizer_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use rizer_etf::Term;
-use rizer_rpc::{LocalCaller, PendingId, Rpc, Status};
+use rizer_rpc::{LocalCaller, PendingId, Rpc};
 use rizer_symbols::{Atom, NodeName, Pid};
 
 use crate::error::AppRuntimeLiveError;
@@ -215,15 +215,6 @@ fn send_msg<A: Adapter>(adapter: &mut A, msg: DistMessage) -> Result<(), AppRunt
         .map_err(|e| AppRuntimeLiveError::Adapter(Box::new(e)))
 }
 
-fn poll_events<A: Adapter>(
-    adapter: &mut A,
-    timeout: Duration,
-) -> Result<Vec<DistEvent>, AppRuntimeLiveError> {
-    adapter
-        .poll(timeout)
-        .map_err(|e| AppRuntimeLiveError::Adapter(Box::new(e)))
-}
-
 fn drive_pending<A: Adapter>(
     adapter: &mut A,
     rpc: &mut Rpc,
@@ -231,28 +222,9 @@ fn drive_pending<A: Adapter>(
     label: &'static str,
     timeout: Duration,
 ) -> Result<Term, AppRuntimeLiveError> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        let now = Instant::now();
-        let remaining = deadline.saturating_duration_since(now);
-        if remaining.is_zero() {
-            return Err(AppRuntimeLiveError::RpcTimeout { call: label });
-        }
-        let events = poll_events(adapter, remaining.min(Duration::from_millis(200)))?;
-        for ev in &events {
-            rpc.on_event(ev);
-        }
-        while let Some(out) = rpc.take_outbound() {
-            send_msg(adapter, out)?;
-        }
-        match rpc.poll(pending_id) {
-            Status::Ready(reply) => return Ok(reply),
-            Status::Pending => {
-                if Instant::now() >= deadline {
-                    return Err(AppRuntimeLiveError::RpcTimeout { call: label });
-                }
-            }
-            Status::Unknown => return Err(AppRuntimeLiveError::NodeDown { call: label }),
-        }
-    }
+    rizer_rpc_blocking::drive(adapter, rpc, pending_id, timeout).map_err(|e| match e {
+        rizer_rpc_blocking::DriveError::Timeout => AppRuntimeLiveError::RpcTimeout { call: label },
+        rizer_rpc_blocking::DriveError::NodeDown => AppRuntimeLiveError::NodeDown { call: label },
+        rizer_rpc_blocking::DriveError::Adapter(e) => AppRuntimeLiveError::Adapter(Box::new(e)),
+    })
 }

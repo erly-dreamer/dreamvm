@@ -1,11 +1,11 @@
 //! `SupervisorLive` connection type and BIF wrappers.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use rizer_erldist::{DistEvent, DistMessage, HandshakeIdentity, PeerInfo};
+use rizer_erldist::{DistMessage, HandshakeIdentity, PeerInfo};
 use rizer_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use rizer_etf::Term;
-use rizer_rpc::{LocalCaller, PendingId, Rpc, Status};
+use rizer_rpc::{LocalCaller, PendingId, Rpc};
 use rizer_supervisor::{
     ChildCounts, ChildInfo, RestartChildOk, RpcEnvelope, encode_count_children_call,
     encode_delete_child_call, encode_get_childspec_call, encode_restart_child_call,
@@ -245,15 +245,6 @@ fn send_msg<A: Adapter>(adapter: &mut A, msg: DistMessage) -> Result<(), Supervi
         .map_err(|e| SupervisorLiveError::Adapter(Box::new(e)))
 }
 
-fn poll_events<A: Adapter>(
-    adapter: &mut A,
-    timeout: Duration,
-) -> Result<Vec<DistEvent>, SupervisorLiveError> {
-    adapter
-        .poll(timeout)
-        .map_err(|e| SupervisorLiveError::Adapter(Box::new(e)))
-}
-
 fn drive_pending<A: Adapter>(
     adapter: &mut A,
     rpc: &mut Rpc,
@@ -261,28 +252,9 @@ fn drive_pending<A: Adapter>(
     label: &'static str,
     rpc_timeout: Duration,
 ) -> Result<Term, SupervisorLiveError> {
-    let deadline = Instant::now() + rpc_timeout;
-    loop {
-        let now = Instant::now();
-        let remaining = deadline.saturating_duration_since(now);
-        if remaining.is_zero() {
-            return Err(SupervisorLiveError::RpcTimeout { call: label });
-        }
-        let events = poll_events(adapter, remaining.min(Duration::from_millis(200)))?;
-        for ev in &events {
-            rpc.on_event(ev);
-        }
-        while let Some(out) = rpc.take_outbound() {
-            send_msg(adapter, out)?;
-        }
-        match rpc.poll(pending_id) {
-            Status::Ready(reply) => return Ok(reply),
-            Status::Pending => {
-                if Instant::now() >= deadline {
-                    return Err(SupervisorLiveError::RpcTimeout { call: label });
-                }
-            }
-            Status::Unknown => return Err(SupervisorLiveError::NodeDown { call: label }),
-        }
-    }
+    rizer_rpc_blocking::drive(adapter, rpc, pending_id, rpc_timeout).map_err(|e| match e {
+        rizer_rpc_blocking::DriveError::Timeout => SupervisorLiveError::RpcTimeout { call: label },
+        rizer_rpc_blocking::DriveError::NodeDown => SupervisorLiveError::NodeDown { call: label },
+        rizer_rpc_blocking::DriveError::Adapter(e) => SupervisorLiveError::Adapter(Box::new(e)),
+    })
 }

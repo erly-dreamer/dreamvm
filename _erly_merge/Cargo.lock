@@ -1200,6 +1200,7 @@ dependencies = [
  "rizer-etf",
  "rizer-otp-harness",
  "rizer-rpc",
+ "rizer-rpc-blocking",
  "rizer-symbols",
  "thiserror",
 ]
@@ -1237,6 +1238,7 @@ dependencies = [
  "rizer-etf",
  "rizer-otp-harness",
  "rizer-rpc",
+ "rizer-rpc-blocking",
  "rizer-symbols",
  "thiserror",
 ]
@@ -1372,6 +1374,7 @@ dependencies = [
  "rizer-etf",
  "rizer-otp-harness",
  "rizer-rpc",
+ "rizer-rpc-blocking",
  "rizer-symbols",
  "thiserror",
 ]
@@ -1454,6 +1457,7 @@ dependencies = [
  "rizer-etf",
  "rizer-otp-harness",
  "rizer-rpc",
+ "rizer-rpc-blocking",
  "rizer-symbols",
  "thiserror",
 ]
@@ -1798,6 +1802,7 @@ dependencies = [
  "rizer-file",
  "rizer-otp-harness",
  "rizer-rpc",
+ "rizer-rpc-blocking",
  "rizer-symbols",
  "thiserror",
 ]
@@ -2053,6 +2058,7 @@ dependencies = [
  "rizer-otp-harness",
  "rizer-pg",
  "rizer-rpc",
+ "rizer-rpc-blocking",
  "rizer-symbols",
  "thiserror",
 ]
@@ -2187,6 +2193,7 @@ dependencies = [
  "rizer-etf",
  "rizer-otp-harness",
  "rizer-rpc",
+ "rizer-symbols",
  "thiserror",
 ]
 
@@ -2244,6 +2251,7 @@ dependencies = [
  "rizer-etf",
  "rizer-otp-harness",
  "rizer-rpc",
+ "rizer-rpc-blocking",
  "rizer-supervisor",
  "rizer-symbols",
  "thiserror",
@@ -2306,6 +2314,7 @@ dependencies = [
  "rizer-etf",
  "rizer-otp-harness",
  "rizer-rpc",
+ "rizer-rpc-blocking",
  "rizer-symbols",
  "rizer-system-info",
  "thiserror",
