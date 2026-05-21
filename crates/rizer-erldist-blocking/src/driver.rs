@@ -697,6 +697,11 @@ pub fn send_blocking<T: BlockingTransport>(
 /// instance with its high bit forced on (kept non-zero so `Ref::new`'s
 /// zero-stripping cannot collapse it). Mirrors `rizer-rpc`'s `Rpc::new` /
 /// `fresh_ref`.
+///
+/// Uniqueness is pairwise across instances, not anchored away from zero: the
+/// first connection (`instance == 0`) does get `<node.0.0>` -- the same shape
+/// the old fixed code gave *every* connection -- but no other connection
+/// shares it, which is the property that matters.
 fn probe_identity(
     local: &rizer_symbols::Atom,
     creation: u32,
@@ -717,13 +722,13 @@ fn probe_identity(
         creation,
         &[counter as u32, (counter >> 32) as u32, ref_instance_word],
     )
-    .expect("creation non-zero and ids slice length 3");
+    .expect("ids slice has length 3");
     (from_pid, tag_ref)
 }
 
 /// Send a health-check probe to the peer's `rex` server and wait for a reply.
 ///
-/// Sends a `{$gen_call, {FromPid, Tag}, {call, erlang, node, [], none}}`
+/// Sends a `{$gen_call, {FromPid, Tag}, {call, erlang, node, [], user}}`
 /// `RegSend` to `rex` and polls for the matching reply within `timeout`.
 ///
 /// Returns the elapsed round-trip time on success.

@@ -1297,6 +1297,19 @@ fn health_check_probe_uses_alias_mref_tag_shape() {
         bytes.len(),
         bytes
     );
+
+    // Gleader slot: must be the atom `user`, NOT `none`. rex's
+    // `set_group_leader/1` (rpc.erl) only matches a pid,
+    // `{send_stdout_to_caller, _}`, or `user`; `none` is a function_clause
+    // that crashes the worker on every probe. The atom is sent via the
+    // dist-header atom cache, so its literal bytes appear in the frame.
+    let has_user_atom = bytes.windows(4).any(|w| w == b"user");
+    let has_none_atom = bytes.windows(4).any(|w| w == b"none");
+    assert!(
+        has_user_atom && !has_none_atom,
+        "health_check probe gleader must be `user`, not `none`: \
+         has_user={has_user_atom}, has_none={has_none_atom}. Bytes: {bytes:02X?}"
+    );
 }
 
 /// `health_check` returns an error when the peer closes the connection

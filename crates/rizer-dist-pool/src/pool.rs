@@ -101,8 +101,7 @@ pub struct Pool<A: Adapter> {
     #[allow(clippy::type_complexity)]
     connector: Box<dyn FnMut(&NodeName) -> Result<A, ConnectError>>,
     /// Optional liveness probe run on a freshly-connected adapter before it is
-    /// declared `Up` (and, when `config.liveness_probe_interval` is set, on a
-    /// silent `Up` peer). `None` disables verification. See
+    /// declared `Up`. `None` disables verification. See
     /// [`Pool::with_liveness_probe`].
     #[allow(clippy::type_complexity)]
     liveness_probe: Option<Box<dyn FnMut(&mut A) -> Result<(), ConnectError>>>,
