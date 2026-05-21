@@ -1,12 +1,12 @@
 //! `TraceLive` and `TraceSession` runtime.
 
 use std::net::TcpStream;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use rizer_erldist::{DistEvent, DistMessage, HandshakeIdentity, PeerInfo};
+use rizer_erldist::{DistMessage, HandshakeIdentity, PeerInfo};
 use rizer_erldist_blocking::{ConnectOptions, DistConnection};
 use rizer_etf::Term;
-use rizer_rpc::{LocalCaller, PendingId, Rpc, Status};
+use rizer_rpc::{LocalCaller, PendingId, Rpc};
 use rizer_symbols::{Atom, NodeName};
 use rizer_tracer_client::{TraceEvent, TracerClient};
 
@@ -477,15 +477,6 @@ fn send_msg<A: Adapter>(adapter: &mut A, msg: DistMessage) -> Result<(), TraceLi
         .map_err(|e| TraceLiveError::Adapter(Box::new(e)))
 }
 
-fn poll_events<A: Adapter>(
-    adapter: &mut A,
-    timeout: Duration,
-) -> Result<Vec<DistEvent>, TraceLiveError> {
-    adapter
-        .poll(timeout)
-        .map_err(|e| TraceLiveError::Adapter(Box::new(e)))
-}
-
 /// Drive a pending RPC to completion or timeout.
 fn drive_pending<A: Adapter>(
     adapter: &mut A,
@@ -493,30 +484,11 @@ fn drive_pending<A: Adapter>(
     pending_id: PendingId,
     label: &'static str,
 ) -> Result<Term, TraceLiveError> {
-    let deadline = Instant::now() + DEFAULT_RPC_TIMEOUT;
-    loop {
-        let now = Instant::now();
-        let remaining = deadline.saturating_duration_since(now);
-        if remaining.is_zero() {
-            return Err(TraceLiveError::RpcTimeout { call: label });
-        }
-        let events = poll_events(adapter, remaining.min(Duration::from_millis(200)))?;
-        for ev in &events {
-            rpc.on_event(ev);
-        }
-        while let Some(out) = rpc.take_outbound() {
-            send_msg(adapter, out)?;
-        }
-        match rpc.poll(pending_id) {
-            Status::Ready(reply) => return Ok(reply),
-            Status::Pending => {
-                if Instant::now() >= deadline {
-                    return Err(TraceLiveError::RpcTimeout { call: label });
-                }
-            }
-            Status::Unknown => return Err(TraceLiveError::NodeDown { call: label }),
-        }
-    }
+    rizer_rpc_blocking::drive(adapter, rpc, pending_id, DEFAULT_RPC_TIMEOUT).map_err(|e| match e {
+        rizer_rpc_blocking::DriveError::Timeout => TraceLiveError::RpcTimeout { call: label },
+        rizer_rpc_blocking::DriveError::NodeDown => TraceLiveError::NodeDown { call: label },
+        rizer_rpc_blocking::DriveError::Adapter(e) => TraceLiveError::Adapter(Box::new(e)),
+    })
 }
 
 /// Check the reply from `erlang:trace_pattern/3`.

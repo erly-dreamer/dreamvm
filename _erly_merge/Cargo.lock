@@ -1868,6 +1868,7 @@ dependencies = [
  "rizer-global",
  "rizer-otp-harness",
  "rizer-rpc",
+ "rizer-rpc-blocking",
  "rizer-symbols",
  "thiserror",
 ]
@@ -1914,6 +1915,7 @@ dependencies = [
  "rizer-instrument",
  "rizer-otp-harness",
  "rizer-rpc",
+ "rizer-rpc-blocking",
  "rizer-symbols",
  "thiserror",
 ]
@@ -2350,6 +2352,7 @@ dependencies = [
  "rizer-etf",
  "rizer-otp-harness",
  "rizer-rpc",
+ "rizer-rpc-blocking",
  "rizer-symbols",
  "rizer-trace-events",
  "rizer-tracer-client",
