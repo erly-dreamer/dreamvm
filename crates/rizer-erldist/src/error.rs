@@ -202,11 +202,12 @@ pub enum DistError {
     /// Maps to OTP `{recv_status_failed, not_allowed}` (dist_util.erl ~1055-1057).
     PeerStatusNotAllowed,
 
-    /// The acceptor reported `alive` and this node auto-declined the takeover.
+    /// The acceptor reported `alive` and the initiator replied `false` to
+    /// decline the takeover.
     ///
-    /// An existing connection to the same node is already up.  Per the
-    /// `erl_dist_protocol.md` `alive` branch, the initiator replies `false` to
-    /// decline and the handshake ends.
+    /// An existing connection to the same node is already up.  The initiator
+    /// declined to replace it: `resolve_alive(false)` was called (or the
+    /// blocking adapter's `AliveResolution::Decline` knob was in effect).
     ConnectionAliveDeclined,
 
     /// A handshake frame declared a length exceeding the correctness bound.
@@ -353,7 +354,7 @@ impl fmt::Display for DistError {
             Self::ConnectionAliveDeclined => {
                 write!(
                     f,
-                    "acceptor reported existing connection alive; auto-declined takeover"
+                    "acceptor reported existing connection alive; initiator declined takeover"
                 )
             }
             Self::HandshakeFrameTooLarge { len, max } => {

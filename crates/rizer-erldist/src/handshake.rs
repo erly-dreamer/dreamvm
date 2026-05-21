@@ -161,6 +161,17 @@ pub enum HandshakeState {
     AwaitingChallenge,
     /// Sent `send_challenge_reply`; awaiting `recv_challenge_ack`.
     AwaitingChallengeAck,
+    /// Status `alive` received; awaiting a [`Handshake::resolve_alive`] call.
+    ///
+    /// The machine is paused: the acceptor is asking whether to replace the
+    /// existing connection. The consumer decides by calling `resolve_alive`:
+    /// `true` claims the existing connection and continues with
+    /// [`AwaitingChallenge`]; `false` sends `"sfalse"` and transitions to
+    /// `Failed(ConnectionAliveDeclined)`.
+    ///
+    /// Reference: `dist_util.erl` `recv_status` ~line 1070 and
+    /// `recv_status_reply` ~line 1092.
+    AwaitingAliveDecision,
 
     // ---- Acceptor path ----
     /// Start state for the acceptor; awaiting the initiator's `send_name`.
@@ -179,6 +190,12 @@ pub enum HandshakeState {
 impl HandshakeState {
     fn is_terminal(&self) -> bool {
         matches!(self, Self::Complete | Self::Failed(_))
+    }
+
+    /// Returns `true` if the state machine is paused awaiting a consumer
+    /// decision via [`Handshake::resolve_alive`].
+    fn is_paused(&self) -> bool {
+        matches!(self, Self::AwaitingAliveDecision)
     }
 }
 
@@ -248,8 +265,18 @@ pub enum HandshakeEvent {
     /// The acceptor reported that a connection from this node is already
     /// active.
     ///
-    /// v0.1 automatically emits `WriteBytes(b"sfalse")` to decline the
-    /// takeover and transitions to [`HandshakeState::Failed`].
+    /// The state machine transitions to
+    /// [`HandshakeState::AwaitingAliveDecision`] and pauses. The adapter
+    /// must call [`Handshake::resolve_alive`] to proceed:
+    ///
+    /// - `resolve_alive(true)` -- claim/replace the existing connection;
+    ///   emits `WriteBytes("strue")` and continues to
+    ///   [`HandshakeState::AwaitingChallenge`].
+    /// - `resolve_alive(false)` -- decline; emits `WriteBytes("sfalse")`
+    ///   and transitions to `Failed(ConnectionAliveDeclined)`.
+    ///
+    /// Reference: `dist_util.erl` `recv_status` ~1070 and
+    /// `recv_status_reply` ~1092.
     StatusAlive {
         /// The peer node name the acceptor reported as already connected.
         peer: NodeName,
@@ -409,7 +436,7 @@ impl Handshake {
         let mut events = Vec::new();
 
         loop {
-            if self.state.is_terminal() {
+            if self.state.is_terminal() || self.state.is_paused() {
                 break;
             }
             let prefix = self.framing.prefix_len();
@@ -524,6 +551,40 @@ impl Handshake {
             .map(|(conn, _remainder)| conn)
     }
 
+    /// Resolve the `StatusAlive` pause: commit to claiming or declining an
+    /// existing connection.
+    ///
+    /// Must only be called after [`HandshakeEvent::StatusAlive`] is emitted
+    /// and the state machine is in [`HandshakeState::AwaitingAliveDecision`].
+    /// Calling it in any other state is a no-op (returns an empty event list
+    /// and leaves state unchanged).
+    ///
+    /// - `accept == true`: the consumer claims/replaces the existing connection.
+    ///   Emits `WriteBytes("strue")` and transitions to
+    ///   [`HandshakeState::AwaitingChallenge`]; the handshake continues
+    ///   normally.
+    /// - `accept == false`: the consumer declines the takeover.
+    ///   Emits `WriteBytes("sfalse")` and transitions to
+    ///   `Failed(ConnectionAliveDeclined)`.
+    ///
+    /// Reference: `dist_util.erl` `recv_status_reply` ~line 1092 --
+    /// `"true"` and `"false"` are the only valid reply strings; the acceptor
+    /// shuts down the peer on any other value.
+    pub fn resolve_alive(&mut self, accept: bool) -> Vec<HandshakeEvent> {
+        if !matches!(self.state, HandshakeState::AwaitingAliveDecision) {
+            return vec![];
+        }
+        if accept {
+            let reply = self.framed(&encode_send_status_body(b"true"));
+            self.state = HandshakeState::AwaitingChallenge;
+            vec![HandshakeEvent::WriteBytes(reply)]
+        } else {
+            let reply = self.framed(&encode_send_status_body(b"false"));
+            self.state = HandshakeState::Failed(DistError::ConnectionAliveDeclined);
+            vec![HandshakeEvent::WriteBytes(reply)]
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Internal helpers
     // -------------------------------------------------------------------------
@@ -631,9 +692,11 @@ impl Handshake {
             HandshakeState::AwaitingChallengeAck => self.handle_challenge_ack(tag, body),
             HandshakeState::AwaitingName => self.handle_recv_name(tag, body),
             HandshakeState::AwaitingChallengeReply => self.handle_challenge_reply(tag, body),
-            HandshakeState::Complete | HandshakeState::Failed(_) => {
-                // Terminal; should not be reached because feed_bytes breaks on terminal.
-                unreachable!("process_frame called on terminal state")
+            HandshakeState::AwaitingAliveDecision
+            | HandshakeState::Complete
+            | HandshakeState::Failed(_) => {
+                // Paused or terminal; feed_bytes breaks before reaching here.
+                unreachable!("process_frame called on paused or terminal state")
             }
         }
     }
@@ -681,19 +744,17 @@ impl Handshake {
                 }]
             }
             b"alive" => {
-                // An existing connection is alive. We automatically decline.
-                // Per scope doc: emit StatusAlive + WriteBytes("sfalse") + transition to Failed.
+                // The acceptor reports that a connection from this node is already
+                // active and asks whether to replace it.  Per dist_util.erl
+                // `recv_status` ~1070: the initiator replies "true" to claim/replace
+                // or "false" to abort.  We pause here and let the consumer decide
+                // via `resolve_alive`.
                 let peer_name = self
                     .peer_name
                     .clone()
                     .expect("initiator always knows peer_name");
-                // Emit decline bytes and fail.
-                let decline = self.framed(&encode_send_status_body(b"false"));
-                self.state = HandshakeState::Failed(DistError::ConnectionAliveDeclined);
-                vec![
-                    HandshakeEvent::StatusAlive { peer: peer_name },
-                    HandshakeEvent::WriteBytes(decline),
-                ]
+                self.state = HandshakeState::AwaitingAliveDecision;
+                vec![HandshakeEvent::StatusAlive { peer: peer_name }]
             }
             rest if rest.starts_with(b"named:") => {
                 // Dynamic name assignment: the initiator parses the peer's

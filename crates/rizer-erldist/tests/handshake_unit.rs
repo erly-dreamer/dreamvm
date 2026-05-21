@@ -1064,12 +1064,13 @@ fn initiator_truncated_challenge_frame() {
 }
 
 // ---------------------------------------------------------------------------
-// Status: alive (auto-decline)
+// Status: alive -- pause-and-resume
 // ---------------------------------------------------------------------------
 
 #[test]
-fn initiator_recv_status_alive() {
-    // 'alive' status: emit StatusAlive + WriteBytes (decline) + transition to Failed.
+fn initiator_recv_status_alive_pauses_in_awaiting_alive_decision() {
+    // On 'alive', the machine emits StatusAlive and transitions to
+    // AwaitingAliveDecision. It does NOT auto-write 'false' or fail.
     let (mut hs, _) = Handshake::with_initiate_challenge(
         local_identity("local@host", 1, HandshakeRole::Initiator),
         node("peer@host"),
@@ -1086,8 +1087,162 @@ fn initiator_recv_status_alive() {
         .iter()
         .any(|e| matches!(e, HandshakeEvent::WriteBytes(_)));
     assert!(has_alive, "'alive' should produce StatusAlive event");
-    assert!(has_write, "'alive' should produce WriteBytes(decline)");
-    assert!(matches!(hs.state(), HandshakeState::Failed(_)));
+    assert!(
+        !has_write,
+        "'alive' must NOT auto-emit WriteBytes before resolve_alive"
+    );
+    assert!(
+        matches!(hs.state(), HandshakeState::AwaitingAliveDecision),
+        "state must be AwaitingAliveDecision after 'alive'; got {:?}",
+        hs.state()
+    );
+}
+
+#[test]
+fn resolve_alive_accept_true_emits_true_and_continues() {
+    // resolve_alive(true) must emit WriteBytes("strue") and transition to
+    // AwaitingChallenge (the same state as after status "ok").
+    let (mut hs, _) = Handshake::with_initiate_challenge(
+        local_identity("local@host", 1, HandshakeRole::Initiator),
+        node("peer@host"),
+        "cookie",
+        1,
+        42,
+    );
+    hs.feed_bytes(&build_status(b"alive"));
+    assert!(matches!(hs.state(), HandshakeState::AwaitingAliveDecision));
+
+    let events = hs.resolve_alive(true);
+
+    let write_bytes = events
+        .iter()
+        .find_map(|e| match e {
+            HandshakeEvent::WriteBytes(b) => Some(b.clone()),
+            _ => None,
+        })
+        .expect("resolve_alive(true) must emit WriteBytes");
+
+    // Wire: [len:u16][s][true]
+    assert_eq!(write_bytes[2], b's', "status tag must be 's'");
+    assert_eq!(&write_bytes[3..], b"true", "status body must be 'true'");
+    assert!(
+        matches!(hs.state(), HandshakeState::AwaitingChallenge),
+        "after accept=true, state must be AwaitingChallenge; got {:?}",
+        hs.state()
+    );
+}
+
+#[test]
+fn resolve_alive_accept_false_emits_false_and_fails() {
+    // resolve_alive(false) must emit WriteBytes("sfalse") and transition to
+    // Failed(ConnectionAliveDeclined).
+    let (mut hs, _) = Handshake::with_initiate_challenge(
+        local_identity("local@host", 1, HandshakeRole::Initiator),
+        node("peer@host"),
+        "cookie",
+        1,
+        42,
+    );
+    hs.feed_bytes(&build_status(b"alive"));
+
+    let events = hs.resolve_alive(false);
+
+    let write_bytes = events
+        .iter()
+        .find_map(|e| match e {
+            HandshakeEvent::WriteBytes(b) => Some(b.clone()),
+            _ => None,
+        })
+        .expect("resolve_alive(false) must emit WriteBytes");
+
+    assert_eq!(write_bytes[2], b's', "status tag must be 's'");
+    assert_eq!(&write_bytes[3..], b"false", "status body must be 'false'");
+    assert!(
+        matches!(
+            hs.state(),
+            HandshakeState::Failed(DistError::ConnectionAliveDeclined)
+        ),
+        "after accept=false, state must be Failed(ConnectionAliveDeclined); got {:?}",
+        hs.state()
+    );
+}
+
+#[test]
+fn resolve_alive_accept_true_can_continue_full_handshake() {
+    // After resolve_alive(true) the handshake continues normally through
+    // recv_challenge -> send_challenge_reply -> recv_challenge_ack -> Complete.
+    let cookie = "testcookie";
+    let initiator_challenge: u32 = 42;
+    let acceptor_challenge: u32 = 88;
+    let acceptor_creation: u32 = 5;
+
+    let (mut hs, _) = Handshake::with_initiate_challenge(
+        local_identity("local@host", 1, HandshakeRole::Initiator),
+        node("peer@host"),
+        cookie,
+        1,
+        initiator_challenge,
+    );
+
+    // Receive "alive" -> pause
+    hs.feed_bytes(&build_status(b"alive"));
+    // Claim the existing connection
+    hs.resolve_alive(true);
+    assert!(
+        matches!(hs.state(), HandshakeState::AwaitingChallenge),
+        "should be AwaitingChallenge after resolve_alive(true)"
+    );
+
+    // Continue: recv_challenge
+    let challenge_frame = build_send_challenge(
+        DFlags::default().bits(),
+        acceptor_challenge,
+        acceptor_creation,
+        "peer@host",
+    );
+    let events = hs.feed_bytes(&challenge_frame);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, HandshakeEvent::WriteBytes(_))),
+        "should emit WriteBytes(challenge_reply) after recv_challenge"
+    );
+    assert!(matches!(hs.state(), HandshakeState::AwaitingChallengeAck));
+
+    // recv_challenge_ack
+    let ack_digest = test_digest(cookie, initiator_challenge);
+    let ack_frame = build_challenge_ack(&ack_digest);
+    let events = hs.feed_bytes(&ack_frame);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, HandshakeEvent::HandshakeComplete { .. })),
+        "should emit HandshakeComplete"
+    );
+    assert!(matches!(hs.state(), HandshakeState::Complete));
+}
+
+#[test]
+fn resolve_alive_out_of_state_is_no_op() {
+    // Calling resolve_alive when NOT in AwaitingAliveDecision must return empty
+    // events and leave state unchanged.
+    let (mut hs, _) = Handshake::with_initiate_challenge(
+        local_identity("local@host", 1, HandshakeRole::Initiator),
+        node("peer@host"),
+        "cookie",
+        1,
+        42,
+    );
+    // State is AwaitingStatus at this point.
+    let events = hs.resolve_alive(true);
+    assert!(
+        events.is_empty(),
+        "resolve_alive out of state must return empty events"
+    );
+    assert!(
+        matches!(hs.state(), HandshakeState::AwaitingStatus),
+        "state must be unchanged"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1607,8 +1762,8 @@ fn initiator_recv_status_not_allowed_typed_error() {
     ));
 }
 
-/// Receiving "alive" and auto-declining must transition to Failed with
-/// DistError::ConnectionAliveDeclined, not BadFraming.
+/// Receiving "alive" and then calling resolve_alive(false) must produce
+/// Failed(ConnectionAliveDeclined) with a "sfalse" WriteBytes reply.
 #[test]
 fn initiator_recv_status_alive_typed_error() {
     let (mut hs, _) = Handshake::with_initiate_challenge(
@@ -1619,26 +1774,42 @@ fn initiator_recv_status_alive_typed_error() {
         42,
     );
     let events = hs.feed_bytes(&build_status(b"alive"));
-    // StatusAlive event must still fire.
+    // StatusAlive event must fire; no WriteBytes yet (machine is paused).
     assert!(
         events
             .iter()
             .any(|e| matches!(e, HandshakeEvent::StatusAlive { .. })),
-        "alive status must still emit StatusAlive"
+        "alive status must emit StatusAlive"
     );
-    // WriteBytes decline must still fire.
     assert!(
-        events
+        !events
             .iter()
             .any(|e| matches!(e, HandshakeEvent::WriteBytes(_))),
-        "alive status must still emit WriteBytes(decline)"
+        "alive must NOT auto-emit WriteBytes before resolve_alive"
     );
+    assert!(
+        matches!(hs.state(), HandshakeState::AwaitingAliveDecision),
+        "state must be AwaitingAliveDecision, got {:?}",
+        hs.state()
+    );
+
+    // Now decline: resolve_alive(false) emits "sfalse" and transitions to
+    // Failed(ConnectionAliveDeclined).
+    let resolve_events = hs.resolve_alive(false);
+    let write = resolve_events
+        .iter()
+        .find_map(|e| match e {
+            HandshakeEvent::WriteBytes(b) => Some(b.clone()),
+            _ => None,
+        })
+        .expect("resolve_alive(false) must emit WriteBytes");
+    assert_eq!(&write[3..], b"false", "decline reply must be 'false'");
     assert!(
         matches!(
             hs.state(),
             HandshakeState::Failed(DistError::ConnectionAliveDeclined)
         ),
-        "alive auto-decline must land in Failed(ConnectionAliveDeclined), got {:?}",
+        "resolve_alive(false) must land in Failed(ConnectionAliveDeclined), got {:?}",
         hs.state()
     );
 }
