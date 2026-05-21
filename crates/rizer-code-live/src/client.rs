@@ -1,6 +1,6 @@
 //! `CodeLive` connection type and BIF wrappers.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rizer_code::{
     CodeMode, ModuleEntry, ModuleSource, ModuleStatus, PurgeResult, RpcEnvelope, SoftPurgeResult,
@@ -10,10 +10,10 @@ use rizer_code::{
     parse_get_path_reply, parse_module_status_all_reply, parse_module_status_reply,
     parse_purge_reply, parse_soft_purge_reply, parse_which_reply,
 };
-use rizer_erldist::{DistEvent, DistMessage, HandshakeIdentity, PeerInfo};
+use rizer_erldist::{DistMessage, HandshakeIdentity, PeerInfo};
 use rizer_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use rizer_etf::Term;
-use rizer_rpc::{LocalCaller, PendingId, Rpc, Status};
+use rizer_rpc::{LocalCaller, PendingId, Rpc};
 use rizer_symbols::{Atom, NodeName};
 
 use crate::error::CodeLiveError;
@@ -276,15 +276,6 @@ fn send_msg<A: Adapter>(adapter: &mut A, msg: DistMessage) -> Result<(), CodeLiv
         .map_err(|e| CodeLiveError::Adapter(Box::new(e)))
 }
 
-fn poll_events<A: Adapter>(
-    adapter: &mut A,
-    timeout: Duration,
-) -> Result<Vec<DistEvent>, CodeLiveError> {
-    adapter
-        .poll(timeout)
-        .map_err(|e| CodeLiveError::Adapter(Box::new(e)))
-}
-
 fn drive_pending<A: Adapter>(
     adapter: &mut A,
     rpc: &mut Rpc,
@@ -292,28 +283,9 @@ fn drive_pending<A: Adapter>(
     label: &'static str,
     rpc_timeout: Duration,
 ) -> Result<Term, CodeLiveError> {
-    let deadline = Instant::now() + rpc_timeout;
-    loop {
-        let now = Instant::now();
-        let remaining = deadline.saturating_duration_since(now);
-        if remaining.is_zero() {
-            return Err(CodeLiveError::RpcTimeout { call: label });
-        }
-        let events = poll_events(adapter, remaining.min(Duration::from_millis(200)))?;
-        for ev in &events {
-            rpc.on_event(ev);
-        }
-        while let Some(out) = rpc.take_outbound() {
-            send_msg(adapter, out)?;
-        }
-        match rpc.poll(pending_id) {
-            Status::Ready(reply) => return Ok(reply),
-            Status::Pending => {
-                if Instant::now() >= deadline {
-                    return Err(CodeLiveError::RpcTimeout { call: label });
-                }
-            }
-            Status::Unknown => return Err(CodeLiveError::NodeDown { call: label }),
-        }
-    }
+    rizer_rpc_blocking::drive(adapter, rpc, pending_id, rpc_timeout).map_err(|e| match e {
+        rizer_rpc_blocking::DriveError::Timeout => CodeLiveError::RpcTimeout { call: label },
+        rizer_rpc_blocking::DriveError::NodeDown => CodeLiveError::NodeDown { call: label },
+        rizer_rpc_blocking::DriveError::Adapter(e) => CodeLiveError::Adapter(Box::new(e)),
+    })
 }
