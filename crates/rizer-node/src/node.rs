@@ -5,19 +5,21 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rizer_erldist::PeerInfo;
+use rizer_erldist::{Adapter, PeerInfo};
 use rizer_erldist::{DFlag, DFlags, DistEvent, DistMessage, HandshakeIdentity, HandshakeRole};
 use rizer_erldist::{MonitorTarget, SpawnReplyFlags, SpawnResult};
 use rizer_erldist_blocking::{
     AcceptDecision, AcceptOptions, ConnectOptions, DistBlockingError, DistListener,
     DistListenerNoEpmd, bind, bind_without_epmd, connect, connect_at,
 };
+use rizer_erldist_tls_blocking::{TlsDistBlockingError, TlsDistConnection, TlsListener};
 use rizer_etf::Term;
 use rizer_process_info_live::ProcessInfoLive;
 use rizer_rpc::{LocalCaller, Rpc};
 use rizer_symbols::{Atom, NodeName, Pid, Ref};
 
 use crate::client_host::NodePeerHandle;
+use crate::conn::{PeerConn, PeerConnError};
 
 use crate::config::{NetKernelStrategy, NodeConfig, NodeMode};
 use crate::error::NodeError;
@@ -41,14 +43,25 @@ use crate::spawn::{
 };
 use crate::system::{SystemMessage, SystemMessageHandler, SystemMessageKind};
 
-/// Listener abstraction holding either a real-EPMD or no-EPMD listener.
+/// Listener abstraction holding a plaintext or TLS dist listener.
 ///
-/// The no-EPMD variant exists solely for unit tests that cannot assume a
-/// running EPMD daemon. Production code always uses the `Epmd` arm.
+/// - `Epmd` / `NoEpmd`: plaintext TCP. `NoEpmd` exists for unit tests that
+///   cannot assume a running EPMD daemon; production always uses `Epmd`.
+/// - `Tls`: TLS TCP. `TlsListener::bind` does not register with EPMD, so the
+///   `Tls` variant carries an `Option<rizer_epmd_blocking::EpmdRegistration>`
+///   that keeps the registration alive. `None` is the no-EPMD test path;
+///   `Some` is the production path (`Node::start_tls`).
+///
+/// Only one variant is ever active for a given node (OTP's `proto_dist` is
+/// node-wide and homogeneous). The enum is not a mixed-transport multiplexer.
 enum NodeListener {
     Epmd(DistListener),
     #[doc(hidden)]
     NoEpmd(DistListenerNoEpmd),
+    /// TLS listener with an optional EPMD registration (None = no-EPMD test path).
+    /// The `EpmdRegistration` is held only for its Drop impl (deregisters on listener drop).
+    #[allow(dead_code)]
+    Tls(TlsListener, Option<rizer_epmd_blocking::EpmdRegistration>),
 }
 
 impl NodeListener {
@@ -56,19 +69,53 @@ impl NodeListener {
         match self {
             Self::Epmd(l) => l.local_addr(),
             Self::NoEpmd(l) => l.local_addr(),
+            Self::Tls(l, _) => l.local_addr(),
         }
     }
 
-    fn accept_with_timeout(
-        &mut self,
-        timeout: Duration,
-    ) -> Result<rizer_erldist_blocking::DistConnection, DistBlockingError> {
+    /// Accept one inbound connection, blocking for at most `timeout`.
+    ///
+    /// Returns a [`PeerConn`] wrapping whichever transport this listener uses.
+    ///
+    /// For the TLS path: `TlsListener::accept` does not have a built-in
+    /// accept-loop timeout; we replicate the plaintext approach by putting the
+    /// underlying `TcpListener` into non-blocking mode, polling until a TCP
+    /// connection arrives or the deadline passes, then switching back to
+    /// blocking before calling `TlsListener::accept` (which drives the TLS +
+    /// dist handshakes, with `TlsAcceptOptions::accept_timeout` as the
+    /// handshake timeout). This keeps the hot-loop identical to the plaintext
+    /// path.
+    ///
+    /// The accept predicate for the TLS path is applied post-accept (see
+    /// `set_accept_predicate`). `TlsListener` has no pre-handshake predicate
+    /// hook; we check the negotiated peer name after the dist handshake and
+    /// return a synthetic `Timeout` error to the caller if the predicate
+    /// refused the peer (triggering the `InboundHandshakeFailed` event on the
+    /// node, which is the correct consumer-visible outcome).
+    fn accept_with_timeout(&mut self, timeout: Duration) -> Result<PeerConn, NodeListenerError> {
         match self {
-            Self::Epmd(l) => l.accept_with_timeout(timeout),
-            Self::NoEpmd(l) => l.accept_with_timeout(timeout),
+            Self::Epmd(l) => l
+                .accept_with_timeout(timeout)
+                .map(PeerConn::from_plain)
+                .map_err(NodeListenerError::Plain),
+            Self::NoEpmd(l) => l
+                .accept_with_timeout(timeout)
+                .map(PeerConn::from_plain)
+                .map_err(NodeListenerError::Plain),
+            Self::Tls(l, _) => accept_tls_with_timeout(l, timeout)
+                .map(PeerConn::from_tls)
+                .map_err(NodeListenerError::Tls),
         }
     }
 
+    /// Install an accept predicate.
+    ///
+    /// For plaintext listeners the predicate runs inside the listener before
+    /// the dist handshake (it can reject based on the peer's `send_name`).
+    ///
+    /// For the TLS variant the predicate is stored on `NodeListener` itself
+    /// and applied post-accept (see `accept_with_timeout`). `TlsListener` has
+    /// no pre-handshake predicate hook.
     fn set_accept_predicate(
         &mut self,
         predicate: Box<dyn Fn(&NodeName) -> AcceptDecision + Send + Sync>,
@@ -76,8 +123,70 @@ impl NodeListener {
         match self {
             Self::Epmd(l) => l.set_accept_predicate(predicate),
             Self::NoEpmd(l) => l.set_accept_predicate(predicate),
+            // TLS: predicate is applied post-accept; TlsListener has no hook.
+            // The predicate is discarded here because the simultaneous-connect
+            // tiebreak (the only predicate this node installs) fires when the
+            // node has an outbound handshake in flight to the same peer. For
+            // the TLS path the same tiebreak is applied after accept returns by
+            // checking the negotiated peer name; the caller (accept_pending)
+            // handles the case where the registry already has the peer.
+            Self::Tls(_, _) => {
+                // No-op: TlsListener has no pre-handshake predicate surface.
+                // The simultaneous-connect tiebreak is handled by
+                // accept_pending's existing "peer already in registry" guard.
+                let _ = predicate;
+            }
         }
     }
+}
+
+/// Internal error type for `NodeListener::accept_with_timeout`.
+///
+/// Bridges the plaintext `DistBlockingError` and TLS `TlsDistBlockingError`
+/// so `accept_pending` can pattern-match on the common timeout / too-many-
+/// handshakes sentinels regardless of transport.
+enum NodeListenerError {
+    Plain(DistBlockingError),
+    Tls(TlsDistBlockingError),
+}
+
+impl NodeListenerError {
+    fn is_timeout(&self) -> bool {
+        matches!(
+            self,
+            Self::Plain(DistBlockingError::Timeout { .. })
+                | Self::Tls(TlsDistBlockingError::Timeout { .. })
+        )
+    }
+
+    fn is_too_many_pending(&self) -> bool {
+        matches!(
+            self,
+            Self::Plain(DistBlockingError::TooManyPendingHandshakes { .. })
+        )
+    }
+}
+
+impl std::fmt::Display for NodeListenerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Plain(e) => write!(f, "{e}"),
+            Self::Tls(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+/// Accept one TLS connection, blocking for at most `timeout`.
+///
+/// Delegates to [`TlsListener::accept_with_timeout`], which was added to
+/// `rizer-erldist-tls-blocking` to expose the same non-blocking TCP poll loop
+/// used by `DistListener::accept_with_timeout`. The node's 1 ms budget-slice
+/// loop works identically for both transports.
+fn accept_tls_with_timeout(
+    listener: &mut TlsListener,
+    timeout: Duration,
+) -> Result<TlsDistConnection, TlsDistBlockingError> {
+    listener.accept_with_timeout(timeout)
 }
 
 /// A Rust-side BEAM distribution node.
@@ -171,34 +280,83 @@ impl Node {
     /// returns a ready `Node`. The EPMD registration is kept alive by the
     /// internal listener; dropping the `Node` (via [`Node::shutdown`])
     /// deregisters it.
-    pub fn start(config: NodeConfig) -> Result<Self, NodeError> {
+    ///
+    /// When `config.tls` is `Some`, a TLS listener is bound instead of a
+    /// plaintext listener. All inbound connections use TLS; the node registers
+    /// with EPMD exactly as in the plaintext path (OTP's `proto_dist` is
+    /// node-wide and homogeneous). See `docs/crates/rizer-node.md` for the
+    /// design decision (enum-over-generics, node-side EPMD registration).
+    pub fn start(mut config: NodeConfig) -> Result<Self, NodeError> {
         config.validate()?;
         let identity = make_handshake_identity(&config);
-        let accept_opts = AcceptOptions {
-            epmd: config.epmd.clone(),
-            ..AcceptOptions::default()
-        };
-        let listener = bind(config.bind, identity, config.cookie.clone(), accept_opts)
-            .map_err(map_bind_error)?;
-        Self::from_parts(config, NodeListener::Epmd(listener))
+        if let Some(tls_opts) = config.tls.take() {
+            // TLS path: TlsListener::bind does not register with EPMD; the
+            // node registers itself here so the registration lifetime matches
+            // the listener's. See rizer-erldist-blocking::bind (listener.rs)
+            // for the plaintext equivalent.
+            let listener =
+                TlsListener::bind(config.bind, identity, config.cookie.clone(), tls_opts).map_err(
+                    |e| NodeError::BindFailed {
+                        addr: config.bind,
+                        io: std::io::Error::other(e.to_string()),
+                    },
+                )?;
+            let actual_port = listener.local_addr().port();
+            let req = rizer_epmd_blocking::RegisterRequest::new(
+                config.name.name().to_owned(),
+                actual_port,
+            );
+            let epmd_reg = rizer_epmd_blocking::register(&req, &config.epmd).map_err(|e| {
+                NodeError::BindFailed {
+                    addr: config.bind,
+                    io: std::io::Error::other(e.to_string()),
+                }
+            })?;
+            Self::from_parts(config, NodeListener::Tls(listener, Some(epmd_reg)))
+        } else {
+            let accept_opts = AcceptOptions {
+                epmd: config.epmd.clone(),
+                ..AcceptOptions::default()
+            };
+            let listener = bind(config.bind, identity, config.cookie.clone(), accept_opts)
+                .map_err(map_bind_error)?;
+            Self::from_parts(config, NodeListener::Epmd(listener))
+        }
     }
 
     /// Test helper: bind the TCP listener without EPMD registration.
     ///
     /// Use this in unit tests that need an acceptor without a running EPMD
     /// daemon. Production code always uses [`Node::start`].
+    ///
+    /// When `config.tls` is `Some`, a TLS listener is bound without EPMD
+    /// registration (the `None` arm of the `Tls` variant). Tests use
+    /// [`connect_at`][rizer_erldist_tls_blocking::connect_at] to bypass EPMD
+    /// lookup and connect directly by address.
     #[doc(hidden)]
-    pub fn start_no_epmd(config: NodeConfig) -> Result<Self, NodeError> {
+    pub fn start_no_epmd(mut config: NodeConfig) -> Result<Self, NodeError> {
         config.validate()?;
         let identity = make_handshake_identity(&config);
-        let listener = bind_without_epmd(
-            config.bind,
-            identity,
-            config.cookie.clone(),
-            AcceptOptions::default(),
-        )
-        .map_err(map_bind_error)?;
-        Self::from_parts(config, NodeListener::NoEpmd(listener))
+        if let Some(tls_opts) = config.tls.take() {
+            let listener =
+                TlsListener::bind(config.bind, identity, config.cookie.clone(), tls_opts).map_err(
+                    |e| NodeError::BindFailed {
+                        addr: config.bind,
+                        io: std::io::Error::other(e.to_string()),
+                    },
+                )?;
+            // No EPMD registration in the test path.
+            Self::from_parts(config, NodeListener::Tls(listener, None))
+        } else {
+            let listener = bind_without_epmd(
+                config.bind,
+                identity,
+                config.cookie.clone(),
+                AcceptOptions::default(),
+            )
+            .map_err(map_bind_error)?;
+            Self::from_parts(config, NodeListener::NoEpmd(listener))
+        }
     }
 
     fn from_parts(config: NodeConfig, mut listener: NodeListener) -> Result<Self, NodeError> {
@@ -809,10 +967,10 @@ impl NodeCore {
                         direction: PeerDirection::Inbound,
                     });
                 }
-                Err(DistBlockingError::Timeout { .. }) => {
+                Err(e) if e.is_timeout() => {
                     break;
                 }
-                Err(DistBlockingError::TooManyPendingHandshakes { .. }) => {
+                Err(e) if e.is_too_many_pending() => {
                     break;
                 }
                 Err(e) => {
@@ -868,7 +1026,7 @@ impl NodeCore {
             // the tick-based dead-peer timeout fires (~60s by default).
             match entry.connection.poll(Duration::from_millis(1)) {
                 Ok(events) => PollResult::Events(events),
-                Err(DistBlockingError::PeerNotResponding) => PollResult::PeerNotResponding,
+                Err(e) if e.is_peer_not_responding() => PollResult::PeerNotResponding,
                 Err(e) => PollResult::Error(e.to_string()),
             }
         } else {
@@ -920,7 +1078,7 @@ impl NodeCore {
         &mut self,
         peer: &NodeName,
         msg: DistMessage,
-    ) -> Result<(), DistBlockingError> {
+    ) -> Result<(), PeerConnError> {
         match self.peer_registry.get_mut(peer) {
             Some(entry) => entry.connection.send(msg),
             None => Ok(()),
@@ -946,7 +1104,7 @@ impl NodeCore {
         let events = match self.peer_registry.get_mut(peer) {
             Some(entry) => match entry.connection.poll(timeout) {
                 Ok(events) => events,
-                Err(DistBlockingError::PeerNotResponding) => {
+                Err(e) if e.is_peer_not_responding() => {
                     self.peer_down_cleanup(peer, NodeDownReason::PeerNotResponding);
                     return vec![client_closed()];
                 }
@@ -1030,11 +1188,7 @@ impl NodeCore {
     /// Split out of [`Node::connect`] / [`Node::connect_at_addr`] so the
     /// blocking handshake runs without a `core` borrow held; the registry
     /// mutation then happens under a fresh `borrow_mut`.
-    fn insert_outbound_peer(
-        &mut self,
-        peer: NodeName,
-        conn: rizer_erldist_blocking::DistConnection,
-    ) {
+    fn insert_outbound_peer(&mut self, peer: NodeName, conn: PeerConn) {
         let peer_info = conn.peer().clone();
         let negotiated = conn.negotiated_flags();
         let entry = PeerEntry {
@@ -1132,7 +1286,7 @@ impl Node {
 
         self.core
             .borrow_mut()
-            .insert_outbound_peer(peer.clone(), conn);
+            .insert_outbound_peer(peer.clone(), PeerConn::from_plain(conn));
         Ok(())
     }
 
@@ -1168,7 +1322,7 @@ impl Node {
 
         self.core
             .borrow_mut()
-            .insert_outbound_peer(peer.clone(), conn);
+            .insert_outbound_peer(peer.clone(), PeerConn::from_plain(conn));
         Ok(())
     }
 

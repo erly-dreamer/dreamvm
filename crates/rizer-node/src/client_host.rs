@@ -23,9 +23,9 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use rizer_erldist::{Adapter, DistEvent, DistMessage};
-use rizer_erldist_blocking::DistBlockingError;
 use rizer_symbols::{NodeName, Pid};
 
+use crate::conn::PeerConnError;
 use crate::node::NodeCore;
 
 /// An [`Adapter`] bound to one peer connection owned by a hosting `Node`.
@@ -61,7 +61,7 @@ impl NodePeerHandle {
 }
 
 impl Adapter for NodePeerHandle {
-    type Error = DistBlockingError;
+    type Error = PeerConnError;
 
     fn send(&mut self, msg: DistMessage) -> Result<(), Self::Error> {
         self.core.borrow_mut().send_to_peer(&self.peer, msg)

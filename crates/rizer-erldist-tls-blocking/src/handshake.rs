@@ -364,6 +364,51 @@ impl TlsListener {
             .expect("TcpListener::local_addr after successful bind")
     }
 
+    /// Accept one incoming TLS distribution connection, blocking for at most
+    /// `timeout`.
+    ///
+    /// Returns `Err(Timeout { AcceptHandshakeRead })` if no TCP connection
+    /// arrives within `timeout`. Once a TCP connection arrives the TLS + dist
+    /// handshakes proceed with `self.options.accept_timeout` as the handshake
+    /// timeout (identical to [`TlsListener::accept`]).
+    ///
+    /// Uses the same non-blocking poll loop as `DistListener::accept_with_timeout`
+    /// in `rizer-erldist-blocking`: puts the listening socket into non-blocking
+    /// mode, polls in 1 ms increments until a connection arrives or the deadline
+    /// passes, then restores blocking mode before driving the handshakes.
+    pub fn accept_with_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<TlsDistConnection, TlsDistBlockingError> {
+        let deadline = Instant::now() + timeout;
+
+        self.listener
+            .set_nonblocking(true)
+            .map_err(|source| TlsDistBlockingError::Accept { source })?;
+
+        let tcp = loop {
+            match self.listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if is_timeout_error(&e) || e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        self.listener.set_nonblocking(false).ok();
+                        return Err(TlsDistBlockingError::Timeout {
+                            stage: TimeoutStage::AcceptHandshakeRead,
+                        });
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(source) => {
+                    self.listener.set_nonblocking(false).ok();
+                    return Err(TlsDistBlockingError::Accept { source });
+                }
+            }
+        };
+
+        self.listener.set_nonblocking(false).ok();
+        self.run_tls_accept(tcp)
+    }
+
     /// Accept one incoming TLS distribution connection.
     ///
     /// Blocks until a peer connects, then performs:
@@ -379,7 +424,13 @@ impl TlsListener {
             .listener
             .accept()
             .map_err(|source| TlsDistBlockingError::Accept { source })?;
+        self.run_tls_accept(tcp)
+    }
 
+    fn run_tls_accept(
+        &self,
+        tcp: std::net::TcpStream,
+    ) -> Result<TlsDistConnection, TlsDistBlockingError> {
         tcp.set_nodelay(true).ok();
         tcp.set_read_timeout(Some(self.options.accept_timeout)).ok();
         tcp.set_write_timeout(Some(self.options.accept_timeout))

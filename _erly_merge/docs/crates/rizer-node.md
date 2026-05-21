@@ -1823,35 +1823,39 @@ crate does not pick these up.
 
 ### Must build before ready
 
-- **TLS listener (`NodeConfig.tls: Option<TlsServerConfig>`).**
-  *Tool-builder test:* a rizer-node serving an inbound dist
-  connection over TLS, matching OTP's `inet_tls_dist`-acceptor
-  posture. A node that can initiate TLS dist but cannot accept
-  inbound TLS connections is incomplete for any deployment
-  where peers are configured TLS-only. **Complexity correction (the
-  original "named and straightforward / message-plane unchanged"
-  framing understated this):** `NodeListener` and `PeerEntry` are
-  concretely typed to `rizer_erldist_blocking::DistConnection`
-  throughout (`accept_with_timeout` returns it; the peer registry
-  stores it; `send_to_peer` / `poll_peer_for_client` / the route path
-  all name it). A TLS acceptor yields `TlsDistConnection` -- a
-  *different* concrete type with its own `Adapter` impl -- so inbound
-  TLS is **not** a config field plus a `bind` branch; it requires a
-  connection-type abstraction (an enum `PeerConn::{Plain, Tls}` or a
-  generic `Node<A: Adapter>`) threaded through `NodeCore`, `PeerEntry`,
-  `NodePeerHandle` (ADR 0025), and every send/poll/route site. A
-  mitigating fact: OTP `proto_dist` is **node-wide**, not per-peer, so
-  the node is homogeneous (all peers TLS or all plaintext) -- which
-  favours the generic `Node<A>` shape over a per-peer enum, but either
-  is a Node-internals refactor, not a small wiring task. *This entry is
-  reclassified out of the "small single-feature gaps" bucket: it needs
-  a focused design pass (enum-vs-generic, plus a TLS-acceptor realotp
-  test with server-cert fixtures) before implementation.* The
-  `rizer-erldist-tls-blocking` acceptor surface (`TlsListener::bind`,
-  `TlsServerConfig`) is the right dependency; the work is in this
-  crate's connection-type plumbing.
+(None outstanding.) Inbound TLS dist shipped via
+`NodeConfig.tls: Option<TlsAcceptOptions>`. **Design as built:** the
+connection-type variation lives in an internal `PeerConn` enum
+(`Plain(Box<DistConnection>)` / `Tls(Box<TlsDistConnection>)`) that
+`impl`s `Adapter` (dispatching `send`/`poll`) and forwards the only two
+other methods the node calls on a peer connection (`peer()`,
+`negotiated_flags()`). Chosen over a generic `Node<A: Adapter>` because
+the `DistConnection` coupling was only ~6 sites, so the enum is less
+work and -- decisively -- keeps `Node` / `NodePeerHandle` /
+`Node::start_X` non-generic, so the ADR-0025 public surface did not
+ripple (the one surface change is `NodePeerHandle`'s `Adapter::Error`,
+now the typed `PeerConnError` rather than `DistBlockingError`; pre-1.0,
+acceptable). The node is homogeneous (OTP `proto_dist` is node-wide), so
+the enum's one theoretical impurity -- mixed peers -- cannot occur by
+construction (the bind path is the sole producer; invariant documented
+in `conn.rs`). `TlsListener::bind` is no-EPMD, so `Node::start` performs
+the EPMD registration node-side via `rizer_epmd_blocking::register`
+(holding the `EpmdRegistration` in the `NodeListener::Tls` variant; the
+test path passes `None`). `rizer-erldist-tls-blocking` gained an
+additive `TlsListener::accept_with_timeout` (parity with the plaintext
+`DistListener`); it stays `ready`.
 
 ### Deferred (with engineering reason)
+
+- **OTP-`inet_tls` inbound differential test.** The TLS-accept path is
+  proven by a loopback test (a real rizer TLS client dials the node's
+  TLS listener through a real TLS + dist handshake), and the TLS/dist
+  protocol itself is OTP-differentially validated in
+  `rizer-erldist-tls-blocking`. A true OTP-peer-dials-in-over-TLS
+  differential needs an OTP node booted with `-proto_dist inet_tls` plus
+  matching certs; *engineering reason:* `rizer-otp-harness` has no
+  TLS-dist OTP-node support, and adding it is its own infra task.
+  *Trigger:* TLS-dist OTP-node support lands in `rizer-otp-harness`.
 
 In-domain features a tool builder would reasonably expect,
 deferred for concrete engineering reasons.

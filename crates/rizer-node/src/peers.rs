@@ -3,9 +3,9 @@
 use std::collections::HashMap;
 
 use rizer_erldist::DFlags;
-use rizer_erldist_blocking::DistConnection;
 use rizer_symbols::NodeName;
 
+use crate::conn::PeerConn;
 use crate::events::PeerDirection;
 
 /// State stored for each connected peer.
@@ -17,8 +17,8 @@ pub(crate) struct PeerEntry {
     pub(crate) creation: u32,
     /// The capability flags negotiated during the handshake.
     pub(crate) dflags: DFlags,
-    /// The live dist connection.
-    pub(crate) connection: DistConnection,
+    /// The live dist connection (plaintext or TLS, homogeneous per node).
+    pub(crate) connection: PeerConn,
 }
 
 /// Registry of currently-connected distribution peers.

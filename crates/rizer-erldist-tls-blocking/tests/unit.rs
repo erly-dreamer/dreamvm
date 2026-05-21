@@ -1474,3 +1474,31 @@ fn send_blocking_timeout_when_peer_never_reads() {
         other => panic!("expected Timeout(Write) or WriteBufferFull, got: {other:?}"),
     }
 }
+
+// ---------------------------------------------------------------------------
+// accept_with_timeout
+// ---------------------------------------------------------------------------
+
+/// `accept_with_timeout` returns a `Timeout` error (not a hang, not a real
+/// I/O error) when no peer connects within the deadline. The success path is
+/// exercised by the full connect/accept helpers above and, cross-crate, by
+/// `rizer-node`'s TLS-inbound test.
+#[test]
+fn accept_with_timeout_times_out_when_no_peer_connects() {
+    let certs = generate_test_certs();
+    let port = free_port();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let acceptor_id = acceptor_identity("server@127.0.0.1");
+    let opts = accept_opts(insecure_server_config(&certs));
+
+    let mut listener =
+        TlsListener::bind(addr, acceptor_id, COOKIE.to_owned(), opts).expect("TlsListener::bind");
+
+    use rizer_erldist_tls_blocking::TimeoutStage;
+    match listener.accept_with_timeout(Duration::from_millis(50)) {
+        Err(TlsDistBlockingError::Timeout {
+            stage: TimeoutStage::AcceptHandshakeRead,
+        }) => {}
+        other => panic!("expected Timeout(AcceptHandshakeRead), got: {other:?}"),
+    }
+}

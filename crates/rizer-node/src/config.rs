@@ -38,6 +38,17 @@ pub struct NodeConfig {
     pub system_message_handler: Option<Box<dyn SystemMessageHandler>>,
     /// Default mailbox overflow policy used by `subscribe`.
     pub mailbox_overflow_default: MailboxOverflowPolicy,
+    /// Optional TLS accept configuration.
+    ///
+    /// When `Some`, [`crate::node::Node::start`] binds a TLS listener instead of
+    /// a plaintext listener and all inbound connections use TLS. OTP's
+    /// `proto_dist` is node-wide and homogeneous; mixing TLS and plaintext peers
+    /// on the same node is not supported (and not what OTP does). When `None`
+    /// (the default), the node uses plaintext TCP distribution.
+    ///
+    /// See `docs/crates/rizer-node.md` for the design decision (enum-over-
+    /// generics, node-side EPMD registration for TLS, deferred OTP differential).
+    pub tls: Option<rizer_erldist_tls_blocking::TlsAcceptOptions>,
 }
 
 impl NodeConfig {

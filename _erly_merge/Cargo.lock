@@ -1995,14 +1995,17 @@ dependencies = [
 name = "rizer-node"
 version = "0.0.0"
 dependencies = [
+ "rcgen",
  "rizer-epmd-blocking",
  "rizer-erldist",
  "rizer-erldist-blocking",
+ "rizer-erldist-tls-blocking",
  "rizer-etf",
  "rizer-otp-harness",
  "rizer-process-info-live",
  "rizer-rpc",
  "rizer-symbols",
+ "rustls",
  "thiserror",
 ]
 

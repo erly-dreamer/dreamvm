@@ -38,11 +38,17 @@
 //! - `SystemMessageHandler`: None handler drops silently; no HandlerPanicked event.
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
+use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, PKCS_ECDSA_P256_SHA256};
 use rizer_erldist::DistMessage;
 use rizer_erldist_blocking::{ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole};
 use rizer_erldist_blocking::{DFlag, connect_at};
+use rizer_erldist_tls_blocking::{
+    TlsAcceptOptions, TlsClientMode, TlsConfig, TlsConnectOptions, TlsServerConfig, TlsServerMode,
+    connect_at as tls_connect_at,
+};
 use rizer_etf::Term;
 use rizer_node::identity::ProcessRegistry;
 use rizer_node::names::NamedProcessRegistry;
@@ -52,6 +58,7 @@ use rizer_node::{
     SpawnResponse,
 };
 use rizer_symbols::{Atom, NodeName, Pid, Ref};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -82,6 +89,7 @@ fn make_config(creation: u32) -> NodeConfig {
         net_kernel_strategy: NetKernelStrategy::Minimal,
         system_message_handler: None,
         mailbox_overflow_default: MailboxOverflowPolicy::Unbounded,
+        tls: None,
     }
 }
 
@@ -98,6 +106,7 @@ fn make_config_named(name: &str, creation: u32, cookie: &str) -> NodeConfig {
         net_kernel_strategy: NetKernelStrategy::Minimal,
         system_message_handler: None,
         mailbox_overflow_default: MailboxOverflowPolicy::Unbounded,
+        tls: None,
     }
 }
 
@@ -1217,5 +1226,228 @@ fn no_pending_outbound_accepts_inbound_normally() {
     });
     assert!(connected, "expected normal Inbound PeerConnected");
 
+    node.shutdown().unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// TLS inbound listener tests
+//
+// Primary test: a rizer TLS client dials the node's TLS listener by address
+// (no EPMD needed -- test path uses `connect_at`). Verifies:
+//   - `PeerConn::Tls` dispatch: the `NodeListener::Tls` accept path fires.
+//   - `NodeEvent::PeerConnected { direction: Inbound }` is emitted.
+//   - `node.peer_count()` goes from 0 to 1.
+//
+// TLS + dist protocol correctness is OTP-differentially tested in
+// `rizer-erldist-tls-blocking`; this test exercises the node's accept
+// plumbing over a real TLS + dist handshake.
+// ---------------------------------------------------------------------------
+
+/// Minimal in-process cert bundle for TLS tests.
+struct TestCerts {
+    ca_cert_der: Vec<u8>,
+    server_cert_der: Vec<u8>,
+    server_key_der: Vec<u8>,
+    // Client cert material generated but not used in the current Insecure-mode
+    // test; retained for future MutualAuth test expansion.
+    #[allow(dead_code)]
+    client_cert_der: Vec<u8>,
+    #[allow(dead_code)]
+    client_key_der: Vec<u8>,
+}
+
+fn generate_test_certs() -> TestCerts {
+    let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("CA key");
+    let mut ca_params = CertificateParams::new(vec![]).expect("CA params");
+    ca_params
+        .distinguished_name
+        .push(DnType::CommonName, "Test CA");
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_cert = ca_params.self_signed(&ca_key).expect("CA self-sign");
+    let ca_cert_der = ca_cert.der().to_vec();
+
+    let server_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("server key");
+    let mut server_params =
+        CertificateParams::new(vec!["localhost".to_owned()]).expect("server params");
+    server_params
+        .distinguished_name
+        .push(DnType::CommonName, "localhost");
+    server_params
+        .subject_alt_names
+        .push(rcgen::SanType::IpAddress("127.0.0.1".parse().unwrap()));
+    let server_cert = server_params
+        .signed_by(&server_key, &ca_cert, &ca_key)
+        .expect("sign server cert");
+    let server_cert_der = server_cert.der().to_vec();
+    let server_key_der = server_key.serialize_der();
+
+    let client_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("client key");
+    let mut client_params =
+        CertificateParams::new(vec!["test-client".to_owned()]).expect("client params");
+    client_params
+        .distinguished_name
+        .push(DnType::CommonName, "test-client");
+    let client_cert = client_params
+        .signed_by(&client_key, &ca_cert, &ca_key)
+        .expect("sign client cert");
+    let client_cert_der = client_cert.der().to_vec();
+    let client_key_der = client_key.serialize_der();
+
+    TestCerts {
+        ca_cert_der,
+        server_cert_der,
+        server_key_der,
+        client_cert_der,
+        client_key_der,
+    }
+}
+
+/// Build `TlsAcceptOptions` for the server (Insecure mode -- no client cert check).
+fn server_tls_accept_opts(certs: &TestCerts) -> TlsAcceptOptions {
+    TlsAcceptOptions {
+        accept_timeout: Duration::from_secs(10),
+        tick: Default::default(),
+        tls: TlsServerConfig {
+            mode: TlsServerMode::Insecure,
+            server_cert_chain: vec![CertificateDer::from(certs.server_cert_der.clone())],
+            server_private_key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+                certs.server_key_der.clone(),
+            )),
+            allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+            ocsp_response: None,
+        },
+    }
+}
+
+/// Build `TlsConnectOptions` for the client (ServerAuth -- verifies the server cert chain).
+fn client_tls_connect_opts(certs: &TestCerts) -> TlsConnectOptions {
+    let mut root_store = rustls::RootCertStore::empty();
+    root_store
+        .add(CertificateDer::from(certs.ca_cert_der.clone()))
+        .expect("add CA cert to client trust store");
+    TlsConnectOptions {
+        epmd: Default::default(),
+        connect_timeout: Duration::from_secs(10),
+        address_family: rizer_erldist_tls_blocking::AddressFamily::V4,
+        address: None,
+        tick: Default::default(),
+        tls: TlsConfig {
+            mode: TlsClientMode::ServerAuth {
+                root_store: Arc::new(root_store),
+                additional_verifier: None,
+            },
+            server_name_override: Some(
+                rustls::pki_types::ServerName::try_from("localhost".to_owned()).expect("valid SNI"),
+            ),
+            allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+            require_ocsp_staple: false,
+        },
+    }
+}
+
+/// Primary TLS inbound test.
+///
+/// A rizer TLS client dials the node's TLS listener directly by address (no
+/// EPMD lookup). The `NodeListener::Tls` accept path fires, the node wraps
+/// the resulting `TlsDistConnection` in `PeerConn::Tls`, and the
+/// `PeerConnected { direction: Inbound }` event is emitted.
+#[test]
+fn tls_inbound_peer_connected_event() {
+    let certs = generate_test_certs();
+    let accept_opts = server_tls_accept_opts(&certs);
+
+    let node_name_str = "tls_server@127.0.0.1";
+    let peer_name_str = "tls_client@127.0.0.1";
+    let cookie = "tls_test_cookie";
+
+    let config = NodeConfig {
+        name: node_name(node_name_str),
+        cookie: cookie.to_string(),
+        mode: NodeMode::Hidden,
+        bind: bind_addr(),
+        creation: 1,
+        epmd: rizer_epmd_blocking::ConnectOptions::default(),
+        spawn_handler: None,
+        global_strategy: GlobalStrategy::HonestStub,
+        net_kernel_strategy: NetKernelStrategy::Minimal,
+        system_message_handler: None,
+        mailbox_overflow_default: MailboxOverflowPolicy::Unbounded,
+        tls: Some(accept_opts),
+    };
+
+    let mut node = Node::start_no_epmd(config).expect("Node::start_no_epmd with TLS");
+    let listen_addr = node.listen_addr();
+    assert_ne!(listen_addr.port(), 0, "TLS listener got OS-assigned port");
+
+    let connect_opts = client_tls_connect_opts(&certs);
+    let peer_node_name = NodeName::parse(peer_name_str).unwrap();
+    let acceptor_node_name = NodeName::parse(node_name_str).unwrap();
+    let cookie_str = cookie.to_string();
+
+    let client_thread = std::thread::spawn(move || {
+        let peer_identity = HandshakeIdentity::new(
+            peer_node_name,
+            3,
+            HandshakeRole::Initiator,
+            DFlags::default().clear(DFlag::Published),
+        );
+        tls_connect_at(
+            listen_addr,
+            &peer_identity,
+            &acceptor_node_name,
+            &cookie_str,
+            &connect_opts,
+        )
+    });
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut got_connected = false;
+    while std::time::Instant::now() < deadline {
+        let events = node.poll(Duration::from_millis(10));
+        for ev in &events {
+            if matches!(
+                ev,
+                NodeEvent::PeerConnected {
+                    direction: PeerDirection::Inbound,
+                    ..
+                }
+            ) {
+                got_connected = true;
+            }
+        }
+        if got_connected {
+            break;
+        }
+    }
+
+    let client_result = client_thread.join().expect("client thread panicked");
+    assert!(
+        client_result.is_ok(),
+        "TLS client connect_at should succeed: {:?}",
+        client_result.unwrap_err()
+    );
+    assert!(
+        got_connected,
+        "expected PeerConnected {{ direction: Inbound }} from TLS accept"
+    );
+    assert_eq!(
+        node.peer_count(),
+        1,
+        "exactly one TLS peer should be registered"
+    );
+
+    node.shutdown().unwrap();
+}
+
+/// Plaintext regression: the PeerConn::Plain path is unaffected by the TLS
+/// refactor. Connects a plaintext peer to a plaintext node and asserts that
+/// the Inbound PeerConnected event fires (identical semantics to the pre-
+/// PeerConn version).
+#[test]
+fn plaintext_peer_conn_plain_unregressed() {
+    let config = make_config(1);
+    let mut node = Node::start_no_epmd(config).expect("start_no_epmd");
+    let _ = connect_peer_to_node(&mut node, "peer@127.0.0.1", "test@127.0.0.1", "test_cookie");
+    assert_eq!(node.peer_count(), 1, "plaintext peer should be registered");
     node.shutdown().unwrap();
 }

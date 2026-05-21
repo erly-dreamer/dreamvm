@@ -17,6 +17,7 @@
 
 mod client_host;
 mod config;
+mod conn;
 mod error;
 mod events;
 mod gen_call;
@@ -36,6 +37,7 @@ mod system;
 
 pub use client_host::NodePeerHandle;
 pub use config::{NetKernelStrategy, NodeConfig, NodeMode};
+pub use conn::PeerConnError;
 pub use error::NodeError;
 pub use events::{
     HandlerContext, HandlerKind, NetKernelQueryKind, NodeDownReason, NodeEvent, PeerDirection,
