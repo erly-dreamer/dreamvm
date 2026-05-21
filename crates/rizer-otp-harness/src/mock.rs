@@ -281,7 +281,8 @@ impl Adapter for MockAdapter {
                 Ok(())
             }
             Mode::DroppingAfterSend { .. } | Mode::Closing { .. } | Mode::Ticking => {
-                // No alias capture: no reply will be delivered.
+                // These modes never synthesise a reply from a send (they close,
+                // or only ever emit ticks); just record the outgoing message.
                 self.sent.borrow_mut().push(msg);
                 Ok(())
             }

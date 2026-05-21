@@ -424,7 +424,7 @@ impl<A: Adapter> Pool<A> {
                 // next_try_at is in the future; nothing to do this tick.
             }
             InternalState::Up { .. } => {
-                self.poll_up_peer(node, now);
+                self.poll_up_peer(node);
             }
             InternalState::Failed { .. } => {
                 // Terminal; nothing to do.
@@ -543,7 +543,15 @@ impl<A: Adapter> Pool<A> {
         }
     }
 
-    fn poll_up_peer(&mut self, node: &NodeName, now: Instant) {
+    /// Poll an `Up` peer's adapter, record inbound activity, and run the
+    /// periodic liveness probe if the peer has gone silent.
+    ///
+    /// Reads the clock itself (rather than taking the tick's `now`) because
+    /// the adapter `poll` can block for up to `tick_interval`: stamping
+    /// `last_activity` and down-transitions with a pre-poll timestamp would
+    /// skew a many-peer pool's silence timer backwards by up to
+    /// `peers * tick_interval`.
+    fn poll_up_peer(&mut self, node: &NodeName) {
         let tick_interval = self.config.tick_interval;
         let entry = self.peers.get_mut(node).unwrap();
         let adapter = match &mut entry.state {
@@ -551,7 +559,9 @@ impl<A: Adapter> Pool<A> {
             _ => return,
         };
 
-        match adapter.poll(tick_interval) {
+        let poll_result = adapter.poll(tick_interval);
+        let now = Instant::now();
+        match poll_result {
             Ok(events) => {
                 // Any inbound event -- including a dist tick -- proves the peer
                 // is alive; record it so the periodic liveness probe knows the
@@ -567,9 +577,12 @@ impl<A: Adapter> Pool<A> {
                         );
                         return;
                     }
-                    // Tick, Message, UnsupportedOp, BadFrame: the pool does
-                    // not act on message-level events; consumers drive message
-                    // processing themselves via their own adapter reference.
+                    // Tick, Message, UnsupportedOp: the pool does not act on
+                    // message-level events; consumers drive message processing
+                    // themselves via their own adapter reference. A fatal
+                    // `BadFrame` is not expected here -- the blocking adapter
+                    // surfaces it as `Closed`/`Err` rather than in an `Ok`
+                    // batch -- so it never spuriously counts as `had_activity`.
                 }
                 if had_activity
                     && let Some(PeerEntry {

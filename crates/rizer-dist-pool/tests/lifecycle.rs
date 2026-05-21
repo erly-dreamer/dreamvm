@@ -1249,6 +1249,56 @@ fn ticking_peer_never_periodically_probed() {
     );
 }
 
+/// The silence window starts at connect time: a freshly-`Up` peer is not
+/// probed within the first `interval`, even if it has produced no inbound
+/// event yet (`last_activity` is stamped at connect). Pins the "no probe
+/// before interval" boundary without relying on a sleep.
+#[test]
+fn probe_does_not_fire_before_interval_elapses() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let config = PoolConfig {
+        reconnect: ReconnectPolicy::None,
+        tick_interval: SHORT,
+        max_pending_events: 128,
+        fan_out_wait_connecting: false,
+        jitter_rng: None,
+    };
+
+    let calls = Rc::new(RefCell::new(0u32));
+    let c = calls.clone();
+    // Probe FAILS on any periodic call; the test asserts it is not called.
+    let mut pool: Pool<MockAdapter> = Pool::with_connector(config, |_| Ok(healthy_adapter()))
+        .with_liveness_probe(move |_: &mut MockAdapter| {
+            let mut n = c.borrow_mut();
+            *n += 1;
+            if *n == 1 {
+                Ok(()) // connect-time probe
+            } else {
+                Err(ConnectError::Underlying(String::from("must not run")))
+            }
+        })
+        // Generous interval; the immediate follow-up ticks are well within it.
+        .with_liveness_probe_interval(Duration::from_secs(3600));
+
+    let n = node("target@127.0.0.1");
+    pool.add_peer(n.clone());
+    let _ = pool.tick(SHORT); // connect (probe call 1)
+
+    // Several immediate ticks, no sleep -> always inside the interval.
+    for _ in 0..3 {
+        let events = pool.tick(SHORT);
+        assert!(!events.iter().any(is_peer_down), "{events:?}");
+    }
+    assert!(matches!(pool.peers()[0].state, PeerState::Up));
+    assert_eq!(
+        *calls.borrow(),
+        1,
+        "only the connect-time probe ran; interval not yet elapsed"
+    );
+}
+
 /// Setting an interval without a probe is a no-op: a silent peer stays `Up`.
 #[test]
 fn interval_without_probe_is_noop() {
