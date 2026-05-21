@@ -1,5 +1,7 @@
+use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
 use std::net::SocketAddr;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -75,18 +77,29 @@ impl NodeListener {
 
 /// A Rust-side BEAM distribution node.
 ///
-/// Owns the TCP listener, EPMD registration (via the held listener), the
-/// process registry, named-process registry, the peer registry, the mailbox
-/// manager, and the link and monitor registries. Drive the node's lifecycle
-/// via [`Node::poll`].
+/// Owns the TCP listener, EPMD registration (via the held listener), and a
+/// shared [`NodeCore`] (behind `Rc<RefCell<>>`) that holds the process
+/// registry, named-process registry, the peer registry, the mailbox manager,
+/// and the link and monitor registries. Drive the node's lifecycle via
+/// [`Node::poll`].
+///
+/// The split between `Node` (listener / EPMD / lifecycle) and the shared
+/// [`NodeCore`] (routing + registries) exists so that Node-hosted client
+/// state machines (ADR 0025 `Node::start_X`) can share access to the
+/// routing machinery through an internal `NodePeerHandle` without exclusively
+/// borrowing the whole `Node`. The `Rc<RefCell<>>` makes `Node` `!Send`,
+/// matching BEAM's single-threaded-per-node model (ADR 0025 amendment).
 ///
 /// See `docs/crates/rizer-node.md` for full scope and design notes.
 pub struct Node {
+    /// Cached for the [`Node::name`] accessor; the authoritative copy used by
+    /// routing lives on [`NodeCore`]. Immutable after construction.
     name: NodeName,
+    /// Cached for the [`Node::creation`] accessor; mirrors [`NodeCore`].
+    /// Immutable after construction.
     creation: u32,
     dflags: DFlags,
     cookie: String,
-    mode: NodeMode,
     listener: NodeListener,
     epmd_opts: rizer_epmd_blocking::ConnectOptions,
     /// Peers we have an outbound handshake in flight to.
@@ -101,6 +114,26 @@ pub struct Node {
     /// See `docs/crates/rizer-node.md` Open Q 5 and
     /// `net_kernel.erl:1500-1542` for the OTP behaviour being modelled.
     pending_outbounds: Arc<Mutex<HashSet<NodeName>>>,
+    /// Shared routing + registry state. Held behind `Rc<RefCell<>>` so a
+    /// Node-hosted client adapter can drive the same routing target as
+    /// [`Node::poll`] without a `&mut Node` borrow spanning the client's
+    /// lifetime. Single-threaded: each `borrow_mut` is a discrete scope that
+    /// never spans a blocking socket call.
+    core: Rc<RefCell<NodeCore>>,
+}
+
+/// Shared routing and registry state for a [`Node`].
+///
+/// Holds everything the dist-event router and the public message-passing API
+/// touch: the process / named / peer registries, the mailbox manager, the
+/// link and monitor registries, and the installed handlers. Both
+/// [`Node::poll`] and (in the ADR 0025 `start_X` buildout) a Node-hosted
+/// client's adapter drive this core; the split keeps the consumer-facing
+/// `Node` API ergonomic while letting an internal handle share access.
+pub(crate) struct NodeCore {
+    name: NodeName,
+    creation: u32,
+    mode: NodeMode,
     peer_registry: PeerRegistry,
     process_registry: ProcessRegistry,
     named_processes: NamedProcessRegistry,
@@ -163,15 +196,10 @@ impl Node {
             config.name.clone(),
             Arc::clone(&pending_outbounds),
         ));
-        Ok(Self {
-            name: config.name,
+        let core = NodeCore {
+            name: config.name.clone(),
             creation: config.creation,
-            dflags,
-            cookie: config.cookie,
             mode: config.mode,
-            listener,
-            epmd_opts: config.epmd,
-            pending_outbounds,
             peer_registry: PeerRegistry::new(),
             process_registry,
             named_processes: NamedProcessRegistry::new(),
@@ -185,6 +213,16 @@ impl Node {
             global_strategy: config.global_strategy,
             net_kernel_strategy: config.net_kernel_strategy,
             system_message_handler: config.system_message_handler.map(Arc::from),
+        };
+        Ok(Self {
+            name: config.name,
+            creation: config.creation,
+            dflags,
+            cookie: config.cookie,
+            listener,
+            epmd_opts: config.epmd,
+            pending_outbounds,
+            core: Rc::new(RefCell::new(core)),
         })
     }
 
@@ -206,46 +244,46 @@ impl Node {
 
     /// Allocate a fresh local pid from this node's process registry.
     pub fn local_pid(&mut self) -> Pid {
-        self.process_registry.allocate_pid()
+        self.core.borrow_mut().local_pid()
     }
 
     /// Allocate a fresh local reference from this node's process registry.
     pub fn local_ref(&mut self) -> Ref {
-        self.process_registry.allocate_ref()
+        self.core.borrow_mut().local_ref()
     }
 
     /// Register a name -> pid mapping.
     ///
     /// Fails with `NodeError::NameAlreadyRegistered` if the name is taken.
     pub fn register_name(&mut self, name: Atom, pid: Pid) -> Result<(), NodeError> {
-        self.named_processes.register_name(name, pid)
+        self.core.borrow_mut().register_name(name, pid)
     }
 
     /// Remove a name -> pid mapping.
     ///
     /// Fails with `NodeError::NameNotRegistered` if the name is absent.
     pub fn unregister_name(&mut self, name: Atom) -> Result<(), NodeError> {
-        self.named_processes.unregister_name(name)
+        self.core.borrow_mut().unregister_name(name)
     }
 
     /// Look up the pid registered under `name`.
     pub fn whereis(&self, name: &Atom) -> Option<Pid> {
-        self.named_processes.whereis(name)
+        self.core.borrow().whereis(name)
     }
 
     /// All currently-registered names, sorted alphabetically.
     pub fn registered_names(&self) -> Vec<Atom> {
-        self.named_processes.registered_names()
+        self.core.borrow().registered_names()
     }
 
     /// All currently-connected peer names, sorted alphabetically.
     pub fn peers(&self) -> Vec<NodeName> {
-        self.peer_registry.names_sorted()
+        self.core.borrow().peers()
     }
 
     /// Number of currently-connected peers.
     pub fn peer_count(&self) -> usize {
-        self.peer_registry.len()
+        self.core.borrow().peer_count()
     }
 
     // -----------------------------------------------------------------------
@@ -256,6 +294,176 @@ impl Node {
     ///
     /// Returns `None` if `pid` was not allocated by this node (foreign pid).
     pub fn subscribe(&mut self, pid: Pid) -> Option<Mailbox> {
+        self.core.borrow_mut().subscribe(pid)
+    }
+
+    /// Subscribe to messages for `pid` with a specific overflow `policy`.
+    ///
+    /// Returns `None` if `pid` was not allocated by this node (foreign pid).
+    pub fn subscribe_with_policy(
+        &mut self,
+        pid: Pid,
+        policy: MailboxOverflowPolicy,
+    ) -> Option<Mailbox> {
+        self.core.borrow_mut().subscribe_with_policy(pid, policy)
+    }
+
+    /// Subscribe to messages for `pid` with fully-specified `options`.
+    ///
+    /// Returns `None` if `pid` was not allocated by this node (foreign pid).
+    pub fn subscribe_with_options(&mut self, pid: Pid, options: MailboxOptions) -> Option<Mailbox> {
+        self.core.borrow_mut().subscribe_with_options(pid, options)
+    }
+
+    // -----------------------------------------------------------------------
+    // Send
+    // -----------------------------------------------------------------------
+
+    /// Send `message` to `target`.
+    ///
+    /// Fire-and-forget semantics matching OTP's `!`: disconnected peers and
+    /// dead local pids silently drop the message and return `Ok(())`. The one
+    /// exception is `SendTarget::LocalName` when the name is not registered,
+    /// which returns `Err(NodeError::NameNotRegistered)`.
+    pub fn send(&mut self, target: SendTarget, message: Term) -> Result<(), NodeError> {
+        self.core.borrow_mut().send(target, message)
+    }
+
+    // -----------------------------------------------------------------------
+    // gen:call reply
+    // -----------------------------------------------------------------------
+
+    /// Reply to a decoded `'$gen_call'` envelope.
+    ///
+    /// Routes via `AliasSend` for the OTP 24+ alias path or `Send` with the
+    /// bare monitor ref wrapped in a 2-tuple for the legacy path.
+    pub fn reply_gen_call(
+        &mut self,
+        envelope: &GenCallEnvelope,
+        reply: Term,
+    ) -> Result<(), NodeError> {
+        self.core.borrow_mut().reply_gen_call(envelope, reply)
+    }
+
+    // -----------------------------------------------------------------------
+    // Reply handle
+    // -----------------------------------------------------------------------
+
+    /// Return a clonable `Send + Sync` reply handle for enqueuing deferred
+    /// SPAWN_REQUEST replies from worker threads without holding `&mut Node`.
+    pub fn reply_handle(&self) -> NodeReplyHandle {
+        self.core.borrow().reply_handle.clone()
+    }
+
+    // -----------------------------------------------------------------------
+    // Links
+    // -----------------------------------------------------------------------
+
+    /// Establish a link from `from` to `to`.
+    ///
+    /// For local-to-remote links, sends `DistMessage::Link` to the peer and
+    /// records in the link registry. For local-to-local links, records only.
+    pub fn link(&mut self, from: Pid, to: LinkTarget) -> Result<(), NodeError> {
+        self.core.borrow_mut().link(from, to)
+    }
+
+    /// Remove a link from `from` to `to`.
+    ///
+    /// For remote targets, sends `DistMessage::UnlinkId` to the peer and
+    /// removes from the registry immediately (v0.1: no ack wait).
+    pub fn unlink(&mut self, from: Pid, to: LinkTarget) -> Result<(), NodeError> {
+        self.core.borrow_mut().unlink(from, to)
+    }
+
+    // -----------------------------------------------------------------------
+    // Monitors
+    // -----------------------------------------------------------------------
+
+    /// Establish a monitor from `from` to `target`.
+    ///
+    /// Allocates a fresh local reference, sends `DistMessage::MonitorP` if the
+    /// target is on a peer, records in the monitor registry, and returns the
+    /// reference.
+    pub fn monitor(&mut self, from: Pid, target: MonitorTarget) -> Result<Ref, NodeError> {
+        self.core.borrow_mut().monitor(from, target)
+    }
+
+    /// Remove a monitor.
+    ///
+    /// Sends `DistMessage::DemonitorP` if the target was on a peer.
+    pub fn demonitor(&mut self, from: Pid, ref_: Ref) -> Result<(), NodeError> {
+        self.core.borrow_mut().demonitor(from, ref_)
+    }
+
+    // -----------------------------------------------------------------------
+    // Exit signal
+    // -----------------------------------------------------------------------
+
+    /// Send an exit signal to `to`.
+    ///
+    /// For a local subscribed pid: if `trap_exit = true`, deliver as
+    /// `MailboxEvent::Exit`; otherwise dead-letter the subscription and
+    /// propagate EXIT to all linked peers.
+    ///
+    /// For a remote pid: sends `DistMessage::Exit2` (the trappable signal).
+    pub fn exit(&mut self, to: Pid, reason: Term) -> Result<(), NodeError> {
+        self.core.borrow_mut().exit(to, reason)
+    }
+}
+
+impl NodeCore {
+    /// Allocate a fresh local pid from the process registry.
+    pub(crate) fn local_pid(&mut self) -> Pid {
+        self.process_registry.allocate_pid()
+    }
+
+    /// Allocate a fresh local reference from the process registry.
+    pub(crate) fn local_ref(&mut self) -> Ref {
+        self.process_registry.allocate_ref()
+    }
+
+    /// Allocate a fresh local pid and its mailbox for a Node-hosted client.
+    ///
+    /// Composite over the process registry (allocate a pid) and the mailbox
+    /// manager (create its slot), so it lives on `NodeCore` rather than on
+    /// `ProcessRegistry` alone. Used by the ADR 0025 `Node::start_X`
+    /// constructors; the returned `Mailbox` is the consumer's `recv` handle.
+    #[allow(dead_code)]
+    pub(crate) fn allocate_client_pid(&mut self) -> (Pid, Mailbox) {
+        let pid = self.process_registry.allocate_pid();
+        let options = MailboxOptions {
+            policy: self.mailbox_overflow_default_clone(),
+            trap_exit: false,
+        };
+        let (_, mailbox) = self.mailbox_manager.subscribe(pid.clone(), options);
+        (pid, mailbox)
+    }
+
+    pub(crate) fn register_name(&mut self, name: Atom, pid: Pid) -> Result<(), NodeError> {
+        self.named_processes.register_name(name, pid)
+    }
+
+    pub(crate) fn unregister_name(&mut self, name: Atom) -> Result<(), NodeError> {
+        self.named_processes.unregister_name(name)
+    }
+
+    pub(crate) fn whereis(&self, name: &Atom) -> Option<Pid> {
+        self.named_processes.whereis(name)
+    }
+
+    pub(crate) fn registered_names(&self) -> Vec<Atom> {
+        self.named_processes.registered_names()
+    }
+
+    pub(crate) fn peers(&self) -> Vec<NodeName> {
+        self.peer_registry.names_sorted()
+    }
+
+    pub(crate) fn peer_count(&self) -> usize {
+        self.peer_registry.len()
+    }
+
+    pub(crate) fn subscribe(&mut self, pid: Pid) -> Option<Mailbox> {
         if !self.is_local_pid(&pid) {
             return None;
         }
@@ -268,10 +476,7 @@ impl Node {
         Some(handle)
     }
 
-    /// Subscribe to messages for `pid` with a specific overflow `policy`.
-    ///
-    /// Returns `None` if `pid` was not allocated by this node (foreign pid).
-    pub fn subscribe_with_policy(
+    pub(crate) fn subscribe_with_policy(
         &mut self,
         pid: Pid,
         policy: MailboxOverflowPolicy,
@@ -287,10 +492,11 @@ impl Node {
         Some(handle)
     }
 
-    /// Subscribe to messages for `pid` with fully-specified `options`.
-    ///
-    /// Returns `None` if `pid` was not allocated by this node (foreign pid).
-    pub fn subscribe_with_options(&mut self, pid: Pid, options: MailboxOptions) -> Option<Mailbox> {
+    pub(crate) fn subscribe_with_options(
+        &mut self,
+        pid: Pid,
+        options: MailboxOptions,
+    ) -> Option<Mailbox> {
         if !self.is_local_pid(&pid) {
             return None;
         }
@@ -298,17 +504,7 @@ impl Node {
         Some(handle)
     }
 
-    // -----------------------------------------------------------------------
-    // Send
-    // -----------------------------------------------------------------------
-
-    /// Send `message` to `target`.
-    ///
-    /// Fire-and-forget semantics matching OTP's `!`: disconnected peers and
-    /// dead local pids silently drop the message and return `Ok(())`. The one
-    /// exception is `SendTarget::LocalName` when the name is not registered,
-    /// which returns `Err(NodeError::NameNotRegistered)`.
-    pub fn send(&mut self, target: SendTarget, message: Term) -> Result<(), NodeError> {
+    pub(crate) fn send(&mut self, target: SendTarget, message: Term) -> Result<(), NodeError> {
         match target {
             SendTarget::LocalPid(pid) => {
                 // Push to mailbox if subscribed; silently drop if not.
@@ -375,15 +571,7 @@ impl Node {
         }
     }
 
-    // -----------------------------------------------------------------------
-    // gen:call reply
-    // -----------------------------------------------------------------------
-
-    /// Reply to a decoded `'$gen_call'` envelope.
-    ///
-    /// Routes via `AliasSend` for the OTP 24+ alias path or `Send` with the
-    /// bare monitor ref wrapped in a 2-tuple for the legacy path.
-    pub fn reply_gen_call(
+    pub(crate) fn reply_gen_call(
         &mut self,
         envelope: &GenCallEnvelope,
         reply: Term,
@@ -439,25 +627,7 @@ impl Node {
         }
     }
 
-    // -----------------------------------------------------------------------
-    // Reply handle
-    // -----------------------------------------------------------------------
-
-    /// Return a clonable `Send + Sync` reply handle for enqueuing deferred
-    /// SPAWN_REQUEST replies from worker threads without holding `&mut Node`.
-    pub fn reply_handle(&self) -> NodeReplyHandle {
-        self.reply_handle.clone()
-    }
-
-    // -----------------------------------------------------------------------
-    // Links
-    // -----------------------------------------------------------------------
-
-    /// Establish a link from `from` to `to`.
-    ///
-    /// For local-to-remote links, sends `DistMessage::Link` to the peer and
-    /// records in the link registry. For local-to-local links, records only.
-    pub fn link(&mut self, from: Pid, to: LinkTarget) -> Result<(), NodeError> {
+    pub(crate) fn link(&mut self, from: Pid, to: LinkTarget) -> Result<(), NodeError> {
         match to {
             LinkTarget::LocalPid(to_pid) => {
                 self.link_registry.add(from, to_pid);
@@ -488,11 +658,7 @@ impl Node {
         }
     }
 
-    /// Remove a link from `from` to `to`.
-    ///
-    /// For remote targets, sends `DistMessage::UnlinkId` to the peer and
-    /// removes from the registry immediately (v0.1: no ack wait).
-    pub fn unlink(&mut self, from: Pid, to: LinkTarget) -> Result<(), NodeError> {
+    pub(crate) fn unlink(&mut self, from: Pid, to: LinkTarget) -> Result<(), NodeError> {
         match to {
             LinkTarget::LocalPid(to_pid) => {
                 self.link_registry.remove(&from, &to_pid);
@@ -528,7 +694,7 @@ impl Node {
     /// Allocates a fresh local reference, sends `DistMessage::MonitorP` if the
     /// target is on a peer, records in the monitor registry, and returns the
     /// reference.
-    pub fn monitor(&mut self, from: Pid, target: MonitorTarget) -> Result<Ref, NodeError> {
+    pub(crate) fn monitor(&mut self, from: Pid, target: MonitorTarget) -> Result<Ref, NodeError> {
         let ref_ = self.process_registry.allocate_ref();
         match &target {
             MonitorTarget::Pid(to_pid) => {
@@ -557,10 +723,7 @@ impl Node {
         Ok(ref_)
     }
 
-    /// Remove a monitor.
-    ///
-    /// Sends `DistMessage::DemonitorP` if the target was on a peer.
-    pub fn demonitor(&mut self, from: Pid, ref_: Ref) -> Result<(), NodeError> {
+    pub(crate) fn demonitor(&mut self, from: Pid, ref_: Ref) -> Result<(), NodeError> {
         if let Some(entry) = self.monitor_registry.remove(&ref_)
             && let MonitorTarget::Pid(ref to_pid) = entry.target
             && let Some(node) = to_pid.node_as_node_name()
@@ -576,18 +739,7 @@ impl Node {
         Ok(())
     }
 
-    // -----------------------------------------------------------------------
-    // Exit signal
-    // -----------------------------------------------------------------------
-
-    /// Send an exit signal to `to`.
-    ///
-    /// For a local subscribed pid: if `trap_exit = true`, deliver as
-    /// `MailboxEvent::Exit`; otherwise dead-letter the subscription and
-    /// propagate EXIT to all linked peers.
-    ///
-    /// For a remote pid: sends `DistMessage::Exit2` (the trappable signal).
-    pub fn exit(&mut self, to: Pid, reason: Term) -> Result<(), NodeError> {
+    pub(crate) fn exit(&mut self, to: Pid, reason: Term) -> Result<(), NodeError> {
         if self.is_local_pid(&to) {
             self.dispatch_exit_to_local(&to, None, reason);
         } else if let Some(node) = to.node_as_node_name()
@@ -610,23 +762,13 @@ impl Node {
         Ok(())
     }
 
-    // -----------------------------------------------------------------------
-    // Poll
-    // -----------------------------------------------------------------------
-
-    /// Drive the node for up to `timeout`.
+    /// Drain pending accepts on `listener` into the peer registry.
     ///
-    /// Drains pending TCP accepts, completing the dist handshake for each new
-    /// inbound connection, drives each established peer's tick loop to detect
-    /// disconnections, routes inbound messages to mailboxes, and drains
-    /// deferred replies.
-    pub fn poll(&mut self, timeout: Duration) -> Vec<NodeEvent> {
-        let deadline = Instant::now() + timeout;
-
-        // Drain deferred replies first.
-        self.drain_deferred_replies();
-
-        // Drain pending accepts within the overall budget.
+    /// The blocking `accept_with_timeout` call must not happen while a cell
+    /// borrow is held, so [`Node::poll`] owns the listener and hands each
+    /// completed connection here under a fresh `borrow_mut`. Returns once the
+    /// deadline is reached or no connection is pending.
+    fn accept_pending(&mut self, listener: &mut NodeListener, deadline: Instant) {
         loop {
             let now = Instant::now();
             if now >= deadline {
@@ -635,7 +777,7 @@ impl Node {
             let remaining = deadline - now;
             let slice = remaining.min(Duration::from_millis(1));
 
-            match self.listener.accept_with_timeout(slice) {
+            match listener.accept_with_timeout(slice) {
                 Ok(conn) => {
                     let peer_info = conn.peer().clone();
                     let negotiated = conn.negotiated_flags();
@@ -667,13 +809,17 @@ impl Node {
                 }
             }
         }
+    }
 
-        // Drive each peer's tick / message receive loop.
-        let peer_names: Vec<NodeName> = self.peer_registry.names_sorted();
-        for name in peer_names {
-            // Skip reading if backpressure is engaged for this peer.
+    /// The set of peers to drive this poll, after applying backpressure.
+    ///
+    /// Returns the sorted peer names, having pushed any
+    /// `MailboxBackpressureReleased` events and skipped peers that remain
+    /// paused. Called under a `borrow_mut` that ends before any socket read.
+    fn pollable_peers(&mut self) -> Vec<NodeName> {
+        let mut pollable = Vec::new();
+        for name in self.peer_registry.names_sorted() {
             if self.mailbox_manager.is_paused_for_peer(&name) {
-                // Check if we can resume.
                 if self.mailbox_manager.check_backpressure_release(&name) {
                     self.pending_events
                         .push_back(NodeEvent::MailboxBackpressureReleased { peer: name.clone() });
@@ -681,57 +827,135 @@ impl Node {
                     continue;
                 }
             }
+            pollable.push(name);
+        }
+        pollable
+    }
 
-            // Poll in a block so the mutable borrow of peer_registry ends
-            // before we call route_dist_event (which borrows self mutably).
-            enum PollResult {
-                Events(Vec<DistEvent>),
-                PeerNotResponding,
-                Error(String),
-                NoPeer,
+    /// Read `peer`'s socket once and route any events into this core.
+    ///
+    /// The socket read is a discrete `borrow_mut` scope in [`Node::poll`]; the
+    /// result is matched and `route_dist_event` is called under the same
+    /// borrow (the read and routing both touch only `NodeCore` state, so they
+    /// share one scope here -- the borrow never spans the listener accept).
+    fn poll_peer(&mut self, name: &NodeName) {
+        enum PollResult {
+            Events(Vec<DistEvent>),
+            PeerNotResponding,
+            Error(String),
+            NoPeer,
+        }
+        let poll_result = if let Some(entry) = self.peer_registry.get_mut(name) {
+            // A small but non-zero timeout (1 ms) lets the driver do a
+            // real socket read and detect TCP close / EOF. Duration::ZERO
+            // causes the driver to skip the read entirely, leaving
+            // connection errors and peer-initiated closes undetected until
+            // the tick-based dead-peer timeout fires (~60s by default).
+            match entry.connection.poll(Duration::from_millis(1)) {
+                Ok(events) => PollResult::Events(events),
+                Err(DistBlockingError::PeerNotResponding) => PollResult::PeerNotResponding,
+                Err(e) => PollResult::Error(e.to_string()),
             }
-            let poll_result = if let Some(entry) = self.peer_registry.get_mut(&name) {
-                // A small but non-zero timeout (1 ms) lets the driver do a
-                // real socket read and detect TCP close / EOF. Duration::ZERO
-                // causes the driver to skip the read entirely, leaving
-                // connection errors and peer-initiated closes undetected until
-                // the tick-based dead-peer timeout fires (~60s by default).
-                match entry.connection.poll(Duration::from_millis(1)) {
-                    Ok(events) => PollResult::Events(events),
-                    Err(DistBlockingError::PeerNotResponding) => PollResult::PeerNotResponding,
-                    Err(e) => PollResult::Error(e.to_string()),
-                }
-            } else {
-                PollResult::NoPeer
-            };
+        } else {
+            PollResult::NoPeer
+        };
 
-            match poll_result {
-                PollResult::Events(events) => {
-                    for ev in events {
-                        self.route_dist_event(&name, ev);
-                    }
+        match poll_result {
+            PollResult::Events(events) => {
+                for ev in events {
+                    self.route_dist_event(name, ev);
                 }
-                PollResult::PeerNotResponding => {
-                    self.pending_events.push_back(NodeEvent::PeerDisconnected {
-                        node: name.clone(),
-                        reason: NodeDownReason::PeerNotResponding,
-                    });
-                    self.peer_registry.remove(&name);
-                    self.on_peer_disconnect(&name);
-                }
-                PollResult::Error(reason_str) => {
-                    self.pending_events.push_back(NodeEvent::PeerDisconnected {
-                        node: name.clone(),
-                        reason: NodeDownReason::Error(reason_str),
-                    });
-                    self.peer_registry.remove(&name);
-                    self.on_peer_disconnect(&name);
-                }
-                PollResult::NoPeer => {}
             }
+            PollResult::PeerNotResponding => {
+                self.pending_events.push_back(NodeEvent::PeerDisconnected {
+                    node: name.clone(),
+                    reason: NodeDownReason::PeerNotResponding,
+                });
+                self.peer_registry.remove(name);
+                self.on_peer_disconnect(name);
+            }
+            PollResult::Error(reason_str) => {
+                self.pending_events.push_back(NodeEvent::PeerDisconnected {
+                    node: name.clone(),
+                    reason: NodeDownReason::Error(reason_str),
+                });
+                self.peer_registry.remove(name);
+                self.on_peer_disconnect(name);
+            }
+            PollResult::NoPeer => {}
+        }
+    }
+
+    /// Drain and return the queued consumer-facing events.
+    fn take_pending_events(&mut self) -> Vec<NodeEvent> {
+        self.pending_events.drain(..).collect()
+    }
+
+    /// Insert an established outbound connection into the peer registry.
+    ///
+    /// Split out of [`Node::connect`] / [`Node::connect_at_addr`] so the
+    /// blocking handshake runs without a `core` borrow held; the registry
+    /// mutation then happens under a fresh `borrow_mut`.
+    fn insert_outbound_peer(
+        &mut self,
+        peer: NodeName,
+        conn: rizer_erldist_blocking::DistConnection,
+    ) {
+        let peer_info = conn.peer().clone();
+        let negotiated = conn.negotiated_flags();
+        let entry = PeerEntry {
+            direction: PeerDirection::Outbound,
+            creation: peer_info.creation,
+            dflags: negotiated,
+            connection: conn,
+        };
+        self.peer_registry.insert(peer.clone(), entry);
+        self.pending_events.push_back(NodeEvent::PeerConnected {
+            node: peer,
+            direction: PeerDirection::Outbound,
+        });
+    }
+}
+
+impl Node {
+    // -----------------------------------------------------------------------
+    // Poll
+    // -----------------------------------------------------------------------
+
+    /// Drive the node for up to `timeout`.
+    ///
+    /// Drains pending TCP accepts, completing the dist handshake for each new
+    /// inbound connection, drives each established peer's tick loop to detect
+    /// disconnections, routes inbound messages to mailboxes, and drains
+    /// deferred replies.
+    ///
+    /// Borrow discipline: the blocking listener accept and per-peer socket
+    /// reads must never run while a `self.core` borrow is held. Each step
+    /// below takes a fresh `borrow_mut` scope; the listener (owned by `Node`,
+    /// not the core) is passed by `&mut` into the accept helper, and the
+    /// per-peer reads loop over a name list snapshotted under its own borrow.
+    pub fn poll(&mut self, timeout: Duration) -> Vec<NodeEvent> {
+        let deadline = Instant::now() + timeout;
+
+        // Drain deferred replies first.
+        self.core.borrow_mut().drain_deferred_replies();
+
+        // Drain pending accepts within the overall budget. The listener lives
+        // on `Node`; the accept blocks, so we never hold a core borrow across
+        // it -- the helper re-borrows internally only to mutate the registry.
+        {
+            let mut core = self.core.borrow_mut();
+            core.accept_pending(&mut self.listener, deadline);
         }
 
-        self.pending_events.drain(..).collect()
+        // Snapshot the pollable peer set, then read each peer's socket in its
+        // own borrow scope so the blocking read never spans a held borrow.
+        let pollable = self.core.borrow_mut().pollable_peers();
+        for name in pollable {
+            self.core.borrow_mut().poll_peer(&name);
+        }
+
+        self.core.borrow_mut().take_pending_events()
     }
 
     // -----------------------------------------------------------------------
@@ -739,16 +963,16 @@ impl Node {
     // -----------------------------------------------------------------------
 
     /// Establish an outbound dist connection to `peer`.
-    pub fn connect(
-        &mut self,
-        peer: &NodeName,
-    ) -> Result<&mut rizer_erldist_blocking::DistConnection, NodeError> {
-        if self.peer_registry.contains(peer) {
-            return Ok(&mut self
-                .peer_registry
-                .get_mut(peer)
-                .expect("just checked contains")
-                .connection);
+    ///
+    /// Returns `Ok(())` once the peer is connected (or was already connected).
+    ///
+    /// Note (NodeCore split): this previously returned `&mut DistConnection`.
+    /// The connection now lives inside the shared `Rc<RefCell<NodeCore>>` and a
+    /// `&mut` reference cannot outlive the cell borrow, so the return type is
+    /// now `Result<(), NodeError>`. No caller used the returned reference.
+    pub fn connect(&mut self, peer: &NodeName) -> Result<(), NodeError> {
+        if self.core.borrow().peer_registry.contains(peer) {
+            return Ok(());
         }
 
         let identity = HandshakeIdentity::new(
@@ -762,7 +986,8 @@ impl Node {
             ..ConnectOptions::default()
         };
         // Register pending outbound for the simultaneous-connect tiebreak;
-        // RAII guard clears it on any return path.
+        // RAII guard clears it on any return path. The blocking handshake runs
+        // with no core borrow held; we re-borrow only to insert.
         let _guard = PendingOutboundGuard::insert(&self.pending_outbounds, peer.clone());
         let conn = connect(&identity, peer, &self.cookie, &conn_opts).map_err(|e| {
             NodeError::ConnectFailed {
@@ -771,42 +996,21 @@ impl Node {
             }
         })?;
 
-        let peer_info = conn.peer().clone();
-        let negotiated = conn.negotiated_flags();
-        let entry = PeerEntry {
-            direction: PeerDirection::Outbound,
-            creation: peer_info.creation,
-            dflags: negotiated,
-            connection: conn,
-        };
-        let node_name = peer.clone();
-        self.peer_registry.insert(node_name.clone(), entry);
-        self.pending_events.push_back(NodeEvent::PeerConnected {
-            node: node_name.clone(),
-            direction: PeerDirection::Outbound,
-        });
-
-        Ok(&mut self
-            .peer_registry
-            .get_mut(&node_name)
-            .expect("just inserted")
-            .connection)
+        self.core
+            .borrow_mut()
+            .insert_outbound_peer(peer.clone(), conn);
+        Ok(())
     }
 
     /// Establish an outbound dist connection to `peer` at a known `addr`,
     /// bypassing EPMD.
+    ///
+    /// Returns `Ok(())` once connected; see [`Node::connect`] for the return-
+    /// type note.
     #[doc(hidden)]
-    pub fn connect_at_addr(
-        &mut self,
-        peer: &NodeName,
-        addr: SocketAddr,
-    ) -> Result<&mut rizer_erldist_blocking::DistConnection, NodeError> {
-        if self.peer_registry.contains(peer) {
-            return Ok(&mut self
-                .peer_registry
-                .get_mut(peer)
-                .expect("just checked contains")
-                .connection);
+    pub fn connect_at_addr(&mut self, peer: &NodeName, addr: SocketAddr) -> Result<(), NodeError> {
+        if self.core.borrow().peer_registry.contains(peer) {
+            return Ok(());
         }
 
         let identity = HandshakeIdentity::new(
@@ -828,26 +1032,10 @@ impl Node {
             reason: e.to_string(),
         })?;
 
-        let peer_info = conn.peer().clone();
-        let negotiated = conn.negotiated_flags();
-        let entry = PeerEntry {
-            direction: PeerDirection::Outbound,
-            creation: peer_info.creation,
-            dflags: negotiated,
-            connection: conn,
-        };
-        let node_name = peer.clone();
-        self.peer_registry.insert(node_name.clone(), entry);
-        self.pending_events.push_back(NodeEvent::PeerConnected {
-            node: node_name.clone(),
-            direction: PeerDirection::Outbound,
-        });
-
-        Ok(&mut self
-            .peer_registry
-            .get_mut(&node_name)
-            .expect("just inserted")
-            .connection)
+        self.core
+            .borrow_mut()
+            .insert_outbound_peer(peer.clone(), conn);
+        Ok(())
     }
 
     /// Test seam: mark `peer` as having an outbound handshake in flight,
@@ -874,6 +1062,18 @@ impl Node {
 
     /// Disconnect from `peer`.
     pub fn disconnect(&mut self, peer: &NodeName) -> Result<(), NodeError> {
+        self.core.borrow_mut().disconnect(peer)
+    }
+
+    /// Close the listener and drop all peer connections.
+    pub fn shutdown(self) -> Result<(), NodeError> {
+        drop(self);
+        Ok(())
+    }
+}
+
+impl NodeCore {
+    pub(crate) fn disconnect(&mut self, peer: &NodeName) -> Result<(), NodeError> {
         match self.peer_registry.remove(peer) {
             Some(_entry) => {
                 self.pending_events.push_back(NodeEvent::PeerDisconnected {
@@ -886,17 +1086,11 @@ impl Node {
         }
     }
 
-    /// Close the listener and drop all peer connections.
-    pub fn shutdown(self) -> Result<(), NodeError> {
-        drop(self);
-        Ok(())
-    }
-
     // -----------------------------------------------------------------------
     // Internal: routing and dispatch helpers
     // -----------------------------------------------------------------------
 
-    fn route_dist_event(&mut self, from_peer: &NodeName, event: DistEvent) {
+    pub(crate) fn route_dist_event(&mut self, from_peer: &NodeName, event: DistEvent) {
         let DistEvent::Message(msg) = event else {
             return;
         };

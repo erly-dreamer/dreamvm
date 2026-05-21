@@ -239,6 +239,15 @@ impl MailboxManager {
         self.slots.remove(pid);
     }
 
+    /// Remove `pid`'s mailbox slot.
+    ///
+    /// Mirror of [`MailboxManager::subscribe`] for the client-drop path: a
+    /// Node-hosted client unregisters its allocated pid when it is dropped.
+    #[allow(dead_code)]
+    pub(crate) fn unsubscribe(&mut self, pid: &Pid) {
+        self.slots.remove(pid);
+    }
+
     /// Whether `pid` has an active subscription.
     pub(crate) fn is_subscribed(&self, pid: &Pid) -> bool {
         self.slots.contains_key(pid)
