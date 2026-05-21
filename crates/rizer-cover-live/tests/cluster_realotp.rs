@@ -10,10 +10,11 @@
 //! dead-on-arrival connections to the pool: a same-name reconnect to a peer
 //! that still held our prior `up` connection landed in net_kernel
 //! `up_pending` limbo (handshake OK, never serviced/ticked), and the first
-//! RPC then ate the full net_ticktime (~60s, sometimes 120s). The connector
-//! now `health_check`s each connection before returning it (see
-//! `PeerConnectInfo::connect`), so the pool retries dead connections in
-//! milliseconds instead. With that fixed they run reliably by default.
+//! RPC then ate the full net_ticktime (~60s, sometimes 120s). The pool now
+//! verifies liveness via `Pool::with_liveness_probe` (a `health_check` probe;
+//! see `make_pool`) before declaring a peer `Up`, so it retries dead
+//! connections in milliseconds instead. With that fixed they run reliably by
+//! default.
 //!
 //! Three-fixture cluster scenario modelled on
 //! `crates/rizer-cluster-fanout/tests/realotp.rs`.
@@ -117,26 +118,13 @@ impl PeerConnectInfo {
         let local_node = NodeName::parse(&format!("{}@127.0.0.1", self.identity_short)).unwrap();
         let identity =
             HandshakeIdentity::new(local_node, 1, HandshakeRole::Initiator, DFlags::default());
-        let mut conn =
-            rizer_erldist_blocking::connect(&identity, &self.peer, &self.cookie, &self.opts)
-                .map_err(|e| ConnectError::Underlying(e.to_string()))?;
-        // Readiness probe before handing the connection to the pool. A dist
-        // handshake succeeding does NOT mean the connection will stay up: a
-        // freshly-handshaked connection can be closed immediately by the peer
-        // (net_kernel early-life teardown), or -- for a same-name reconnect to
-        // a peer that still holds our prior `up` connection -- be parked in
-        // net_kernel `up_pending` limbo, handshaked but never serviced/ticked,
-        // until the peer's own net_ticktime (~60s) evicts the stale entry.
-        // `health_check` (a real `erlang:node/0` RPC) surfaces both fast: an
-        // already-closed connection fails in microseconds; an up_pending one
-        // fails at the probe timeout. Either way we reject so the pool retries
-        // with a fresh connect instead of declaring a dead connection `Up` and
-        // letting the first real RPC eat the full net_ticktime. Mirrors the
-        // single-peer `OtpFixture::connect_live_with_retry` sentinel discipline.
-        match conn.health_check(Duration::from_secs(2)) {
-            Ok(_) => Ok(conn),
-            Err(e) => Err(ConnectError::Underlying(format!("health_check: {e}"))),
-        }
+        // Just establish the connection. Liveness is verified by the pool's
+        // `with_liveness_probe` hook (see `make_pool`), which the pool runs on
+        // the result before declaring the peer `Up` -- the recommended,
+        // enforced form of the "connector must return a live connection"
+        // contract.
+        rizer_erldist_blocking::connect(&identity, &self.peer, &self.cookie, &self.opts)
+            .map_err(|e| ConnectError::Underlying(e.to_string()))
     }
 }
 
@@ -213,7 +201,22 @@ fn make_pool(
         fan_out_wait_connecting: false,
         jitter_rng: None,
     };
-    let mut pool = Pool::with_connector(config, connector);
+    // Verify liveness before the pool declares a peer `Up`. A completed dist
+    // handshake does NOT mean the connection will be serviced: a same-name
+    // reconnect to a peer that still holds our prior `up` connection is parked
+    // in net_kernel `up_pending` limbo (handshaked, never serviced/ticked)
+    // until the peer's own net_ticktime (~60s) evicts the stale entry, and an
+    // early-life connection can be closed outright. `health_check` (a real
+    // `erlang:node/0` RPC) surfaces both fast -- already-closed in
+    // microseconds, up_pending at the probe timeout -- so the pool retries
+    // with a fresh connect instead of handing out a dead connection whose
+    // first RPC eats the full net_ticktime.
+    let mut pool =
+        Pool::with_connector(config, connector).with_liveness_probe(|conn: &mut DistConnection| {
+            conn.health_check(Duration::from_secs(2))
+                .map(|_| ())
+                .map_err(|e| ConnectError::Underlying(format!("health_check: {e}")))
+        });
     pool.add_peer(peer1.clone());
     pool.add_peer(peer2.clone());
     pool.add_peer(peer3.clone());

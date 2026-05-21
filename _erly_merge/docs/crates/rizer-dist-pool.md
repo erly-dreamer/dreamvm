@@ -117,6 +117,15 @@ impl<A: rizer_erldist::Adapter> Pool<A> {
     pub fn with_connector<F>(config: PoolConfig, connector: F) -> Self
     where F: FnMut(&NodeName) -> Result<A, ConnectError> + 'static;
 
+    // Builder: attach a liveness probe run on every freshly-connected
+    // adapter before the peer is declared `Up`. On `Err` the pool routes
+    // the peer through its ReconnectPolicy (as a connect failure) instead
+    // of handing out a dead connection. The consumer supplies the probe
+    // over the concrete `A` (the sans-io Adapter trait cannot health-check
+    // generically); a typical probe is a one-shot DistConnection::health_check.
+    pub fn with_liveness_probe<P>(self, probe: P) -> Self
+    where P: FnMut(&mut A) -> Result<(), ConnectError> + 'static;
+
     pub fn get(&mut self, node: &NodeName) -> Option<&mut A>;
     pub fn get_or_connect(&mut self, node: &NodeName) -> Result<&mut A, PoolError>;
 
@@ -692,10 +701,15 @@ trigger for revisiting.
    `PoolConnector` trait carrying a per-peer config method)
    would help. Trigger: a consumer surfaces the use case.
 3. **Connection-level health probes beyond tick keepalive.**
-   The adapter's tick is the only liveness signal today.
-   Periodic `erlang:node()` (or similar) calls would catch
-   "tick-passing but otherwise wedged" peers. Trigger: a
-   consumer surfaces flaky-but-tick-passing connections.
+   `with_liveness_probe` now runs a consumer-supplied probe
+   (e.g. `DistConnection::health_check`) on every freshly-
+   connected adapter before the peer is declared `Up` -- this
+   closes the connect-time hole (dead-on-arrival / `up_pending`
+   connections). The remaining piece is *periodic* probing of
+   an established `Up` peer to catch one that goes silent
+   mid-session (detectable today only after net_ticktime). The
+   probe mechanism is in place; the missing surface is a cadence
+   knob that reuses it. Trigger: in progress (Tier 2 follow-up).
 4. **Closure connector vs typed `PoolConnector` trait.** The
    closure shape is the right v0.1 choice (one adapter to
    wire; closure captures the config). When the second

@@ -1016,3 +1016,98 @@ fn add_peer_rearms_failed_peer() {
     let events = pool.tick(SHORT);
     assert!(events.iter().any(is_peer_up), "{events:?}");
 }
+
+// ---------------------------------------------------------------------------
+// Liveness probe (with_liveness_probe)
+// ---------------------------------------------------------------------------
+
+/// A connector returning `Ok` but a probe rejecting the connection must NOT
+/// mark the peer `Up` -- it is routed through the reconnect path exactly as a
+/// connector failure would be. This is the enforced form of the "must return a
+/// live connection" contract: a handshake-OK-but-dead connection (the
+/// net_kernel `up_pending` shape) is retried, not handed out.
+#[test]
+fn failing_probe_routes_through_reconnect_not_up() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let config = PoolConfig {
+        reconnect: ReconnectPolicy::FixedDelay {
+            delay: Duration::from_millis(1),
+            max_attempts: None,
+        },
+        tick_interval: SHORT,
+        max_pending_events: 128,
+        fan_out_wait_connecting: false,
+        jitter_rng: None,
+    };
+
+    // Connector always succeeds; the probe fails the first connection and
+    // passes the second (modelling a dead-on-arrival connection followed by a
+    // healthy reconnect).
+    let probe_calls = Rc::new(RefCell::new(0u32));
+    let pc = probe_calls.clone();
+    let mut pool: Pool<MockAdapter> = Pool::with_connector(config, |_| Ok(healthy_adapter()))
+        .with_liveness_probe(move |_adapter: &mut MockAdapter| {
+            let mut n = pc.borrow_mut();
+            *n += 1;
+            if *n == 1 {
+                Err(ConnectError::Underlying(String::from("dead on arrival")))
+            } else {
+                Ok(())
+            }
+        });
+
+    let n = node("target@127.0.0.1");
+    pool.add_peer(n.clone());
+
+    // Tick 1: connector Ok, probe rejects -> ReconnectFailed, peer Reconnecting.
+    let events = pool.tick(SHORT);
+    assert!(
+        !events.iter().any(is_peer_up),
+        "probe rejection must not emit PeerUp: {events:?}"
+    );
+    assert!(
+        events.iter().any(is_reconnect_failed),
+        "probe rejection must emit ReconnectFailed: {events:?}"
+    );
+    assert!(
+        matches!(pool.peers()[0].state, PeerState::Reconnecting { .. }),
+        "peer should be Reconnecting after probe rejection, got {:?}",
+        pool.peers()[0].state
+    );
+
+    // Let the 1ms delay elapse, then tick again: probe now passes -> Up.
+    std::thread::sleep(Duration::from_millis(5));
+    let events = pool.tick(SHORT);
+    assert!(
+        events.iter().any(is_peer_up),
+        "peer should come Up once the probe passes: {events:?}"
+    );
+    assert!(matches!(pool.peers()[0].state, PeerState::Up));
+    assert_eq!(
+        *probe_calls.borrow(),
+        2,
+        "probe runs once per connect attempt"
+    );
+}
+
+/// With no probe attached, a connector `Ok` marks the peer `Up` directly --
+/// the hook is opt-in and changes nothing when absent.
+#[test]
+fn no_probe_marks_up_directly() {
+    let config = PoolConfig {
+        reconnect: ReconnectPolicy::None,
+        tick_interval: SHORT,
+        max_pending_events: 128,
+        fan_out_wait_connecting: false,
+        jitter_rng: None,
+    };
+    let mut pool: Pool<MockAdapter> = Pool::with_connector(config, |_| Ok(healthy_adapter()));
+    let n = node("target@127.0.0.1");
+    pool.add_peer(n.clone());
+
+    let events = pool.tick(SHORT);
+    assert!(events.iter().any(is_peer_up), "{events:?}");
+    assert!(matches!(pool.peers()[0].state, PeerState::Up));
+}

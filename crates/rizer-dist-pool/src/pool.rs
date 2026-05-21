@@ -100,6 +100,12 @@ pub struct Pool<A: Adapter> {
     config: PoolConfig,
     #[allow(clippy::type_complexity)]
     connector: Box<dyn FnMut(&NodeName) -> Result<A, ConnectError>>,
+    /// Optional liveness probe run on a freshly-connected adapter before it is
+    /// declared `Up` (and, when `config.liveness_probe_interval` is set, on a
+    /// silent `Up` peer). `None` disables verification. See
+    /// [`Pool::with_liveness_probe`].
+    #[allow(clippy::type_complexity)]
+    liveness_probe: Option<Box<dyn FnMut(&mut A) -> Result<(), ConnectError>>>,
     /// Stable insertion-order list of node names.
     peer_order: Vec<NodeName>,
     peers: HashMap<NodeName, PeerEntry<A>>,
@@ -125,16 +131,20 @@ impl<A: Adapter> Pool<A> {
     /// entry. If the connector returns such a connection, the pool hands it to
     /// a consumer whose first RPC then blocks the full `net_ticktime`.
     ///
-    /// Therefore a connector that opens blocking dist connections **should
-    /// verify liveness before returning** -- e.g. a one-shot
+    /// Therefore a connection should be **verified live before being declared
+    /// `Up`**. The recommended way is
+    /// [`with_liveness_probe`](Self::with_liveness_probe): the pool runs the
+    /// probe on every freshly-connected adapter and retries (per its
+    /// `ReconnectPolicy`) on failure, so the contract is enforced uniformly
+    /// rather than left to each connector. A typical probe is a one-shot
     /// `DistConnection::health_check` (a real `erlang:node/0` RPC) with a short
-    /// timeout, returning `Err(ConnectError::…)` if it fails. An already-closed
-    /// connection fails the probe in microseconds and an `up_pending` one fails
-    /// at the probe timeout; either way the pool retries (per its
-    /// `ReconnectPolicy`) instead of declaring a dead connection `Up`. This
-    /// mirrors the single-peer sentinel discipline in
-    /// `rizer_otp_harness::OtpFixture::connect_live_with_retry`. See
-    /// `crates/rizer-cover-live/tests/cluster_realotp.rs` for the pattern.
+    /// timeout: an already-closed connection fails it in microseconds and an
+    /// `up_pending` one fails at the probe timeout. This mirrors the
+    /// single-peer sentinel discipline in
+    /// `rizer_otp_harness::OtpFixture::connect_live_with_retry`. A connector
+    /// may instead verify inline before returning `Ok`; the probe hook is the
+    /// foolproof default. See `crates/rizer-cover-live/tests/cluster_realotp.rs`
+    /// for the pattern.
     pub fn with_connector<F>(config: PoolConfig, connector: F) -> Self
     where
         F: FnMut(&NodeName) -> Result<A, ConnectError> + 'static,
@@ -142,10 +152,48 @@ impl<A: Adapter> Pool<A> {
         Self {
             config,
             connector: Box::new(connector),
+            liveness_probe: None,
             peer_order: Vec::new(),
             peers: HashMap::new(),
             pending_events: Vec::new(),
         }
+    }
+
+    /// Attach a liveness probe the pool runs on every freshly-connected
+    /// adapter before declaring the peer `Up`.
+    ///
+    /// This is the enforced, foolproof form of the
+    /// [`with_connector`](Self::with_connector) "must return a live
+    /// connection" contract. The connector establishes the connection; the
+    /// probe answers "is it actually being serviced?" -- a question the pool
+    /// cannot ask generically, because the sans-io [`Adapter`] trait exposes
+    /// only `send` / `poll`, not a health check. The consumer supplies the
+    /// probe knowing the concrete `A` (e.g. a blocking
+    /// `rizer_erldist_blocking::DistConnection`, whose `health_check` issues a
+    /// real `erlang:node/0` RPC):
+    ///
+    /// ```ignore
+    /// let pool = Pool::with_connector(config, connector)
+    ///     .with_liveness_probe(|conn| {
+    ///         conn.health_check(Duration::from_secs(2))
+    ///             .map(|_| ())
+    ///             .map_err(|e| ConnectError::Underlying(format!("health_check: {e}")))
+    ///     });
+    /// ```
+    ///
+    /// If the probe returns `Err`, the pool treats the connection as a failed
+    /// connect: it emits [`PoolEvent::ReconnectFailed`] and routes the peer
+    /// through its [`ReconnectPolicy`](crate::ReconnectPolicy) exactly as if
+    /// the connector itself had failed -- so a dead-on-arrival connection
+    /// (already-closed, or `net_kernel` `up_pending` limbo) is retried fresh
+    /// instead of handed to a consumer whose first RPC then blocks the peer's
+    /// full `net_ticktime`.
+    pub fn with_liveness_probe<P>(mut self, probe: P) -> Self
+    where
+        P: FnMut(&mut A) -> Result<(), ConnectError> + 'static,
+    {
+        self.liveness_probe = Some(Box::new(probe));
+        self
     }
 
     // -----------------------------------------------------------------------
@@ -355,7 +403,29 @@ impl<A: Adapter> Pool<A> {
         let result = (self.connector)(node);
 
         match result {
-            Ok(adapter) => {
+            Ok(mut adapter) => {
+                // Verify liveness before declaring the peer Up. A completed
+                // dist handshake does not guarantee the connection will be
+                // serviced (net_kernel up_pending limbo); the probe catches a
+                // dead-on-arrival connection so the pool retries fresh instead
+                // of handing it out. The probe borrow is released before any
+                // further `self` access by taking the error out of it.
+                let probe_err = match self.liveness_probe.as_mut() {
+                    Some(probe) => probe(&mut adapter).err(),
+                    None => None,
+                };
+                if let Some(e) = probe_err {
+                    let error_str = e.to_string();
+                    self.push_event(PoolEvent::ReconnectFailed {
+                        node: node.clone(),
+                        attempt,
+                        error: error_str.clone(),
+                        at: now,
+                    });
+                    self.on_connect_failure(node, attempt, error_str, now);
+                    return;
+                }
+
                 let entry = self.peers.get_mut(node).unwrap();
                 entry.state = InternalState::Up {
                     adapter,
