@@ -104,29 +104,15 @@ this loop. See *Last completed*.)
 
 ### Other active threads (parked behind the buildout)
 
-- **Deferral-discipline scrub (full workspace) -- DONE.** The
-  steering correction sharpened `scope-and-completeness.md` /
-  `simplicity.md` / `AGENTS.md` ("shape uncertain / no anchoring
-  consumer" is now an explicit non-blocker; the costume rule
-  governs speculative ergonomics only). The workspace walk is
-  done: every in-domain costume is reclassified
-  must-build-before-ready in its crate's scope doc (the
-  highest-value ones are the *Now* backlog). Honest deferrals kept
-  with real blockers: `-live` async drive loop (future
-  `rizer-erldist-tokio`); tls-blocking native-certs (platform
-  CI-matrix); epmd-blocking auto-reconnect (creation-drift
-  identity). Out-of-domain: rizer-app-resource-diff (ADR 0010).
-  The recurring shape is template-propagation -- which is why the
-  periodic cross-cutting audit (below) is the real fix.
-- **Periodic cross-cutting audits -- ESTABLISHED.** The
-  maintainer-triggered inward sweep now lives at
-  `docs/process/periodic-audit.md` (standalone; deliberately *not*
-  wired into `loop.md` or any per-commit gate). Seed axes:
-  scope-doc-claims-vs-code, ADR-property-claims-vs-code,
-  oracle-direction completeness, deferral costumes, identity/pattern
-  duplication, ADR-0010 misapplication. Trigger a pass on demand
-  (the doc-drift this session -- three scope docs overstating undone
-  work -- is exactly what axis 1 catches).
+- **Deferral-discipline scrub -- DONE; periodic cross-cutting audit --
+  ESTABLISHED.** The scrub sharpened `scope-and-completeness.md` /
+  `simplicity.md` / `AGENTS.md` (shape-uncertainty is an explicit
+  non-blocker) and reclassified every in-domain costume; the standing
+  follow-up is `docs/process/periodic-audit.md` (maintainer-triggered,
+  not wired into the loop; axis 1's ready/must-build half is now
+  CI-enforced by `check-roadmap-status`). Honest deferrals kept with
+  real blockers: `-live` async loop (`rizer-erldist-tokio`), tls-blocking
+  native-certs (CI-matrix), epmd-blocking auto-reconnect (creation drift).
 - **rizer-erldist is DISHONESTLY `ready` -- top integrity priority.**
   Its scope doc says `Status: ready (v0.1)` but carries an explicit
   "In-domain, not yet implemented (**must land before ready**)"
