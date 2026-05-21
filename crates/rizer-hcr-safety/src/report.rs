@@ -122,10 +122,11 @@ pub enum ChangeConfidence {
 /// failure mode. The `message` field on [`Finding`] renders the variant's
 /// data into operator-facing prose.
 ///
-/// `CallbackSignatureChanged` carries a `FunctionSpecDiff` which is large;
-/// the size difference is accepted because findings are produced once per
-/// analysis and the scope doc mandates this exact field type. This mirrors
-/// the `TypeDeclDiff` precedent in `rizer-spec-diff`.
+/// `SpecAmbiguous` and `CallbackSignatureChanged` each carry a
+/// `FunctionSpecDiff` which is large; the size difference is accepted because
+/// findings are produced once per analysis and the scope doc mandates this
+/// exact field type. This mirrors the `TypeDeclDiff` precedent in
+/// `rizer-spec-diff`.
 #[derive(Debug, Clone, PartialEq)]
 #[allow(clippy::large_enum_variant)]
 pub enum FindingKind {
@@ -175,9 +176,16 @@ pub enum FindingKind {
     /// The spec change is structurally complex enough that the simple
     /// subtyping predicate (rizer-spec-diff) gave up. Operator review
     /// recommended.
+    ///
+    /// `diff` carries the `FunctionSpecDiff` variant that triggered this
+    /// finding (`Ambiguous`, `Mixed`, or `Changed { left, right }`). For
+    /// `Changed`, the left/right specs are present and let a tool builder
+    /// show exactly what changed. Mirrors `CallbackSignatureChanged`.
     SpecAmbiguous {
         /// The affected function.
         function: FunctionRef,
+        /// The spec-diff variant that triggered this finding.
+        diff: rizer_spec_diff::FunctionSpecDiff,
     },
 
     // ----- Export surface --------------------------------------------------

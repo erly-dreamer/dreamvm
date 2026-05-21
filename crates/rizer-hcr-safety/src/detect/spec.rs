@@ -59,6 +59,7 @@ pub(crate) fn check(spec_diff: &SpecDiff) -> Vec<Finding> {
                     severity: Severity::Risky,
                     kind: FindingKind::SpecAmbiguous {
                         function: fref.clone(),
+                        diff: diff.clone(),
                     },
                     message: format!(
                         "{fref}: spec changed in a way the simple subtyping \
@@ -128,9 +129,62 @@ mod tests {
         let sd = make_spec_diff(vec![(fr.clone(), FunctionSpecDiff::Ambiguous)]);
         let findings = check(&sd);
         let found = findings.iter().find(
-            |f| matches!(&f.kind, FindingKind::SpecAmbiguous { function } if function == &fr),
+            |f| matches!(&f.kind, FindingKind::SpecAmbiguous { function, .. } if function == &fr),
         );
         let found = found.expect("SpecAmbiguous must fire when Ambiguous in spec diff");
         assert_eq!(found.severity, Severity::Risky);
+    }
+
+    /// `SpecAmbiguous` produced from `FunctionSpecDiff::Changed` must carry
+    /// the left/right spec payload so a tool builder can show what actually
+    /// changed. This test asserts the diff field is present and correct.
+    #[test]
+    fn spec_ambiguous_changed_carries_diff_payload() {
+        use rizer_erl_ast::{Anno, FunctionType};
+        use rizer_spec::Spec;
+
+        let fr = fref("my_module", "h", 2);
+        let make_spec = |name: &str| Spec {
+            function: fref("my_module", name, 2),
+            clauses: vec![FunctionType {
+                args: vec![],
+                result: rizer_erl_ast::TypeExpr::Call {
+                    module: None,
+                    name: Atom::from_utf8(name.as_bytes()).expect("valid atom"),
+                    args: vec![],
+                    anno: Anno::default(),
+                },
+                constraints: vec![],
+                anno: Anno::default(),
+            }],
+            anno: Anno::default(),
+        };
+        let left_spec = make_spec("old_type");
+        let right_spec = make_spec("new_type");
+
+        let diff_variant = FunctionSpecDiff::Changed {
+            left: left_spec.clone(),
+            right: right_spec.clone(),
+        };
+        let sd = make_spec_diff(vec![(fr.clone(), diff_variant)]);
+        let findings = check(&sd);
+        let found = findings.iter().find(
+            |f| matches!(&f.kind, FindingKind::SpecAmbiguous { function, .. } if function == &fr),
+        );
+        let found = found.expect("SpecAmbiguous must fire when Changed in spec diff");
+        assert_eq!(found.severity, Severity::Risky);
+
+        // The payload must carry the original Changed diff with the actual specs.
+        match &found.kind {
+            FindingKind::SpecAmbiguous { function: _, diff } => {
+                assert!(
+                    matches!(diff, FunctionSpecDiff::Changed { left, right }
+                        if left == &left_spec && right == &right_spec),
+                    "SpecAmbiguous diff field must carry FunctionSpecDiff::Changed \
+                     with the original left/right specs; got: {diff:?}"
+                );
+            }
+            other => panic!("expected SpecAmbiguous, got {other:?}"),
+        }
     }
 }

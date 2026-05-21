@@ -239,8 +239,14 @@ pub enum FindingKind {
     /// The spec change is structurally complex enough that the
     /// simple subtyping predicate (rizer-spec-diff) gave up.
     /// Operator review recommended.
+    ///
+    /// `diff` carries the triggering `FunctionSpecDiff` variant
+    /// (`Ambiguous`, `Mixed`, or `Changed { left, right }`).
+    /// For `Changed`, both sides are present and let tool builders
+    /// show exactly what changed. Mirrors `CallbackSignatureChanged`.
     SpecAmbiguous {
         function: rizer_symbols::FunctionRef,
+        diff: rizer_spec_diff::FunctionSpecDiff,
     },
 
     // ----- Export surface -----
