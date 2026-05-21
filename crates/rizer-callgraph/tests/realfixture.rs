@@ -54,6 +54,12 @@ fn fref(module: &str, name: &str, arity: u8) -> FunctionRef {
     FunctionRef::new(ModuleRef::Erlang(m), n, arity)
 }
 
+fn fref_from_atom(module: &str, name: &str, arity: u8) -> FunctionRef {
+    let m: Atom = module.parse().expect("atom");
+    let n: Atom = name.parse().expect("atom");
+    FunctionRef::new(ModuleRef::from_atom(&m), n, arity)
+}
+
 #[test]
 fn arith_add_calls_erlang_plus() {
     let Some(module) = load_module("arith") else {
@@ -108,11 +114,126 @@ fn funs_apply_twice_records_dynamic_calls() {
 }
 
 #[test]
+fn apply_refs_a3_recovers_static_target() {
+    // a3/0 -> apply(lists, reverse, [[1,2,3]])
+    // erlang:apply/3 with literal module, name, and a cons-spine arg list of
+    // length 1 -> should recover lists:reverse/1 as a static remote edge.
+    let Some(module) = load_module("apply_refs") else {
+        eprintln!("skipping: oracle outputs absent");
+        return;
+    };
+    let graph = build(&module);
+    let a3 = fref("apply_refs", "a3", 0);
+    let target = fref("lists", "reverse", 1);
+    let callees: Vec<_> = graph.direct_callees(&a3).cloned().collect();
+    assert!(
+        callees.contains(&target),
+        "expected apply_refs:a3/0 -> lists:reverse/1, got {callees:?}"
+    );
+    assert_eq!(
+        graph.dynamic_count(&a3),
+        0,
+        "a3/0 should have no dynamic calls"
+    );
+}
+
+#[test]
+fn apply_refs_a3_var_recovers_static_target() {
+    // a3_var/1 -> apply(lists, reverse, [X])
+    // The arg list is [X|[]] (one cons cell with variable head and nil tail).
+    // Module and name are literal atoms -> recover lists:reverse/1.
+    let Some(module) = load_module("apply_refs") else {
+        eprintln!("skipping: oracle outputs absent");
+        return;
+    };
+    let graph = build(&module);
+    let a3_var = fref("apply_refs", "a3_var", 1);
+    let target = fref("lists", "reverse", 1);
+    let callees: Vec<_> = graph.direct_callees(&a3_var).cloned().collect();
+    assert!(
+        callees.contains(&target),
+        "expected apply_refs:a3_var/1 -> lists:reverse/1, got {callees:?}"
+    );
+    assert_eq!(
+        graph.dynamic_count(&a3_var),
+        0,
+        "a3_var/1 should have no dynamic calls"
+    );
+}
+
+#[test]
+fn apply_refs_a3_dyn_is_dynamic() {
+    // a3_dyn/2 -> apply(M, F, [])
+    // Both module and name are variables -> unrecoverable, increments dynamic_count.
+    let Some(module) = load_module("apply_refs") else {
+        eprintln!("skipping: oracle outputs absent");
+        return;
+    };
+    let graph = build(&module);
+    let a3_dyn = fref("apply_refs", "a3_dyn", 2);
+    assert_eq!(
+        graph.dynamic_count(&a3_dyn),
+        1,
+        "expected dynamic_count == 1 for a3_dyn/2, got {}",
+        graph.dynamic_count(&a3_dyn)
+    );
+    assert!(
+        graph.remote_calls.get(&a3_dyn).is_none_or(|s| s.is_empty()),
+        "a3_dyn/2 should have no remote edges"
+    );
+}
+
+#[test]
+fn apply_refs_ref_recovers_make_fun_target() {
+    // ref/0 -> fun lists:map/2
+    // Lowers to erlang:make_fun('lists', 'map', 2) in Core Erlang.
+    // All three args are literals -> emit lists:map/2 as a static remote edge.
+    let Some(module) = load_module("apply_refs") else {
+        eprintln!("skipping: oracle outputs absent");
+        return;
+    };
+    let graph = build(&module);
+    let ref_fn = fref("apply_refs", "ref", 0);
+    let target = fref("lists", "map", 2);
+    let callees: Vec<_> = graph.direct_callees(&ref_fn).cloned().collect();
+    assert!(
+        callees.contains(&target),
+        "expected apply_refs:ref/0 -> lists:map/2, got {callees:?}"
+    );
+    assert_eq!(
+        graph.dynamic_count(&ref_fn),
+        0,
+        "ref/0 should have no dynamic calls"
+    );
+}
+
+#[test]
+fn apply_refs_xlang_emits_elixir_edge() {
+    // xlang/1 -> 'Elixir.Enum':map(L, fun(X) -> X end)
+    // A direct Cerl::Call to an Elixir-prefixed module atom. With from_atom
+    // classification the target ModuleRef should be ModuleRef::Elixir(...),
+    // not ModuleRef::Erlang.
+    let Some(module) = load_module("apply_refs") else {
+        eprintln!("skipping: oracle outputs absent");
+        return;
+    };
+    let graph = build(&module);
+    let xlang = fref("apply_refs", "xlang", 1);
+    let target = fref_from_atom("Elixir.Enum", "map", 2);
+    let callees: Vec<_> = graph.direct_callees(&xlang).cloned().collect();
+    assert!(
+        callees.contains(&target),
+        "expected apply_refs:xlang/1 -> Elixir.Enum:map/2 (Elixir variant), got {callees:?}"
+    );
+}
+
+#[test]
 fn every_fixture_loads_and_builds_without_panic() {
     // Coverage gate: every committed core-erlang fixture should
     // produce a graph without panics or trait-bound surprises. Per-
     // fixture edge expectations land in the targeted tests above.
     for name in [
+        "apply_refs",
         "arith",
         "funs",
         "case_expr",

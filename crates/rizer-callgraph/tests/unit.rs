@@ -8,7 +8,9 @@
 //! cover the call-graph construction logic.
 
 use rizer_callgraph::{BuildError, ModuleCallGraph, ProgramCallGraph, build, build_program};
-use rizer_core_erlang::{Anno, CApply, CCall, CLiteral, CVar, Cerl, FunctionName, Module, VarName};
+use rizer_core_erlang::{
+    Anno, CApply, CCall, CCons, CLiteral, CVar, Cerl, FunctionName, Module, VarName,
+};
 use rizer_etf::Term;
 use rizer_symbols::{Atom, FunctionRef, ModuleRef};
 
@@ -57,6 +59,45 @@ fn var_atom(s: &str) -> Cerl {
         anno: Anno::default(),
         name: VarName::Atom(atom(s)),
     })
+}
+
+fn lit_small_int(n: u8) -> Cerl {
+    Cerl::Literal(CLiteral {
+        anno: Anno::default(),
+        val: Term::SmallInteger(n),
+    })
+}
+
+fn lit_nil() -> Cerl {
+    Cerl::Literal(CLiteral {
+        anno: Anno::default(),
+        val: Term::Nil,
+    })
+}
+
+fn cons(hd: Cerl, tl: Cerl) -> Cerl {
+    Cerl::Cons(CCons {
+        anno: Anno::default(),
+        hd: Box::new(hd),
+        tl: Box::new(tl),
+    })
+}
+
+/// Build an `erlang:apply/3` call node.
+fn erlang_apply3(m: Cerl, f: Cerl, arglist: Cerl) -> Cerl {
+    call(lit_atom("erlang"), lit_atom("apply"), vec![m, f, arglist])
+}
+
+/// Build an `erlang:make_fun/3` call node.
+fn erlang_make_fun(m: Cerl, f: Cerl, a: Cerl) -> Cerl {
+    call(lit_atom("erlang"), lit_atom("make_fun"), vec![m, f, a])
+}
+
+/// Build a FunctionRef using ModuleRef::from_atom for cross-language atoms.
+fn fref_from_atom(module: &str, name: &str, arity: u8) -> FunctionRef {
+    let m: Atom = module.parse().expect("atom");
+    let n: Atom = name.parse().expect("atom");
+    FunctionRef::new(ModuleRef::from_atom(&m), n, arity)
 }
 
 fn apply(op: Cerl, args: Vec<Cerl>) -> Cerl {
@@ -377,6 +418,122 @@ fn scc_handles_cycle_feeding_into_chain() {
     assert_eq!(sccs[0], vec![d]);
     assert_eq!(sccs[1], vec![c]);
     assert_eq!(sccs[2], vec![a, b]);
+}
+
+// ---------------------------------------------------------------------------
+// apply/3 target recovery
+// ---------------------------------------------------------------------------
+
+#[test]
+fn apply3_with_literal_module_name_and_list_recovers_static_edge() {
+    // erlang:apply('lists', 'reverse', []) -> lists:reverse/0 static edge.
+    // Arg list is Nil (zero args), so arity == 0.
+    let body = erlang_apply3(lit_atom("lists"), lit_atom("reverse"), lit_nil());
+    let m = mk_module("m", vec![(fname("f", 0), body)]);
+    let g = build(&m);
+    let f = fref("m", "f", 0);
+    let target = fref("lists", "reverse", 0);
+    assert_eq!(g.dynamic_count(&f), 0);
+    assert_eq!(
+        g.remote_calls.get(&f).unwrap(),
+        &[target].into_iter().collect(),
+    );
+}
+
+#[test]
+fn apply3_with_computed_module_is_dynamic() {
+    // erlang:apply(M, 'reverse', []) where M is a variable -> unrecoverable.
+    let body = erlang_apply3(var_atom("M"), lit_atom("reverse"), lit_nil());
+    let m = mk_module("m", vec![(fname("f", 0), body)]);
+    let g = build(&m);
+    let f = fref("m", "f", 0);
+    assert_eq!(g.dynamic_count(&f), 1);
+    assert!(g.remote_calls.is_empty());
+}
+
+#[test]
+fn apply3_with_variable_tail_arg_list_is_dynamic() {
+    // erlang:apply('lists', 'reverse', [X | Tail]) where Tail is a variable.
+    // The cons spine has a non-literal tail -> countable_arity returns None.
+    let arglist = cons(var_atom("X"), var_atom("Tail"));
+    let body = erlang_apply3(lit_atom("lists"), lit_atom("reverse"), arglist);
+    let m = mk_module("m", vec![(fname("f", 0), body)]);
+    let g = build(&m);
+    let f = fref("m", "f", 0);
+    assert_eq!(g.dynamic_count(&f), 1);
+    assert!(g.remote_calls.is_empty());
+}
+
+#[test]
+fn apply3_with_cons_spine_counts_correctly() {
+    // erlang:apply('lists', 'reverse', [A, B]) -> lists:reverse/2.
+    // Arg list is cons(A, cons(B, nil)) -- spine of two cons cells.
+    let arglist = cons(var_atom("A"), cons(var_atom("B"), lit_nil()));
+    let body = erlang_apply3(lit_atom("lists"), lit_atom("reverse"), arglist);
+    let m = mk_module("m", vec![(fname("f", 0), body)]);
+    let g = build(&m);
+    let f = fref("m", "f", 0);
+    let target = fref("lists", "reverse", 2);
+    assert_eq!(g.dynamic_count(&f), 0);
+    assert_eq!(
+        g.remote_calls.get(&f).unwrap(),
+        &[target].into_iter().collect(),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// make_fun recovery
+// ---------------------------------------------------------------------------
+
+#[test]
+fn make_fun_with_all_literal_args_emits_remote_edge() {
+    // erlang:make_fun('lists', 'map', 2) -> lists:map/2 static edge.
+    let body = erlang_make_fun(lit_atom("lists"), lit_atom("map"), lit_small_int(2));
+    let m = mk_module("m", vec![(fname("f", 0), body)]);
+    let g = build(&m);
+    let f = fref("m", "f", 0);
+    let target = fref("lists", "map", 2);
+    assert_eq!(g.dynamic_count(&f), 0);
+    assert_eq!(
+        g.remote_calls.get(&f).unwrap(),
+        &[target].into_iter().collect(),
+    );
+}
+
+#[test]
+fn make_fun_with_non_literal_arity_is_dynamic() {
+    // erlang:make_fun('lists', 'map', N) where N is a variable -> unrecoverable.
+    let body = erlang_make_fun(lit_atom("lists"), lit_atom("map"), var_atom("N"));
+    let m = mk_module("m", vec![(fname("f", 0), body)]);
+    let g = build(&m);
+    let f = fref("m", "f", 0);
+    assert_eq!(g.dynamic_count(&f), 1);
+    assert!(g.remote_calls.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Cross-language remote call labelling
+// ---------------------------------------------------------------------------
+
+#[test]
+fn static_call_to_elixir_module_emits_elixir_moduleref() {
+    // call 'Elixir.Enum':'map'(L, F) -> ModuleRef::Elixir edge, not Erlang.
+    let body = call(
+        lit_atom("Elixir.Enum"),
+        lit_atom("map"),
+        vec![var_atom("L"), var_atom("F")],
+    );
+    let m = mk_module("m", vec![(fname("f", 0), body)]);
+    let g = build(&m);
+    let f = fref("m", "f", 0);
+    // The target must be a ModuleRef::Elixir variant, not Erlang.
+    let elixir_target = fref_from_atom("Elixir.Enum", "map", 2);
+    assert_eq!(
+        g.remote_calls.get(&f).unwrap(),
+        &[elixir_target].into_iter().collect(),
+        "expected ModuleRef::Elixir for 'Elixir.Enum':map/2"
+    );
+    assert_eq!(g.dynamic_count(&f), 0);
 }
 
 // ---------------------------------------------------------------------------

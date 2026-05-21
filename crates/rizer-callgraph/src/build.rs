@@ -4,7 +4,9 @@ use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
-use rizer_core_erlang::{CApply, CCall, CLiteral, CVar, Cerl, FunctionName, Module, VarName};
+use rizer_core_erlang::{
+    CApply, CCall, CCons, CLiteral, CVar, Cerl, FunctionName, Module, VarName,
+};
 use rizer_etf::Term;
 use rizer_symbols::{Atom, FunctionRef, ModuleRef};
 
@@ -134,7 +136,7 @@ impl Walker<'_> {
             Cerl::Call(CCall {
                 module, name, args, ..
             }) => {
-                self.classify_call(module, name, args.len());
+                self.classify_call(module, name, args);
                 self.visit(module);
                 self.visit(name);
                 for a in args {
@@ -290,7 +292,7 @@ impl Walker<'_> {
             .insert(target.clone());
     }
 
-    fn classify_call(&mut self, module: &Cerl, name: &Cerl, arity: usize) {
+    fn classify_call(&mut self, module: &Cerl, name: &Cerl, args: &[Cerl]) {
         let Some(m_atom) = literal_atom(module) else {
             *self.dynamic_count += 1;
             return;
@@ -299,16 +301,79 @@ impl Walker<'_> {
             *self.dynamic_count += 1;
             return;
         };
-        let Some(arity_u8) = arity_to_u8(arity) else {
+        // Intercept erlang:apply and erlang:make_fun before falling through
+        // to the generic remote-call emitter.
+        if m_atom.as_str() == "erlang" {
+            match (n_atom.as_str(), args.len()) {
+                ("apply", 3) => return self.classify_apply3(&args[0], &args[1], &args[2]),
+                ("apply", 2) => {
+                    // apply/2 applies a fun value: always dynamic.
+                    *self.dynamic_count += 1;
+                    return;
+                }
+                ("make_fun", 3) => {
+                    return self.classify_make_fun(&args[0], &args[1], &args[2]);
+                }
+                _ => {}
+            }
+        }
+        let Some(arity_u8) = arity_to_u8(args.len()) else {
             *self.dynamic_count += 1;
             return;
         };
-        // Cerl module names are always Erlang atoms; build the target
-        // module ref directly. A `Cerl::Call` whose module atom equals
-        // the originating module is still recorded as a remote call --
-        // in cerl semantics the call goes through the module's
-        // exported entry, not the local function.
-        let target = FunctionRef::new(ModuleRef::Erlang(m_atom), n_atom, arity_u8);
+        // Cross-language labelling: classify the module atom via from_atom so
+        // that Elixir-prefixed and @-containing atoms get the right ModuleRef
+        // variant. Pure Erlang atoms (e.g. `erlang`, `lists`) remain Erlang.
+        let target = FunctionRef::new(ModuleRef::from_atom(&m_atom), n_atom, arity_u8);
+        self.remote_calls
+            .entry(self.caller.clone())
+            .or_default()
+            .insert(target);
+    }
+
+    /// Attempt to recover a static target from `erlang:apply/3`.
+    ///
+    /// Succeeds when `m` and `f` are literal atoms and `arglist` is a
+    /// statically-countable proper list. Falls through to dynamic otherwise.
+    fn classify_apply3(&mut self, m: &Cerl, f: &Cerl, arglist: &Cerl) {
+        let Some(m_atom) = literal_atom(m) else {
+            *self.dynamic_count += 1;
+            return;
+        };
+        let Some(f_atom) = literal_atom(f) else {
+            *self.dynamic_count += 1;
+            return;
+        };
+        let Some(arity) = countable_arity(arglist) else {
+            *self.dynamic_count += 1;
+            return;
+        };
+        let target = FunctionRef::new(ModuleRef::from_atom(&m_atom), f_atom, arity);
+        self.remote_calls
+            .entry(self.caller.clone())
+            .or_default()
+            .insert(target);
+    }
+
+    /// Attempt to recover a static function reference from `erlang:make_fun/3`.
+    ///
+    /// `fun M:F/A` lowers to `erlang:make_fun(M, F, A)`. When all three
+    /// arguments are literals (atom, atom, small non-negative integer) the
+    /// referenced function is statically known and we emit a remote edge.
+    fn classify_make_fun(&mut self, m: &Cerl, f: &Cerl, a: &Cerl) {
+        let Some(m_atom) = literal_atom(m) else {
+            *self.dynamic_count += 1;
+            return;
+        };
+        let Some(f_atom) = literal_atom(f) else {
+            *self.dynamic_count += 1;
+            return;
+        };
+        let Some(arity) = literal_u8(a) else {
+            *self.dynamic_count += 1;
+            return;
+        };
+        let target = FunctionRef::new(ModuleRef::from_atom(&m_atom), f_atom, arity);
         self.remote_calls
             .entry(self.caller.clone())
             .or_default()
@@ -351,4 +416,50 @@ fn arity_matches(target: &FunctionRef, arity: usize) -> bool {
     arity_to_u8(arity)
         .map(|a| a == target.arity())
         .unwrap_or(false)
+}
+
+/// Walk a Core Erlang list spine to count its static length.
+///
+/// Handles three shapes:
+/// - `Cerl::Cons` nodes (each adds one to the head count).
+/// - `Cerl::Literal(Term::Nil)` tail — proper terminator, count is exact.
+/// - `Cerl::Literal(Term::List { elements, tail: Nil })` tail — adds the
+///   ETF list's element count to the running head count.
+///
+/// Returns `None` for variable tails, improper lists, or overflow.
+fn countable_arity(node: &Cerl) -> Option<u8> {
+    let mut count: usize = 0;
+    let mut current = node;
+    loop {
+        match current {
+            Cerl::Cons(CCons { tl, .. }) => {
+                count += 1;
+                current = tl;
+            }
+            Cerl::Literal(CLiteral { val, .. }) => {
+                let extra = match val {
+                    Term::Nil => 0,
+                    Term::List { elements, tail } if matches!(**tail, Term::Nil) => elements.len(),
+                    _ => return None,
+                };
+                return u8::try_from(count.checked_add(extra)?).ok();
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Extract a small non-negative integer arity from a literal `Cerl` node.
+fn literal_u8(node: &Cerl) -> Option<u8> {
+    match node {
+        Cerl::Literal(CLiteral {
+            val: Term::SmallInteger(n),
+            ..
+        }) => Some(*n),
+        Cerl::Literal(CLiteral {
+            val: Term::Integer(i),
+            ..
+        }) if *i >= 0 && *i <= 255 => Some(*i as u8),
+        _ => None,
+    }
 }
