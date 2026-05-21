@@ -173,14 +173,27 @@ this loop. See *Last completed*.)
   explicit timeout, so this is in-domain, not ergonomics; surfaced
   by the false-positives re-scan (the first scan wrongly held it).
   **Decided shape:** a per-instance configurable default --
-  `rpc_timeout: Duration` on each client's options (builder-set,
-  defaulting to the existing `DEFAULT_RPC_TIMEOUT`), applied
-  family-wide. The complete usable floor (OTP's
-  per-call-with-default idiom minus the per-call arg). A per-call
-  override (full `rpc:call/5` parity) is a documented refinement,
-  deferred with a real trigger: a consumer needing mixed timeouts
-  on one client (until then, instantiate two clients). The sweep
-  applies this one shape; no per-method churn.
+  `rpc_timeout: Duration`, builder-set, defaulting to the existing
+  `DEFAULT_RPC_TIMEOUT`. The complete usable floor (OTP's
+  per-call-with-default idiom minus the per-call arg); per-call
+  override (`rpc:call/5` parity) is a documented refinement,
+  deferred with a real trigger (a consumer needing mixed timeouts
+  on one client). **But the research found the deeper issue:** all
+  ~18 -live crates DUPLICATE the RPC-client pattern -- each defines
+  its own `DEFAULT_RPC_TIMEOUT`, its own client struct, its own
+  options -- with NO shared base. The timeout gap exists 18x
+  because the pattern was copied 18x (the same template-propagation
+  behind the decode-only oracle and the deferral costumes -- third
+  instance this session). So the timeout fix should NOT be a blind
+  18x field-add (entrenches the duplication, double-work later); it
+  belongs in a **shared -live RPC-client base** that also absorbs
+  the duplicated async-drive-loop and error-mapping patterns. That
+  base is a real architectural decision (what abstraction: a
+  `LiveClient` core + per-crate typed wrappers? how do typed
+  methods compose with shared RPC plumbing?) -- forcing function is
+  met (18x dup + multiple cross-cutting gaps), but it needs a design
+  pass, not a rushed extraction. NEXT: design the shared -live base;
+  land `rpc_timeout` + the async-loop + error patterns there.
 - **OTP 29 adoption (supported range 26-29).** Policy decision:
   rizer supports OTP 26-29 and fixes whatever surfaces from 29.
   Reactive fixes flow from the BEAM-fidelity audit (which now
