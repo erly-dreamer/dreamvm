@@ -303,26 +303,29 @@ crate does not pick these up.
 - **Auto-reconnect on registration socket close.** OTP's
   `erl_epmd` gen_server reconnects every 2 seconds
   (`?RECONNECT_TIME`) on `tcp_closed`. Tool-builder test:
-  long-running observability agents and the validation
-  `rizer-explorer` would benefit from auto-reconnect because
-  EPMD restarts (admin action, supervised process death)
-  should not silently break their visibility. Engineering
-  reason for deferral: the reconnect interaction with
-  `creation` is non-trivial. Each successful re-register
-  yields a *new* creation value, which downstream identity
-  types (`Pid`, `Port`, `Reference` on the dist side) bind to
-  -- a process that started before the reconnect and keeps
-  running after now has identity values that no longer match
-  the registration. OTP's reconnect logic explicitly ignores
-  the new creation (`erl_epmd.erl:340-342`'s comment "ignore
-  the received creation"), accepting the inconsistency
+  long-running observability agents would benefit from
+  auto-reconnect because EPMD restarts (admin action,
+  supervised process death) should not silently break their
+  visibility. Engineering reason for deferral: the reconnect
+  interaction with `creation` is non-trivial. Each successful
+  re-register yields a *new* creation value, which downstream
+  identity types (`Pid`, `Port`, `Reference` on the dist side)
+  bind to -- a process that started before the reconnect and
+  keeps running after now has identity values that no longer
+  match the registration. OTP's reconnect logic explicitly
+  ignores the new creation (`erl_epmd.erl:340-342`'s comment
+  "ignore the received creation"), accepting the inconsistency
   because OTP's distribution layer handles creation drift via
-  the `DFLAG_HANDSHAKE_23` four-byte creation field. v0.1
-  exposes `EpmdRegistration::poll_alive` so consumers can
-  notice a closed socket and re-register manually; the
-  automatic loop with creation handling lands when the
-  consumer-facing semantics are designed (likely alongside
-  `rizer-explorer`'s long-running mode).
+  the `DFLAG_HANDSHAKE_23` four-byte creation field. The
+  concrete blocker is designing the creation-drift semantics
+  for the rizer identity types: either adopt OTP's ignore
+  policy (document that pids/refs created before a reconnect
+  are stale and must be replaced) or add a generation counter
+  to the `EpmdRegistration` handle so callers can detect the
+  boundary. v0.1 exposes `EpmdRegistration::poll_alive` so
+  consumers can notice a closed socket and re-register
+  manually; the automatic loop lands when the creation-drift
+  semantics are resolved.
 - **Custom DNS resolver injection.** Tool-builder test: a
   consumer running inside a sandbox with custom name
   resolution (e.g. a CI environment with a mocked DNS) might
