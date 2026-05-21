@@ -218,8 +218,6 @@ fn drive_pending<A: Adapter>(
         rizer_rpc_blocking::DriveError::NodeDown => {
             PersistentTermLiveError::NodeDown { call: label }
         }
-        rizer_rpc_blocking::DriveError::Adapter(e) => {
-            PersistentTermLiveError::Adapter(Box::new(e))
-        }
+        rizer_rpc_blocking::DriveError::Adapter(e) => PersistentTermLiveError::Adapter(Box::new(e)),
     })
 }
