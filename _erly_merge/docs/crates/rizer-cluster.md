@@ -619,30 +619,11 @@ messages do not embed entire decoded terms.
 
 ### Must build before ready
 
-All resolved. (Kept as a record of what the ready bar required.)
-
-- **Full OTP key-set coverage for the four typed key enums.**
-  Resolved: `ProcessInfoKeys` / `Item` (in `rizer-process-info`),
-  `SystemInfoKey` and `StatisticsKey` (in `rizer-system-info`)
-  cover the complete OTP-documented plain-atom key sets and are
-  oracle-tested in those `ready` codec crates; `rizer-cluster`
-  delegates. Verified against OTP 28 source: `process_info/2`
-  (`erlang.erl` ~8348), `system_info/1` (~10409), `statistics/1`
-  (~9372). `EtsInfoKey` is complete for the `ets:info/1` proplist
-  it models (the 15 keys `ets:info/1` returns, verified against
-  `ets.erl:577-594`). The parameterised `system_info` forms
-  (`{allocator,_}`, `{allocator_sizes,_}`, `{cpu_topology,_}`,
-  `{wordsize,_}`) are a `rizer-system-info` scope decision settled
-  in that crate, not a `rizer-cluster` blocker.
-- **ETS fixation verbs (`ets:info/2`-only keys).** Resolved:
-  `ets::fixed` and `ets::fixation` (plus `Session::ets_fixed` /
-  `Session::ets_fixation`) cover the `fixed` and
-  `safe_fixed_monotonic_time` keys via the two-arg `ets:info/2`
-  (these are not part of the `ets:info/1` proplist `ets::info`
-  reads). The `{FixationTime, [{Pid, RefCount}]}` wire shape is
-  differentially validated against a real fixed table in
-  `tests/realotp.rs::ets_fixation_against_real_otp`. The remaining
-  `ets:info/2` keys are classified in *Out of scope*.
+(None outstanding.) The full OTP key-set coverage (delegated to the
+`ready` `rizer-process-info` / `rizer-system-info` codec crates) and the
+ETS fixation verbs (`ets::fixed` / `ets::fixation`, validated against a
+real fixed table in `tests/realotp.rs`) both shipped; the detailed
+record of what the ready bar required lives in git history.
 
 ### Deferred (with engineering reason)
 

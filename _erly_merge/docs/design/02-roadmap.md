@@ -327,6 +327,27 @@ other mutating BIF families (see *Future foundation work*
 below); the pair lands first as the focused crate, the umbrella
 later as the cross-family orchestration.
 
+**`rizer-rpc-live` (candidate) -- the shared `-live` client base.**
+A survey of the 19 `-live` crates found 17 share a byte-identical
+client core: the struct (`adapter: A`, `rpc: Rpc`,
+`peer_info: PeerInfo`, optional `rpc_timeout`), the `connect` /
+`with_adapter` / `peer` / `close` constructors, and the
+`send_msg` / `drive_pending` / `run_rpc` round-trip helpers --
+differing only in the per-crate typed error. The base would host
+a `LiveClient<A: Adapter>` core generic over a `LiveError` trait
+(`from_connect` / `from_adapter` / `from_rpc_timeout` /
+`from_node_down`), so each crate keeps its own typed error while
+the duplicated plumbing lives once. `rizer-cover-live`
+(borrow-based, different error mapping) and the
+`TraceSession` / `CoverSession` lifecycle wrappers stay separate;
+the connection half is what factors. The base drives over both
+`DistConnection` and `rizer-node`'s `NodePeerHandle` (ADR 0025)
+uniformly, since both are `Adapter`s. **Trigger: met** -- the
+17-crate duplication is measured, not asserted; this is a
+refactoring-extraction pending a design pass, not consumer-gated.
+Per-instance `rpc_timeout` configurability lands here rather than
+as 17 blind field-adds.
+
 ## Foundations laid (done)
 
 Compressed summary of work already shipped. Each phase is
@@ -402,7 +423,21 @@ phase, and its status.
   `rizer-dataflow`, `rizer-rules`, `rizer-checker` remain
   anticipated; `rizer-types` is the most complex crate in the
   stack and benefits from callgraph and diagnostics arriving
-  first.
+  first. **`rizer-childspec`** (candidate) is newly anticipated:
+  a focused extractor of supervisor child specs from
+  `supervisor:init/1` source (over `rizer-core-erlang` cerl /
+  `rizer-erl-ast`), surfacing each child's `{id, start MFA,
+  restart, shutdown, type, modules}` as typed values. The
+  forcing function is concrete -- `rizer-hcr-safety`'s
+  "is this module named in a child spec?" finding has no home
+  because child specs live in `init/1` source, not `.app` files
+  (`rizer-app-resource` exposes only `mod_callback`). Named
+  consumers: HCR-safety (child-spec-module findings), dead-code
+  analysis (a child-spec'd module is reachable), and
+  cross-module dependency analysis. Boundary vs `rizer-behaviours`
+  (which records *which* modules are supervisors) settles in the
+  scope doc when built; child-spec extraction is the deeper,
+  init/1-return-shape analysis. Name is provisional.
 
 ### Per-crate at-a-glance
 
@@ -479,6 +514,7 @@ when the crate actually lands. Scope docs at
 | `rizer-beam-disasm`            | 2    | 9     | candidate |
 | `rizer-msacc`                  | 3    | 9     | ready (v0.1) |
 | `rizer-instrument`             | 3    | 9     | ready (v0.1) |
+| `rizer-rpc-live`               | 5    | 9.5   | candidate (shared -live base) |
 | `rizer-cprof-live`             | 5    | 9.5   | ready (v0.1) |
 | `rizer-eprof-live`             | 5    | 9.5   | ready (v0.1) |
 | `rizer-fprof-live`             | 5    | 9.5   | ready (v0.1) |
@@ -499,6 +535,7 @@ when the crate actually lands. Scope docs at
 | `rizer-file` + `-live`         | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
 | `rizer-diagnostics`            | 2    | 10    | ready (v0.1) |
 | `rizer-callgraph`              | 5    | 10    | ready (v0.1) |
+| `rizer-childspec`              | 5    | 10    | candidate (provisional name) |
 | `rizer-xref`                   | 5    | 10    | ready (v0.1, modules-mode) |
 | `rizer-types`                  | 5    | 10    | anticipated |
 | `rizer-typesig` ...            | 5+   | 10    | anticipated |
