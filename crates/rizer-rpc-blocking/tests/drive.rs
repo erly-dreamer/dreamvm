@@ -96,3 +96,54 @@ fn surfaces_adapter_poll_error() {
         other => panic!("expected DriveError::Adapter, got {other:?}"),
     }
 }
+
+#[test]
+fn surfaces_adapter_send_error() {
+    // The loop's drain step (`while let Some(out) = rpc.take_outbound()`) sends
+    // unsolicited replies the Rpc queues in reaction to inbound events -- e.g.
+    // the `MONITOR_P_EXIT { noproc }` it answers when a peer monitors our
+    // synthesised self_pid. Feed exactly that inbound, with a send-failing
+    // adapter, to pin that the drain-send failure surfaces as Adapter.
+    use rizer_erldist::{DistEvent, DistMessage, MonitorTarget};
+    use rizer_symbols::{Pid, Ref};
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("send boom")]
+    struct Boom;
+
+    struct SendFails {
+        event: Option<DistEvent>,
+    }
+    impl Adapter for SendFails {
+        type Error = Boom;
+        fn send(&mut self, _: DistMessage) -> Result<(), Boom> {
+            Err(Boom)
+        }
+        fn poll(&mut self, _: Duration) -> Result<Vec<DistEvent>, Boom> {
+            // Deliver the MonitorP once, then go quiet.
+            Ok(self.event.take().into_iter().collect())
+        }
+    }
+
+    let mut rpc = mock_rpc();
+    let (pending_id, _msg) = rpc.call(atom("erlang"), atom("node"), Term::Nil);
+
+    // A peer monitoring our self_pid: Rpc::on_event queues MONITOR_P_EXIT,
+    // which the drive loop then tries (and fails) to send.
+    let peer = atom("peer@127.0.0.1");
+    let monitor = DistMessage::MonitorP {
+        from: Pid::new(peer.clone(), 1, 0, 1),
+        to: MonitorTarget::Pid(rpc.self_pid().clone()),
+        ref_: Ref::new(peer, 1, &[1, 2, 3]).expect("valid ref"),
+    };
+    let mut adapter = SendFails {
+        event: Some(DistEvent::Message(Box::new(monitor))),
+    };
+
+    let err = drive(&mut adapter, &mut rpc, pending_id, Duration::from_secs(5))
+        .expect_err("adapter send error should surface");
+    match err {
+        DriveError::Adapter(Boom) => {}
+        other => panic!("expected DriveError::Adapter, got {other:?}"),
+    }
+}

@@ -123,12 +123,16 @@ envelope, `drive`), pinning each exit path. The adapter-poll-error path
 uses a local poll-failing adapter -- the documented exception for a
 failure shape the shared harness mock does not model.
 
-No ADR-0008 differential oracle: this crate produces no wire bytes of
-its own. It orchestrates `rizer-rpc`'s envelopes, whose wire shape is
-pinned by `rizer-rpc`'s oracle and by every `-live` crate's real-OTP
-suite (which drive through this loop). This is the ADR-0016 / ADR-0010
-inheritance reasoning -- the crate threads already-decoded values and
-adds no format surface to pin.
+No ADR-0008 differential oracle, and not via a carve-out: ADR 0008
+governs format and protocol crates, and this crate is neither. It
+encodes nothing and decodes nothing -- it orchestrates `rizer-rpc`'s
+envelopes (pinned by `rizer-rpc`'s own oracle) and threads
+already-decoded reply `Term`s through. There is no wire surface of its
+own to pin, so ADR 0008 does not apply (this is distinct from the
+ADR-0010 view-crate and ADR-0016 adapter-crate carve-outs, which are for
+crates that *do* touch a format/protocol and inherit an upstream
+oracle). Every `-live` crate's real-OTP suite drives real RPCs through
+this loop, so its behaviour against a live node is exercised end-to-end.
 
 ## Runtime stance
 

@@ -21,3 +21,4 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 rizer-otp-harness = { path = "../rizer-otp-harness", features = ["mock"] }
+rizer-symbols = { path = "../rizer-symbols" }
