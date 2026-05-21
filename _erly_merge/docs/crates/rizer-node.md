@@ -1791,6 +1791,22 @@ crate does not pick these up.
   a BEAM trace consumer; `rizer-trace-live` is the home
   for trace-event consumption.
 
+### Must build before ready
+
+- **TLS listener (`NodeConfig.tls: Option<TlsServerConfig>`).**
+  *Tool-builder test:* a rizer-node serving an inbound dist
+  connection over TLS, matching OTP's `inet_tls_dist`-acceptor
+  posture. A node that can initiate TLS dist but cannot accept
+  inbound TLS connections is incomplete for any deployment
+  where peers are configured TLS-only. `rizer-erldist-tls-blocking`
+  exposes the acceptor surface via `TlsListener::bind` and the
+  `TlsServerConfig` shape; the wiring into `Node::start` is
+  named and straightforward: `pub tls: Option<TlsServerConfig>`
+  on `NodeConfig`, `Node::start` dispatching to
+  `rizer_erldist_tls_blocking::bind` when `Some`. The inbound
+  message-plane and lifecycle remain unchanged. Lands before
+  the crate ships ready.
+
 ### Deferred (with engineering reason)
 
 In-domain features a tool builder would reasonably expect,
@@ -1879,20 +1895,6 @@ deferred for concrete engineering reasons.
   of which fits the v0.1 surface. The whole-connection
   pause is the OTP-faithful primitive (it is what would
   happen if our entire BEAM process slowed down).
-- **TLS listener (`NodeConfig.tls: Option<TlsServerConfig>`).**
-  *Tool-builder test:* a rizer-node serving an inbound dist
-  connection over TLS, matching OTP's
-  `inet_tls_dist`-acceptor posture. *Engineering reason:*
-  `rizer-erldist-tls-blocking` exposes the acceptor surface
-  via `TlsListener::bind` and the `TlsServerConfig` shape;
-  threading that through `Node::start` is straightforward but
-  unwritten at v0.1 because no consumer has surfaced a TLS-
-  acceptor profile yet. The plaintext acceptor path is the
-  load-bearing v0.1 surface. When a consumer surfaces, the
-  shape is `pub tls: Option<TlsServerConfig>` on `NodeConfig`
-  with `Node::start` dispatching to
-  `rizer_erldist_tls_blocking::bind` when `Some`. The
-  inbound message-plane and lifecycle remain unchanged.
 - **Per-mailbox heap accounting.** `KillSubscription`'s
   `max` is a message-count limit. OTP's `max_heap_size`
   tracks heap usage in words, including the serialized
