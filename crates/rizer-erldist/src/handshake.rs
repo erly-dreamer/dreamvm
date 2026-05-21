@@ -1307,6 +1307,9 @@ pub(crate) fn gen_digest(cookie: &str, challenge: u32) -> Result<[u8; 16], DistE
 /// Expand `DFLAG_MANDATORY_25_DIGEST` shorthand into the full set of flags
 /// it represents.
 ///
+/// This is the canonical implementation shared with `rizer-erldist-blocking`
+/// so that its manual-acceptor path does not re-implement flag expansion.
+///
 /// Mirrors `dist_util.erl:expand_mandatory_25_flag/1`.  When the peer sets
 /// `DFLAG_MANDATORY_25_DIGEST` (bit 0x4000000) it is asserting that all of
 /// the flags in `?MANDATORY_DFLAGS_25` are also set, even if those individual
@@ -1315,7 +1318,7 @@ pub(crate) fn gen_digest(cookie: &str, challenge: u32) -> Result<[u8; 16], DistE
 ///
 /// Expansion set sourced from `dist.hrl:MANDATORY_DFLAGS_25` and verified
 /// against `erts/emulator/beam/dist.h:DFLAG_DIST_MANDATORY_25`.
-fn expand_mandatory_25_flag(flags: u64) -> u64 {
+pub fn expand_mandatory_25_flag(flags: u64) -> u64 {
     // DFLAG_MANDATORY_25_DIGEST = 0x4000000
     if flags & 0x0400_0000 != 0 {
         // OR in the MANDATORY_DFLAGS_25 set:
@@ -1349,8 +1352,11 @@ fn expand_mandatory_25_flag(flags: u64) -> u64 {
 
 /// Generate a random u32 challenge value.
 ///
+/// This is the canonical implementation shared with `rizer-erldist-blocking`
+/// so that its manual-acceptor path does not re-implement challenge generation.
+///
 /// For production use only. Tests use the deterministic constructors below.
-fn gen_challenge() -> u32 {
+pub fn gen_challenge() -> u32 {
     rand::random()
 }
 

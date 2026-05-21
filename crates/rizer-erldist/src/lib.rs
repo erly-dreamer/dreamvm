@@ -26,6 +26,8 @@ pub use atom_cache::{AtomCache, AtomCacheError, AtomCacheStats};
 pub use connection::{Adapter, Connection, DistEvent, NodeDownReason, UNSUPPORTED_OPS};
 pub use dflags::{DFlag, DFlags};
 pub use error::{AuthStage, CloseReason, DistError, IdentityKind};
-pub use handshake::{Framing, Handshake, HandshakeEvent, HandshakeState};
+pub use handshake::{
+    Framing, Handshake, HandshakeEvent, HandshakeState, expand_mandatory_25_flag, gen_challenge,
+};
 pub use identity::{HandshakeIdentity, HandshakeRole, PeerInfo};
 pub use message::{DistMessage, MonitorTarget, SpawnOption, SpawnReplyFlags, SpawnResult};
