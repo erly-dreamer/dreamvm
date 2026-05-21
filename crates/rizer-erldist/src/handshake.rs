@@ -27,6 +27,19 @@ use crate::{
     PeerInfo,
 };
 
+/// Correctness-bound cap on the declared body length of a handshake frame.
+///
+/// Handshake frames are known-small: `send_name`, `send_challenge`,
+/// `send_challenge_reply`, and `send_challenge_ack` are all well under a few
+/// KiB (a node name capped at 255 bytes plus fixed header fields). Accepting
+/// an arbitrarily large declared length would drive an unbounded allocation
+/// before any body bytes are read.
+///
+/// 64 KiB is a generous but finite bound. This mirrors the post-handshake
+/// `MAX_FRAME_LEN` guard in `Connection` and is a correctness bound, not a
+/// resource or DoS limit.
+pub const MAX_HANDSHAKE_FRAME_LEN: usize = 64 * 1024;
+
 // Tag bytes for handshake message types (matching dist_util.erl).
 const TAG_SEND_NAME: u8 = b'N';
 const TAG_STATUS: u8 = b's';
@@ -405,6 +418,23 @@ impl Handshake {
                 Some(n) => n,
                 None => break,
             };
+            // Correctness-bound cap: reject declared lengths that exceed
+            // MAX_HANDSHAKE_FRAME_LEN before buffering the body.
+            // Mirrors the post-handshake MAX_FRAME_LEN guard in Connection.
+            if frame_len > MAX_HANDSHAKE_FRAME_LEN {
+                let err = DistError::HandshakeFrameTooLarge {
+                    len: frame_len,
+                    max: MAX_HANDSHAKE_FRAME_LEN,
+                };
+                self.state = HandshakeState::Failed(DistError::HandshakeFrameTooLarge {
+                    len: frame_len,
+                    max: MAX_HANDSHAKE_FRAME_LEN,
+                });
+                events.push(HandshakeEvent::Closed {
+                    reason: CloseReason::ProtocolError(Box::new(err)),
+                });
+                break;
+            }
             // Need length prefix + frame body.
             if self.buffer.len() < prefix + frame_len {
                 break;

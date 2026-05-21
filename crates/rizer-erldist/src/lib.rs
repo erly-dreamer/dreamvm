@@ -27,7 +27,8 @@ pub use connection::{Adapter, Connection, DistEvent, NodeDownReason, UNSUPPORTED
 pub use dflags::{DFlag, DFlags};
 pub use error::{AuthStage, CloseReason, DistError, IdentityKind};
 pub use handshake::{
-    Framing, Handshake, HandshakeEvent, HandshakeState, expand_mandatory_25_flag, gen_challenge,
+    Framing, Handshake, HandshakeEvent, HandshakeState, MAX_HANDSHAKE_FRAME_LEN,
+    expand_mandatory_25_flag, gen_challenge,
 };
 pub use identity::{HandshakeIdentity, HandshakeRole, PeerInfo};
 pub use message::{DistMessage, MonitorTarget, SpawnOption, SpawnReplyFlags, SpawnResult};

@@ -129,6 +129,12 @@ fn map_close_reason(reason: CloseReason) -> DistBlockingError {
             DistError::ConnectionAliveDeclined => {
                 return DistBlockingError::ConnectionAliveDeclined;
             }
+            DistError::HandshakeFrameTooLarge { len, max } => {
+                return DistBlockingError::HandshakeFrameTooLarge {
+                    len: *len,
+                    max: *max,
+                };
+            }
             _ => {}
         }
     }

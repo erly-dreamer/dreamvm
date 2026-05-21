@@ -1644,6 +1644,64 @@ fn initiator_recv_status_alive_typed_error() {
 }
 
 // ---------------------------------------------------------------------------
+// Finding 3: correctness-bound cap on handshake frame length
+// A Packet4 length prefix can claim up to ~4 GB.  The state machine must
+// reject oversized declared lengths with a typed error instead of buffering.
+// This mirrors the post-handshake MAX_FRAME_LEN guard in Connection.
+// ---------------------------------------------------------------------------
+
+/// Feed a handshake frame header (Packet4) claiming a length above the
+/// handshake cap; assert the typed HandshakeFrameTooLarge error is returned
+/// without attempting the large allocation.
+#[test]
+fn feed_bytes_rejects_oversized_handshake_frame_length() {
+    use rizer_erldist::Framing;
+
+    // Use Packet4 framing so we can express lengths up to u32::MAX.
+    let local = local_identity("local@host", 1, HandshakeRole::Initiator);
+    let peer_name = node("peer@host");
+    // Build via the public Handshake::initiate to get a Packet4 initiator.
+    let (mut hs, _) =
+        rizer_erldist::Handshake::initiate(local, peer_name, "cookie", 0, Framing::Packet4);
+
+    // Feed a status OK to advance to AwaitingChallenge.
+    // Status frames in Packet4: [len:u32][s][ok]
+    let mut status_frame = vec![0u8, 0, 0, 3]; // length = 3
+    status_frame.push(b's');
+    status_frame.extend_from_slice(b"ok");
+    hs.feed_bytes(&status_frame);
+
+    // Now feed a Packet4 frame header claiming 128 KiB + 1 (above the
+    // expected handshake cap of 64 KiB).
+    let oversized_len: u32 = 64 * 1024 + 1;
+    let mut oversized_header = oversized_len.to_be_bytes().to_vec();
+    // Provide just the 4-byte prefix; body bytes are absent so the
+    // frame is not processed until the full body is available -- except
+    // the cap check fires on the declared length BEFORE buffering the body.
+    oversized_header.push(b'N'); // one body byte to make length parseable
+    let events = hs.feed_bytes(&oversized_header);
+
+    let has_too_large = events.iter().any(|e| {
+        if let HandshakeEvent::Closed {
+            reason: CloseReason::ProtocolError(err),
+        } = e
+        {
+            matches!(err.as_ref(), DistError::HandshakeFrameTooLarge { .. })
+        } else {
+            false
+        }
+    });
+    assert!(
+        has_too_large,
+        "oversized handshake frame length must produce HandshakeFrameTooLarge; got {events:?}"
+    );
+    assert!(
+        matches!(hs.state(), HandshakeState::Failed(_)),
+        "state must be Failed after oversized frame"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Finding 2: acceptor sends not_allowed before closing on missing mandatory flags
 // OTP dist_util.erl ~282-294: when OtherStarted=true and mandatory flags are
 // missing, send_status(HSData, not_allowed) before shutdown.

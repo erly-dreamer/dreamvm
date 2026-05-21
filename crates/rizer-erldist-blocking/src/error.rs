@@ -156,6 +156,16 @@ pub enum DistBlockingError {
     ///
     /// Surface of `DistError::ConnectionAliveDeclined` at the blocking adapter boundary.
     ConnectionAliveDeclined,
+
+    /// A handshake frame declared a length exceeding the correctness bound.
+    ///
+    /// Surface of `DistError::HandshakeFrameTooLarge` at the blocking adapter boundary.
+    HandshakeFrameTooLarge {
+        /// The length declared in the frame's length prefix.
+        len: usize,
+        /// The maximum the state machine accepts.
+        max: usize,
+    },
 }
 
 impl fmt::Display for DistBlockingError {
@@ -251,6 +261,13 @@ impl fmt::Display for DistBlockingError {
                 write!(
                     f,
                     "acceptor reported existing connection alive; auto-declined takeover"
+                )
+            }
+            Self::HandshakeFrameTooLarge { len, max } => {
+                write!(
+                    f,
+                    "handshake frame declared length {len} bytes; \
+                     exceeds correctness-bound cap of {max} bytes"
                 )
             }
         }

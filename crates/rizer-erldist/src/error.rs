@@ -208,6 +208,22 @@ pub enum DistError {
     /// `erl_dist_protocol.md` `alive` branch, the initiator replies `false` to
     /// decline and the handshake ends.
     ConnectionAliveDeclined,
+
+    /// A handshake frame declared a length exceeding the correctness bound.
+    ///
+    /// Handshake frames are known-small (send_name, challenge, and digest
+    /// frames are all well under a few KiB).  Accepting arbitrarily large
+    /// declared lengths would cause unbounded allocation before any bytes
+    /// are read from the socket.
+    ///
+    /// The cap mirrors the post-handshake `MAX_FRAME_LEN` guard in
+    /// `Connection` and is a correctness bound, not a resource limit.
+    HandshakeFrameTooLarge {
+        /// The length declared in the frame's length prefix.
+        len: usize,
+        /// The maximum the state machine accepts.
+        max: usize,
+    },
 }
 
 /// Which Erlang identity type was expected at a control-tuple position.
@@ -338,6 +354,13 @@ impl fmt::Display for DistError {
                 write!(
                     f,
                     "acceptor reported existing connection alive; auto-declined takeover"
+                )
+            }
+            Self::HandshakeFrameTooLarge { len, max } => {
+                write!(
+                    f,
+                    "handshake frame declared length {len} bytes; \
+                     exceeds correctness-bound cap of {max} bytes"
                 )
             }
         }
