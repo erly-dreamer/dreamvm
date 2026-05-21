@@ -123,14 +123,20 @@ pulling in a full `std::fs::FileType` re-export. There is no
 - **XDG fallback path.** OTP's `read_cookie/0` honours
   `<user_config>/erlang/.erlang.cookie` (per `filename:basedir/2`)
   as a secondary path when `$HOME/.erlang.cookie` returns `enoent`,
-  and as the primary path when `$HOME` itself is unset. Deferred
-  because the XDG base-directory spec requires platform-specific
-  path resolution (`$XDG_CONFIG_HOME` or `~/.config` on Linux,
-  `%APPDATA%` on Windows, `~/Library/Application Support` on macOS)
-  that needs a separate integration test matrix and ideally a
-  dedicated platform-path crate. Engineering work is real but not
-  complex; lands when a consumer's deployment surface (containers,
-  CI, sandboxed runtimes) needs it.
+  and as the primary path when `$HOME` itself is unset. The
+  OTP-faithful path resolution requires platform-specific logic:
+  `$XDG_CONFIG_HOME` or `~/.config` on Linux, `%APPDATA%` on
+  Windows, `~/Library/Application Support` on macOS. Engineering
+  reason: the three-platform matrix needs CI fixtures (a Linux
+  run with `XDG_CONFIG_HOME` overridden, a Windows run, a macOS
+  run), and the path-resolution helpers that exist in the
+  workspace today (`dirs` / `dirs-sys` crate family or equivalent)
+  need evaluation before adoption. Without the test matrix the
+  path resolution is untested on Windows and macOS. This is a
+  concrete test-infrastructure cost, not a "wait for a consumer"
+  gap; it should land before the crate ships ready unless the
+  test infrastructure cost is judged too high to absorb now, in
+  which case re-document with the infrastructure gap named.
 
 ## Definition of done
 
