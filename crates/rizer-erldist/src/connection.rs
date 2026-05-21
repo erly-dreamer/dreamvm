@@ -4,6 +4,8 @@
 //! once the handshake is complete. Construct via
 //! [`crate::Handshake::into_connection`].
 
+use std::sync::Arc;
+
 use rizer_etf::{Term, decode_term, decode_term_resolving_cache_refs, encode_with_prefix};
 use rizer_symbols::{Atom, Pid, Ref};
 
@@ -12,7 +14,7 @@ use crate::atom_cache::{
     encode_term_with_refs,
 };
 use crate::message::{AltactTarget, MonitorTarget, SpawnOption, SpawnReplyFlags, SpawnResult};
-use crate::{DFlag, DFlags, DistError, DistMessage, IdentityKind};
+use crate::{DFlag, DFlags, DistError, DistMessage, IdentityKind, TrafficObserver};
 
 // ETF version magic byte.
 const ETF_VERSION: u8 = 131;
@@ -160,7 +162,6 @@ pub enum DistEvent {
 /// The 4-byte big-endian length prefix for post-handshake frames (per
 /// `erl_dist_protocol.md` message-protocol section) is consumed inside
 /// `feed_bytes`.
-#[derive(Debug)]
 pub struct Connection {
     /// Partial-frame accumulator. Reused across `feed_bytes` calls to
     /// avoid per-call allocation.
@@ -178,6 +179,25 @@ pub struct Connection {
     /// Populated only when `DFLAG_DIST_HDR_ATOM_CACHE` is in the
     /// negotiated flag set; `None` when the flag is absent.
     atom_cache: Option<AtomCache>,
+    /// Optional consumer hook observing every decoded / encoded frame.
+    /// `None` (the default) is zero-cost; set via [`Connection::set_traffic_observer`].
+    observer: Option<Arc<dyn TrafficObserver>>,
+}
+
+impl std::fmt::Debug for Connection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // `TrafficObserver` is not `Debug` (it is consumer-supplied); show only
+        // whether one is registered.
+        f.debug_struct("Connection")
+            .field("buffer_len", &self.buffer.len())
+            .field("negotiated_flags", &self.negotiated_flags)
+            .field("local_creation", &self.local_creation)
+            .field("peer_creation", &self.peer_creation)
+            .field("failed", &self.failed)
+            .field("atom_cache", &self.atom_cache)
+            .field("observer", &self.observer.is_some())
+            .finish()
+    }
 }
 
 impl Connection {
@@ -202,7 +222,23 @@ impl Connection {
             peer_creation,
             failed: false,
             atom_cache,
+            observer: None,
         }
+    }
+
+    /// Register a [`TrafficObserver`] to observe every frame this connection
+    /// decodes (`feed_bytes`) or encodes (`send`), with the raw wire bytes.
+    ///
+    /// Replaces any previously-set observer. Intended for diagnostic tooling
+    /// (conversation recorders, protocol tracers); the observer owns its own
+    /// buffering. Observation is zero-cost when no observer is set.
+    pub fn set_traffic_observer(&mut self, observer: Arc<dyn TrafficObserver>) {
+        self.observer = Some(observer);
+    }
+
+    /// Remove any registered [`TrafficObserver`].
+    pub fn clear_traffic_observer(&mut self) {
+        self.observer = None;
     }
 
     /// Construct a [`Connection`] from externally negotiated handshake values.
@@ -252,6 +288,9 @@ impl Connection {
 
             if len_u32 == 0 {
                 // Tick frame: 4 bytes of zero.
+                if let Some(obs) = &self.observer {
+                    obs.on_inbound(&self.buffer[..4], &DistEvent::Tick);
+                }
                 events.push(DistEvent::Tick);
                 self.buffer.drain(..4);
                 continue;
@@ -291,9 +330,18 @@ impl Connection {
             let body = self.buffer[4..4 + len].to_vec();
 
             match parse_dist_frame(&body, self.atom_cache.as_mut()) {
-                Ok(evt) => events.push(evt),
+                Ok(evt) => {
+                    if let Some(obs) = &self.observer {
+                        obs.on_inbound(&self.buffer[..4 + len], &evt);
+                    }
+                    events.push(evt);
+                }
                 Err(e) => {
-                    events.push(DistEvent::BadFrame { source: e });
+                    let bad = DistEvent::BadFrame { source: e };
+                    if let Some(obs) = &self.observer {
+                        obs.on_inbound(&self.buffer[..4 + len], &bad);
+                    }
+                    events.push(bad);
                     self.failed = true;
                     self.buffer.drain(..4 + len);
                     return events;
@@ -326,9 +374,13 @@ impl Connection {
             return Err(DistError::FeatureNotNegotiated { flag: required });
         }
 
+        // Clone the message for the observer only when one is registered, so
+        // the no-observer path stays allocation-free.
+        let observed_msg = self.observer.as_ref().map(|_| msg.clone());
+
         let (control_tuple, payload) = encode_dist_message(msg);
 
-        if let Some(ref mut cache) = self.atom_cache {
+        let frame = if let Some(ref mut cache) = self.atom_cache {
             // Atom-cache path: collect atoms from control + payload, build
             // the distribution header, encode the body with ATOM_CACHE_REF.
 
@@ -363,7 +415,7 @@ impl Connection {
             let mut frame = Vec::with_capacity(4 + body.len());
             frame.extend_from_slice(&len.to_be_bytes());
             frame.extend_from_slice(&body);
-            Ok(frame)
+            frame
         } else {
             // Pass-through path: no atom cache.
             // Body: ['p', 131, ...control..., (131, ...payload...)]
@@ -390,8 +442,13 @@ impl Connection {
             let mut frame = Vec::with_capacity(4 + body.len());
             frame.extend_from_slice(&len.to_be_bytes());
             frame.extend_from_slice(&body);
-            Ok(frame)
+            frame
+        };
+
+        if let (Some(obs), Some(m)) = (self.observer.as_ref(), observed_msg.as_ref()) {
+            obs.on_outbound(&frame, m);
         }
+        Ok(frame)
     }
 
     /// Emit a keepalive tick frame.

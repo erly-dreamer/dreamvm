@@ -3772,3 +3772,134 @@ fn altact_sig_send_both_alias_and_name_flags_is_bad_frame() {
         events[0]
     );
 }
+
+// ---------------------------------------------------------------------------
+// Inflight traffic observer (TrafficObserver hook)
+// ---------------------------------------------------------------------------
+
+mod traffic_observer {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    use rizer_erldist::TrafficObserver;
+
+    /// A recording observer: captures the bytes + a debug rendering of each
+    /// observed inbound event and each outbound message.
+    #[derive(Default)]
+    struct Recorder {
+        inbound: Mutex<Vec<(Vec<u8>, String)>>,
+        outbound: Mutex<Vec<(Vec<u8>, DistMessage)>>,
+    }
+
+    impl TrafficObserver for Recorder {
+        fn on_inbound(&self, bytes: &[u8], event: &DistEvent) {
+            self.inbound
+                .lock()
+                .unwrap()
+                .push((bytes.to_vec(), format!("{event:?}")));
+        }
+        fn on_outbound(&self, bytes: &[u8], message: &DistMessage) {
+            self.outbound
+                .lock()
+                .unwrap()
+                .push((bytes.to_vec(), message.clone()));
+        }
+    }
+
+    fn no_cache_connection() -> Connection {
+        // Empty flag set => no DFLAG_DIST_HDR_ATOM_CACHE => pass-through path.
+        Connection::establish(DFlags::from_bits(0), 1, 2)
+    }
+
+    fn link_msg() -> DistMessage {
+        DistMessage::Link {
+            from: make_pid("a@h", 1, 0, 1),
+            to: make_pid("b@h", 2, 0, 1),
+        }
+    }
+
+    #[test]
+    fn observes_outbound_frame_bytes_and_message() {
+        let rec = Arc::new(Recorder::default());
+        let mut conn = no_cache_connection();
+        conn.set_traffic_observer(rec.clone());
+
+        let frame = conn.send(link_msg()).expect("encode Link");
+
+        let out = rec.outbound.lock().unwrap();
+        assert_eq!(out.len(), 1, "exactly one outbound observation");
+        assert_eq!(
+            out[0].0, frame,
+            "observed bytes equal the returned wire frame"
+        );
+        assert_eq!(
+            out[0].1,
+            link_msg(),
+            "observed message equals what was sent"
+        );
+    }
+
+    #[test]
+    fn observes_inbound_frame_bytes_and_event() {
+        // Encode a Link frame from a producer connection, then feed it to an
+        // observed consumer connection and confirm the observation.
+        let frame = no_cache_connection().send(link_msg()).expect("encode");
+
+        let rec = Arc::new(Recorder::default());
+        let mut conn = no_cache_connection();
+        conn.set_traffic_observer(rec.clone());
+        let events = conn.feed_bytes(&frame);
+
+        assert!(matches!(msg_of(&events[0]), DistMessage::Link { .. }));
+        let inbound = rec.inbound.lock().unwrap();
+        assert_eq!(inbound.len(), 1, "exactly one inbound observation");
+        assert_eq!(
+            inbound[0].0, frame,
+            "observed bytes equal the full wire frame"
+        );
+        assert!(
+            inbound[0].1.contains("Link"),
+            "observed event is the decoded Link, got {}",
+            inbound[0].1
+        );
+    }
+
+    #[test]
+    fn observes_inbound_tick() {
+        let rec = Arc::new(Recorder::default());
+        let mut conn = no_cache_connection();
+        conn.set_traffic_observer(rec.clone());
+        // A tick frame is 4 zero bytes.
+        conn.feed_bytes(&[0, 0, 0, 0]);
+        let inbound = rec.inbound.lock().unwrap();
+        assert_eq!(inbound.len(), 1);
+        assert_eq!(inbound[0].0, vec![0, 0, 0, 0], "tick frame bytes observed");
+        assert!(inbound[0].1.contains("Tick"));
+    }
+
+    #[test]
+    fn no_observation_without_an_observer() {
+        // The default connection has no observer; nothing is recorded, and a
+        // round trip still works. (Guards the zero-cost / opt-in default.)
+        let mut conn = no_cache_connection();
+        let frame = conn.send(link_msg()).expect("encode");
+        let mut consumer = no_cache_connection();
+        let events = consumer.feed_bytes(&frame);
+        assert!(matches!(msg_of(&events[0]), DistMessage::Link { .. }));
+    }
+
+    #[test]
+    fn clearing_the_observer_stops_observation() {
+        let rec = Arc::new(Recorder::default());
+        let mut conn = no_cache_connection();
+        conn.set_traffic_observer(rec.clone());
+        conn.send(link_msg()).expect("encode");
+        conn.clear_traffic_observer();
+        conn.send(link_msg()).expect("encode");
+        assert_eq!(
+            rec.outbound.lock().unwrap().len(),
+            1,
+            "only the pre-clear send is observed"
+        );
+    }
+}

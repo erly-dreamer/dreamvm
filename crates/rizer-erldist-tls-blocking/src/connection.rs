@@ -240,6 +240,21 @@ impl TlsDistConnection {
         self.state.negotiated_flags()
     }
 
+    /// Register a [`rizer_erldist::TrafficObserver`] to observe every frame
+    /// this connection decodes or encodes, with the raw wire bytes. Intended
+    /// for diagnostic tooling (conversation recorders, protocol tracers).
+    pub fn set_traffic_observer(
+        &mut self,
+        observer: std::sync::Arc<dyn rizer_erldist::TrafficObserver>,
+    ) {
+        self.state.set_traffic_observer(observer);
+    }
+
+    /// Remove any registered traffic observer.
+    pub fn clear_traffic_observer(&mut self) {
+        self.state.clear_traffic_observer();
+    }
+
     /// The TLS protocol version negotiated during the TLS handshake.
     pub fn negotiated_tls_version(&self) -> rustls::ProtocolVersion {
         self.tls_version

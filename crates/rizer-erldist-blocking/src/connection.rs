@@ -1,5 +1,6 @@
 use std::fmt;
 use std::net::TcpStream;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rizer_erldist::{Adapter, Connection, DFlags, DistEvent, DistMessage, PeerInfo};
@@ -75,6 +76,18 @@ impl DistConnection {
     /// acceptor-assigned value on a dynamic-name connection).
     pub fn local_creation(&self) -> u32 {
         self.state.local_creation()
+    }
+
+    /// Register a [`rizer_erldist::TrafficObserver`] to observe every frame
+    /// this connection decodes or encodes, with the raw wire bytes. Intended
+    /// for diagnostic tooling (conversation recorders, protocol tracers).
+    pub fn set_traffic_observer(&mut self, observer: Arc<dyn rizer_erldist::TrafficObserver>) {
+        self.state.set_traffic_observer(observer);
+    }
+
+    /// Remove any registered traffic observer.
+    pub fn clear_traffic_observer(&mut self) {
+        self.state.clear_traffic_observer();
     }
 
     /// Number of bytes currently queued in the write buffer.

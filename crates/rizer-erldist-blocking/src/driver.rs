@@ -9,10 +9,13 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::io;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use rizer_erldist::{Connection, DFlags, DistEvent, DistMessage, NodeDownReason, PeerInfo};
+use rizer_erldist::{
+    Connection, DFlags, DistEvent, DistMessage, NodeDownReason, PeerInfo, TrafficObserver,
+};
 use rizer_symbols::NodeName;
 
 use crate::error::DistBlockingError;
@@ -276,6 +279,20 @@ impl BlockingDistState {
     /// acceptor-assigned value on a dynamic-name connection).
     pub fn local_creation(&self) -> u32 {
         self.local_creation
+    }
+
+    /// Register a [`TrafficObserver`] on the underlying sans-io connection.
+    pub fn set_traffic_observer(&mut self, observer: Arc<dyn TrafficObserver>) {
+        if let Some(c) = self.connection.as_mut() {
+            c.set_traffic_observer(observer);
+        }
+    }
+
+    /// Remove any registered [`TrafficObserver`].
+    pub fn clear_traffic_observer(&mut self) {
+        if let Some(c) = self.connection.as_mut() {
+            c.clear_traffic_observer();
+        }
     }
 
     /// Number of bytes currently queued in the write buffer.
