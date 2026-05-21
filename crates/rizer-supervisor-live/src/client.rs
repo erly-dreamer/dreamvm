@@ -8,12 +8,13 @@ use rizer_etf::Term;
 use rizer_rpc::{LocalCaller, PendingId, Rpc};
 use rizer_supervisor::{
     ChildCounts, ChildInfo, RestartChildOk, RpcEnvelope, encode_count_children_call,
-    encode_delete_child_call, encode_get_childspec_call, encode_restart_child_call,
-    encode_terminate_child_call, encode_which_children_call, parse_count_children_reply,
-    parse_delete_child_reply, parse_get_childspec_reply, parse_restart_child_reply,
-    parse_terminate_child_reply, parse_which_children_reply,
+    encode_delete_child_call, encode_get_callback_module_call, encode_get_childspec_call,
+    encode_restart_child_call, encode_terminate_child_call, encode_which_children_call,
+    parse_count_children_reply, parse_delete_child_reply, parse_get_callback_module_reply,
+    parse_get_childspec_reply, parse_restart_child_reply, parse_terminate_child_reply,
+    parse_which_children_reply,
 };
-use rizer_symbols::NodeName;
+use rizer_symbols::{Atom, NodeName, Pid};
 
 use crate::error::SupervisorLiveError;
 
@@ -155,6 +156,25 @@ impl<A: Adapter> SupervisorLive<A> {
         let env = encode_get_childspec_call(sup_ref, id);
         let reply = self.run_rpc(env)?;
         parse_get_childspec_reply(reply, "supervisor:get_childspec").map_err(Into::into)
+    }
+
+    // ----- get_callback_module -----
+
+    /// Query `supervisor:get_callback_module(Pid)`.
+    ///
+    /// Returns the supervisor's callback module as a bare `Atom`. Unlike
+    /// the other queries this takes a `pid()` (the OTP spec is
+    /// `Pid :: pid()`), so the supervisor must be referenced by pid --
+    /// obtain it from [`Self::which_children`] on a parent or
+    /// `erlang:whereis/1`. A non-supervisor pid makes the peer-side
+    /// `sys:get_status/1` fail and surfaces as an RPC error.
+    ///
+    /// Reference: `lib/stdlib/src/supervisor.erl::get_callback_module/1`
+    /// spec, lines 917-929.
+    pub fn get_callback_module(&mut self, pid: Pid) -> Result<Atom, SupervisorLiveError> {
+        let env = encode_get_callback_module_call(pid);
+        let reply = self.run_rpc(env)?;
+        parse_get_callback_module_reply(reply, "supervisor:get_callback_module").map_err(Into::into)
     }
 
     // ----- restart_child -----

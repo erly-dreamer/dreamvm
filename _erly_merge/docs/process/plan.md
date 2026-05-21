@@ -48,13 +48,14 @@ in-domain features reclassified must-build-before-ready. Highest-value remaining
 by tool-builder-test impact:
 
 - Smaller single-feature gaps (recommended next, in roughly ascending ambiguity):
-  `rizer-supervisor` `get_callback_module/1`; `rizer-code-server-model`
-  `code:atomic_load/1`; `rizer-config` `sys.config` includes; `rizer-node`
-  TLS *listener*; `rizer-hcr-safety` supervision-tree findings. Each: verify
+  `rizer-code-server-model` `code:atomic_load/1`; `rizer-config` `sys.config`
+  includes; `rizer-node` TLS *listener*; `rizer-hcr-safety` supervision-tree
+  findings. (`rizer-supervisor` `get_callback_module/1` is done.) Each: verify
   the scope-doc claim against the code first (the overstatement pattern keeps
   recurring -- crashdump-diff's scope doc claimed scheduler-reductions /
-  typed-allocator-stats / typed-MFA data the parent crate does not expose),
-  then build to the real data.
+  typed-allocator-stats / typed-MFA data the parent crate does not expose, and
+  the supervisor doc claimed `get_callback_module` returns `{ok, atom()}` when
+  OTP returns a bare atom), then build to the real data.
 - **Shared `-live` RPC-client base** (architectural; its own thread below) --
   per-instance `rpc_timeout` + async-loop + error patterns land there.
 

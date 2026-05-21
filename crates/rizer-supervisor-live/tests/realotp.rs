@@ -35,7 +35,7 @@ use rizer_otp_harness::{OtpFixture, OtpNodeSpec, PollStep, SentinelStep, poll_un
 use rizer_rpc::{LocalCaller, Rpc, Status};
 use rizer_supervisor::{ChildMutationReason, sup_local};
 use rizer_supervisor_live::{ChildState, SupervisorLive, SupervisorLiveError};
-use rizer_symbols::Atom;
+use rizer_symbols::{Atom, Pid};
 
 fn kernel_sup_ref() -> Term {
     Term::Atom(Atom::from_utf8(b"kernel_sup").unwrap())
@@ -151,6 +151,54 @@ fn supervisor_live_against_real_otp() {
     assert!(
         not_found.is_none(),
         "get_childspec for unknown child id should return None; got {not_found:?}"
+    );
+
+    live.close();
+}
+
+/// `get_callback_module(Pid)` against `kernel_sup` on a real OTP node.
+///
+/// `kernel_sup` is started by `kernel:init/1` as
+/// `supervisor:start_link({local, kernel_sup}, kernel, [])`, so its
+/// callback module is `kernel`. The function takes a `pid()`, so we first
+/// resolve `kernel_sup`'s pid via `erlang:whereis/1`, then query.
+#[test]
+fn supervisor_live_get_callback_module_against_real_otp() {
+    let spec = OtpNodeSpec::new("suptestcbmod");
+    let fixture = match OtpFixture::start(&spec) {
+        Some(f) => f,
+        None => return, // toolchain not available; skip gracefully.
+    };
+
+    let mut live = connect_to_fixture(&fixture);
+
+    // Resolve kernel_sup's pid via erlang:whereis(kernel_sup). Poll because
+    // the registered name can lag dist coming up during boot.
+    let whereis_args = Term::List {
+        elements: vec![Term::Atom(Atom::from_utf8(b"kernel_sup").unwrap())],
+        tail: Box::new(Term::Nil),
+    };
+    let kernel_sup_pid: Pid = poll_until(
+        || match one_shot_rpc(&fixture, "erlang", "whereis", whereis_args.clone()) {
+            Term::Pid(pid) => PollStep::Found(pid),
+            // `undefined` (not yet registered) -> keep polling.
+            Term::Atom(a) if a.as_str() == "undefined" => PollStep::NotYet,
+            other => PollStep::Fatal(format!("whereis(kernel_sup) returned {other:?}")),
+        },
+        Duration::from_secs(5),
+    )
+    .unwrap_or_else(|msg| panic!("whereis(kernel_sup): {msg}"));
+    eprintln!("kernel_sup pid: {kernel_sup_pid:?}");
+
+    // get_callback_module(kernel_sup_pid) -> 'kernel'.
+    let module = live
+        .get_callback_module(kernel_sup_pid)
+        .expect("get_callback_module(kernel_sup)");
+    eprintln!("get_callback_module(kernel_sup): {}", module.as_str());
+    assert_eq!(
+        module.as_str(),
+        "kernel",
+        "kernel_sup's callback module is `kernel` (supervisor:start_link(..., kernel, []))"
     );
 
     live.close();

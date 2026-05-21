@@ -28,10 +28,12 @@ layer 4); this crate owns the connection-driving wrapper:
   client to the Node-owned adapter, and returns
   `(SupervisorLive, Pid)` so the consumer can `recv` on the
   mailbox. See *Identity sources* below.
-- Three typed methods, one per BIF (`which_children`, `count_children`,
-  `get_childspec`), each of which encodes its arguments via the sans-io
-  sibling's encoder, drives the RPC round trip, and decodes the reply
-  via the sibling's decoder.
+- One typed method per BIF -- the read-only queries `which_children`,
+  `count_children`, `get_childspec`, and `get_callback_module` (the last
+  takes a `pid()`, not a `sup_ref`), plus the destructive verbs
+  `restart_child`, `terminate_child`, and `delete_child`. Each encodes
+  its arguments via the sans-io sibling's encoder, drives the RPC round
+  trip, and decodes the reply via the sibling's decoder.
 - `SupervisorLiveError` -- the live error type, with eight variants
   covering both codec-side failures (re-surfaced via
   `From<SupervisorError>`) and live-only failures (`Connect`, `Adapter`,
@@ -128,8 +130,11 @@ definition.
 
 ## Definition of done for v0.1
 
-- All three methods (`which_children`, `count_children`, `get_childspec`)
-  work end-to-end against a real OTP node (realotp integration test).
+- The read-only query methods (`which_children`, `count_children`,
+  `get_childspec`, `get_callback_module`) and the destructive verbs
+  (`restart_child`, `terminate_child`, `delete_child`) work end-to-end
+  against a real OTP node (realotp integration tests).
+  `get_callback_module(whereis(kernel_sup))` returns `kernel`.
 - Mock-adapter lifecycle tests confirm: reentrant in sequence, no extra
   envelopes on drop, connection remains usable after a decoder error,
   `MockAdapter::dropping_after_send` surfaces as `NodeDown` (the
@@ -166,14 +171,17 @@ Benchmarks not earned (deferred-with-trigger per ADR 0015).
   `rizer-supervisor::tests::decoding`; this crate covers the
   live-driven surface.
 - **Real-OTP integration test** (`tests/realotp.rs`, self-skips when
-  `epmd`/`erl` are absent): runs the three BIFs end-to-end against an
-  ephemeral `erl` node from `rizer-otp-harness::OtpFixture`. The realotp test queries
-  `kernel_sup`, which is always present on every OTP node (started by
-  the kernel application). The test asserts: `which_children` returns a
-  non-empty list with non-undefined ids; `count_children` returns
-  specs >= 1; `get_childspec(first_child_id)` returns `Some(spec)`;
-  `get_childspec(unknown_id)` returns `None`. Per ADR 0016, no separate
-  oracle file.
+  `epmd`/`erl` are absent): runs the BIFs end-to-end against an
+  ephemeral `erl` node from `rizer-otp-harness::OtpFixture`. The query
+  test targets `kernel_sup`, which is always present on every OTP node
+  (started by the kernel application). It asserts: `which_children`
+  returns a non-empty list with non-undefined ids; `count_children`
+  returns specs >= 1; `get_childspec(first_child_id)` returns
+  `Some(spec)`; `get_childspec(unknown_id)` returns `None`. A separate
+  test resolves `kernel_sup`'s pid via `erlang:whereis/1` and asserts
+  `get_callback_module(pid)` returns `kernel`. The destructive verbs
+  are exercised against a compiled-and-loaded one_for_one supervisor.
+  Per ADR 0016, no separate oracle file.
 
 ## Runtime stance
 

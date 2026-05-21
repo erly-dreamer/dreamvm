@@ -271,16 +271,18 @@ under *Destructive verbs* above.)
 
 ### Must build before ready
 
-- **`supervisor:get_callback_module/1`.** Returns `{ok, atom() |
-  undefined}` for the callback module of a running supervisor by pid.
-  This is a standard OTP BIF available since OTP 18 and any runtime
-  introspection consumer walking a supervision tree would expect it.
-  The calling convention difference (takes a `pid()`, not a `sup_ref`)
-  is a design note -- encode it as a separate function
-  `get_callback_module(rpc, pid)` rather than overloading the
-  sup_ref-based functions -- not a blocker. The encoder and decoder
-  are a small addition (one `RpcEnvelope` builder, one `{ok, Atom}`
-  / `{ok, undefined}` decoder). Lands before the crate ships ready.
+(None outstanding.) `supervisor:get_callback_module/1` shipped:
+`encode_get_callback_module_call(pid)` + `parse_get_callback_module_reply`
+(`SupervisorLive::get_callback_module(pid)` on the live side).
+**Correction to the original framing:** OTP's spec is
+`get_callback_module(Pid) -> Module when Module :: atom()`
+(`supervisor.erl:917-929`) -- it returns a *bare atom*, not
+`{ok, atom() | undefined}`, and the function is itself a thin wrapper
+over `sys:get_status/1`, so the RPC runs that introspection on the peer
+and we decode just the module atom (a non-supervisor pid fails peer-side
+and surfaces as an RPC error, hence no `undefined` decode case). The
+pid-not-sup_ref calling convention was correct, so the argument is typed
+`Pid` rather than an open sup_ref `Term`.
 
 ### Deferred (with engineering reason)
 

@@ -5,6 +5,7 @@
 //! - [`encode_which_children_call`] -- `supervisor:which_children(SupRef)`
 //! - [`encode_count_children_call`] -- `supervisor:count_children(SupRef)`
 //! - [`encode_get_childspec_call`] -- `supervisor:get_childspec(SupRef, Id)`
+//! - [`encode_get_callback_module_call`] -- `supervisor:get_callback_module(Pid)`
 //!
 //! Helper constructors:
 //!
@@ -78,6 +79,28 @@ pub fn encode_get_childspec_call(sup_ref: Term, id: Term) -> RpcEnvelope {
         function: known_atom("get_childspec"),
         args: list2(sup_ref, id),
         label: "supervisor:get_childspec",
+    }
+}
+
+/// Encode a `supervisor:get_callback_module(Pid)` envelope.
+///
+/// Returns the supervisor's callback module as a bare `atom()` -- OTP's
+/// spec is `get_callback_module(Pid) -> Module when Module :: atom()`
+/// (`lib/stdlib/src/supervisor.erl:917-929`); there is no `{ok, _}`
+/// wrapper. The remote function is itself a thin wrapper over
+/// `sys:get_status/1`, so the RPC runs that introspection on the peer
+/// and returns just the module atom.
+///
+/// Unlike the `which_children` / `count_children` queries, this one takes
+/// a `pid()` (not a `sup_ref()`): the OTP spec is `Pid :: pid()`, so the
+/// argument is typed `Pid` here rather than an open `Term`. Obtain the
+/// supervisor pid from `which_children` on a parent or `erlang:whereis/1`.
+pub fn encode_get_callback_module_call(pid: Pid) -> RpcEnvelope {
+    RpcEnvelope {
+        module: known_atom("supervisor"),
+        function: known_atom("get_callback_module"),
+        args: list1(Term::Pid(pid)),
+        label: "supervisor:get_callback_module",
     }
 }
 

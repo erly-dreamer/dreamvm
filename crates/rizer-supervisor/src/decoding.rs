@@ -10,6 +10,7 @@
 //! not an error.
 
 use rizer_etf::{Term, describe_term, term_to_u64};
+use rizer_symbols::Atom;
 
 use crate::error::SupervisorError;
 use crate::types::{
@@ -406,6 +407,27 @@ pub fn parse_delete_child_reply(term: Term, call: &'static str) -> Result<(), Su
         _ => Err(SupervisorError::UnexpectedReply {
             call,
             term: Box::new(term),
+        }),
+    }
+}
+
+/// Parse the reply from `supervisor:get_callback_module(Pid)`.
+///
+/// OTP returns a bare `atom()` -- the callback module
+/// (`lib/stdlib/src/supervisor.erl:917-929`). There is no `{ok, _}`
+/// wrapper and no `undefined` case in the public contract: a non-
+/// supervisor pid makes the peer-side `sys:get_status/1` fail, which
+/// surfaces on this side as an RPC error, not as a decodeable reply.
+/// Any non-atom reply is therefore `UnexpectedReply`.
+pub fn parse_get_callback_module_reply(
+    term: Term,
+    call: &'static str,
+) -> Result<Atom, SupervisorError> {
+    match term {
+        Term::Atom(module) => Ok(module),
+        other => Err(SupervisorError::UnexpectedReply {
+            call,
+            term: Box::new(other),
         }),
     }
 }

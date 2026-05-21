@@ -10,9 +10,9 @@
 use rizer_etf::Term;
 use rizer_otp_harness::mock::{atom, atom_term};
 use rizer_supervisor::{
-    RpcEnvelope, encode_count_children_call, encode_delete_child_call, encode_get_childspec_call,
-    encode_restart_child_call, encode_terminate_child_call, encode_which_children_call, sup_local,
-    sup_pid,
+    RpcEnvelope, encode_count_children_call, encode_delete_child_call,
+    encode_get_callback_module_call, encode_get_childspec_call, encode_restart_child_call,
+    encode_terminate_child_call, encode_which_children_call, sup_local, sup_pid,
 };
 use rizer_symbols::Pid;
 
@@ -222,4 +222,29 @@ fn delete_child_module_and_function() {
     assert_eq!(env.function.as_str(), "delete_child");
     assert_eq!(env.label, "supervisor:delete_child");
     assert_eq!(extract_list_elements(&env.args).len(), 2);
+}
+
+// ---------------------------------------------------------------------------
+// get_callback_module (takes a pid(), not a sup_ref())
+// ---------------------------------------------------------------------------
+
+#[test]
+fn get_callback_module_module_and_function() {
+    let env = encode_get_callback_module_call(make_pid());
+    assert_eq!(env.module.as_str(), "supervisor");
+    assert_eq!(env.function.as_str(), "get_callback_module");
+    assert_eq!(env.label, "supervisor:get_callback_module");
+}
+
+#[test]
+fn get_callback_module_arg_is_the_pid() {
+    let pid = make_pid();
+    let env = encode_get_callback_module_call(pid.clone());
+    let elems = extract_list_elements(&env.args);
+    assert_eq!(elems.len(), 1, "get_callback_module takes 1 arg (pid)");
+    assert_eq!(
+        elems[0],
+        Term::Pid(pid),
+        "the sole arg is the supervisor pid"
+    );
 }

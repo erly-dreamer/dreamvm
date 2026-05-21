@@ -16,8 +16,9 @@ use rizer_etf::Term;
 use rizer_otp_harness::mock::{atom, atom_term, proper_list};
 use rizer_supervisor::{
     ChildCounts, ChildModules, ChildMutationReason, ChildState, ChildType, SupervisorError,
-    parse_count_children_reply, parse_delete_child_reply, parse_get_childspec_reply,
-    parse_restart_child_reply, parse_terminate_child_reply, parse_which_children_reply,
+    parse_count_children_reply, parse_delete_child_reply, parse_get_callback_module_reply,
+    parse_get_childspec_reply, parse_restart_child_reply, parse_terminate_child_reply,
+    parse_which_children_reply,
 };
 use rizer_symbols::Pid;
 
@@ -27,6 +28,7 @@ const GET_CHILDSPEC: &str = "supervisor:get_childspec";
 const RESTART_CHILD: &str = "supervisor:restart_child";
 const TERMINATE_CHILD: &str = "supervisor:terminate_child";
 const DELETE_CHILD: &str = "supervisor:delete_child";
+const GET_CALLBACK_MODULE: &str = "supervisor:get_callback_module";
 
 fn make_pid() -> Pid {
     Pid::new(atom("nonode@nohost"), 0, 0, 1)
@@ -599,5 +601,31 @@ fn delete_child_unknown_atom_routes_to_other() {
             _ => panic!("expected atom in Other"),
         },
         other => panic!("expected Other, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// get_callback_module: bare atom reply (no {ok, _} wrapper per OTP spec)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn get_callback_module_bare_atom_is_the_module() {
+    let reply = atom_term("my_callback_mod");
+    let module = parse_get_callback_module_reply(reply, GET_CALLBACK_MODULE)
+        .expect("bare atom is a valid reply");
+    assert_eq!(module.as_str(), "my_callback_mod");
+}
+
+#[test]
+fn get_callback_module_non_atom_is_unexpected_reply() {
+    // A tuple (e.g. an accidental {ok, Mod} shape) is not the contract;
+    // OTP returns a bare atom, so anything else is UnexpectedReply.
+    let reply = Term::Tuple(vec![atom_term("ok"), atom_term("mod")]);
+    let err = parse_get_callback_module_reply(reply, GET_CALLBACK_MODULE).unwrap_err();
+    match err {
+        SupervisorError::UnexpectedReply { call, .. } => {
+            assert_eq!(call, GET_CALLBACK_MODULE);
+        }
+        other => panic!("expected UnexpectedReply, got {other:?}"),
     }
 }
