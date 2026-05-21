@@ -34,50 +34,68 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-No item is pulled into *Now*. The BIF-codec consolidation thread is fully
-closed (chunks 1 + 2a + 2b -- see *Last completed*). Next is a maintainer
-decision. Candidates:
+**Pool connection-liveness + drive-loop follow-ups (Tier 1/2).** The
+reliability sweep (see *Last completed*) surfaced four follow-ups that the
+cover-live stall fix and the rizer-rpc identity fix only addressed at the
+single point of pain. Doing them properly so the next pool consumer does not
+re-trip the same rakes:
 
-- **`rizer-cover-report`** (pullable now; closes the coverage story --
-  renders a `CoverageSnapshot` to lcov/cobertura/coveralls/HTML, now that
-  branch coverage emits real labels/lines).
-- Up-next wishlist items below (anchor-backed destructive-verb wrapper;
-  `supervisor:start_child/2`).
-- Other parked threads (Elixir-AST tier is complete; phase-9.5 deferrals;
-  multi-OTP CI matrix; serde adoption remainder).
+1. **Reusable connect-and-verify for pool connectors.** The cover connector
+   now `health_check`s before returning, but `Pool` only *documents* that
+   contract. Add an opt-in liveness-probe hook on `Pool<A>` (parallel to the
+   connector; the sans-io `Adapter` trait cannot health-check generically, so
+   the consumer supplies the probe over the concrete `A`) and run it after a
+   successful connect, routing a failed probe through the reconnect path.
+2. **Align `driver::health_check` identity** with the rizer-rpc fix -- it
+   still synthesises a fixed `<node.0.0>` from-pid. Fidelity, not correctness;
+   the probe is now hot (every pooled connect calls it).
+3. **Pool mid-session liveness probe** (opt-in interval) reusing item 1's
+   hook, so a silently-hung peer is detected before net_ticktime (~60s)
+   without lowering net_ticktime (a proven regression). Off by default.
+4. **Consolidate the ~14 duplicated blocking `drive_pending` loops** into a
+   focused crate; each `-live` crate maps a generic outcome to its own error.
+   Heaviest item; new crate + scope doc; leave anchor's orphan-aware variant.
+
+DoD: items 1-3 land with unit + cover-cluster coverage and scope-doc updates;
+item 4 is behavior-preserving across every `-live` + cover + anchor test.
 
 ## Last completed
 
-**BIF-codec ETF decode-helper consolidation.** Eliminated the verbatim
-duplication the broad audit flagged. Added canonical, error-agnostic
-helpers to `rizer-etf::term_shape` (`expect_atom`/`expect_bool`/
-`expect_nonneg_integer`/`expect_list_ref`/`expect_tuple_ref`/`expect_pid`/
-`decode_string`, returning `Result<T, TermDescription>`), with 26 unit
-tests. Swept the 3 crates that hand-rolled identical named copies
-(`rizer-app-runtime`, `rizer-system-info`, `rizer-process-info`): their
-local helpers are now thin wrappers delegating to the canonical ones and
-mapping the `TermDescription` to each crate's error (call sites unchanged;
-the real logic lives once). **Fixed a real defect**: system-info's
-`decode_string` silently skipped invalid codepoints (lossy truncation) and
-mishandled `Nil` -- the strict canonical fixes both. Crate-specific helpers
-left local (signed-i64 `expect_integer`, u32-narrowing `expect_nonneg_u32`,
-`expect_atom_str`). Recurrence vector closed: AGENTS.md/CLAUDE.md pitfall
-entry steers new BIF-codec crates to the shared helpers from day one. Two
-fresh-eyes reviews (the rizer-etf helpers; the audit itself); chunk-1 nits
-fixed (decode_string now also rejects improper charlists; doc/test
-hardening). Rode along: three small audit follow-ups (boot-script
-`Mfa`->`ApplyMfa`; process-info `MonitorTarget` doc note; the elixir-spec
-oracle's annotated-argument fixture coverage).
+**Real-OTP test-suite reliability + identity-fidelity sweep.** Resolved every
+flaky/slow `#[ignore]` in the suite to root cause (not symptom workaround),
+and closed two modelling shortcuts that the maintainer's "behave like a real
+node" bar will not tolerate:
 
-Chunk 2b (the 7 inline-matching codec crates) is also done. A defect-hunt
-audit found the system-info lossy-decode bug class does **not** recur
-anywhere -- a clean result. Only real work: migrated `rizer-port-info`'s 4
-exact-copy `require_*` helpers to the canonical ones, and tightened the 3
-charlist-only decoders (`code`/`port-info`/`file`) to reject improper
-charlists (matching the canonical `decode_string`'s strictness, per the
-fail-loud discipline). The other 5 crates (`supervisor`/`sys`/`net-kernel`
-+ the non-charlist paths in code/file) and cosmetic-only `pg` were left
-untouched -- strict + domain-specific, no real duplication to remove.
+- **eprof flake** (`manual_named_profiling_observes_workload`,
+  `NothingToAnalyze`): not a quiet window -- the workload generator's fresh
+  Rust-side dist connection got clean-closed by the just-booted peer's
+  net_kernel early-life setup (~15%), killing the generator before the
+  profiling window opened. Fixed by driving the workload peer-side via the
+  boot `-eval`. Surfaced + fixed a real harness bug:
+  `OtpFixture::wait_for_registered_name` returned `false` on the first
+  `undefined` instead of waiting through it.
+- **explorer verb-walk flake**: misdiagnosed as readiness-gating; real causes
+  were same-local-node-name reconnects across 17 in-process subcommands
+  (net_kernel teardown race) + a ~5% post-handshake transient. Fixed
+  test-side (unique `--name` per connecting invocation + transient-retry).
+- **rizer-rpc identity shortcut**: each `Rpc` synthesised an identical
+  `<node.0.0>` self-pid and a reset reference counter -- collisions across
+  pooled per-peer `Rpc`s. Now each claims a unique incarnation slice (unique
+  `self_pid`, non-colliding reference namespace), matching OTP per-incarnation
+  uniqueness.
+- **cover-live cluster 60-120s stall**: root-caused against OTP `net_kernel`
+  `accept_pending` -- a reconnect under a node name the peer still held landed
+  in `up_pending` limbo (handshake OK, never serviced/ticked) until the peer's
+  own net_ticktime evicted the stale entry; the pool marked that
+  dead-on-arrival connection `Up`. Fixed: connector `health_check`s before
+  returning. Four cluster tests un-`#[ignore]`d (suite 8/8, ~20-25s).
+- **`-live` slow timeout tests**: the 11 BIF `-live` wrappers gained a
+  configurable per-call RPC timeout (`set_rpc_timeout`, default 5s), so the
+  `rpc_timeout_surfaces_on_no_reply` tests run by default (~0.05s).
+
+Net: the only `#[ignore]`s left are the two crashdump `gen_digest` fixture
+*generators* (correctly gated -- running them in CI overwrites committed
+fixtures). The follow-ups this sweep surfaced are the *Now* item.
 
 ## Up next
 
@@ -127,59 +145,7 @@ this loop. See *Last completed*.)
 
 ## Recent discoveries
 
-(empty -- the Elixir-AST pair's findings are routed: the `@macrocallback`
-debug-info encoding is in `docs/upstream-footguns.md`. The
-`rizer-eprof-live::realotp manual_named_profiling_observes_workload`
-flake is resolved -- root-caused to a dead workload generator, not a
-quiet window: the test drove activity over a second Rust-side dist
-connection, and a freshly-booted peer clean-closes its first user
-connection during net_kernel's early-life setup window often enough
-(~15%) to kill the generator before the profiling window opened,
-yielding `nothing_to_analyze`. Fixed by generating the workload
-peer-side via the boot `-eval`. The investigation also surfaced a
-real harness bug: `OtpFixture::wait_for_registered_name` returned
-`false` on the first `undefined` lookup instead of waiting through it,
-so it never actually waited for a slow `-eval` registration; now fixed
-to retry until the budget is spent.
-
-The `rizer-explorer` verb-walk realotp test is un-ignored: its
-"remote node disconnected" flake was misdiagnosed as a readiness-gating
-problem -- the real causes were same-local-node-name reconnects across
-its 17 in-process subcommands (net_kernel teardown race) and a ~5%
-post-handshake transient; fixed test-side with unique `--name` per
-connecting invocation plus transient-retry.
-
-`rizer-rpc` no longer synthesises identical `<node.0.0>` pids and
-reset reference counters across `Rpc`s -- each `Rpc` now claims a unique
-incarnation slice (unique `self_pid`, non-colliding reference
-namespace), matching OTP's per-incarnation pid/ref uniqueness. This was
-a real modelling shortcut, not just cosmetic.
-
-The `rizer-cover-live` cluster form-patch tests' 60-120s stall is
-fixed and the four cluster tests are un-`#[ignore]`d (full suite 8/8,
-~20-25s). Root cause (confirmed against OTP `net_kernel` `accept_pending`):
-the pool connector reconnected under one local node name per peer, so a
-reconnect to a peer still holding our prior `up` connection landed in
-`up_pending` limbo (handshake OK, never serviced/ticked) until the peer's
-own net_ticktime (~60s) evicted the stale entry; the pool marked that
-dead-on-arrival connection `Up` and the first RPC ate net_ticktime. Fix:
-the connector `health_check`s each connection before returning it (rejects
-a dead one in microseconds so the pool retries fresh), and
-`Pool::with_connector`'s contract now documents that connectors must
-return a live connection. Detail in `docs/crates/rizer-cover-live.md`
-Open question 0.
-
-The 11 phase-9.5 BIF `-live` wrappers now expose a configurable per-call
-RPC timeout (`set_rpc_timeout` / `rpc_timeout`, default still 5s) -- a
-production-toolbox completeness gap (tool builders could not tune it) and
-the reason the `rpc_timeout_surfaces_on_no_reply` tests were `#[ignore]`d
-as slow. With the timeout injectable those tests run by default (~0.05s).
-
-Net: every flaky/slow `#[ignore]` in the suite is resolved. The only
-`#[ignore]`s left are the two crashdump `gen_digest` fixture *generators*,
-which are correctly gated (invoked via `cargo xtask ... -- generate
---ignored`; running them in CI would overwrite committed fixtures). Full
-`just preflight` green.)
+(empty)
 
 ## Eventually
 
