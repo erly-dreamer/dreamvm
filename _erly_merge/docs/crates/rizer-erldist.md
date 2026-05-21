@@ -76,6 +76,48 @@ today.
   Request-side scenarios shipped in Wave 1; reply-side adds
   when a consumer demands typed reply-decode coverage.
 
+**In-domain, not yet implemented (must land before ready):**
+
+- **Dynamic node names from the initiator side** (`DFLAG_NAME_ME`,
+  initiating a `'named:'` handshake). The acceptor-side reception
+  path exists (`DynamicNameAssigned` event emitted) but is
+  incomplete: it does not update `self.local` identity after the
+  name is granted, which is a latent bug. The full feature means:
+  offer `DFLAG_NAME_ME` when configured, send the name-me request,
+  decode the `'named:'` status response (`dist_util.erl:443` for
+  the publish-flag path, `dist_util.erl:1041` for the
+  `'snamed:'`-status decode), and update `self.local` identity.
+  Fixture capture against a real OTP acceptor is undone work, not
+  a concrete blocker. Tool-builder case: ephemeral analyser nodes
+  that do not need a fixed identity (e.g. a one-shot probe in a CI
+  pipeline).
+
+- **`ALTACT_SIG_SEND`** (op 37, OTP 28+). In scope: OTP 28+ is
+  within the supported peer range (OTP 26-29). The decoder
+  currently surfaces it as `DistEvent::UnsupportedOp`; the encoder
+  provides no variant. The work is: decode the full opcode into a
+  typed `DistMessage` variant, add the encoder variant, and add
+  oracle coverage. "API shape not yet done" and "fixture not
+  captured yet" are undone work, not concrete blockers. Note: if
+  the deprecation of `ALIAS_SEND` creates a genuine design coupling
+  (e.g. a shared flags field that forces joint API design), that
+  dependency should be named precisely in the implementation work
+  item -- but the stated reasons as written do not name one.
+
+- **Inflight protocol traffic capture hook.** A `Send + Sync`
+  callback the consumer registers to observe every decoded
+  `DistMessage` / `DistEvent` plus the underlying bytes, intended
+  for diagnostic agents recording connection conversations.
+  Pre-1.0, the obvious shape ships now and refines on contact: a
+  `Send + Sync` callback the consumer controls; the consumer owns
+  buffering on a saturated connection (unbounded buffering is the
+  consumer's choice, not the crate's problem). "A concrete consumer
+  needed to anchor the design tradeoff" is a shape-uncertainty
+  costume (stewardship/scope-and-completeness.md), not a blocker.
+  The `DistConnection::into_inner` escape hatch is not a
+  substitute: it hands off the stream entirely and stops the typed
+  observer surface from existing at all.
+
 ## Scope
 
 A two-stage state machine: a `Handshake` driver that consumes
@@ -261,8 +303,9 @@ enum HandshakeState {
   assigned the local node a name (per the `'named:'` status
   branch at `dist_util.erl`). v0.1 supports the initiator
   side of dynamic-name reception only; we do not ourselves
-  *initiate* `DFLAG_NAME_ME`. Initiating is deferred; see
-  Out of scope (Deferred).
+  *initiate* `DFLAG_NAME_ME`. Full initiator-side support is
+  in-domain and must land before ready; see Currently
+  implemented / Pending implementation.
 - `AuthFailed { stage: AuthStage }` -- a digest mismatch in
   either `recv_challenge_reply` or `recv_challenge_ack`. The
   state transitions to `Failed`; the adapter closes the socket.
@@ -505,9 +548,10 @@ Per-opcode mapping (all in scope for v0.1):
 `trace_token` field. `DOP_ALTACT_SIG_SEND` (37) carries its
 sequential-trace token via the
 `ERTS_DOP_ALTACT_SIG_FLG_TOKEN` flag bit (`dist.h:189`)
-rather than a separate opcode; the v0.1 surface defers
-`ALTACT_SIG_SEND` entirely (see Out of scope -> Deferred)
-and so this flag is not yet exposed.
+rather than a separate opcode; `ALTACT_SIG_SEND` is not yet
+implemented (in-domain, must land before ready; see
+Currently implemented / Pending implementation) and so
+this flag is not yet exposed.
 
 The trace token is **pass-through only**: the codec
 preserves what arrived (decode) and emits what the caller
@@ -699,13 +743,14 @@ domain, see Out of scope):
 
 - `DFLAG_FRAGMENTS` (`0x800000`) -- deferred (large-message
   fragmentation; reassembler not yet built).
-- `DFLAG_NAME_ME` (`(0x2 << 32)`) -- partially in scope; we
-  honour the acceptor-side `'named:'` reply when a peer
-  initiates with this flag, but do not initiate ourselves
-  (deferred).
-- `DFLAG_ALTACT_SIG` (`(0x20 << 32)`) -- deferred; the
-  OTP-28+ alternate-signal-send family that supersedes
-  `ALIAS_SEND`.
+- `DFLAG_NAME_ME` (`(0x2 << 32)`) -- not yet cleared on our
+  outgoing side; initiator-side support is in-domain and must
+  land before ready (see Currently implemented / Pending
+  implementation above).
+- `DFLAG_ALTACT_SIG` (`(0x20 << 32)`) -- not yet set; the
+  OTP-28+ alternate-signal-send family (`ALTACT_SIG_SEND`, op 37)
+  is in-domain and must land before ready (see Currently
+  implemented / Pending implementation above).
 - `DFLAG_NATIVE_RECORDS` (`(0x40 << 32)`) -- out of domain;
   OTP-internal forward-compat for unstable `RECORD_EXT`
   semantics.
@@ -1017,42 +1062,6 @@ the work that makes it honest to ship without it now.
   has its own subsystem in OTP). The pass-through
   `Option<Term>` is enough for v0.1: consumers that care
   decode the term in their own code.
-- **`ALTACT_SIG_SEND`** (op 37, OTP 28+). The decoder
-  surfaces it as `DistEvent::UnsupportedOp`; the encoder
-  provides no variant. Engineering reason: this is the latest
-  signal family with priority and alias semantics. Designing
-  the API alongside the `ALIAS_SEND` deprecation (out of
-  domain above) is honest pre-implementation work; the
-  fixture capture and API shape are not yet done.
-- **Dynamic node names from the initiator side**
-  (`DFLAG_NAME_ME`, initiating a `'named:'` handshake).
-  v0.1 surfaces the acceptor-side parsing and emits
-  `DynamicNameAssigned` when a peer grants us a name; we do
-  not *initiate* a `DFLAG_NAME_ME` request. Engineering
-  reason: initiating requires probe-side fixture capture of
-  the `'named:'` status response from a real OTP acceptor
-  (`dist_util.erl:443` for the publish-flag path,
-  `dist_util.erl:1041` for the `'snamed:'`-status decode);
-  that concrete capture work is not yet done. Tool-builder
-  case: ephemeral analyser nodes that don't need a fixed
-  identity (e.g. a one-shot probe in a CI pipeline) would
-  reach for this.
-- **Inflight protocol traffic capture hook.** A
-  `Connection::on_traffic(Box<dyn Fn(Direction, &[u8])>)` hook
-  (or an `iter_*` accessor) that surfaces every decoded
-  `DistMessage` / `DistEvent` plus the underlying bytes,
-  intended for diagnostic agents recording connection
-  conversations between nodes. Engineering reason: the
-  callback-vs-channel-vs-buffered-Vec design tradeoff needs a
-  concrete consumer to anchor the choice. A passive observer
-  on a saturated connection cannot afford an unbounded buffer;
-  callbacks must be `Send + Sync` if the adapter is multi-
-  threaded; iterator drains require coordination with the
-  warm-path allocation profile. v0.1 surfaces the
-  `DistConnection::into_inner` escape hatch for consumers who
-  need to T-tap the underlying `TcpStream`; the typed
-  observer surface lands when an observability-tool builder
-  surfaces a concrete shape.
 
 ## Definition of done
 
