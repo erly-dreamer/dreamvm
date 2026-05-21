@@ -269,6 +269,19 @@ under *Destructive verbs* above.)
 - **Salsa, async, logging.** ADRs 0002 / 0003 / foundation rule.
   Sans-io foundation tier; no runtime, no log calls.
 
+### Must build before ready
+
+- **`supervisor:get_callback_module/1`.** Returns `{ok, atom() |
+  undefined}` for the callback module of a running supervisor by pid.
+  This is a standard OTP BIF available since OTP 18 and any runtime
+  introspection consumer walking a supervision tree would expect it.
+  The calling convention difference (takes a `pid()`, not a `sup_ref`)
+  is a design note -- encode it as a separate function
+  `get_callback_module(rpc, pid)` rather than overloading the
+  sup_ref-based functions -- not a blocker. The encoder and decoder
+  are a small addition (one `RpcEnvelope` builder, one `{ok, Atom}`
+  / `{ok, undefined}` decoder). Lands before the crate ships ready.
+
 ### Deferred (with engineering reason)
 
 - **`supervisor:which_child/2` (OTP-28+ only).** Returns `{ok, {Id,
@@ -313,15 +326,6 @@ under *Destructive verbs* above.)
   start-link errors) route through `ChildMutationReason::Other`
   initially; a future widening adds typed variants if the call
   patterns earn them.
-- **`supervisor:get_callback_module/1`.** Returns `{ok, atom() |
-  undefined}` for the callback module of a running supervisor by pid.
-  *Engineering reason:* takes a `pid()` argument (different calling
-  convention than the other three `sup_ref`-based BIFs), and the typed
-  shape shares no machinery with `which_children` / `count_children` /
-  `get_childspec`. Earns its place when a consumer profile surfaces
-  that wants to identify the callback module of a running supervisor
-  for runtime introspection.
-
 ## Definition of done for v0.1
 
 - All three encoders return correctly-shaped `RpcEnvelope`s per the
