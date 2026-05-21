@@ -1,0 +1,101 @@
+# Periodic cross-cutting audit
+
+A maintainer-triggered, inward-facing sweep that looks *across* crates
+along one axis at a time. It exists because the buildout template
+spreads holes as faithfully as it spreads patterns: a flaw introduced
+once (a decode-only oracle, a deferral costume, a duplicated client
+shape, a scope doc that overstates undone work) propagates by copying,
+and neither per-commit review (`loop.md`) nor per-crate review ever
+sees across the seam. Sweeping one axis over every crate does.
+
+## How this is run
+
+**On demand, by the maintainer.** This is *not* part of the working
+loop -- it is deliberately not wired into `loop.md`, not a per-commit
+gate, and not auto-scanned. The maintainer triggers a pass (typically
+when a template-propagated issue surfaces, at a phase boundary, or
+before a batch of related releases). A pass picks one or more axes
+below, dispatches an agent to sweep that axis across the whole
+workspace, and routes findings to their durable destinations
+(`plan.md` *Recent discoveries* -> reclassified must-build items /
+scope-doc fixes / new `Open questions`).
+
+It is the periodic, cross-cutting sibling of
+`docs/upstream-footguns.md` (which is scanned when touching a domain).
+This doc is scanned when you want to know "did this class of mistake
+spread."
+
+## Why it earns its place
+
+Real instances where one flaw had propagated across many crates,
+each invisible to per-crate review and caught only by an axis sweep:
+
+- **Decode-only oracles**: format/protocol crates that round-tripped
+  against their own model but never byte-compared the *encode*
+  direction against OTP (erldist, rpc) -- the same gap copied from the
+  buildout template.
+- **Deferral costumes**: in-domain features parked behind "no consumer
+  yet / shape uncertain" across many scope docs' *Deferred* sections.
+- **`-live` RPC-client duplication**: ~18 crates each re-implementing
+  the same client struct + `DEFAULT_RPC_TIMEOUT` + drive loop with no
+  shared base.
+- **Scope docs overstating undone work**: scope/audit docs claiming a
+  feature is "must build" / "anticipated" / "in flight" when the code
+  already shipped it (three separate instances in one session).
+
+## Seed checklist (axes)
+
+Each axis is "sweep this question across every crate." Add axes as new
+template-propagated classes surface; prune ones that stop recurring.
+
+1. **Scope-doc claims vs code state.** For each crate, verify the scope
+   doc against the actual code *before trusting it*: `Status` matches
+   reality; "Must build before ready" entries are genuinely unbuilt
+   (not already complete in a dependency); "Pending implementation"
+   and "anticipated" sections are still pending; enum/variant
+   completeness claims hold. Scope docs are written ahead of
+   implementation and rarely walked back, so they drift toward
+   claiming work *undone* when it is *done* -- the inverse of normal
+   stale-docs. Grep the code; do not take the prose at face value.
+
+2. **ADR property-claims vs code.** ADRs safely assert *decisions*, but
+   when an ADR asserts a *runtime property of the system* (e.g.
+   ADR 0024's "the Node-bound pid makes peer-side `process_info` and IO
+   routing honest"), that claim can rot silently -- ADR 0024's was
+   unmet until `Rpc::with_self_pid` shipped much later. For each ADR,
+   identify property-claims (vs decision-claims) and confirm the code
+   actually delivers them, or flag the claim as "intended, not yet
+   verified."
+
+3. **Oracle-direction completeness.** Any crate that *writes* bytes to
+   OTP (not just decodes) needs its encoder differentially tested, not
+   only round-tripped against our own model. Sweep for byte-writers
+   whose oracle is decode-direction-only. (`test-discipline.md`.)
+
+4. **Deferral-discipline costumes.** Sweep every scope doc's *Deferred*
+   / *Out of scope* sections for "no consumer yet", "shape uncertain",
+   "we'll get to it later" reasoning on in-domain functionality. Each
+   is either must-build-before-ready or honestly out-of-domain.
+   (`scope-and-completeness.md`.)
+
+5. **Identity / pattern duplication.** Sweep for copied-not-shared
+   shapes: local `TermDescription` / `expect_*` helpers that should
+   `pub use` from `rizer-etf`; per-crate client/driver structs that
+   should share a base; same-named twin types across a dependency edge
+   (e.g. `rizer_erldist::NodeDownReason` vs
+   `rizer_node::events::NodeDownReason` -- legitimately distinct, but
+   needing an explicit mapping, not silent coarsening).
+
+6. **ADR-0010 misapplication.** Sweep for source-text scanner crates
+   citing ADR 0010 ("view-crate oracle inheritance") to justify "no
+   oracle" -- that pattern only applies to view-over-format crates,
+   not text scanners.
+
+## Routing findings
+
+Findings go through the same routing as `loop.md` step 6: bugs /
+surprises -> `plan.md` *Recent discoveries*; in-domain gaps -> the
+crate scope doc's must-build (or `plan.md` *Now*); discipline drift ->
+the relevant `stewardship/` doc; new ideas -> *Open questions*. When a
+sweep fixes one instance of a class, it fixes (or files) the siblings
+in the same pass -- that is the entire point.

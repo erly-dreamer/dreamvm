@@ -128,19 +128,15 @@ this loop. See *Last completed*.)
   identity). Out-of-domain: rizer-app-resource-diff (ADR 0010).
   The recurring shape is template-propagation -- which is why the
   periodic cross-cutting audit (below) is the real fix.
-- **Periodic cross-cutting audits (discipline to establish).**
-  Three template-propagated holes surfaced in one session -- decode-
-  only oracles, deferral costumes, and the `-live` RPC-client
-  duplication -- none caught by per-commit / per-crate review, all
-  caught by sweeping one axis across every crate. The buildout
-  template spreads holes as faithfully as patterns. Establish a
-  periodic inward sweep (sibling to `docs/upstream-footguns.md`,
-  which is already "scanned periodically"): seed checklist =
-  oracle-direction completeness (both directions for byte-writers),
-  deferral-discipline costumes, identity/pattern duplication
-  (`TermDescription`, the `-live` client shape), ADR-0010
-  misapplication to text scanners. Not loop.md (that is per-commit);
-  this is a periodic meta-audit. Decide its exact home + cadence.
+- **Periodic cross-cutting audits -- ESTABLISHED.** The
+  maintainer-triggered inward sweep now lives at
+  `docs/process/periodic-audit.md` (standalone; deliberately *not*
+  wired into `loop.md` or any per-commit gate). Seed axes:
+  scope-doc-claims-vs-code, ADR-property-claims-vs-code,
+  oracle-direction completeness, deferral costumes, identity/pattern
+  duplication, ADR-0010 misapplication. Trigger a pass on demand
+  (the doc-drift this session -- three scope docs overstating undone
+  work -- is exactly what axis 1 catches).
 - **rizer-erldist must-build backlog (toward ready).** The
   scrub reclassified four in-domain features from "deferred" to
   must-build-before-ready (now in the crate's pending-

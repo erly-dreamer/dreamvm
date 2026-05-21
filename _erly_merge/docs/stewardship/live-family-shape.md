@@ -236,6 +236,33 @@ each scope doc shorter:
 Crate-specific out-of-scope still belongs in the crate's
 scope doc. This list is the floor, not a ceiling.
 
+## Two drivers exist; reconcile them before extracting a base
+
+Each `-live` client today owns its transport and runs the
+blocking drive loop (`rizer-rpc-blocking::drive`) over an
+`Adapter` it holds -- the **standalone** driver, used by
+`connect()` (Mode A). ADR 0025 added a second, **Node-bound**
+driver: `rizer_node::NodePeerHandle`, an `Adapter` whose `poll`
+split-routes inbound (RPC replies to the client, everything
+else into the hosting Node), constructed by `Node::start_X`.
+The `-live` clients reuse unchanged because both are just
+`Adapter` impls.
+
+The duplicated-RPC-client-pattern across the ~18 `-live` crates
+(each with its own `DEFAULT_RPC_TIMEOUT`, client struct, drive
+loop) is a known extraction target -- a shared standalone
+`-live` RPC-client base (see `plan.md`). **Whoever designs that
+base must reconcile it with `NodePeerHandle` first.** The open
+question is whether there is *one* driver abstraction with two
+impls (standalone owns a `DistConnection`; Node-bound borrows
+the Node) or two parallel worlds. Extracting the standalone
+base without considering the Node-bound driver risks a third
+abstraction. The `RpcDriver`-trait shape ADR 0025 considered
+and deferred (it rejected restructuring all 18 crates *just*
+for the Node-bound split) is the natural place this resolves:
+the shared-base extraction is the forcing function that earns
+that trait, with the `NodePeerHandle` experience as input.
+
 ## What this doc is not
 
 Not a template. A scope doc that boilerplates these
