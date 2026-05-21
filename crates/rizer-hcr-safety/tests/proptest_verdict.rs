@@ -179,6 +179,7 @@ proptest! {
             relup: None,
             release: None,
             code_server: None,
+            app_resource: None,
         });
     }
 
@@ -193,6 +194,7 @@ proptest! {
             relup: None,
             release: None,
             code_server: None,
+            app_resource: None,
         });
     }
 }

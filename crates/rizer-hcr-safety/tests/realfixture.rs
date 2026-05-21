@@ -44,6 +44,7 @@ fn run(old_bytes: &[u8], new_bytes: &[u8]) -> rizer_hcr_safety::SafetyReport {
         relup: None,
         release: None,
         code_server: None,
+        app_resource: None,
     };
     analyze(&input)
 }

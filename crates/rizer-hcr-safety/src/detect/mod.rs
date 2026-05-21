@@ -4,6 +4,7 @@
 //! values from the upstream crates. The orchestration in `crate::analyze`
 //! wires them together and aggregates the verdict.
 
+pub(crate) mod app_callback;
 pub(crate) mod appup_diff;
 pub(crate) mod attributes;
 pub(crate) mod behaviour;

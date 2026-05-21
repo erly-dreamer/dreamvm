@@ -19,4 +19,19 @@ pub struct HcrSafetyInput<'a> {
     pub release: Option<&'a rizer_release::Release<'a>>,
     /// A snapshot of a live cluster's code-server state, if available.
     pub code_server: Option<&'a rizer_code_server_model::Snapshot>,
+
+    /// The parsed `.app` resource for the application that owns the module
+    /// under upgrade, if available.
+    ///
+    /// When present the analyzer checks whether the module being upgraded is
+    /// the application's `{mod, {Module, Args}}` callback module (the entry
+    /// declared in the `mod` property of the `.app` file). If so, an
+    /// [`crate::report::FindingKind::ApplicationCallbackModuleUpgraded`]
+    /// finding is emitted.
+    ///
+    /// Library applications omit the `mod` property (`mod_callback` is
+    /// `None` on the parsed `App`); in that case no finding is emitted
+    /// even though the input was provided. When this field is `None` the
+    /// check is skipped with a `CheckSkippedMissingInput` finding.
+    pub app_resource: Option<&'a rizer_app_resource::App>,
 }

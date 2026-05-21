@@ -16,10 +16,12 @@ const CHECK_CODE_SERVER: &str = "code-server state analysis";
 const CHECK_APPUP: &str = "appup alignment";
 const CHECK_RELUP: &str = "relup instruction alignment";
 const CHECK_RELEASE: &str = "release app-graph analysis";
+const CHECK_APP_CALLBACK: &str = "application callback module detection";
 const MISSING_CODE_SERVER: &str = "code_server snapshot";
 const MISSING_APPUP: &str = "appup";
 const MISSING_RELUP: &str = "relup";
 const MISSING_RELEASE: &str = "release";
+const MISSING_APP_RESOURCE: &str = "app resource";
 
 /// Run the full HCR safety analysis over the given inputs.
 ///
@@ -158,6 +160,15 @@ pub fn analyze(input: &HcrSafetyInput<'_>) -> SafetyReport {
     // -- Release app-graph analysis (future findings; note absence) ----------
     if input.release.is_none() {
         findings.push(skipped_finding(CHECK_RELEASE, MISSING_RELEASE));
+    }
+
+    // -- Application callback module detection -------------------------------
+    if let Some(app) = input.app_resource {
+        if let Some(f) = detect::app_callback::check(app, &module_atom) {
+            findings.push(f);
+        }
+    } else {
+        findings.push(skipped_finding(CHECK_APP_CALLBACK, MISSING_APP_RESOURCE));
     }
 
     // -- Attribute / compile-info findings -----------------------------------

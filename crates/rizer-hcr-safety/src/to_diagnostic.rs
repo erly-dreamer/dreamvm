@@ -92,6 +92,9 @@ fn finding_slug(kind: &FindingKind) -> &'static str {
         FindingKind::SoftUpdateWithStateChange => "soft-update-with-state-change",
         FindingKind::UnchangedVsnWithDiff => "unchanged-vsn-with-diff",
         FindingKind::CompileEnvironmentChanged { .. } => "compile-environment-changed",
+        FindingKind::ApplicationCallbackModuleUpgraded { .. } => {
+            "application-callback-module-upgraded"
+        }
         FindingKind::CheckSkippedMissingInput { .. } => "check-skipped-missing-input",
     }
 }

@@ -1878,6 +1878,7 @@ name = "rizer-hcr-safety"
 version = "0.0.0"
 dependencies = [
  "proptest",
+ "rizer-app-resource",
  "rizer-appup",
  "rizer-beam-diff",
  "rizer-beam-format",

@@ -311,6 +311,28 @@ pub enum FindingKind {
         new_otp_release: Option<String>,
     },
 
+    // ----- Application / app-resource -------------------------------------
+    /// The module being upgraded is declared as the application's `{mod,
+    /// {Module, Args}}` callback in its `.app` resource.
+    ///
+    /// This is the module that OTP invokes as
+    /// `Module:start(Type, Args)` to boot the application (and
+    /// `Module:stop/1`, `Module:config_change/3`, `Module:prep_stop/1`
+    /// when those are defined). Upgrading this module can change its
+    /// `config_change/3`, `prep_stop/1`, or `start/2` behaviour across a
+    /// release upgrade.
+    ///
+    /// Severity is `Risky` (review-this, not inherently unsafe): the
+    /// finding signals that the application lifecycle callbacks of the
+    /// module changed and that the operator should verify the upgrade
+    /// plan accounts for this.
+    ApplicationCallbackModuleUpgraded {
+        /// The application name.
+        app: Atom,
+        /// The module name (as the BEAM atom).
+        module: Atom,
+    },
+
     // ----- Meta ------------------------------------------------------------
     /// A check that requires an optional input was skipped because that
     /// input wasn't provided. Informational; surfaced once per missing input.
