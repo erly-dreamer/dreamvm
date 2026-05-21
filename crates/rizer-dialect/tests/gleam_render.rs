@@ -154,8 +154,8 @@ fn gleam_mfa_gleam_module() {
 // dialect.function / dialect.mfa byte-equality -- Gleam dialect
 // ---------------------------------------------------------------------------
 //
-// Mirrors the Erlang-dialect parity tests. Catches F-0001-style divergences
-// where one rendering path forgets canonical quoting and the other applies it.
+// Mirrors the Erlang-dialect parity tests. Catches divergences where one
+// rendering path forgets canonical quoting and the other applies it.
 
 #[test]
 fn gleam_function_and_mfa_byte_equal_for_erlang_module() {
@@ -192,7 +192,7 @@ fn gleam_function_and_mfa_byte_equal_for_gleam_module() {
 
 #[test]
 fn gleam_function_and_mfa_byte_equal_for_quoted_function_name() {
-    // F-0001 fix lives on the gleam-module quoting path. Multi-segment
+    // The gleam-module quoting path is the one to watch. Multi-segment
     // Gleam module is the one Mfa atom-shape (`mod@sub`) that unambiguously
     // round-trips through both rendering paths; pin the quoted-function
     // case against it so a regression on either path fires the test.

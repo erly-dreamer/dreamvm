@@ -147,7 +147,7 @@ fn integer_negative_hex_i64_min_magnitude() {
 }
 
 // ---------------------------------------------------------------------------
-// i128 boundary round-trips (F-0001 regression)
+// i128 boundary round-trips (regression)
 // ---------------------------------------------------------------------------
 
 #[test]

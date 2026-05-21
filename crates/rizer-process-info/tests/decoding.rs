@@ -1479,7 +1479,7 @@ fn proplist_entry_bad_key_unexpected_reply_carries_full_entry() {
 }
 
 // ---------------------------------------------------------------------------
-// Term::Nil reply yields empty ProcessInfo (F-0003)
+// Term::Nil reply yields empty ProcessInfo
 // ---------------------------------------------------------------------------
 
 /// OTP can return `[]` (Term::Nil) as the reply to process_info when all
@@ -1504,7 +1504,7 @@ fn nil_reply_yields_empty_process_info() {
 }
 
 // ---------------------------------------------------------------------------
-// Improper-list tail surfaces UnexpectedReply (F-0004)
+// Improper-list tail surfaces UnexpectedReply
 // ---------------------------------------------------------------------------
 
 /// `parse_process_info_reply` must reject an improper proplist (non-Nil tail)

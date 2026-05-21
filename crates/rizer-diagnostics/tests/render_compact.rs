@@ -151,7 +151,7 @@ fn notes_render_without_primary_span() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0001: newline sanitisation
+// newline sanitisation
 // ---------------------------------------------------------------------------
 
 /// A message containing a literal `\n` must not break the single-line contract.

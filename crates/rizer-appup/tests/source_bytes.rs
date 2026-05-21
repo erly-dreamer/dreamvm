@@ -82,7 +82,7 @@ fn surfaces_post_term_appup_error_unchanged() {
 }
 
 // ---------------------------------------------------------------------------
-// from_source_bytes edge cases (F-0012)
+// from_source_bytes edge cases
 // ---------------------------------------------------------------------------
 
 #[test]

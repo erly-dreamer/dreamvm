@@ -78,7 +78,7 @@ fn for_otp_major_hits() {
     assert!(for_otp_major(99).is_none(), "expected None for OTP 99");
 }
 
-// --- F-0016: boundary values for for_otp_major ---
+// --- boundary values for for_otp_major ---
 
 #[test]
 fn for_otp_major_below_range_returns_none() {
@@ -109,7 +109,7 @@ fn for_otp_major_above_range_returns_none() {
     );
 }
 
-// --- F-0010: BEAM-file structural validation ---
+// --- BEAM-file structural validation ---
 
 /// Each bundled `.beam` must parse cleanly through `rizer-beam-format`
 /// and expose an `Attr` chunk whose `vsn` attribute matches the API's

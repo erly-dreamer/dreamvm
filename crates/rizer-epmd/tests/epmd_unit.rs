@@ -774,7 +774,7 @@ fn decode_kill_response_trailing_bytes() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0002: PORT_PLEASE2_REQ effective char cap is 254, not 255
+// PORT_PLEASE2_REQ effective char cap is 254, not 255
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -821,7 +821,7 @@ fn encode_register_accepts_255_char_name() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0003: extra field not validated against MAXSYMLEN in encode_register
+// extra field not validated against MAXSYMLEN in encode_register
 // ---------------------------------------------------------------------------
 
 #[test]

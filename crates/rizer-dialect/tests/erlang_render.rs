@@ -413,7 +413,7 @@ fn erlang_term_bigint_negative() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0001: BitBinary display -- empty bit string must not underflow
+// BitBinary display -- empty bit string must not underflow
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -440,7 +440,7 @@ fn erlang_term_bit_binary_full_byte() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0002: NewFun display -- module atom must be canonical-quoted
+// NewFun display -- module atom must be canonical-quoted
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -467,8 +467,8 @@ fn erlang_term_new_fun_module_atom_is_canonical_quoted() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0004: FunctionRef Erlang rendering must not panic / return opaque
-//         fmt::Error for Elixir/Gleam modules whose BEAM atom exceeds 255 chars
+// FunctionRef Erlang rendering must not panic / return opaque
+// fmt::Error for Elixir/Gleam modules whose BEAM atom exceeds 255 chars
 // ---------------------------------------------------------------------------
 
 #[test]

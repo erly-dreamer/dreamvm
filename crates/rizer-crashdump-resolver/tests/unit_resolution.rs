@@ -908,7 +908,7 @@ fn resolve_small_int_term_value() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0012: size mismatch in flat map (keys tuple shorter than value count)
+// size mismatch in flat map (keys tuple shorter than value count)
 // ---------------------------------------------------------------------------
 
 /// When the `keys` tuple resolves to fewer elements than the `values` vec,

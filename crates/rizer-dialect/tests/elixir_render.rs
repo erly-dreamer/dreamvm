@@ -162,8 +162,8 @@ fn elixir_dialect_mfa_gleam_module() {
 // dialect.function / dialect.mfa byte-equality -- Elixir dialect
 // ---------------------------------------------------------------------------
 //
-// Mirrors the Erlang-dialect parity tests. Catches F-0001-style divergences
-// where one rendering path forgets canonical quoting and the other applies it.
+// Mirrors the Erlang-dialect parity tests. Catches divergences where one
+// rendering path forgets canonical quoting and the other applies it.
 
 #[test]
 fn elixir_function_and_mfa_byte_equal_for_erlang_module() {
@@ -200,8 +200,8 @@ fn elixir_function_and_mfa_byte_equal_for_gleam_module() {
 
 #[test]
 fn elixir_function_and_mfa_byte_equal_for_quoted_function_name() {
-    // F-0001 was about a quoting-divergence between the function and mfa
-    // rendering paths; pin both Elixir paths against a name requiring quoting.
+    // Pin both Elixir paths against a name requiring quoting to catch
+    // a quoting-divergence between the function and mfa rendering paths.
     let fr = FunctionRef::new(ModuleRef::Erlang(atom("lists")), atom("odd name"), 0);
     let m = mfa("lists", "odd name", 0);
     assert_eq!(

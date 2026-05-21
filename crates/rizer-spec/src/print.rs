@@ -364,7 +364,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------
-    // F-0010: print_function_type with a when-clause constraint
+    // print_function_type with a when-clause constraint
     // -----------------------------------------------------------------
 
     #[test]
@@ -407,7 +407,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------
-    // F-0011: print_type_decl with type parameters
+    // print_type_decl with type parameters
     // -----------------------------------------------------------------
 
     #[test]
@@ -439,7 +439,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------
-    // F-0013: print_spec_db with a populated database
+    // print_spec_db with a populated database
     // -----------------------------------------------------------------
 
     #[test]

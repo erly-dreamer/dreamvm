@@ -460,7 +460,7 @@ fn statistics_scheduler_wall_time_list() {
 }
 
 // ---------------------------------------------------------------------------
-// statistics: wall_clock pair (F-0031)
+// statistics: wall_clock pair
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1335,7 +1335,7 @@ fn system_info_tolerant_timeofday_malformed() {
 }
 
 // ---------------------------------------------------------------------------
-// apply_system_info_value: accumulator tests (F-0006)
+// apply_system_info_value: accumulator tests
 //
 // These verify the primary consumer-facing API for the multi-call
 // system_info_many pattern. Without these tests, a mis-keyed variant in the
@@ -1401,7 +1401,7 @@ fn apply_system_info_value_wrong_variant_is_noop() {
 }
 
 // ---------------------------------------------------------------------------
-// Decoder u64->u32 overflow guard (F-0003)
+// Decoder u64->u32 overflow guard
 //
 // OTP returns non_neg_integer() for logical_processors, which can in theory
 // be > u32::MAX. Without the bounds check the decoder would silently truncate,
@@ -1458,7 +1458,7 @@ fn cpu_quota_u64_overflow_is_rejected() {
 }
 
 // ---------------------------------------------------------------------------
-// decode_string: non-integer charlist element surfaces as DecodeKey (F-0010)
+// decode_string: non-integer charlist element surfaces as DecodeKey
 //
 // The silent `_ => {}` drop allowed malformed charlists to produce truncated
 // strings. A charlist element that is neither SmallInteger nor Integer
