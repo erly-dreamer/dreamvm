@@ -429,23 +429,25 @@ Open questions.
   closing the "we always have to use IPs" cut documented
   under `AHost` above. See Open question 1.
 - **`CombinedStrategy { inner: Vec<Box<dyn
-  DiscoveryStrategy>> }`.** Tool-builder test: a deployment
-  with a static bootstrap list *plus* DNS-discovered nodes
-  (the bootstrap nodes seed the cluster, DNS adds new pods
-  as they come up) is a common shape, and instantiating two
-  strategies plus merging their diffs in consumer code is
-  boilerplate. Engineering reason for deferral: the
-  merge semantics need explicit design (additive-only?
-  conflict resolution when two strategies disagree on
-  steady? union vs intersection on `removed`?), and the
-  trait-object cost is real (one heap allocation per inner
-  strategy plus dynamic dispatch on every poll). Designing
-  the shape before a consumer profile names which semantics
-  they want is the kind of speculative work the stewardship
-  doc warns against. Trigger: a consumer surfaces the
-  bootstrap-plus-dynamic pattern often enough that the
-  in-tree shape earns its place. Open question 4 retains
-  the same point at the design level.
+  DiscoveryStrategy>> }`.** In-domain, must-build-before-ready
+  (belongs in pending implementation, not deferred). A deployment
+  with a static bootstrap list *plus* DNS-discovered nodes (the
+  bootstrap nodes seed the cluster, DNS adds new pods as they come
+  up) is a common shape; making consumers instantiate two
+  strategies and merge diffs by hand is an incomplete discovery
+  surface. The obvious shape ships now: **additive union** -- a
+  peer reported by *any* inner strategy is present, and a peer is
+  `removed` only when *no* inner strategy still reports it. That is
+  safe (additive; it cannot flap a peer one strategy still sees)
+  and complete for the common case. Conflict resolution when
+  strategies actively disagree on `steady` is a documented
+  refinement, not a blocker -- pre-1.0, ship additive-union and
+  refine if a consumer hits a genuine disagreement case. The
+  trait-object cost (one heap allocation per inner strategy plus
+  dynamic dispatch per poll) is real but cold-path -- discovery
+  polls are infrequent -- and named in the perf budget. Open
+  question 4 tracks the conflict-resolution refinement, not the
+  base shape.
 
 ## Definition of done for v0.1
 

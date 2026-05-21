@@ -686,14 +686,15 @@ deferred for concrete engineering reasons.
   builders maintaining many short-lived connections to the
   same peer (e.g. a sampling probe that disconnects/reconnects),
   PSK resumption skips the asymmetric handshake. Engineering
-  reason: rustls's resumption API is non-trivial (session
-  cache trait, ticket lifetime config, PSK identity hint)
-  and the ergonomic right-shape for a tool builder hasn't
-  been worked out. Out-of-domain alternative considered:
-  "use a long-lived `TlsDistConnection` and skip reconnect"
-  -- valid for steady-state RPC but doesn't help probes.
-  Lands when a consumer with the reconnect-loop shape
-  surfaces.
+  reason (genuine blocker): rustls's resumption API is non-trivial
+  -- a session-cache trait implementation, ticket-lifetime
+  configuration, and PSK identity-hint handling, each carrying
+  correctness obligations -- and that integration is the unbuilt
+  work, not a missing consumer. Out-of-domain alternative
+  considered: "use a long-lived `TlsDistConnection` and skip
+  reconnect" -- valid for steady-state RPC but doesn't help probes.
+  Unblocks when the rustls session-cache integration is built; no
+  consumer dependency.
 
 ## Definition of done for v0.1
 

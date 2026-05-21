@@ -350,10 +350,14 @@ node satisfy these invariants by construction.
   Snapshot>` is the obvious extension), and the analyzer
   iterates per node. Multi-node modelling is a follow-on
   enhancement, not a v0.1 closure bullet.
-- **`erlang:check_process_code/3` (with `RequestId`).** OTP-21+
-  added an asynchronous variant. Static modelling of async
-  predicate calls is out of scope; we model the synchronous
-  rules. Lands when a consumer surfaces a real need.
+- **`erlang:check_process_code/3` (with `RequestId`).** Out of
+  domain (permanent). OTP-21+ added an asynchronous variant; this
+  crate models the *synchronous* code-server state machine (the
+  static load / purge / check rules), and an async request-id
+  round-trip is runtime request/reply behaviour orthogonal to
+  static-snapshot modelling -- it belongs to a live/runtime
+  surface, not the static model. The synchronous
+  `check_process_code/2` rules are modelled.
 - **Trapping during purge.** `code:purge/1` can in principle
   be interrupted. Static modelling of trap behaviour is
   beyond v0.1's complexity budget. The model treats purges
