@@ -109,6 +109,16 @@ pub enum BeamError {
     /// `build_line_table/2` in `lib/compiler/src/beam_asm.erl`);
     /// higher values are reserved for future OTP revisions.
     UnsupportedLineTableVersion(u32),
+    /// A `tag_a` file-index in the Line chunk's item stream referenced a
+    /// filename slot beyond the declared `num_fnames`. Wire indices are
+    /// 1-based; valid range is `1..=num_fnames`. Callers indexing the
+    /// `files` vector by `entry.file_index` would otherwise panic.
+    LineFileIndexOutOfRange {
+        /// Wire `tag_a` value that was out of range (1-based).
+        wire_index: u32,
+        /// Number of filenames declared in the Line chunk header.
+        num_fnames: u32,
+    },
 }
 
 /// Errors returned by [`crate::ParsedBeam::encode`].
@@ -205,6 +215,16 @@ impl fmt::Display for BeamError {
                 write!(
                     f,
                     "unsupported Line chunk version {v} (expected 0, per OTP beam_asm.erl)"
+                )
+            }
+            Self::LineFileIndexOutOfRange {
+                wire_index,
+                num_fnames,
+            } => {
+                write!(
+                    f,
+                    "Line chunk tag_a wire index {wire_index} out of range: \
+                     declared num_fnames={num_fnames} (valid: 1..={num_fnames})"
                 )
             }
         }

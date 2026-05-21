@@ -1450,18 +1450,25 @@ fn parse_line_value_exceeds_u32() {
     // Hand-construct a 5-byte tag_i token whose value is 0xFFFFFFFFFF
     // (exceeds u32::MAX). The decoder must reject rather than silently
     // truncate via `as u32`.
+    //
+    // num_fnames=1 so tag_a(1) passes the bounds check and the test
+    // reaches the tag_i overflow path.
     let mut payload: Vec<u8> = Vec::new();
     payload.extend_from_slice(&0u32.to_be_bytes()); // ver
     payload.extend_from_slice(&0u32.to_be_bytes()); // bits
     payload.extend_from_slice(&0u32.to_be_bytes()); // num_instr
     payload.extend_from_slice(&1u32.to_be_bytes()); // num_lines = 1
-    payload.extend_from_slice(&0u32.to_be_bytes()); // num_fnames = 0
-    // tag_a(1) so the file_index is set.
+    payload.extend_from_slice(&1u32.to_be_bytes()); // num_fnames = 1
+    // tag_a(1): wire fname index 1 is within range (1..=1).
     payload.extend(encode_tag_byte(2 /* tag_a */, 1));
     // Hand-built 5-byte tag_i token: first byte = ((5-2) << 5) | tag_i | 0x18
     // = (3 << 5) | 1 | 0x18 = 0x60 | 0x19 = 0x79. Then 5 bytes of 0xFF.
     payload.push(0x79);
     payload.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+    // fname entry: "x.erl" (satisfies num_fnames=1; reached after stream).
+    let name = b"x.erl";
+    payload.extend_from_slice(&(name.len() as u16).to_be_bytes());
+    payload.extend_from_slice(name);
 
     let beam = beam_with_line(&payload);
     let parsed = ParsedBeam::parse(&beam).expect("should parse");
@@ -1487,6 +1494,42 @@ fn parse_line_nbyte_form() {
     assert_eq!(table.entries.len(), 1);
     assert_eq!(table.entries[0].line, 100000);
     assert_eq!(table.entries[0].file_index, 0);
+}
+
+#[test]
+fn parse_line_tag_a_fname_index_out_of_range() {
+    // Header declares num_fnames=2, but the stream contains tag_a(5)
+    // (wire value 5 = 1-based, so 0-based file_index 4) which is beyond
+    // the declared fname table.  The decoder must return a typed error
+    // rather than storing an out-of-range file_index that callers would
+    // panic on when indexing `files`.
+    let mut payload: Vec<u8> = Vec::new();
+    payload.extend_from_slice(&0u32.to_be_bytes()); // ver
+    payload.extend_from_slice(&0u32.to_be_bytes()); // bits
+    payload.extend_from_slice(&0u32.to_be_bytes()); // num_instr
+    payload.extend_from_slice(&1u32.to_be_bytes()); // num_lines = 1
+    payload.extend_from_slice(&2u32.to_be_bytes()); // num_fnames = 2
+    // tag_a(5): wire fname index 5, but only 2 fnames declared (valid: 1..=2).
+    payload.extend(encode_tag_byte(2 /* tag_a */, 5));
+    payload.extend(encode_tag_byte(1 /* tag_i */, 10)); // tag_i(10)
+    // Two fnames to satisfy the header (but tag_a(5) is still out of range).
+    for name in &["a.erl", "b.erl"] {
+        let b = name.as_bytes();
+        payload.extend_from_slice(&(b.len() as u16).to_be_bytes());
+        payload.extend_from_slice(b);
+    }
+
+    let beam = beam_with_line(&payload);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    let result = parsed.lines().expect("Line chunk should be present");
+    assert!(
+        matches!(
+            result,
+            Err(BeamError::LineFileIndexOutOfRange { wire_index, num_fnames })
+            if wire_index == 5 && num_fnames == 2
+        ),
+        "expected LineFileIndexOutOfRange for tag_a(5) with num_fnames=2, got {result:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------

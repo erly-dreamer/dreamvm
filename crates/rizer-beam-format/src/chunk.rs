@@ -411,7 +411,17 @@ pub(crate) fn decode_line(data: &[u8]) -> Result<LineTable, BeamError> {
                         ),
                     });
                 }
-                current_wire_file = value as u32;
+                // Wire fname indices are 1-based; valid range is 1..=num_fnames.
+                // An index beyond num_fnames would produce an out-of-range
+                // file_index that callers indexing `files` would panic on.
+                let wire_fname = value as u32;
+                if wire_fname as usize > num_fnames {
+                    return Err(BeamError::LineFileIndexOutOfRange {
+                        wire_index: wire_fname,
+                        num_fnames: num_fnames as u32,
+                    });
+                }
+                current_wire_file = wire_fname;
                 pos = next_pos;
 
                 // Consume the required following TAG_I.
