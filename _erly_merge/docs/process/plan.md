@@ -47,40 +47,34 @@ decision. Candidates:
 
 ## Last completed
 
-**Pool connection-liveness + drive-loop consolidation (Tier 1/2).** Four
-follow-ups from the reliability sweep, all landed; full `just preflight`
-green (5802 tests):
+**health_check fidelity + drive-loop consistency follow-ups.** The tail of the
+pool/RPC thread: the items surfaced when discussing what was left after the
+Tier 1/2 consolidation. Full `just preflight` green (98 crates):
 
-- **`Pool::with_liveness_probe`** -- opt-in connect-time verification hook on
-  `Pool<A>` (the sans-io `Adapter` can't health-check generically, so the
-  consumer supplies a probe over the concrete `A`). A failed probe routes
-  through the reconnect path, so a handshake-OK-but-dead connection
-  (net_kernel `up_pending`) is retried, not handed out. Dogfooded in
-  cover-live (connector now just connects; the pool runs the probe).
-- **`driver::health_check` identity** -- replaced the fixed `<node.0.0>`
-  from-pid with a per-connection incarnation slice (mirrors the rizer-rpc
-  fix). **Found + fixed a real bug along the way**: the probe sent gleader
-  `none`, which OTP's `rpc.erl` `set_group_leader/1` rejects with a
-  `function_clause` -- crashing a rex worker on *every* probe (it "worked"
-  only because the crash's `badrpc` reply was accepted as any-inbound). Now
-  `user`. Recorded in `docs/upstream-footguns.md`.
-- **`Pool::with_liveness_probe_interval`** -- periodic probing of a silently
-  -wedged `Up` peer, catching it before net_ticktime (~60s) without lowering
-  net_ticktime. Off by default; reuses the probe; `PeerDownReason::
-  LivenessProbeFailed`; a `last_activity` silence timer (added
-  `MockAdapter::ticking()`).
-- **`rizer-rpc-blocking`** -- new layer-5 crate holding the blocking RPC
-  drive loop once (`drive` + `DriveError<A::Error>`), the rizer-rpc analogue
-  of the rizer-erldist/-blocking split. Migrated all 23 duplicated copies
-  (18 `-live` crates + 3 cover-live + anchor's plain drive) to delegate to
-  it, each mapping `DriveError` into its own error type verbatim; anchor's
-  orphan-aware `drive_install_pending` stays local (different algorithm).
+- **`health_check` matches its own reply** (rizer-erldist-blocking). The probe
+  returned `Ok` on the *first inbound message of any kind* -- which is exactly
+  why the gleader-crash `badrpc` reply read as success. Now it matches the
+  reply against the probe's alias (canonical `ALIAS_SEND`, or legacy `Send` /
+  `SendSender` for pre-alias peers); non-matching messages are ignored, a
+  reply to our alias is alive regardless of payload, no reply -> Timeout.
+  Matters because the probe is now hot (every pooled connect runs it). Direct
+  real-OTP round-trip test added; `health_reply_matches` unit-tested incl. the
+  negative path. Resolved scope-doc Open Q4.
+- **Bad-gleader audit** -- swept the tree for hand-built `{call,M,F,A,Gleader}`
+  rex envelopes; the driver probe was the only one with a literal gleader
+  (fixed earlier). rizer-rpc / eprof / fprof handle the gleader correctly;
+  rizer-node is server-side. Bug class closed.
+- **OtpFixture drive loops** (rizer-otp-harness) migrated to
+  `rizer_rpc_blocking::drive` -- the last RPC-drive loops outside anchor's
+  orphan-aware variant. `wait_for_registered_name` and `load_binary` keep
+  their retry/sentinel logic on top; behaviour preserved (eprof + cover-live
+  realotp pass).
 
-Each chunk fresh-eyes reviewed (Tier-1 diff; periodic probe; the new crate);
-the 18-crate mechanical migration was delegated and verified by preflight +
-grep audit + spot-checks rather than a separate review. (Preceding chunk: the
-real-OTP reliability + identity-fidelity sweep that resolved every flaky/slow
-`#[ignore]` and surfaced these follow-ups -- see git history.)
+Preceding chunk (git history): the Tier 1/2 pool-liveness + drive-loop
+consolidation -- `Pool::with_liveness_probe` / `with_liveness_probe_interval`,
+the `driver::health_check` per-connection identity + gleader fix, and the new
+**`rizer-rpc-blocking`** crate that holds the blocking RPC drive loop once
+(23 duplicated copies migrated onto it). Each chunk fresh-eyes reviewed.
 
 ## Up next
 
