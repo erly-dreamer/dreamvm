@@ -7,9 +7,7 @@ use std::process::Command;
 
 use serde::Serialize;
 
-use super::shared::{
-    otp_release, render_body, run_command, run_probe, write_oracle_file, xtask_dir,
-};
+use super::shared::{otp_release, render_body, run_command, write_oracle_file, xtask_dir};
 
 // ===========================================================================
 // fprof fixtures + oracle (rizer-fprof differential oracle)
@@ -90,12 +88,23 @@ pub fn gen_fprof_fixtures() -> Result<(), String> {
 #[derive(Serialize)]
 #[serde(tag = "kind")]
 enum FprofOracleEntry {
+    /// Decode-layer oracle: per-tag event counts and per-MFA call counts.
+    /// One entry per fixture. Asserted by `oracle_matches_every_fixture`.
     #[serde(rename = "profile")]
     Profile {
         fixture: String,
         event_count: u32,
         tag_counts: Vec<(String, u32)>,
         top_mfa_calls: Vec<(String, u32)>,
+    },
+    /// Analysis-layer oracle: per-MFA CNT/ACC/OWN from `fprof:analyse/1`.
+    /// One entry per fixture. Asserted by `analysis_oracle_matches_every_fixture`.
+    #[serde(rename = "analysis")]
+    Analysis {
+        fixture: String,
+        /// Per-MFA timings in lexical MFA order.
+        /// Each entry: (mfa_string, cnt, acc_us, own_us).
+        mfa_timings: Vec<(String, u64, i64, i64)>,
     },
 }
 
@@ -137,15 +146,54 @@ pub fn gen_fprof_oracle() -> Result<(), String> {
                 .map(|s| s.to_string())
         })
         .collect::<Result<_, _>>()?;
-    let mut probe_cmd = Command::new("escript");
-    probe_cmd.arg(&probe);
-    let lines = run_probe(probe_cmd, &stdin_lines)?;
 
-    let entries: Vec<FprofOracleEntry> = fixture_paths
-        .iter()
-        .zip(&lines)
-        .map(|(p, line)| parse_fprof_oracle_line(p, line))
-        .collect::<Result<_, _>>()?;
+    // Run the probe; it emits 2 lines per fixture in order:
+    //   <basename>\tprofile\t...
+    //   <basename>\tanalysis\t...
+    // For N fixtures the output is exactly 2*N lines.
+    let all_lines = run_fprof_probe(&probe, &stdin_lines)?;
+
+    // Separate lines by kind; preserve insertion order per kind.
+    let mut profile_lines: Vec<&str> = Vec::new();
+    let mut analysis_lines: Vec<&str> = Vec::new();
+    for line in &all_lines {
+        let kind_start = line.find('\t').map(|i| i + 1).unwrap_or(0);
+        let kind_end = line[kind_start..]
+            .find('\t')
+            .map(|i| kind_start + i)
+            .unwrap_or(line.len());
+        match &line[kind_start..kind_end] {
+            "profile" => profile_lines.push(line),
+            "analysis" => analysis_lines.push(line),
+            _ => {}
+        }
+    }
+
+    if profile_lines.len() != fixture_paths.len() {
+        return Err(format!(
+            "expected {} profile lines from probe, got {}",
+            fixture_paths.len(),
+            profile_lines.len()
+        ));
+    }
+
+    let mut entries: Vec<FprofOracleEntry> = Vec::new();
+    for (i, fixture_path) in fixture_paths.iter().enumerate() {
+        let fixture = fixture_path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("unknown")
+            .to_string();
+
+        entries.push(parse_fprof_profile_line(fixture_path, profile_lines[i])?);
+
+        if let Some(&al) = analysis_lines.get(i) {
+            entries.push(parse_fprof_analysis_line(&fixture, al)?);
+        } else {
+            eprintln!("gen-fprof-oracle: no analysis line for {fixture}, skipping");
+        }
+    }
 
     let header = format!(
         "# fprof_oracle.toml -- committed differential oracle for rizer-fprof\n\
@@ -159,10 +207,12 @@ pub fn gen_fprof_oracle() -> Result<(), String> {
          # Fixtures:    crates/rizer-fprof/tests/fixtures/\n\
          #\n\
          # Schema:\n\
-         #   kind = \"profile\" -- one per fixture; fields:\n\
+         #   kind = \"profile\" -- one per fixture; decode-layer oracle.\n\
          #     fixture, event_count,\n\
          #     tag_counts: list of (tag-name, count) sorted by tag,\n\
-         #     top_mfa_calls: top 20 MFAs by call count, sorted lex.\n",
+         #     top_mfa_calls: top 20 MFAs by call count, sorted lex.\n\
+         #   kind = \"analysis\" -- one per fixture; analysis-layer oracle.\n\
+         #     fixture, mfa_timings: (mfa, cnt, acc_us, own_us) sorted lex.\n",
     );
 
     let count = entries.len();
@@ -175,7 +225,49 @@ pub fn gen_fprof_oracle() -> Result<(), String> {
     Ok(())
 }
 
-fn parse_fprof_oracle_line(fixture_path: &Path, line: &str) -> Result<FprofOracleEntry, String> {
+/// Run the fprof probe and collect all output lines (2 per fixture).
+/// Unlike `run_probe`, does not enforce a 1:1 line count.
+fn run_fprof_probe(probe: &std::path::Path, stdin_lines: &[String]) -> Result<Vec<String>, String> {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let mut child = Command::new("escript")
+        .arg(probe)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawning fprof probe: {e}"))?;
+
+    {
+        let stdin = child
+            .stdin
+            .as_mut()
+            .ok_or_else(|| "probe stdin not piped".to_string())?;
+        for line in stdin_lines {
+            writeln!(stdin, "{line}").map_err(|e| format!("writing to probe stdin: {e}"))?;
+        }
+    }
+
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("waiting for fprof probe: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("fprof probe exited non-zero: {}", stderr.trim()));
+    }
+
+    let stdout =
+        String::from_utf8(out.stdout).map_err(|e| format!("probe output not UTF-8: {e}"))?;
+    let lines: Vec<String> = stdout
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(|l| l.to_string())
+        .collect();
+    Ok(lines)
+}
+
+fn parse_fprof_profile_line(fixture_path: &Path, line: &str) -> Result<FprofOracleEntry, String> {
     let parts: Vec<&str> = line.split('\t').collect();
     if parts.len() < 2 {
         return Err(format!(
@@ -216,6 +308,79 @@ fn parse_fprof_oracle_line(fixture_path: &Path, line: &str) -> Result<FprofOracl
         tag_counts,
         top_mfa_calls,
     })
+}
+
+fn parse_fprof_analysis_line(fixture: &str, line: &str) -> Result<FprofOracleEntry, String> {
+    // Format: <basename>\tanalysis\t<mfa_timings>
+    // mfa_timings = "Mod:Fun/A:cnt=C,acc=A,own=O|..."
+    let parts: Vec<&str> = line.split('\t').collect();
+    if parts.len() < 3 {
+        return Err(format!("analysis line too short for {fixture}: {line:?}"));
+    }
+    if parts[1] != "analysis" {
+        return Err(format!(
+            "expected 'analysis' kind for {fixture}, got {:?}: {line:?}",
+            parts[1]
+        ));
+    }
+    let mfa_timings =
+        parse_mfa_timings(parts[2]).map_err(|e| format!("mfa_timings for {fixture}: {e}"))?;
+    Ok(FprofOracleEntry::Analysis {
+        fixture: fixture.to_string(),
+        mfa_timings,
+    })
+}
+
+/// Parse "|"-separated MFA timing entries.
+/// Each entry: "Mod:Fun/A:cnt=C,acc=A,own=O"
+fn parse_mfa_timings(s: &str) -> Result<Vec<(String, u64, i64, i64)>, String> {
+    if s.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for entry in s.split('|') {
+        // entry = "Mod:Fun/A:cnt=C,acc=A,own=O"
+        // Find the last ':' that separates the MFA from the timing fields.
+        // MFA itself can contain ':' (e.g. "erlang:demonitor/1").
+        // The timing part is "cnt=C,acc=A,own=O".
+        // Strategy: split on '|' gives entries; for each entry find
+        // ":cnt=" as the separator between MFA and timings.
+        let sep = ":cnt=";
+        let pos = entry
+            .find(sep)
+            .ok_or_else(|| format!("missing ':cnt=' separator in {entry:?}"))?;
+        let mfa_str = entry[..pos].to_string();
+        let timing_str = &entry[pos + 1..]; // "cnt=C,acc=A,own=O"
+        let kvs = parse_timing_kvs(timing_str)?;
+        let cnt = kvs
+            .get("cnt")
+            .copied()
+            .ok_or_else(|| format!("missing cnt in {entry:?}"))? as u64;
+        let acc = kvs
+            .get("acc")
+            .copied()
+            .ok_or_else(|| format!("missing acc in {entry:?}"))? as i64;
+        let own = kvs
+            .get("own")
+            .copied()
+            .ok_or_else(|| format!("missing own in {entry:?}"))? as i64;
+        out.push((mfa_str, cnt, acc, own));
+    }
+    Ok(out)
+}
+
+fn parse_timing_kvs(s: &str) -> Result<std::collections::HashMap<&str, i64>, String> {
+    let mut map = std::collections::HashMap::new();
+    for kv in s.split(',') {
+        let (k, v) = kv
+            .split_once('=')
+            .ok_or_else(|| format!("missing '=' in {kv:?}"))?;
+        let n: i64 = v
+            .parse()
+            .map_err(|e| format!("non-integer value for {k}: {e}"))?;
+        map.insert(k, n);
+    }
+    Ok(map)
 }
 
 /// Parse "key1=N1,key2=N2,..." into a Vec<(String, u32)> in

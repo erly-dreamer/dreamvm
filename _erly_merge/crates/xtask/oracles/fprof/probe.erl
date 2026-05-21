@@ -16,6 +16,17 @@
 %%   top_mfa_calls   = "Mod1:Fun1/Arity1=N1,..." sorted lex by
 %%                     MFA string, top 20 by count.
 %%
+%% It also emits one additional TSV line per fixture for the
+%% analysis oracle:
+%%
+%%   <basename>\tanalysis\t<mfa_timings>
+%%
+%% Where:
+%%   mfa_timings = "Mod:Fun/A:cnt=C,acc=A,own=O|..." one entry
+%%                 per MFA, sorted lexically by MFA string.
+%%                 Times are in whole microseconds (OTP internal
+%%                 representation; display is ms via *0.001).
+%%
 %% On error:
 %%   <basename>\terror:<class>:<reason>
 
@@ -75,7 +86,102 @@ probe_trace(Path, Basename) ->
     TagStr = render_counts(TagCounts),
     MfaStr = render_top_mfa(MfaCalls, 20),
     io:format("~s\tprofile\t~b\t~s\t~s~n",
-              [Basename, EventCount, TagStr, MfaStr]).
+              [Basename, EventCount, TagStr, MfaStr]),
+    %% Also emit the analysis oracle line.
+    probe_analysis(Path, Basename).
+
+probe_analysis(Path, Basename) ->
+    %% Load the trace into fprof and run analyse to get per-MFA
+    %% CNT/ACC/OWN in microseconds.
+    %%
+    %% fprof:profile loads the trace into fprof's internal ETS table.
+    %% fprof:analyse writes Erlang terms to a file (parseable with
+    %% file:consult/1). We use {totals, true}, {details, false},
+    %% no_callers to get per-MFA global aggregates only.
+    %%
+    %% Time values in the analyse output are in milliseconds (floats);
+    %% multiply by 1000 and round to recover the exact integer
+    %% microseconds that OTP stores internally.
+    TmpFile = temp_analysis_file(),
+    try
+        ok = fprof:profile([{file, Path}]),
+        ok = fprof:analyse([{dest, TmpFile},
+                            no_callers,
+                            {totals, true},
+                            {details, false},
+                            {sort, acc}]),
+        {ok, Terms} = file:consult(TmpFile),
+        Entries = extract_mfa_timings(Terms),
+        TimingStr = render_mfa_timings(Entries),
+        io:format("~s\tanalysis\t~s~n", [Basename, TimingStr])
+    after
+        file:delete(TmpFile)
+    end.
+
+temp_analysis_file() ->
+    Rand = erlang:unique_integer([positive]),
+    Dir = case os:getenv("TMPDIR") of
+        false -> "/tmp";
+        D -> D
+    end,
+    filename:join(Dir, io_lib:format("fprof_oracle_~w.txt", [Rand])).
+
+%% Extract per-MFA timings from the file:consult/1 output of
+%% fprof:analyse. Terms is a list of Erlang terms from the analysis
+%% file.
+%%
+%% The analysis file structure (with no_callers, totals=true,
+%% details=false) is:
+%%   {analysis_options, [...]}.              -- first term
+%%   [{totals, TotalCnt, TotalAcc, TotalOwn}].  -- totals header
+%%   {MFA, Cnt, AccMs, OwnMs}.              -- one per function
+%%   ...
+%%
+%% We skip the analysis_options and the totals header, then collect
+%% the MFA tuples.
+extract_mfa_timings(Terms) ->
+    lists:filtermap(
+        fun(Term) ->
+            case Term of
+                {{M,F,A}, Cnt, AccMs, OwnMs}
+                    when is_atom(M), is_atom(F), is_integer(A),
+                         is_integer(Cnt),
+                         (is_float(AccMs) orelse is_integer(AccMs)),
+                         (is_float(OwnMs) orelse is_integer(OwnMs)) ->
+                    MfaStr = io_lib:format("~s:~s/~w",
+                                           [atom_to_list(M),
+                                            atom_to_list(F),
+                                            A]),
+                    AccUs = ms_to_us(AccMs),
+                    OwnUs = ms_to_us(OwnMs),
+                    {true, {lists:flatten(MfaStr), Cnt, AccUs, OwnUs}};
+                _ ->
+                    false
+            end
+        end,
+        Terms).
+
+%% Convert milliseconds (float or integer from fprof:analyse output)
+%% to microseconds (integer). OTP stores time as integer microseconds
+%% and displays as ms via *0.001; round(Ms * 1000) recovers the exact
+%% integer.
+ms_to_us(Ms) when is_float(Ms) ->
+    round(Ms * 1000);
+ms_to_us(Ms) when is_integer(Ms) ->
+    Ms * 1000.
+
+%% Render per-MFA timings as a "|"-separated string, sorted
+%% lexically by MFA string for a stable oracle.
+%%
+%%   "erlang:demonitor/1:cnt=1,acc=1,own=1|fprof_worker:is_prime/2:cnt=2207,acc=..."
+render_mfa_timings(Entries) ->
+    %% Sort lexically by MFA string.
+    Sorted = lists:sort(fun({K1,_,_,_},{K2,_,_,_}) -> K1 =< K2 end,
+                        Entries),
+    Parts = [io_lib:format("~s:cnt=~w,acc=~w,own=~w",
+                           [MfaStr, Cnt, AccUs, OwnUs])
+             || {MfaStr, Cnt, AccUs, OwnUs} <- Sorted],
+    string:join([lists:flatten(P) || P <- Parts], "|").
 
 drain_records(Acc) ->
     receive

@@ -9,10 +9,12 @@
 # Fixtures:    crates/rizer-fprof/tests/fixtures/
 #
 # Schema:
-#   kind = "profile" -- one per fixture; fields:
+#   kind = "profile" -- one per fixture; decode-layer oracle.
 #     fixture, event_count,
 #     tag_counts: list of (tag-name, count) sorted by tag,
 #     top_mfa_calls: top 20 MFAs by call count, sorted lex.
+#   kind = "analysis" -- one per fixture; analysis-layer oracle.
+#     fixture, mfa_timings: (mfa, cnt, acc_us, own_us) sorted lex.
 
 [[entry]]
 kind = "profile"
@@ -20,6 +22,11 @@ fixture = "prime-fold-typical"
 event_count = 4910
 tag_counts = [["call", 3855], ["gc_minor_end", 16], ["gc_minor_start", 16], ["in", 5], ["out", 5], ["return_to", 1013]]
 top_mfa_calls = [["erlang:demonitor/1", 1], ["erlang:ensure_tracer_module_loaded/2", 1], ["erlang:monitor/2", 1], ["erlang:put/2", 3], ["erlang:trace/3", 1], ["erlang:trace_delivered/1", 1], ["erlang:whereis/1", 1], ["erts_internal:trace/3", 1], ["fprof:call/1", 1], ["fprof:handle_req/3", 1], ["fprof:just_call/2", 1], ["fprof:reply/2", 1], ["fprof:server_loop/1", 1], ["fprof:trace/1", 1], ["fprof:trace_off/0", 1], ["fprof_worker:count_if_prime/2", 500], ["fprof_worker:is_prime/1", 500], ["fprof_worker:is_prime/2", 2207], ["lists:foldl_1/3", 500], ["lists:seq_loop/3", 126]]
+
+[[entry]]
+kind = "analysis"
+fixture = "prime-fold-typical"
+mfa_timings = [["erlang:demonitor/1", 1, 2, 2], ["erlang:ensure_tracer_module_loaded/2", 1, 3, 2], ["erlang:monitor/2", 1, 1, 1], ["erlang:put/2", 3, 4, 4], ["erlang:trace/3", 1, 5, 2], ["erlang:trace_delivered/1", 1, 1, 1], ["erlang:whereis/1", 1, 1, 1], ["erts_internal:trace/3", 1, 0, 0], ["fprof:call/1", 1, 19, 2], ["fprof:handle_req/3", 1, 4935, 5], ["fprof:just_call/2", 1, 4906, 7], ["fprof:reply/2", 1, 3, 3], ["fprof:server_loop/1", 1, 4922, 5], ["fprof:trace/1", 1, 20, 1], ["fprof:trace_off/0", 1, 10, 3], ["fprof:trace_on/3", 0, 14, 2], ["fprof_worker:count_if_prime/2", 500, 3729, 1007], ["fprof_worker:is_prime/1", 500, 2717, 503], ["fprof_worker:is_prime/2", 2207, 2211, 2208], ["fprof_worker:run/0", 1, 4883, 3], ["gen_fprof_fixtures_erl__escript__1779__349767__925425__4354:run/2", 0, 4906, 1], ["lists:foldl/3", 1, 4744, 2], ["lists:foldl_1/3", 500, 4739, 1006], ["lists:foreach_1/2", 1, 10, 10], ["lists:keyfind/3", 1, 1, 1], ["lists:seq/2", 1, 136, 1], ["lists:seq_loop/3", 126, 135, 129]]
 
 [[entry]]
 kind = "profile"

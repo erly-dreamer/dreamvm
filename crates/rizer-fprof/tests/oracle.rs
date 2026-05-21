@@ -4,11 +4,16 @@
 //! fixture and emits per-tag and per-MFA-call counts. We open
 //! the same fixture with `rizer_fprof::open`, collapse the
 //! decoded events the same way, and compare entry-for-entry.
+//!
+//! `kind = "analysis"` entries carry `mfa_timings` captured from
+//! real `fprof:analyse/1` output (cnt, acc_us, own_us per MFA).
+//! The differential asserts `FprofAnalysis::compute` reproduces
+//! those numbers exactly, per ADR 0008.
 
 use std::fs;
 use std::path::PathBuf;
 
-use rizer_fprof::{FprofEvent, FprofMfa, GcKind, open};
+use rizer_fprof::{FprofAnalysis, FprofEvent, FprofMfa, GcKind, open};
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
@@ -25,6 +30,16 @@ enum OracleEntry {
         event_count: u32,
         tag_counts: Vec<(String, u32)>,
         top_mfa_calls: Vec<(String, u32)>,
+    },
+    /// Analysis-layer oracle: per-MFA timings from `fprof:analyse/1`.
+    ///
+    /// Each element of `mfa_timings` is `[mfa_string, cnt, acc_us, own_us]`.
+    /// Times are integer microseconds (OTP's internal representation;
+    /// OTP displays them as `acc * 0.001` milliseconds).
+    #[serde(rename = "analysis")]
+    Analysis {
+        fixture: String,
+        mfa_timings: Vec<(String, u64, i64, i64)>,
     },
 }
 
@@ -44,43 +59,118 @@ fn oracle_matches_every_fixture() {
     assert!(!oracle.entry.is_empty(), "oracle TOML must contain entries");
 
     for entry in &oracle.entry {
-        let OracleEntry::Profile {
-            fixture,
-            event_count,
-            tag_counts,
-            top_mfa_calls,
-        } = entry;
-
-        let path = fixtures_dir().join(fixture).join("fprof.trace");
-        let profile = open(&path).unwrap_or_else(|e| panic!("opening {fixture}: {e}"));
-        let events = profile.events();
-
-        assert_eq!(
-            events.len() as u32,
-            *event_count,
-            "{fixture}: event count mismatch (ours={} oracle={})",
-            events.len(),
-            event_count
-        );
-
-        let our_tags = tally_tags(events);
-        for (tag, oracle_count) in tag_counts {
-            let our_count = our_tags.get(tag.as_str()).copied().unwrap_or(0);
-            assert_eq!(
-                our_count, *oracle_count,
-                "{fixture}: tag `{tag}` count mismatch (ours={our_count} oracle={oracle_count})"
-            );
-        }
-
-        let our_mfa = tally_mfa_calls(events);
-        for (mfa_str, oracle_count) in top_mfa_calls {
-            let our_count = our_mfa.get(mfa_str.as_str()).copied().unwrap_or(0);
-            assert_eq!(
-                our_count, *oracle_count,
-                "{fixture}: MFA `{mfa_str}` call count mismatch (ours={our_count} oracle={oracle_count})"
-            );
+        match entry {
+            OracleEntry::Profile {
+                fixture,
+                event_count,
+                tag_counts,
+                top_mfa_calls,
+            } => {
+                assert_profile(fixture, *event_count, tag_counts, top_mfa_calls);
+            }
+            OracleEntry::Analysis {
+                fixture,
+                mfa_timings,
+            } => {
+                assert_analysis(fixture, mfa_timings);
+            }
         }
     }
+}
+
+fn assert_profile(
+    fixture: &str,
+    event_count: u32,
+    tag_counts: &[(String, u32)],
+    top_mfa_calls: &[(String, u32)],
+) {
+    let path = fixtures_dir().join(fixture).join("fprof.trace");
+    let profile = open(&path).unwrap_or_else(|e| panic!("opening {fixture}: {e}"));
+    let events = profile.events();
+
+    assert_eq!(
+        events.len() as u32,
+        event_count,
+        "{fixture}: event count mismatch (ours={} oracle={})",
+        events.len(),
+        event_count
+    );
+
+    let our_tags = tally_tags(events);
+    for (tag, oracle_count) in tag_counts {
+        let our_count = our_tags.get(tag.as_str()).copied().unwrap_or(0);
+        assert_eq!(
+            our_count, *oracle_count,
+            "{fixture}: tag `{tag}` count mismatch (ours={our_count} oracle={oracle_count})"
+        );
+    }
+
+    let our_mfa = tally_mfa_calls(events);
+    for (mfa_str, oracle_count) in top_mfa_calls {
+        let our_count = our_mfa.get(mfa_str.as_str()).copied().unwrap_or(0);
+        assert_eq!(
+            our_count, *oracle_count,
+            "{fixture}: MFA `{mfa_str}` call count mismatch (ours={our_count} oracle={oracle_count})"
+        );
+    }
+}
+
+/// Assert `FprofAnalysis::compute` matches OTP's `fprof:analyse/1` output.
+///
+/// For each `(mfa_string, cnt, acc_us, own_us)` entry captured by the probe:
+/// - Parse the MFA string back to `FprofMfa`.
+/// - Assert rizer's `(cnt, acc, own)` equals the oracle's values exactly.
+///
+/// Pseudo-functions (`suspend`, `garbage_collect`) are excluded from the
+/// oracle's `mfa_timings` (the probe only extracts `{M,F,A}` tuples from
+/// the fprof analysis file); they are not asserted here.
+fn assert_analysis(fixture: &str, mfa_timings: &[(String, u64, i64, i64)]) {
+    let path = fixtures_dir().join(fixture).join("fprof.trace");
+    let profile = open(&path).unwrap_or_else(|e| panic!("opening {fixture}: {e}"));
+    let analysis = FprofAnalysis::compute(profile.events());
+
+    // Build a sorted list of (mfa_string, (cnt, acc, own)) from our output
+    // for error messages.
+    let mut our_sorted: Vec<(String, u64, i64, i64)> = analysis
+        .iter_mfa()
+        .map(|(mfa, t)| (format_mfa(mfa), t.cnt, t.acc, t.own))
+        .collect();
+    our_sorted.sort_by(|a, b| a.0.cmp(&b.0));
+
+    // Collect all mismatches before panicking so we see the full picture.
+    let mut all_mismatches: Vec<String> = Vec::new();
+    for (mfa_str, oracle_cnt, oracle_acc, oracle_own) in mfa_timings {
+        let key = parse_mfa(mfa_str)
+            .unwrap_or_else(|| panic!("{fixture}: could not parse oracle MFA string `{mfa_str}`"));
+
+        let our_timing = analysis.mfa(&key);
+        let (our_cnt, our_acc, our_own) = match our_timing {
+            Some(t) => (t.cnt, t.acc, t.own),
+            None => (0, 0, 0),
+        };
+
+        let cnt_ok = our_cnt == *oracle_cnt;
+        let acc_ok = our_acc == *oracle_acc;
+        let own_ok = our_own == *oracle_own;
+        if !cnt_ok || !acc_ok || !own_ok {
+            let mut parts = Vec::new();
+            if !cnt_ok {
+                parts.push(format!("cnt ours={our_cnt} oracle={oracle_cnt}"));
+            }
+            if !acc_ok {
+                parts.push(format!("acc ours={our_acc} oracle={oracle_acc}"));
+            }
+            if !own_ok {
+                parts.push(format!("own ours={our_own} oracle={oracle_own}"));
+            }
+            all_mismatches.push(format!("  {mfa_str}: {}", parts.join(", ")));
+        }
+    }
+    assert!(
+        all_mismatches.is_empty(),
+        "{fixture}: analysis mismatches:\n{}",
+        all_mismatches.join("\n")
+    );
 }
 
 /// Group events by their tag-name in the same vocabulary the
@@ -136,4 +226,29 @@ fn format_mfa(mfa: &FprofMfa) -> String {
         mfa.function.as_str(),
         mfa.arity
     )
+}
+
+/// Parse an MFA string of the form `"module:function/arity"` back to
+/// `FprofMfa`. Returns `None` if the string does not match that shape.
+fn parse_mfa(s: &str) -> Option<FprofMfa> {
+    use rizer_symbols::Atom;
+
+    // Split on the last `/` to separate the arity.
+    let slash = s.rfind('/')?;
+    let arity: u32 = s[slash + 1..].parse().ok()?;
+    let mf = &s[..slash];
+
+    // Split on the first `:` to separate module and function.
+    let colon = mf.find(':')?;
+    let module_str = &mf[..colon];
+    let function_str = &mf[colon + 1..];
+
+    let module = Atom::from_utf8(module_str.as_bytes()).ok()?;
+    let function = Atom::from_utf8(function_str.as_bytes()).ok()?;
+
+    Some(FprofMfa {
+        module,
+        function,
+        arity,
+    })
 }

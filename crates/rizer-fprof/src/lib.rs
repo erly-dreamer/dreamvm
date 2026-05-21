@@ -24,6 +24,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod analysis;
 mod error;
 mod event;
 mod flags;
@@ -31,6 +32,7 @@ mod parse;
 mod profile;
 mod stream;
 
+pub use analysis::{FprofAnalysis, MfaTiming};
 pub use error::FprofError;
 pub use event::{FprofEvent, FprofMfa, FprofMfaArgs, GcKind};
 pub use flags::ObservedFlags;

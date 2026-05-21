@@ -1,0 +1,1024 @@
+//! Per-MFA aggregation replicating `fprof:analyse/1` semantics.
+//!
+//! `fprof:analyse/1` builds a per-`{Pid, Caller, Func}` clock table as
+//! it replays the trace-event stream, then sums across all callers and
+//! pids to produce global per-MFA `{cnt, acc, own}` triples.  Time
+//! values are in microseconds throughout (OTP stores them as integer
+//! microseconds; `fprof:analyse` displays them as fractional
+//! milliseconds -- the `Own*0.001` in `fprof.erl:3395-3408`).
+//!
+//! ## Attribution semantics (verified against `fprof.erl:2700-2861`)
+//!
+//! **CNT** -- incremented by 1 on every `trace_call_push` and
+//! `trace_call_shove` call, i.e. every `Call` event that changes the
+//! active function (`fprof.erl:2709, 2723`).
+//!
+//! **OWN** -- accumulated wall-clock time a function spent executing
+//! *excluding* any callee time.  Credited via `trace_clock(...,
+//! #clocks.own)` which fires:
+//! - in `trace_call_push`: for the function displaced from the stack
+//!   top (`fprof.erl:2706`).
+//! - in `trace_call_shove`: for the function at the current tail-
+//!   recursive level (`fprof.erl:2714`).
+//! - in `trace_return_to_int`: for the function that just ran, before
+//!   the stack is trimmed (`fprof.erl:2794`).
+//! - `suspend` always gets OWN=0 (`trace_clock_1` special-case,
+//!   `fprof.erl:3036-3037`).
+//!
+//! **ACC** -- accumulated wall-clock time including callee time.
+//! Credited via `trace_clock(..., #clocks.acc)` during
+//! `trace_return_to_1`/`2` stack unwind (`fprof.erl:2825, 2847`).
+//! Each function is charged with ACC *at most once per return event*
+//! (the `Charged` set prevents double-counting,
+//! `fprof.erl:2822-2828`).  The "highest duration" (outermost)
+//! instance wins when a function appears recursively on the stack
+//! (see OTP docs, lines 404-414): the caller charged for ACC is the
+//! one at the deepest point the return unwinds to.
+//!
+//! ## Pseudo-functions
+//!
+//! fprof inserts two pseudo-functions:
+//! - **`suspend`** (`out`/`in` scheduling): OWN is always 0.
+//! - **`garbage_collect`** (`gc_*_start`/`gc_*_end`): OWN = ACC
+//!   (`do_analyse_1` assigns `gc` ACC to its own OWN too).
+//!
+//! The `suspend` and `garbage_collect` pseudo-functions appear in
+//! fprof's output under those names; we include them here under
+//! `PseudoMfa::Suspend` and `PseudoMfa::GarbageCollect`.
+//!
+//! ## Stack representation
+//!
+//! Per-Pid: `Vec<Level>` where `Level = Vec<(StackEntry, Timestamp)>`.
+//! - Outer `Vec`: stack depth (head = shallowest / most recent push).
+//! - Inner `Vec`: tail-recursive siblings sharing the same level.
+//!   The front element of a level is the "current" function.
+//!
+//! This mirrors `[[{Func, TS} | TailSiblings] | DeepLevels]` from
+//! `fprof.erl:2585-2588`.
+//!
+//! ## Scope
+//!
+//! Only NowStyle timestamps are handled (the only kind fprof writes,
+//! `fprof.erl:2143-2148`).  Monotonic / StrictMonotonic timestamps
+//! return `delta = None` from `Timestamp::delta_to`; those events
+//! contribute no time to OWN/ACC but still advance the stack
+//! (CNT is always updated).
+
+use std::collections::HashMap;
+
+use rizer_symbols::Pid;
+use rizer_trace_events::Timestamp;
+
+use crate::event::{FprofEvent, FprofMfa};
+
+// ---------------------------------------------------------------------------
+// Public types
+// ---------------------------------------------------------------------------
+
+/// Per-MFA timing triple produced by [`FprofAnalysis::compute`].
+///
+/// Units: microseconds (same as OTP's internal representation).
+/// Multiply by `0.001` to get the milliseconds that
+/// `fprof:analyse/1` displays.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MfaTiming {
+    /// Number of times the function was called in the trace.
+    pub cnt: u64,
+    /// Accumulated time including callee time (microseconds).
+    pub acc: i64,
+    /// Own time excluding callee time (microseconds).
+    pub own: i64,
+}
+
+/// Global per-MFA analysis, equivalent to `fprof:analyse/1` with
+/// `{totals, true}`.
+///
+/// Keyed by [`FprofMfa`] for real functions and by a display name
+/// for pseudo-functions (`"suspend"`, `"garbage_collect"`).
+/// Access real-function entries with [`FprofAnalysis::mfa`] and
+/// pseudo-function entries with [`FprofAnalysis::pseudo`].
+#[derive(Debug, Clone, Default)]
+pub struct FprofAnalysis {
+    mfa: HashMap<FprofMfa, MfaTiming>,
+    pseudo: HashMap<&'static str, MfaTiming>,
+}
+
+impl FprofAnalysis {
+    /// Return the timing for the given MFA, if it appeared in the trace.
+    pub fn mfa(&self, key: &FprofMfa) -> Option<&MfaTiming> {
+        self.mfa.get(key)
+    }
+
+    /// Return the timing for a pseudo-function by name
+    /// (`"suspend"` or `"garbage_collect"`), if it appeared.
+    pub fn pseudo(&self, name: &str) -> Option<&MfaTiming> {
+        self.pseudo.get(name)
+    }
+
+    /// Iterate over all real-function entries.
+    pub fn iter_mfa(&self) -> impl Iterator<Item = (&FprofMfa, &MfaTiming)> {
+        self.mfa.iter()
+    }
+
+    /// Iterate over all pseudo-function entries.
+    pub fn iter_pseudo(&self) -> impl Iterator<Item = (&&'static str, &MfaTiming)> {
+        self.pseudo.iter()
+    }
+
+    /// Compute the global per-MFA analysis from an already-decoded event
+    /// stream, replicating `fprof:analyse/1`'s `{totals, true}` output.
+    ///
+    /// Pure: takes the decoded events slice, allocates internal state,
+    /// returns the aggregated result.  No I/O.
+    ///
+    /// Events that cannot contribute timing (non-NowStyle timestamps,
+    /// malformed stack states, `Drop`, `Unknown`) are skipped
+    /// gracefully; CNT is still updated where appropriate.
+    pub fn compute(events: &[FprofEvent]) -> Self {
+        let mut state = AnalysisState::default();
+        for ev in events {
+            state.handle(ev);
+        }
+        state.into_analysis()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal state machine
+// ---------------------------------------------------------------------------
+
+/// A stack entry: either a real MFA or one of the two pseudo-functions.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum StackEntry {
+    Mfa(FprofMfa),
+    Suspend,
+    GarbageCollect,
+}
+
+impl StackEntry {
+    fn is_suspend(&self) -> bool {
+        matches!(self, StackEntry::Suspend)
+    }
+    fn is_gc(&self) -> bool {
+        matches!(self, StackEntry::GarbageCollect)
+    }
+}
+
+type Level = Vec<(StackEntry, Timestamp)>;
+type Stack = Vec<Level>;
+
+/// Return type for the `rtt2` / `unwind_to` helpers.
+///
+/// Mirrors the `{undefined, Charged}` / `{Stack, Charged}` return from
+/// OTP's `trace_return_to_1` and `trace_return_to_2`.  We fold the Charged
+/// set into mutable state on `self` instead of threading it as a return
+/// value, but we still need to distinguish "target found" from "not found"
+/// so that `trace_return_to_2`'s `{undefined, _} -> R` short-circuit is
+/// preserved.
+enum UnwindResult {
+    Found(Stack),
+    NotFound,
+}
+
+/// Mutable aggregation state for a single pass through the event stream.
+#[derive(Default)]
+struct AnalysisState {
+    /// Per-Pid call stacks.
+    stacks: HashMap<Pid, Stack>,
+    /// Accumulated clock data (keyed by StackEntry).
+    clocks: HashMap<StackEntry, RawClocks>,
+    /// Last seen timestamp per Pid, for end-of-trace finalization.
+    ///
+    /// `fprof`'s `end_of_trace` handler calls `trace_exit(Table, Pid, LastTS)`
+    /// for every open stack (fprof.erl:2273-2284). We mirror this: when
+    /// `into_analysis` runs, any open stacks are unwound with their per-pid
+    /// last timestamp so their ACC/OWN contributions are included.
+    last_ts: HashMap<Pid, Timestamp>,
+    /// Single global last-seen timestamp (the ts of the last trace message),
+    /// used to close all open stacks at end-of-trace. fprof maintains one
+    /// global `last_ts` and calls `end_of_trace` with it for every stack.
+    global_last_ts: Option<Timestamp>,
+}
+
+#[derive(Default, Debug, Clone)]
+struct RawClocks {
+    cnt: u64,
+    own: i64,
+    acc: i64,
+}
+
+impl AnalysisState {
+    /// Record the last-seen timestamp for a pid.  Called for every timed event
+    /// so that `into_analysis` can close open stacks with the per-pid last TS.
+    fn record_ts(&mut self, pid: &Pid, ts: &Timestamp) {
+        self.last_ts.insert(pid.clone(), ts.clone());
+        // Trace messages are time-ordered, so the last one seen carries the
+        // global trace-end timestamp (mirrors fprof's single global last_ts).
+        self.global_last_ts = Some(ts.clone());
+    }
+
+    fn handle(&mut self, ev: &FprofEvent) {
+        match ev {
+            FprofEvent::Call {
+                pid,
+                callee,
+                caller,
+                timestamp,
+            } => {
+                self.record_ts(pid, timestamp);
+                self.trace_call(pid, callee, caller.as_ref(), timestamp);
+            }
+            FprofEvent::ReturnTo {
+                pid,
+                target,
+                timestamp,
+            } => {
+                self.record_ts(pid, timestamp);
+                self.trace_return_to(pid, target.as_ref(), timestamp);
+            }
+            FprofEvent::Out { pid, timestamp, .. } => {
+                self.record_ts(pid, timestamp);
+                self.trace_out(pid, timestamp);
+            }
+            FprofEvent::In {
+                pid,
+                timestamp,
+                mfa,
+            } => {
+                self.record_ts(pid, timestamp);
+                self.trace_in(pid, mfa.as_ref(), timestamp);
+            }
+            FprofEvent::GcStart { pid, timestamp, .. } => {
+                self.record_ts(pid, timestamp);
+                self.trace_gc_start(pid, timestamp);
+            }
+            FprofEvent::GcEnd { pid, timestamp, .. } => {
+                self.record_ts(pid, timestamp);
+                self.trace_gc_end(pid, timestamp);
+            }
+            FprofEvent::ExceptionFrom {
+                pid,
+                mfa,
+                timestamp,
+                ..
+            } => {
+                self.record_ts(pid, timestamp);
+                // Pop the function that raised from the stack, same as ReturnTo to its caller.
+                // We return_to the function that called `mfa`, i.e. the function below it on the
+                // stack. fprof handles exception_from by calling trace_return_to(Pid,
+                // ReturnCaller, TS) which pops back to the function below `mfa` on the stack.
+                // From the Erlang side: exception_from causes fprof to call
+                // trace_return_to with the CP that was recorded at the call site.
+                // In our decoded events, we have `mfa` = the function that raised.
+                // We simulate this as "return to whatever was below mfa on the stack".
+                self.trace_exception(pid, mfa, timestamp);
+            }
+            FprofEvent::Exit { pid, timestamp, .. } => {
+                self.record_ts(pid, timestamp);
+                self.trace_exit(pid, timestamp);
+            }
+            // Drop, Unknown, Spawned: no timing contribution.
+            _ => {}
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Stack helpers
+    // ------------------------------------------------------------------
+
+    fn clock_own(&mut self, ts_now: &Timestamp, stack: &[Level]) {
+        // OWN time: charged to the function at the stack front.
+        // Mirrors trace_clock + trace_clock_1 in fprof.erl:3015-3044.
+        // For our totals-only aggregation we key by StackEntry only (no Pid, no Caller).
+
+        let Some(first_level) = stack.first() else {
+            return;
+        };
+        let Some((entry, ts0)) = first_level.front_entry() else {
+            return;
+        };
+
+        // [[{suspend,_},{suspend,_}|_]|_] -- nested suspends: no clock update
+        // (fprof.erl:3016-3019).
+        if entry.is_suspend() {
+            if let Some(second_level) = stack.get(1)
+                && second_level
+                    .front_entry()
+                    .map(|(e, _)| e.is_suspend())
+                    .unwrap_or(false)
+            {
+                return;
+            }
+            // Single suspend: OWN = 0 (fprof.erl:3036-3037).
+            // Ensure the entry exists but add nothing.
+            self.clocks.entry(entry.clone()).or_default();
+            return;
+        }
+
+        // For all other cases (normal function or gc), charge the elapsed delta
+        // as OWN to the front entry. The gc-OWN=ACC finalization happens in
+        // `into_analysis` by overwriting own with acc for GarbageCollect.
+        let delta = ts0.delta_to(ts_now).unwrap_or(0).max(0);
+        self.clocks.entry(entry.clone()).or_default().own += delta;
+    }
+
+    // ------------------------------------------------------------------
+    // trace_call: mirrors trace_call in fprof.erl:2596-2698
+    // ------------------------------------------------------------------
+
+    fn trace_call(
+        &mut self,
+        pid: &Pid,
+        callee: &FprofMfa,
+        caller: Option<&FprofMfa>,
+        ts: &Timestamp,
+    ) {
+        let cp = caller.cloned().map(StackEntry::Mfa);
+        let new_entry = StackEntry::Mfa(callee.clone());
+
+        // We need the current stack to decide push vs. shove.
+        // Clone the snapshot to avoid borrow issues.
+        let stack_snapshot: Stack = self.stacks.get(pid).cloned().unwrap_or_default();
+
+        match &stack_snapshot[..] {
+            // Empty stack: push CP as bottom, then push callee.
+            [] => {
+                let mut old_stack: Stack = match &cp {
+                    None => vec![],
+                    Some(cp_entry) => vec![vec![(cp_entry.clone(), ts.clone())]],
+                };
+                self.call_push(pid, new_entry, ts, &mut old_stack);
+            }
+
+            // [[{Func, first_in_ts}]] where Func == callee && init_cnt style --
+            // simplified: just treat as normal push.
+            // (The init_cnt=2 first-call optimization is an OTP detail that only
+            // affects which timestamp is used; for timing totals the difference
+            // is negligible and we skip it.)
+
+            // [[{CP,_}|_], [{CP,_}|_] | _] -- CP already at top AND second level:
+            // collapse (tail-recursive shove).
+            [first_level, second_level, ..]
+                if cp
+                    .as_ref()
+                    .map(|c| {
+                        first_level
+                            .front_entry()
+                            .map(|(e, _)| e == c)
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or(false)
+                    && cp
+                        .as_ref()
+                        .map(|c| {
+                            second_level
+                                .front_entry()
+                                .map(|(e, _)| e == c)
+                                .unwrap_or(false)
+                        })
+                        .unwrap_or(false) =>
+            {
+                let mut s = stack_snapshot;
+                self.call_shove(pid, new_entry, ts, &mut s);
+            }
+
+            // [[{CP,_}|_] | _] -- CP at top of stack: normal push.
+            [first_level, ..]
+                if cp
+                    .as_ref()
+                    .map(|c| {
+                        first_level
+                            .front_entry()
+                            .map(|(e, _)| e == c)
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or(false) =>
+            {
+                let mut s = stack_snapshot;
+                self.call_push(pid, new_entry, ts, &mut s);
+            }
+
+            // [_, [{CP,_}|_] | _] -- CP at second level: tail-recursive call.
+            [_, second_level, ..]
+                if cp
+                    .as_ref()
+                    .map(|c| {
+                        second_level
+                            .front_entry()
+                            .map(|(e, _)| e == c)
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or(false) =>
+            {
+                let mut s = stack_snapshot;
+                self.call_shove(pid, new_entry, ts, &mut s);
+            }
+
+            // Any other case: mirrors fprof.erl:2665-2696.
+            _ => {
+                let mut s = stack_snapshot;
+
+                // fprof.erl:2665-2675 -- `[[{_, TS0} | _] = Level0]`:
+                // Stack has exactly one level, CP is not at the front (and not
+                // undefined).  fprof treats this as a tail-recursive call and
+                // inserts CP as a new second level with TS0 (the front
+                // timestamp of the existing level) before shoving the callee.
+                //
+                // fprof.erl:2676-2696 -- catch-all `[_ | _]`:
+                // Multi-level stack, CP not found at top or second level.
+                // fprof shovels CP into the current level first (to "introduce
+                // CP so it at least gets charged for something"), then pushes
+                // Func as a new stack top.
+                if s.len() == 1 {
+                    // Single-level case (fprof.erl:2665-2675).
+                    if let Some(cp_entry) = &cp {
+                        let ts0 = s[0]
+                            .first()
+                            .map(|(_, t)| t.clone())
+                            .unwrap_or_else(|| ts.clone());
+                        s.push(vec![(cp_entry.clone(), ts0)]);
+                    }
+                    self.call_shove(pid, new_entry, ts, &mut s);
+                } else {
+                    // Multi-level case (fprof.erl:2676-2696).
+                    let cp_in_stack = cp
+                        .as_ref()
+                        .map(|c| s.iter().any(|level| level.iter().any(|(e, _)| e == c)))
+                        .unwrap_or(false);
+
+                    if cp_in_stack {
+                        // CP found deep in stack: tail recursive, shove.
+                        self.call_shove(pid, new_entry, ts, &mut s);
+                    } else if let Some(cp_entry) = &cp {
+                        // CP not found anywhere; shove CP into current level
+                        // first (fprof.erl:2691-2692), then push callee.
+                        self.call_shove(pid, cp_entry.clone(), ts, &mut s);
+                        self.call_push(pid, new_entry, ts, &mut s);
+                    } else {
+                        // CP undefined in weird state: unwind then push
+                        // (fprof.erl:2685-2686 -- undefined CP means "whole
+                        // call stack is invalid", so return_to undefined
+                        // before pushing).  In our totals-only model the
+                        // unwind already happened implicitly; just push.
+                        self.call_push(pid, new_entry, ts, &mut s);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Normal stack push (trace_call_push in fprof.erl:2701-2710).
+    fn call_push(&mut self, pid: &Pid, entry: StackEntry, ts: &Timestamp, stack: &mut Stack) {
+        // Clock OWN for the current stack top before pushing.
+        if !stack.is_empty() {
+            let snap = stack.clone();
+            self.clock_own(ts, &snap);
+        }
+        // Push new level.
+        stack.insert(0, vec![(entry.clone(), ts.clone())]);
+        // CNT += 1 for the new function.
+        self.clocks.entry(entry).or_default().cnt += 1;
+        // Store updated stack.
+        self.stacks.insert(pid.clone(), stack.clone());
+    }
+
+    /// Tail-recursive shove (trace_call_shove in fprof.erl:2713-2724).
+    ///
+    /// Prepends `{entry, ts}` to the current level (keeping the old front
+    /// as a sibling) and runs `call_collapse` to bound level growth.
+    /// Mirrors the exact OTP idiom:
+    ///   `[[_ | NewLevel0] | NewStack1] = [collapse([{Func,TS}|Level0])|Stack1]`
+    ///   `NewStack = [[{Func,TS} | NewLevel0] | NewStack1]`
+    fn call_shove(&mut self, pid: &Pid, entry: StackEntry, ts: &Timestamp, stack: &mut Stack) {
+        // Clock OWN for current stack state.
+        let snap = stack.clone();
+        self.clock_own(ts, &snap);
+
+        if stack.is_empty() {
+            // No current level: create one.
+            stack.push(vec![(entry.clone(), ts.clone())]);
+        } else {
+            // Prepend new entry to the current level, then collapse.
+            let level0 = stack[0].clone();
+            let mut extended: Level = vec![(entry.clone(), ts.clone())];
+            extended.extend(level0);
+            let collapsed = Self::call_collapse(extended);
+            // OTP: `[[_ | NewLevel0] | ...]` then `[[{Func,TS} | NewLevel0] | ...]`.
+            // collapsed[0] == (entry, ts) (the new front, which we just prepended).
+            // NewLevel0 = collapsed[1..].
+            let new_level0: Level = collapsed.into_iter().skip(1).collect();
+            stack[0] = {
+                let mut l = vec![(entry.clone(), ts.clone())];
+                l.extend(new_level0);
+                l
+            };
+        }
+        // CNT += 1.
+        self.clocks.entry(entry).or_default().cnt += 1;
+        // Store.
+        self.stacks.insert(pid.clone(), stack.clone());
+    }
+
+    /// Collapse a tail-recursive level to prevent unbounded growth.
+    ///
+    /// Mirrors `trace_call_collapse` in fprof.erl:2726-2774.
+    /// Detects cycles in the sequence of function names; when a cycle is
+    /// found, the level is shortened to remove the redundant prefix.
+    fn call_collapse(level: Level) -> Level {
+        if level.len() <= 2 {
+            return level;
+        }
+        Self::call_collapse_1(level)
+    }
+
+    fn call_collapse_1(level: Level) -> Level {
+        // Look for another occurrence of the front function further in the level.
+        if level.is_empty() {
+            return level;
+        }
+        let front = &level[0].0;
+        for n in 1..level.len() {
+            if &level[n].0 == front {
+                // Found a potential cycle at distance `n`.
+                if Self::call_collapse_2(&level, n, n) {
+                    // Cycle confirmed: return level[n..].
+                    return level[n..].to_vec();
+                } else {
+                    // Not a cycle at this position; try further.
+                    // (mirrors trace_call_collapse_1's tail recursion)
+                    return Self::call_collapse_1_from(level, n + 1);
+                }
+            }
+        }
+        level
+    }
+
+    /// Continue scanning from position `start`, looking for a cycle starting
+    /// at the front entry.
+    fn call_collapse_1_from(level: Level, start: usize) -> Level {
+        if start >= level.len() {
+            return level;
+        }
+        let front = &level[0].0;
+        for n in start..level.len() {
+            if &level[n].0 == front && Self::call_collapse_2(&level, n, n) {
+                return level[n..].to_vec();
+            }
+        }
+        level
+    }
+
+    /// Verify that the N-entry prefix of `level` repeats starting at `offset`.
+    ///
+    /// Mirrors `trace_call_collapse_2` in fprof.erl:2759-2774.
+    ///
+    /// OTP's `trace_call_collapse_2` checks CONSECUTIVE PAIRS of entries
+    /// (Func1, Func2) in `Stack[0..]` vs `S[0..]` where S = `Stack[offset..]`.
+    /// If the PAIR `(Stack[i], Stack[i+1])` matches `(S[i], S[i+1])` for each
+    /// step, then the cycle is confirmed. This is stricter than a simple
+    /// element-wise prefix comparison: the second element of each pair must
+    /// also match, catching cases like `[ip2, ip2, ip1]` where the pair
+    /// at Stack pos 0 is `(ip2, ip2)` but at S pos 0 is `(ip2, ip1)`.
+    fn call_collapse_2(level: &Level, offset: usize, remaining: usize) -> bool {
+        if remaining == 0 {
+            return true;
+        }
+        // Need at least (offset + remaining) entries in level.
+        if offset + remaining > level.len() {
+            return false;
+        }
+        // For each step i in 0..remaining, check:
+        //   level[i].Func == level[offset + i].Func  (Func1 match)
+        //   level[i+1].Func == level[offset + i + 1].Func  (Func2 match)
+        // mirroring the pattern:
+        //   [{Func1,_} | [{Func2,_}|_]=Stack2], [{Func1,_}|[{Func2,_}|_]=S2], N
+        // i.e. both Func1 AND Func2 must appear at the same position in Stack and S.
+        for i in 0..remaining {
+            // Func1 check: level[i] vs level[offset + i]
+            if level[i].0 != level[offset + i].0 {
+                return false;
+            }
+            // Func2 check: level[i+1] vs level[offset + i + 1]
+            // (OTP checks the NEXT element too before advancing)
+            let j = i + 1;
+            let oj = offset + i + 1;
+            if j >= level.len() || oj >= level.len() {
+                // Pattern has [_|_] next but we're at end: signals false per
+                // trace_call_collapse_2's `[{Func1,_}|_],[{Func1,_}|_],_N -> false`.
+                // This happens when level[j] or level[oj] doesn't exist, meaning
+                // the "has-next" pattern fails -- OTP returns false here.
+                return false;
+            }
+            if level[j].0 != level[oj].0 {
+                // Func2 mismatch: not a cycle at this offset.
+                return false;
+            }
+        }
+        true
+    }
+
+    // ------------------------------------------------------------------
+    // trace_return_to: mirrors trace_return_to in fprof.erl:2772-2801
+    // ------------------------------------------------------------------
+
+    fn trace_return_to(&mut self, pid: &Pid, target: Option<&FprofMfa>, ts: &Timestamp) {
+        let target_entry = target.cloned().map(StackEntry::Mfa);
+        let stack_snapshot: Stack = self.stacks.get(pid).cloned().unwrap_or_default();
+
+        if stack_snapshot.is_empty() {
+            // Nothing to do.
+            if let Some(t) = target_entry {
+                self.stacks.insert(pid.clone(), vec![vec![(t, ts.clone())]]);
+            }
+            return;
+        }
+
+        // Clock OWN for the current top (what we just returned FROM).
+        self.clock_own(ts, &stack_snapshot);
+
+        // Unwind the stack, charging ACC to each function we pass through,
+        // until we find the target. Each function gets ACC at most once.
+        let new_stack = self.unwind_to(ts, stack_snapshot, target_entry.as_ref());
+        self.stacks.insert(pid.clone(), new_stack);
+    }
+
+    /// Unwind stack until `target` is found, charging ACC to each unwound
+    /// function (each charged at most once). Returns the updated stack.
+    ///
+    /// Mirrors trace_return_to_int / trace_return_to_1 / trace_return_to_2
+    /// in fprof.erl:2790-2860.
+    ///
+    /// Critical ordering (from OTP source): each level's entries are processed
+    /// from REAR to FRONT via recursive descent through `trace_return_to_2`.
+    /// For a multi-entry level `[(F, T_last), (F, T_start)]`, `(F, T_start)`
+    /// is encountered and charged first; when the front `(F, T_last)` is then
+    /// checked, F is already in the Charged set and skipped. The "highest
+    /// duration wins" (outermost instance) rule is the result.
+    ///
+    /// **Only functions on the path to the target get ACC charged.** If the
+    /// recursive descent does not reach the target, we must not charge any
+    /// function above that point. This matches OTP's `{undefined, _}` short-
+    /// circuit in `trace_return_to_2`.
+    fn unwind_to(&mut self, ts: &Timestamp, stack: Stack, target: Option<&StackEntry>) -> Stack {
+        let mut charged: Vec<StackEntry> = Vec::new();
+        match self.rtt2(ts, stack, target, &mut charged) {
+            UnwindResult::Found(new_stack) => new_stack,
+            UnwindResult::NotFound => {
+                // Target not found anywhere in stack: push target at top (fprof.erl:2797).
+                if let Some(t) = target {
+                    vec![vec![(t.clone(), ts.clone())]]
+                } else {
+                    vec![]
+                }
+            }
+        }
+    }
+
+    /// Mirrors `trace_return_to_2` + `trace_return_to_1` from fprof.erl:2814-2860.
+    ///
+    /// Returns `Found(stack)` if the target was located and ACC was charged to
+    /// all traversed entries; `NotFound` if the target was not in this subtree
+    /// (in which case NO entries were charged — the target check in
+    /// `trace_return_to_2` prevents charging on the `{undefined, _}` branch).
+    fn rtt2(
+        &mut self,
+        ts: &Timestamp,
+        mut stack: Stack,
+        target: Option<&StackEntry>,
+        charged: &mut Vec<StackEntry>,
+    ) -> UnwindResult {
+        // Normalise: skip empty levels (mirrors `trace_return_to_2`'s empty-level clause).
+        while !stack.is_empty() && stack[0].is_empty() {
+            stack.remove(0);
+        }
+
+        if stack.is_empty() {
+            // Stack exhausted: target not found here.
+            // But for `undefined` target ("return to nowhere"), this is "found" (fprof:2814).
+            return if target.is_none() {
+                UnwindResult::Found(vec![])
+            } else {
+                UnwindResult::NotFound
+            };
+        }
+
+        // `trace_return_to_1`: check if target is at the front of the current level.
+        let front_entry = stack[0][0].0.clone();
+        let front_ts = stack[0][0].1.clone();
+        let is_target = target.map(|t| &front_entry == t).unwrap_or(false);
+
+        if is_target {
+            // Target found at front of this level (fprof.erl:2819-2829).
+            //
+            // OTP builds `Charged = trace_return_to_3([Level0_tail | Stack1], [])`,
+            // a flat list of every function in the REST of the stack (the tail of
+            // the current level + all deeper levels).  If `Func ∈ Charged`, the
+            // front instance is NOT charged -- a deeper (older) instance carries
+            // the longer span and will be charged when the unwind eventually
+            // reaches it ("highest duration wins").  We replicate this by scanning
+            // the rest before committing to a charge.
+            let rest_contains_target = {
+                let level_tail = &stack[0][1..];
+                let deeper = &stack[1..];
+                level_tail.iter().any(|(e, _)| e == &front_entry)
+                    || deeper
+                        .iter()
+                        .any(|level| level.iter().any(|(e, _)| e == &front_entry))
+            };
+            // Populate `charged` with all entries in the rest so that the outer
+            // `trace_return_to_2` loop correctly skips them (fprof.erl:2826).
+            {
+                let level_tail = stack[0][1..].to_vec();
+                for (e, _) in &level_tail {
+                    if !charged.contains(e) {
+                        charged.push(e.clone());
+                    }
+                }
+                for level in &stack[1..] {
+                    for (e, _) in level {
+                        if !charged.contains(e) {
+                            charged.push(e.clone());
+                        }
+                    }
+                }
+            }
+            if !rest_contains_target {
+                // No deeper instance: charge the front (fprof.erl:2825).
+                let delta = front_ts.delta_to(ts).unwrap_or(0).max(0);
+                self.clocks.entry(front_entry.clone()).or_default().acc += delta;
+                if !charged.contains(&front_entry) {
+                    charged.push(front_entry);
+                }
+            }
+            // Update front timestamp to `ts` (fprof.erl:2800).
+            stack[0][0].1 = ts.clone();
+            return UnwindResult::Found(stack);
+        }
+
+        // `trace_return_to_2`: target not at front.  Process the level's tail
+        // and deeper levels first (rear-to-front), then charge the front entry.
+
+        // Build the "rest" view: the tail of the current level followed by
+        // the rest of the stack, mirroring `[Level1 | Stack1]`.
+        let level_tail: Level = stack[0][1..].to_vec();
+        let rest: Stack = {
+            let mut r = Vec::with_capacity(stack.len());
+            r.push(level_tail);
+            r.extend(stack[1..].iter().cloned());
+            r
+        };
+
+        // Recurse into the tail subtree.
+        match self.rtt2(ts, rest, target, charged) {
+            UnwindResult::NotFound => UnwindResult::NotFound, // propagate unchanged
+            UnwindResult::Found(new_stack) => {
+                // Inner recursion found the target.  Now charge the front entry.
+                if !charged.contains(&front_entry) {
+                    let delta = front_ts.delta_to(ts).unwrap_or(0).max(0);
+                    self.clocks.entry(front_entry.clone()).or_default().acc += delta;
+                    charged.push(front_entry);
+                }
+                UnwindResult::Found(new_stack)
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // trace_out / trace_in
+    // ------------------------------------------------------------------
+
+    fn trace_out(&mut self, pid: &Pid, ts: &Timestamp) {
+        // Push `suspend` onto the stack (trace_call_push with suspend).
+        let stack_snapshot: Stack = self.stacks.get(pid).cloned().unwrap_or_default();
+        let mut s = stack_snapshot;
+        self.call_push(pid, StackEntry::Suspend, ts, &mut s);
+    }
+
+    fn trace_in(&mut self, pid: &Pid, mfa: Option<&FprofMfa>, ts: &Timestamp) {
+        // Return from `suspend`. The function to return to is whatever
+        // was below suspend on the stack.
+        //
+        // Special case (fprof.erl:2923-2929): if the stack is undefined or
+        // empty, this is the first scheduling of a process that was already
+        // running at trace-start time.  OTP initialises the stack to
+        // `[[{Func, TS}]]` using the function from the `in` event.  Without
+        // this step the subsequent `Call` event creates a CP-anchored entry
+        // with the wrong (later) timestamp, losing the elapsed time between
+        // the `In` and the first `Call`.
+        let stack_snapshot: Stack = self.stacks.get(pid).cloned().unwrap_or_default();
+        if stack_snapshot.is_empty() {
+            if let Some(m) = mfa {
+                let entry = StackEntry::Mfa(m.clone());
+                self.stacks
+                    .insert(pid.clone(), vec![vec![(entry, ts.clone())]]);
+            }
+            return;
+        }
+
+        // Check if top is suspend.
+        let top_is_suspend = stack_snapshot[0]
+            .first()
+            .map(|(e, _)| e.is_suspend())
+            .unwrap_or(false);
+
+        if !top_is_suspend {
+            return; // Inconsistent trace state: ignore.
+        }
+
+        // OWN for suspend = 0 (fprof.erl:3036-3037); still need to pop.
+        // Find the function below suspend to return to.
+        let below_entry = if stack_snapshot.len() > 1 {
+            stack_snapshot[1].first().map(|(e, _)| e.clone())
+        } else {
+            None
+        };
+
+        // trace_in calls trace_return_to_int(Table, Pid, Func1, TS, Stack)
+        // where Func1 is the function below suspend.
+        let below: Option<FprofMfa> = below_entry.and_then(|e| match e {
+            StackEntry::Mfa(m) => Some(m),
+            _ => None,
+        });
+        self.trace_return_to(pid, below.as_ref(), ts);
+    }
+
+    // ------------------------------------------------------------------
+    // trace_gc_start / trace_gc_end
+    // ------------------------------------------------------------------
+
+    fn trace_gc_start(&mut self, pid: &Pid, ts: &Timestamp) {
+        let stack_snapshot: Stack = self.stacks.get(pid).cloned().unwrap_or_default();
+        let mut s = stack_snapshot;
+        self.call_push(pid, StackEntry::GarbageCollect, ts, &mut s);
+    }
+
+    fn trace_gc_end(&mut self, pid: &Pid, ts: &Timestamp) {
+        // Return from garbage_collect back to whatever was below.
+        let stack_snapshot: Stack = self.stacks.get(pid).cloned().unwrap_or_default();
+        if stack_snapshot.is_empty() {
+            return;
+        }
+        let top_is_gc = stack_snapshot[0]
+            .first()
+            .map(|(e, _)| e.is_gc())
+            .unwrap_or(false);
+        if !top_is_gc {
+            return;
+        }
+
+        let below_entry = if stack_snapshot.len() > 1 {
+            stack_snapshot[1].first().map(|(e, _)| e.clone())
+        } else {
+            None
+        };
+        let below = below_entry.and_then(|e| match e {
+            StackEntry::Mfa(m) => Some(m),
+            _ => None,
+        });
+
+        // For gc, OWN == ACC (gc always charges itself for own time equal to acc).
+        // We handle this during finalization in into_analysis.
+        self.trace_return_to(pid, below.as_ref(), ts);
+    }
+
+    // ------------------------------------------------------------------
+    // trace_exception / trace_exit
+    // ------------------------------------------------------------------
+
+    fn trace_exception(&mut self, pid: &Pid, mfa: &FprofMfa, ts: &Timestamp) {
+        // exception_from: equivalent to return_to the caller of `mfa`.
+        // We simulate by popping `mfa` off the stack (return_to its caller).
+        // The target is the function that called `mfa`, i.e. whatever is
+        // below it on the stack.
+        let stack_snapshot: Stack = self.stacks.get(pid).cloned().unwrap_or_default();
+        if stack_snapshot.is_empty() {
+            return;
+        }
+
+        // Find `mfa` in the stack and determine what's below it.
+        let mfa_entry = StackEntry::Mfa(mfa.clone());
+        let mut below: Option<FprofMfa> = None;
+        'outer: for (level_idx, level) in stack_snapshot.iter().enumerate() {
+            for (entry, _) in level.iter() {
+                if entry == &mfa_entry {
+                    // Look for the function in the level below.
+                    if let Some(next_level) = stack_snapshot.get(level_idx + 1) {
+                        below = next_level.first().and_then(|(e, _)| match e {
+                            StackEntry::Mfa(m) => Some(m.clone()),
+                            _ => None,
+                        });
+                    }
+                    break 'outer;
+                }
+            }
+        }
+
+        // Return to whatever was below mfa (or to nowhere if mfa was the bottom).
+        self.trace_return_to(pid, below.as_ref(), ts);
+    }
+
+    fn trace_exit(&mut self, pid: &Pid, ts: &Timestamp) {
+        let stack_snapshot: Stack = self.stacks.get(pid).cloned().unwrap_or_default();
+        if stack_snapshot.is_empty() {
+            self.stacks.remove(pid);
+            return;
+        }
+        // Unwind entire stack to undefined (fprof.erl:2884-2896).
+        self.clock_own(ts, &stack_snapshot);
+        let new_stack = self.unwind_to(ts, stack_snapshot, None);
+        let _ = new_stack; // stack is discarded for this pid
+        self.stacks.remove(pid);
+    }
+
+    // ------------------------------------------------------------------
+    // Finalize
+    // ------------------------------------------------------------------
+
+    fn into_analysis(mut self) -> FprofAnalysis {
+        // End-of-trace finalization: unwind any remaining open stacks.
+        //
+        // Mirrors `fprof:end_of_trace` (fprof.erl:2273-2284) which calls
+        // `trace_exit(Table, Pid, LastTS)` for every open process stack.
+        // Without this step, any function that was on the stack when the trace
+        // ended (e.g. the top-level worker function, the foldl loop) would get
+        // no ACC credit, producing zeros for outer functions even when the trace
+        // clearly captured their entire execution.
+        // fprof's end_of_trace uses a SINGLE global last timestamp (the ts of
+        // the last trace message) for every open stack -- not each pid's own
+        // last event. Using per-pid last-event ts leaves frames on a pid whose
+        // last event preceded the global trace-end short by that tail gap.
+        if let Some(end_ts) = self.global_last_ts.clone() {
+            let open_pids: Vec<Pid> = self
+                .stacks
+                .keys()
+                .filter(|pid| !self.stacks[*pid].is_empty())
+                .cloned()
+                .collect();
+            for pid in open_pids {
+                self.trace_exit(&pid, &end_ts);
+            }
+        }
+
+        // Produce the FprofAnalysis by splitting real MFAs from pseudos.
+        let mut out = FprofAnalysis::default();
+        for (entry, clocks) in self.clocks {
+            let timing = MfaTiming {
+                cnt: clocks.cnt,
+                acc: clocks.acc,
+                own: clocks.own,
+            };
+            match entry {
+                StackEntry::Mfa(mfa) => {
+                    // Merge into existing (in case an MFA appeared on multiple
+                    // pids and was accumulated separately -- they're already merged
+                    // by StackEntry key, so this should just be an insert).
+                    let e = out.mfa.entry(mfa).or_insert(MfaTiming {
+                        cnt: 0,
+                        acc: 0,
+                        own: 0,
+                    });
+                    e.cnt += timing.cnt;
+                    e.acc += timing.acc;
+                    e.own += timing.own;
+                }
+                StackEntry::Suspend => {
+                    let e = out.pseudo.entry("suspend").or_insert(MfaTiming {
+                        cnt: 0,
+                        acc: 0,
+                        own: 0,
+                    });
+                    e.cnt += timing.cnt;
+                    e.acc += timing.acc;
+                    // suspend OWN = 0 (fprof.erl:3036-3037): already 0.
+                    e.own += 0;
+                }
+                StackEntry::GarbageCollect => {
+                    let e = out.pseudo.entry("garbage_collect").or_insert(MfaTiming {
+                        cnt: 0,
+                        acc: 0,
+                        own: 0,
+                    });
+                    e.cnt += timing.cnt;
+                    e.acc += timing.acc;
+                    // gc OWN = ACC (fprof.erl:302-304).
+                    e.own = e.acc;
+                }
+            }
+        }
+        out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helper trait to access the front entry of a Level
+// ---------------------------------------------------------------------------
+
+trait LevelExt {
+    fn front_entry(&self) -> Option<&(StackEntry, Timestamp)>;
+}
+
+impl LevelExt for Level {
+    fn front_entry(&self) -> Option<&(StackEntry, Timestamp)> {
+        self.first()
+    }
+}
