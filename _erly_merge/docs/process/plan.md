@@ -121,30 +121,32 @@ this loop. See *Last completed*.)
   ALTACT_SIG moved to pending-implementation; FRAGMENTS kept as
   the lone honest expensive-but-bounded deferral; typed
   TraceToken moved out-of-domain -> future `rizer-seqtrace`).
-  The workspace walk is **done** (discovery); reclassification +
-  the must-build work it implies is the remaining program.
-  In-domain COSTUMEs found (deferred on a non-blocker -> reclassify
-  to must-build-before-ready, ship the OTP-faithful obvious shape):
-  rizer-fprof per-MFA aggregation; rizer-callgraph literal `apply/3`
-  + letrec-bound-fun + cross-language-edge resolution; rizer-cluster
-  extended `*InfoKey`/`StatisticsKey` variants; rizer-crashdump-diff
-  scheduler/allocator/atom-table/stack-trace axes; rizer-node TLS
-  *listener*; rizer-config `sys.config` include resolution;
-  rizer-code-server-model `code:atomic_load/1` (+ async
-  `check_process_code/3`); rizer-hcr-safety supervision-tree
-  findings (self-acknowledged unblocked); rizer-supervisor
-  `get_callback_module/1`; rizer-app-resource `api_funs`;
-  rizer-erldist-tls-blocking in-memory PEM + OCSP stapling; and the
-  **-live family per-call RPC timeout** (~19 crates -- see its own
-  thread). Reframe-not-reclassify (real blocker, sloppy wording):
-  -live async drive loop (blocked on a future `rizer-erldist-tokio`);
+  The workspace walk is **done**; every in-domain COSTUME is
+  reclassified must-build-before-ready in its crate's scope doc
+  (the highest-value ones are listed in *Now*; `rizer-fprof`
+  aggregation already shipped). The remaining program is building
+  them. Reframe-not-reclassify (real blocker, wording fixed):
+  `-live` async drive loop (blocked on a future `rizer-erldist-tokio`);
   tls-blocking native-certs (platform CI-matrix gap); epmd-blocking
-  auto-reconnect (creation-drift identity blocker). Confirmed
-  out-of-domain: rizer-app-resource-diff (view-over-view, ADR 0010).
-  Confirmed ergonomics (leave): cluster-fanout helpers, rpc
-  `async_call` alias, various accessor/builder sugar. The recurring
-  shape across all of these is template-propagation: the costume
-  spread the same way the decode-only oracle did.
+  auto-reconnect (creation-drift identity blocker). Out-of-domain:
+  rizer-app-resource-diff (view-over-view, ADR 0010). Ergonomics
+  (leave): cluster-fanout helpers, rpc `async_call` alias, accessor
+  sugar. The recurring shape is template-propagation -- the costume
+  spread the same way the decode-only oracle did, which is why a
+  periodic cross-cutting audit (below) is the real fix.
+- **Periodic cross-cutting audits (discipline to establish).**
+  Three template-propagated holes surfaced in one session -- decode-
+  only oracles, deferral costumes, and the `-live` RPC-client
+  duplication -- none caught by per-commit / per-crate review, all
+  caught by sweeping one axis across every crate. The buildout
+  template spreads holes as faithfully as patterns. Establish a
+  periodic inward sweep (sibling to `docs/upstream-footguns.md`,
+  which is already "scanned periodically"): seed checklist =
+  oracle-direction completeness (both directions for byte-writers),
+  deferral-discipline costumes, identity/pattern duplication
+  (`TermDescription`, the `-live` client shape), ADR-0010
+  misapplication to text scanners. Not loop.md (that is per-commit);
+  this is a periodic meta-audit. Decide its exact home + cadence.
 - **rizer-erldist must-build backlog (toward ready).** The
   scrub reclassified four in-domain features from "deferred" to
   must-build-before-ready (now in the crate's pending-
