@@ -1494,3 +1494,44 @@ fn packet4_self_loop_round_trip() {
     assert!(matches!(hs_init.state(), HandshakeState::Complete));
     assert!(matches!(hs_acc.state(), HandshakeState::Complete));
 }
+
+// ---------------------------------------------------------------------------
+// DFlags::default() includes dist-monitor flags
+// ---------------------------------------------------------------------------
+
+#[test]
+fn default_flags_include_dist_monitor() {
+    // DFLAG_DIST_MONITOR (0x08) and DFLAG_DIST_MONITOR_NAME (0x20) are in
+    // OTP's DFLAG_DIST_HOPEFULLY and therefore in DFLAG_DIST_DEFAULT.
+    // rizer-erldist already decodes MonitorP/DemonitorP/MonitorPExit DOPs;
+    // not advertising these flags means peers will never send monitor signals.
+    //
+    // References:
+    //   dist.h:33  DFLAG_DIST_MONITOR       = 0x08
+    //   dist.h:35  DFLAG_DIST_MONITOR_NAME  = 0x20
+    //   dist.h:105-111 DFLAG_DIST_HOPEFULLY includes both
+    let flags = DFlags::default();
+    assert!(
+        flags.contains(DFlag::DistMonitor),
+        "DFlags::default() must include DFLAG_DIST_MONITOR (0x08)"
+    );
+    assert!(
+        flags.contains(DFlag::DistMonitorName),
+        "DFlags::default() must include DFLAG_DIST_MONITOR_NAME (0x20)"
+    );
+}
+
+#[test]
+fn dist_monitor_flag_bits_match_otp_defines() {
+    // Verify the raw bit values match the dist.h defines exactly.
+    assert_eq!(
+        DFlag::DistMonitor.bits(),
+        0x08,
+        "DFLAG_DIST_MONITOR must be 0x08"
+    );
+    assert_eq!(
+        DFlag::DistMonitorName.bits(),
+        0x20,
+        "DFLAG_DIST_MONITOR_NAME must be 0x20"
+    );
+}

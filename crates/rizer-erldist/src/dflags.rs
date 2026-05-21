@@ -17,6 +17,23 @@ pub enum DFlag {
     /// `dist.h`: `DFLAG_PUBLISHED = 0x01`
     Published,
 
+    /// Peer supports process monitoring (`monitor/2`, `demonitor/1`,
+    /// `MonitorP` / `DemonitorP` / `MonitorPExit` DOPs).
+    ///
+    /// Part of `DFLAG_DIST_HOPEFULLY`; included in [`DFlags::default`].
+    /// Without this flag a connected peer will not send monitor signals.
+    ///
+    /// `dist.h`: `DFLAG_DIST_MONITOR = 0x08`
+    DistMonitor,
+
+    /// Peer supports monitoring by registered name
+    /// (`{Name, Node}` target form of `monitor/2`).
+    ///
+    /// Part of `DFLAG_DIST_HOPEFULLY`; included in [`DFlags::default`].
+    ///
+    /// `dist.h`: `DFLAG_DIST_MONITOR_NAME = 0x20`
+    DistMonitorName,
+
     /// Internal-only flag related to hidden-node atom-cache state.
     ///
     /// Not set in [`DFlags::default`] and not used in the negotiated
@@ -149,6 +166,8 @@ impl DFlag {
     pub const fn bits(self) -> u64 {
         match self {
             Self::Published => 0x01,
+            Self::DistMonitor => 0x08,
+            Self::DistMonitorName => 0x20,
             Self::HiddenAtomCache => 0x40,
             Self::NewFunTags => 0x80,
             Self::DistHdrAtomCache => 0x2000,
@@ -217,14 +236,16 @@ impl Default for DFlags {
     ///
     /// Mirrors the spirit of `DFLAG_DIST_DEFAULT` in `dist.h` for a
     /// modern (OTP 23+) peer, minus the flags we explicitly reject:
-    /// - Included: `PUBLISHED`, `NEW_FUN_TAGS`, `BIG_CREATION`,
-    ///   `HANDSHAKE_23`, `UNLINK_ID`, `MANDATORY_25_DIGEST`,
-    ///   `EXIT_PAYLOAD`, `SEND_SENDER`, `V4_NC`, `ALIAS`,
-    ///   `DIST_HDR_ATOM_CACHE`, `SPAWN`.
+    /// - Included: `PUBLISHED`, `DIST_MONITOR`, `DIST_MONITOR_NAME`,
+    ///   `NEW_FUN_TAGS`, `BIG_CREATION`, `HANDSHAKE_23`, `UNLINK_ID`,
+    ///   `MANDATORY_25_DIGEST`, `EXIT_PAYLOAD`, `SEND_SENDER`, `V4_NC`,
+    ///   `ALIAS`, `DIST_HDR_ATOM_CACHE`, `SPAWN`.
     /// - Excluded: `FRAGMENTS` (fragmentation out of scope v0.1),
     ///   `HIDDEN_ATOM_CACHE`, `NAME_ME`.
     fn default() -> Self {
         let bits = DFlag::Published.bits()
+            | DFlag::DistMonitor.bits()
+            | DFlag::DistMonitorName.bits()
             | DFlag::NewFunTags.bits()
             | DFlag::BigCreation.bits()
             | DFlag::Handshake23.bits()
