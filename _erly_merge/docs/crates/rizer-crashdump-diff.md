@@ -307,17 +307,46 @@ orders re-sort the slice.
   shape. The diff is file-against-file.
 - **Salsa, async runtimes, logging.** Sans-io per ADR 0002.
 
+### Must build before ready
+
+- **Scheduler / dirty-scheduler / run-queue diff.**
+  Tool-builder test: a triage consumer wants to know whether
+  scheduler load shifted between dumps, dirty schedulers grew,
+  or run-queue depth spiked. The data is in the parent crate
+  today (`rizer-crashdump` exposes scheduler-info and dirty-
+  run-queue projections). The obvious shape is a
+  `SchedulerDelta` struct carrying per-scheduler reductions
+  delta and a run-queue-length delta, mirroring the process
+  `HeapDelta` pattern. Lands before the crate ships ready.
+- **Allocator diff.** Tool-builder test: a memory-investigation
+  consumer wants per-allocator size deltas (eheap_alloc,
+  binary_alloc, etc.). The parent crate exposes
+  `Vec<AllocatorInfo>`; the diff is set-keyed by allocator
+  name, each entry carrying mbcs/sbcs size deltas. Obvious
+  shape -- mirrors the `EtsTableDelta` keyed-by-identity
+  pattern. Lands before the crate ships ready.
+- **Atom-table diff.** Tool-builder test: atoms added between
+  dumps point at code that ran (each `list_to_atom/1` or
+  module load adds entries). The `AtomTable`'s `Vec<Atom>` is
+  index-ordered; a useful diff is set-difference over names.
+  The implementation is one screen of code: collect both
+  tables into `BTreeSet<&str>`, emit added/removed vecs.
+  Lands before the crate ships ready.
+- **Stack-trace diff (coarse structural).** A per-process
+  stack-trace comparison that ignores volatile mid-call
+  frames (reduction counts, compiler-generated funs) and
+  focuses on the top-level MFA sequence is useful for triage:
+  "these two crashes have the same call stack shape" vs "the
+  stacks diverged." The coarse form -- normalise each frame to
+  its `{Module, Function, Arity}` and diff the resulting
+  sequences -- does not require a full normalisation policy
+  and the data is in the parent crate. Lands before the crate
+  ships ready. A richer frame-level normalisation (noise
+  removal, OTP-internal frame suppression) is a follow-on
+  once the coarse form has been tested against real dump pairs.
+
 ### Deferred (with engineering reason)
 
-- **Stack-trace diff.** Process stack-trace comparison is
-  heuristic: the same logical bug surfaces with different
-  reduction counts and different mid-call frames between
-  dumps. *Engineering reason:* a useful diff requires a
-  normalisation policy (which frames are noise, which signal)
-  and that policy is design-undefined without concrete dump
-  pairs to study. Earns its place when a consumer profile
-  surfaces with representative dump pairs to anchor the
-  normalisation.
 - **Persistent-term diff.** Tool-builder test: a consumer
   comparing two dumps from the same long-running node wants to
   see "this persistent-term key was added / changed / removed
@@ -331,43 +360,22 @@ orders re-sort the slice.
   values are equivalent. Lands once `rizer-erl-term-diff`
   exists; the persistent-term axis composes naturally on top
   of it.
-- **Scheduler / dirty-scheduler / run-queue diff.**
-  Tool-builder test: a triage consumer wants to know whether
-  scheduler load shifted between dumps, dirty schedulers grew,
-  or run-queue depth spiked. Engineering reason: the
-  scheduler-info / dirty-run-queue projections in
-  `rizer-crashdump` are present but the diff axis is shaped by
-  what a scheduler-diff consumer actually wants -- per-
-  scheduler reductions delta? aggregate reductions? run-queue-
-  length delta? -- and the inspector did not implement this
-  axis, so there is no precedent to crib. Lands once a
-  consumer (likely a triage-dashboard) surfaces the concrete
-  shape; the data is in the parent crate today.
-- **Allocator diff.** Tool-builder test: a memory-investigation
-  consumer wants per-allocator size deltas (eheap_alloc,
-  binary_alloc, etc.). Engineering reason: same as scheduler
-  diff -- the parent crate exposes `Vec<AllocatorInfo>` but
-  the diff shape is open (per-instance? aggregated by allocator
-  name? per-mbcs/sbcs class?), and the inspector has no
-  precedent. Lands when a memory-investigation consumer
-  surfaces a concrete shape requirement.
 - **Port diff.** Tool-builder test: ports added / removed /
   reconnected across dumps surface I/O-layer changes (a driver
   crashed, a port restarted with a new pid). Engineering
   reason: port identity in the dump is the `Port` value, but
   ports are typically driver-keyed in a useful diff (e.g. "the
-  TCP port for connection X moved between dumps"), and the
-  driver-key shape is consumer-specific. Lands when a
-  consumer surfaces a concrete keying.
-- **Atom-table diff.** Tool-builder test: atoms added between
-  dumps point at code that ran (each `list_to_atom/1` or
-  module load adds entries). Engineering reason: the
-  AtomTable's `Vec<Atom>` is index-ordered by emission,
-  not name-ordered, and a useful diff is set-difference over
-  names. The implementation is one screen of code; what is
-  missing is the consumer use case that picks the right shape
-  ("atoms added since" vs "atoms unique to this dump" vs
-  "atom-count delta"). Lands when a consumer picks.
+  TCP port for connection X moved between dumps"). A keying
+  scheme that is not driver-aware collapses unrelated ports;
+  a driver-aware one requires knowing each port's driver type
+  and applying a per-driver key extraction rule. The correct
+  shape depends on whether the diff is identity-keyed (raw
+  `Port` values only) or driver-keyed, and driver-key
+  extraction rules vary across OTP's built-in drivers plus
+  user-defined drivers. Landing the identity-keyed form first
+  and adding driver-keyed matching as a follow-on is the
+  straightforward path; that landing is deferred until the
+  port section of `rizer-crashdump` is stable enough to cite.
 - **Cross-OTP-version diff.** Tool-builder test: dumps from
   the same node taken across an OTP upgrade should diff cleanly,
   not surface every emulator-internal-string change as a
