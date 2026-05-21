@@ -53,6 +53,7 @@ fn insecure_tls_config() -> TlsConfig {
             rustls::pki_types::ServerName::try_from("localhost".to_owned()).expect("valid SNI"),
         ),
         allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        require_ocsp_staple: false,
     }
 }
 
@@ -71,6 +72,7 @@ fn server_auth_tls_config(certs: &TestCerts) -> TlsConfig {
             rustls::pki_types::ServerName::try_from("localhost".to_owned()).expect("valid SNI"),
         ),
         allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        require_ocsp_staple: false,
     }
 }
 
@@ -93,6 +95,7 @@ fn mutual_auth_tls_config(certs: &TestCerts) -> TlsConfig {
             rustls::pki_types::ServerName::try_from("localhost".to_owned()).expect("valid SNI"),
         ),
         allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        require_ocsp_staple: false,
     }
 }
 
@@ -105,6 +108,7 @@ fn insecure_server_config(certs: &TestCerts) -> TlsServerConfig {
             certs.server_key_der.clone(),
         )),
         allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        ocsp_response: None,
     }
 }
 
@@ -117,6 +121,7 @@ fn server_auth_server_config(certs: &TestCerts) -> TlsServerConfig {
             certs.server_key_der.clone(),
         )),
         allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        ocsp_response: None,
     }
 }
 
@@ -156,6 +161,7 @@ fn mutual_auth_server_config(certs: &TestCerts) -> TlsServerConfig {
             certs.server_key_der.clone(),
         )),
         allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        ocsp_response: None,
     }
 }
 
@@ -305,6 +311,7 @@ fn mutual_auth_rejects_client_cert_not_in_trust_store() {
             rustls::pki_types::ServerName::try_from("localhost".to_owned()).expect("valid SNI"),
         ),
         allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        require_ocsp_staple: false,
     };
 
     let port = free_port();
@@ -377,6 +384,7 @@ fn server_verifier_rejection_surfaces_as_tls_cert_verification_error() {
             rustls::pki_types::ServerName::try_from("localhost".to_owned()).expect("valid SNI"),
         ),
         allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        require_ocsp_staple: false,
     };
 
     let port = free_port();
@@ -446,6 +454,7 @@ fn server_verifier_panic_does_not_propagate_to_caller() {
             rustls::pki_types::ServerName::try_from("localhost".to_owned()).expect("valid SNI"),
         ),
         allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        require_ocsp_staple: false,
     };
 
     let port = free_port();
@@ -868,6 +877,297 @@ fn tls_server_config_mutual_auth_from_pem_files_builds_mutual_auth_config() {
         "expected MutualAuth mode"
     );
     assert_eq!(cfg.allowed_versions.len(), 2);
+}
+
+// ---------------------------------------------------------------------------
+// In-memory PEM loading helper tests
+// ---------------------------------------------------------------------------
+
+/// Produces PEM bytes from DER for testing the in-memory helpers.  The test
+/// helpers in this file already have a file-writing path (`write_pem_cert` /
+/// `write_pem_key`); the bytes helpers take the same raw data via `Cursor`.
+fn pem_cert_bytes(der: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"-----BEGIN CERTIFICATE-----\n");
+    let b64 = base64_encode(der);
+    // wrap at 64 chars
+    for chunk in b64.as_bytes().chunks(64) {
+        out.extend_from_slice(chunk);
+        out.push(b'\n');
+    }
+    out.extend_from_slice(b"-----END CERTIFICATE-----\n");
+    out
+}
+
+fn pem_key_bytes(der: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"-----BEGIN PRIVATE KEY-----\n");
+    let b64 = base64_encode(der);
+    for chunk in b64.as_bytes().chunks(64) {
+        out.extend_from_slice(chunk);
+        out.push(b'\n');
+    }
+    out.extend_from_slice(b"-----END PRIVATE KEY-----\n");
+    out
+}
+
+#[test]
+fn tls_config_server_auth_from_pem_bytes_builds_server_auth_config() {
+    use rizer_erldist_tls_blocking::tls_config_server_auth_from_pem_bytes;
+    let certs = generate_test_certs();
+    let ca_bytes = pem_cert_bytes(&certs.ca_cert_der);
+    let result = tls_config_server_auth_from_pem_bytes(&ca_bytes);
+    assert!(result.is_ok(), "expected Ok from server_auth bytes helper");
+    let cfg = result.unwrap();
+    assert!(
+        matches!(cfg.mode, TlsClientMode::ServerAuth { .. }),
+        "expected ServerAuth mode"
+    );
+    assert_eq!(cfg.allowed_versions.len(), 2);
+    assert!(cfg.server_name_override.is_none());
+    assert!(!cfg.require_ocsp_staple);
+}
+
+#[test]
+fn tls_config_server_auth_from_pem_bytes_empty_input_returns_no_certs_error() {
+    use rizer_erldist_tls_blocking::{ConfigError, tls_config_server_auth_from_pem_bytes};
+    let result = tls_config_server_auth_from_pem_bytes(b"");
+    assert!(
+        matches!(result, Err(ConfigError::NoCertsInBytes { .. })),
+        "expected NoCertsInBytes for empty input"
+    );
+}
+
+#[test]
+fn tls_config_mutual_auth_from_pem_bytes_builds_mutual_auth_config() {
+    use rizer_erldist_tls_blocking::tls_config_mutual_auth_from_pem_bytes;
+    let certs = generate_test_certs();
+    let ca_bytes = pem_cert_bytes(&certs.ca_cert_der);
+    let cert_bytes = pem_cert_bytes(&certs.client_cert_der);
+    let key_bytes = pem_key_bytes(&certs.client_key_der);
+    let result = tls_config_mutual_auth_from_pem_bytes(&ca_bytes, &cert_bytes, &key_bytes);
+    assert!(result.is_ok(), "expected Ok from mutual_auth bytes helper");
+    let cfg = result.unwrap();
+    assert!(
+        matches!(cfg.mode, TlsClientMode::MutualAuth { .. }),
+        "expected MutualAuth mode"
+    );
+    assert_eq!(cfg.allowed_versions.len(), 2);
+    assert!(!cfg.require_ocsp_staple);
+}
+
+#[test]
+fn tls_server_config_server_auth_from_pem_bytes_builds_server_auth_config() {
+    use rizer_erldist_tls_blocking::tls_server_config_server_auth_from_pem_bytes;
+    let certs = generate_test_certs();
+    let cert_bytes = pem_cert_bytes(&certs.server_cert_der);
+    let key_bytes = pem_key_bytes(&certs.server_key_der);
+    let result = tls_server_config_server_auth_from_pem_bytes(&cert_bytes, &key_bytes);
+    assert!(
+        result.is_ok(),
+        "expected Ok from server server_auth bytes helper"
+    );
+    let cfg = result.unwrap();
+    assert!(
+        matches!(cfg.mode, TlsServerMode::ServerAuth),
+        "expected ServerAuth mode"
+    );
+    assert_eq!(cfg.allowed_versions.len(), 2);
+    assert!(cfg.ocsp_response.is_none());
+}
+
+#[test]
+fn tls_server_config_mutual_auth_from_pem_bytes_builds_mutual_auth_config() {
+    use rizer_erldist_tls_blocking::tls_server_config_mutual_auth_from_pem_bytes;
+    let certs = generate_test_certs();
+    let ca_bytes = pem_cert_bytes(&certs.ca_cert_der);
+    let cert_bytes = pem_cert_bytes(&certs.server_cert_der);
+    let key_bytes = pem_key_bytes(&certs.server_key_der);
+    let verifier = Arc::new(AcceptAllClientVerifier);
+    let result =
+        tls_server_config_mutual_auth_from_pem_bytes(&ca_bytes, &cert_bytes, &key_bytes, verifier);
+    assert!(
+        result.is_ok(),
+        "expected Ok from server mutual_auth bytes helper"
+    );
+    let cfg = result.unwrap();
+    assert!(
+        matches!(cfg.mode, TlsServerMode::MutualAuth { .. }),
+        "expected MutualAuth mode"
+    );
+    assert_eq!(cfg.allowed_versions.len(), 2);
+    assert!(cfg.ocsp_response.is_none());
+}
+
+/// The bytes helpers produce configs that work in a real in-process TLS
+/// handshake, confirming they are equivalent to the file-based helpers.
+#[test]
+fn pem_bytes_helpers_produce_usable_configs() {
+    let certs = generate_test_certs();
+
+    let ca_bytes = pem_cert_bytes(&certs.ca_cert_der);
+    let server_cert_bytes = pem_cert_bytes(&certs.server_cert_der);
+    let server_key_bytes = pem_key_bytes(&certs.server_key_der);
+
+    use rizer_erldist_tls_blocking::{
+        tls_config_server_auth_from_pem_bytes, tls_server_config_server_auth_from_pem_bytes,
+    };
+
+    let mut client_cfg =
+        tls_config_server_auth_from_pem_bytes(&ca_bytes).expect("client config from bytes");
+    // Override SNI to localhost for the in-process test.
+    client_cfg.server_name_override =
+        Some(rustls::pki_types::ServerName::try_from("localhost".to_owned()).expect("valid SNI"));
+
+    let server_cfg =
+        tls_server_config_server_auth_from_pem_bytes(&server_cert_bytes, &server_key_bytes)
+            .expect("server config from bytes");
+
+    let (client_conn, server_conn) = connect_and_accept(client_cfg, server_cfg);
+    assert_eq!(client_conn.peer().name.host(), "127.0.0.1");
+    assert_eq!(server_conn.peer().name.host(), "127.0.0.1");
+}
+
+// ---------------------------------------------------------------------------
+// OCSP stapling tests
+// ---------------------------------------------------------------------------
+
+/// Confirm that `TlsServerConfig::ocsp_response = Some(...)` plumbs through
+/// to the config (config-plumbing assertion; full OCSP validation requires a
+/// real OCSP responder and is out of scope for the unit harness).
+#[test]
+fn server_config_carries_ocsp_staple() {
+    let certs = generate_test_certs();
+    let fake_ocsp = vec![0xDE, 0xAD, 0xBE, 0xEF]; // opaque bytes; not validated here
+    let cfg = TlsServerConfig {
+        mode: TlsServerMode::ServerAuth,
+        server_cert_chain: vec![CertificateDer::from(certs.server_cert_der.clone())],
+        server_private_key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            certs.server_key_der.clone(),
+        )),
+        allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        ocsp_response: Some(fake_ocsp.clone()),
+    };
+    assert_eq!(cfg.ocsp_response.as_deref(), Some(fake_ocsp.as_slice()));
+}
+
+/// Confirm that the server config with an OCSP staple builds successfully via
+/// `build_server_config` (i.e., rustls 0.23's `with_single_cert_with_ocsp`
+/// does not reject our configuration).
+#[test]
+fn server_config_with_ocsp_staple_builds_rustls_config() {
+    use rizer_erldist_tls_blocking::tls_server_config_server_auth_from_pem_files;
+    let certs = generate_test_certs();
+    let tmp = std::env::temp_dir().join("rizer_tls_ocsp_build");
+    std::fs::create_dir_all(&tmp).expect("create tmp");
+    let cert_path = tmp.join("server.pem");
+    let key_path = tmp.join("server.key");
+    write_pem_cert(&cert_path, &certs.server_cert_der);
+    write_pem_key(&key_path, &certs.server_key_der);
+
+    let mut cfg =
+        tls_server_config_server_auth_from_pem_files(&cert_path, &key_path).expect("base config");
+    // Attach a minimal fake OCSP staple (non-empty bytes).
+    cfg.ocsp_response = Some(vec![0x30, 0x00]); // empty OCSP sequence in DER
+
+    // bind() calls build_server_config eagerly; if it returns Ok, rustls 0.23
+    // accepted the ocsp bytes via with_single_cert_with_ocsp.
+    let port = free_port();
+    let addr = std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port);
+    let id = acceptor_identity("server@127.0.0.1");
+    let opts = TlsAcceptOptions {
+        accept_timeout: Duration::from_secs(5),
+        tick: Default::default(),
+        tls: cfg,
+    };
+    let _listener = TlsListener::bind(addr, id, COOKIE.to_owned(), opts)
+        .expect("TlsListener::bind with OCSP staple should succeed");
+}
+
+/// Confirm that `TlsConfig::require_ocsp_staple` is carried through to the
+/// config and is `false` by default from the helper constructors.
+#[test]
+fn tls_config_require_ocsp_staple_field_plumbs_through() {
+    let certs = generate_test_certs();
+    let mut root_store = rustls::RootCertStore::empty();
+    root_store
+        .add(CertificateDer::from(certs.ca_cert_der.clone()))
+        .expect("add CA cert");
+
+    let cfg_default = TlsConfig {
+        mode: TlsClientMode::ServerAuth {
+            root_store: Arc::new(root_store.clone()),
+            additional_verifier: None,
+        },
+        server_name_override: None,
+        allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        require_ocsp_staple: false,
+    };
+    assert!(!cfg_default.require_ocsp_staple);
+
+    let cfg_required = TlsConfig {
+        mode: TlsClientMode::ServerAuth {
+            root_store: Arc::new(root_store),
+            additional_verifier: None,
+        },
+        server_name_override: None,
+        allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        require_ocsp_staple: true,
+    };
+    assert!(cfg_required.require_ocsp_staple);
+}
+
+/// When `require_ocsp_staple = true` and the server does NOT staple an OCSP
+/// response, the handshake must fail with a TLS error. In this in-process
+/// harness the test server does not attach an OCSP response, so the client
+/// sees an empty slice in `verify_server_cert` and must reject it.
+#[test]
+fn require_ocsp_staple_rejects_server_without_staple() {
+    let certs = generate_test_certs();
+    let mut root_store = rustls::RootCertStore::empty();
+    root_store
+        .add(CertificateDer::from(certs.ca_cert_der.clone()))
+        .expect("add CA cert");
+
+    // Client requires OCSP stapling; server does not staple (ocsp_response = None).
+    let client_tls = TlsConfig {
+        mode: TlsClientMode::ServerAuth {
+            root_store: Arc::new(root_store),
+            additional_verifier: None,
+        },
+        server_name_override: Some(
+            rustls::pki_types::ServerName::try_from("localhost".to_owned()).expect("valid SNI"),
+        ),
+        allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        require_ocsp_staple: true,
+    };
+
+    let port = free_port();
+    let addr = std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port);
+    let server_tls = server_auth_server_config(&certs); // ocsp_response: None
+    let opts = accept_opts(server_tls);
+    let acceptor_id = acceptor_identity("server@127.0.0.1");
+    let mut listener = TlsListener::bind(addr, acceptor_id, COOKIE.to_owned(), opts).expect("bind");
+    let _server_handle = thread::spawn(move || {
+        let _ = listener.accept();
+    });
+
+    let (local_id, _) = local_identity("client@127.0.0.1");
+    let peer = NodeName::parse("server@127.0.0.1").expect("valid node name");
+    let connect_opts = rizer_erldist_tls_blocking::TlsConnectOptions {
+        epmd: Default::default(),
+        connect_timeout: Duration::from_secs(5),
+        address_family: rizer_erldist_tls_blocking::AddressFamily::V4,
+        address: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+        tick: Default::default(),
+        tls: client_tls,
+    };
+
+    let result = connect_at(addr, &local_id, &peer, COOKIE, &connect_opts);
+    assert!(
+        result.is_err(),
+        "expected connect to fail when server does not staple OCSP response"
+    );
 }
 
 // ---------------------------------------------------------------------------

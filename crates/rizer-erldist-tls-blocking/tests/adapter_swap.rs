@@ -144,6 +144,7 @@ fn build_tls_pair(
             certs.server_key_der.clone(),
         )),
         allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        ocsp_response: None,
     };
     let accept_opts = TlsAcceptOptions {
         accept_timeout: Duration::from_secs(10),
@@ -163,6 +164,7 @@ fn build_tls_pair(
             rustls::pki_types::ServerName::try_from("localhost".to_owned()).expect("sni"),
         ),
         allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        require_ocsp_staple: false,
     };
     let connect_opts = TlsConnectOptions {
         epmd: Default::default(),

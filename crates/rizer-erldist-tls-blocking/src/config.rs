@@ -215,6 +215,19 @@ pub struct TlsConfig {
     ///
     /// Default: `[TLSv1.2, TLSv1.3]`.
     pub allowed_versions: Vec<&'static rustls::SupportedProtocolVersion>,
+    /// Require the server to staple an OCSP response during the TLS handshake.
+    ///
+    /// When `true`, the server cert verifier rejects a server that does not
+    /// include a stapled OCSP response in the `CertificateStatus` message.
+    /// This is enforced in the custom `verify_server_cert` callback before the
+    /// dist handshake starts.
+    ///
+    /// Grounded in rustls 0.23's `ServerCertVerifier::verify_server_cert`
+    /// signature, which receives `ocsp_response: &[u8]` and leaves enforcement
+    /// to the verifier implementation.
+    ///
+    /// Default: `false`.
+    pub require_ocsp_staple: bool,
 }
 
 impl std::fmt::Debug for TlsConfig {
@@ -222,6 +235,7 @@ impl std::fmt::Debug for TlsConfig {
         f.debug_struct("TlsConfig")
             .field("mode", &self.mode)
             .field("server_name_override", &self.server_name_override)
+            .field("require_ocsp_staple", &self.require_ocsp_staple)
             .finish_non_exhaustive()
     }
 }
@@ -242,6 +256,18 @@ pub struct TlsServerConfig {
     ///
     /// Default: `[TLSv1.2, TLSv1.3]`.
     pub allowed_versions: Vec<&'static rustls::SupportedProtocolVersion>,
+    /// DER-encoded OCSP response to staple to the server's certificate.
+    ///
+    /// When `Some`, the response is attached to the server's `CertifiedKey`
+    /// and sent to connecting clients as a `CertificateStatus` message during
+    /// the TLS handshake. Clients that set `require_ocsp_staple = true` in
+    /// their [`TlsConfig`] will require this field to be non-empty.
+    ///
+    /// Grounded in rustls 0.23's `ConfigBuilder::with_single_cert_with_ocsp`,
+    /// which sets `CertifiedKey::ocsp = Some(ocsp)` on the server's certified key.
+    ///
+    /// Default: `None` (no staple).
+    pub ocsp_response: Option<Vec<u8>>,
 }
 
 impl std::fmt::Debug for TlsServerConfig {
@@ -304,6 +330,7 @@ pub fn tls_config_server_auth_from_pem_files(ca_pem: &Path) -> Result<TlsConfig,
         },
         server_name_override: None,
         allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        require_ocsp_staple: false,
     })
 }
 
@@ -329,6 +356,7 @@ pub fn tls_config_mutual_auth_from_pem_files(
         },
         server_name_override: None,
         allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        require_ocsp_staple: false,
     })
 }
 
@@ -348,6 +376,7 @@ pub fn tls_server_config_server_auth_from_pem_files(
         server_cert_chain: chain,
         server_private_key: key,
         allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        ocsp_response: None,
     })
 }
 
@@ -374,6 +403,113 @@ pub fn tls_server_config_mutual_auth_from_pem_files(
         server_cert_chain: chain,
         server_private_key: key,
         allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        ocsp_response: None,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// In-memory PEM helpers
+// ---------------------------------------------------------------------------
+// These mirror the PEM file helpers above but read from caller-supplied bytes
+// (environment variables, secrets managers, in-process generated material)
+// via `io::Cursor` instead of a `File`.  The error type is the same
+// `ConfigError`; `InvalidPemBytes` / `NoCertsInBytes` carry a label string
+// instead of a `PathBuf` since there is no file path to report.
+// ---------------------------------------------------------------------------
+
+/// Build a [`TlsConfig`] for `ServerAuth` from CA PEM bytes.
+///
+/// Accepts a DER-encoded or PEM-encoded CA bundle supplied as raw bytes --
+/// for example from an environment variable or a secrets manager.  Produces
+/// the same `TlsConfig` as [`tls_config_server_auth_from_pem_files`] with
+/// `allowed_versions = [TLSv1.2, TLSv1.3]`, `server_name_override = None`,
+/// and `require_ocsp_staple = false`.
+pub fn tls_config_server_auth_from_pem_bytes(ca_pem: &[u8]) -> Result<TlsConfig, ConfigError> {
+    let root_store = parse_ca_store_from_bytes(ca_pem, "ca")?;
+    Ok(TlsConfig {
+        mode: TlsClientMode::ServerAuth {
+            root_store: Arc::new(root_store),
+            additional_verifier: None,
+        },
+        server_name_override: None,
+        allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        require_ocsp_staple: false,
+    })
+}
+
+/// Build a [`TlsConfig`] for `MutualAuth` from PEM bytes.
+///
+/// `ca_pem`, `cert_pem`, and `key_pem` are caller-supplied PEM bytes.
+/// Produces the same `TlsConfig` as [`tls_config_mutual_auth_from_pem_files`]
+/// with `allowed_versions = [TLSv1.2, TLSv1.3]`, `server_name_override = None`,
+/// and `require_ocsp_staple = false`.
+pub fn tls_config_mutual_auth_from_pem_bytes(
+    ca_pem: &[u8],
+    cert_pem: &[u8],
+    key_pem: &[u8],
+) -> Result<TlsConfig, ConfigError> {
+    let root_store = parse_ca_store_from_bytes(ca_pem, "ca")?;
+    let client_cert_chain = parse_cert_chain_from_bytes(cert_pem, "cert")?;
+    let client_private_key = parse_private_key_from_bytes(key_pem, "key")?;
+    Ok(TlsConfig {
+        mode: TlsClientMode::MutualAuth {
+            root_store: Arc::new(root_store),
+            client_cert_chain,
+            client_private_key,
+            additional_verifier: None,
+        },
+        server_name_override: None,
+        allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        require_ocsp_staple: false,
+    })
+}
+
+/// Build a [`TlsServerConfig`] for `ServerAuth` from PEM bytes.
+///
+/// `cert_pem` and `key_pem` are caller-supplied PEM bytes.
+/// Produces the same `TlsServerConfig` as
+/// [`tls_server_config_server_auth_from_pem_files`] with
+/// `allowed_versions = [TLSv1.2, TLSv1.3]` and `ocsp_response = None`.
+pub fn tls_server_config_server_auth_from_pem_bytes(
+    cert_pem: &[u8],
+    key_pem: &[u8],
+) -> Result<TlsServerConfig, ConfigError> {
+    let chain = parse_cert_chain_from_bytes(cert_pem, "cert")?;
+    let key = parse_private_key_from_bytes(key_pem, "key")?;
+    Ok(TlsServerConfig {
+        mode: TlsServerMode::ServerAuth,
+        server_cert_chain: chain,
+        server_private_key: key,
+        allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        ocsp_response: None,
+    })
+}
+
+/// Build a [`TlsServerConfig`] for `MutualAuth` from PEM bytes.
+///
+/// `ca_pem`, `cert_pem`, and `key_pem` are caller-supplied PEM bytes.
+/// `client_cert_verifier` is required; see the `TlsServerMode` docs.
+/// Produces the same `TlsServerConfig` as
+/// [`tls_server_config_mutual_auth_from_pem_files`] with
+/// `allowed_versions = [TLSv1.2, TLSv1.3]` and `ocsp_response = None`.
+pub fn tls_server_config_mutual_auth_from_pem_bytes(
+    ca_pem: &[u8],
+    cert_pem: &[u8],
+    key_pem: &[u8],
+    client_cert_verifier: Arc<dyn ClientCertVerifier>,
+) -> Result<TlsServerConfig, ConfigError> {
+    let client_cert_store = Arc::new(parse_ca_store_from_bytes(ca_pem, "ca")?);
+    let chain = parse_cert_chain_from_bytes(cert_pem, "cert")?;
+    let key = parse_private_key_from_bytes(key_pem, "key")?;
+    Ok(TlsServerConfig {
+        mode: TlsServerMode::MutualAuth {
+            client_cert_store,
+            client_cert_verifier,
+        },
+        server_cert_chain: chain,
+        server_private_key: key,
+        allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        ocsp_response: None,
     })
 }
 
@@ -446,6 +582,62 @@ fn load_private_key(key_pem: &Path) -> Result<PrivateKeyDer<'static>, ConfigErro
     Ok(key)
 }
 
+fn parse_ca_store_from_bytes(
+    bytes: &[u8],
+    label: &'static str,
+) -> Result<rustls::RootCertStore, ConfigError> {
+    let mut reader = BufReader::new(std::io::Cursor::new(bytes));
+    let certs = rustls_pemfile::certs(&mut reader)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| ConfigError::InvalidPemBytes {
+            label,
+            reason: e.to_string(),
+        })?;
+    if certs.is_empty() {
+        return Err(ConfigError::NoCertsInBytes { label });
+    }
+    let mut store = rustls::RootCertStore::empty();
+    for cert in certs {
+        store
+            .add(cert)
+            .map_err(|source| ConfigError::TlsConfig { source })?;
+    }
+    Ok(store)
+}
+
+fn parse_cert_chain_from_bytes(
+    bytes: &[u8],
+    label: &'static str,
+) -> Result<Vec<CertificateDer<'static>>, ConfigError> {
+    let mut reader = BufReader::new(std::io::Cursor::new(bytes));
+    let certs = rustls_pemfile::certs(&mut reader)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| ConfigError::InvalidPemBytes {
+            label,
+            reason: e.to_string(),
+        })?;
+    if certs.is_empty() {
+        return Err(ConfigError::NoCertsInBytes { label });
+    }
+    Ok(certs)
+}
+
+fn parse_private_key_from_bytes(
+    bytes: &[u8],
+    label: &'static str,
+) -> Result<PrivateKeyDer<'static>, ConfigError> {
+    let mut reader = BufReader::new(std::io::Cursor::new(bytes));
+    rustls_pemfile::private_key(&mut reader)
+        .map_err(|e| ConfigError::InvalidPemBytes {
+            label,
+            reason: e.to_string(),
+        })?
+        .ok_or(ConfigError::InvalidPemBytes {
+            label,
+            reason: "no private key found in PEM bytes".to_owned(),
+        })
+}
+
 // ---------------------------------------------------------------------------
 // Build rustls ClientConfig from TlsConfig
 // ---------------------------------------------------------------------------
@@ -482,12 +674,16 @@ pub(crate) fn build_client_config(
                         source: ConfigError::VerifierBuild { source: e },
                     })?;
 
+            // Use CatchUnwindServerVerifier when an extra hook is present OR
+            // when the caller requires OCSP stapling; the latter needs the
+            // ocsp_response slice that only arrives in verify_server_cert.
             let verifier: Arc<dyn rustls::client::danger::ServerCertVerifier> =
-                if let Some(extra) = additional_verifier.clone() {
+                if additional_verifier.is_some() || tls.require_ocsp_staple {
                     Arc::new(crate::verifier::CatchUnwindServerVerifier {
                         inner: inner_verifier,
-                        extra,
+                        extra: additional_verifier.clone(),
                         peer_node: verifier_node,
+                        require_ocsp_staple: tls.require_ocsp_staple,
                     })
                 } else {
                     inner_verifier
@@ -512,11 +708,12 @@ pub(crate) fn build_client_config(
                     })?;
 
             let verifier: Arc<dyn rustls::client::danger::ServerCertVerifier> =
-                if let Some(extra) = additional_verifier.clone() {
+                if additional_verifier.is_some() || tls.require_ocsp_staple {
                     Arc::new(crate::verifier::CatchUnwindServerVerifier {
                         inner: inner_verifier,
-                        extra,
+                        extra: additional_verifier.clone(),
                         peer_node: verifier_node,
+                        require_ocsp_staple: tls.require_ocsp_staple,
                     })
                 } else {
                     inner_verifier
@@ -552,6 +749,8 @@ pub(crate) fn build_server_config(
     let config = match tls.mode {
         TlsServerMode::Insecure => {
             let client_verifier = Arc::new(crate::verifier::NoOpClientVerifier);
+            // Insecure mode: OCSP stapling is not meaningful (test-only); ignore
+            // ocsp_response and always use with_single_cert.
             ServerConfig::builder_with_protocol_versions(&versions)
                 .with_client_cert_verifier(client_verifier)
                 .with_single_cert(tls.server_cert_chain, tls.server_private_key)
@@ -559,12 +758,25 @@ pub(crate) fn build_server_config(
                     source: ConfigError::TlsConfig { source: e },
                 })?
         }
-        TlsServerMode::ServerAuth => ServerConfig::builder_with_protocol_versions(&versions)
-            .with_no_client_auth()
-            .with_single_cert(tls.server_cert_chain, tls.server_private_key)
-            .map_err(|e| TlsDistBlockingError::TlsConfiguration {
-                source: ConfigError::TlsConfig { source: e },
-            })?,
+        TlsServerMode::ServerAuth => {
+            let builder =
+                ServerConfig::builder_with_protocol_versions(&versions).with_no_client_auth();
+            // Attach the OCSP staple when provided, using rustls 0.23's
+            // with_single_cert_with_ocsp (sets CertifiedKey::ocsp = Some(ocsp)).
+            if let Some(ocsp) = tls.ocsp_response {
+                builder
+                    .with_single_cert_with_ocsp(tls.server_cert_chain, tls.server_private_key, ocsp)
+                    .map_err(|e| TlsDistBlockingError::TlsConfiguration {
+                        source: ConfigError::TlsConfig { source: e },
+                    })?
+            } else {
+                builder
+                    .with_single_cert(tls.server_cert_chain, tls.server_private_key)
+                    .map_err(|e| TlsDistBlockingError::TlsConfiguration {
+                        source: ConfigError::TlsConfig { source: e },
+                    })?
+            }
+        }
         TlsServerMode::MutualAuth {
             client_cert_store,
             client_cert_verifier,
@@ -588,12 +800,22 @@ pub(crate) fn build_server_config(
                     extra: client_cert_verifier,
                 });
 
-            ServerConfig::builder_with_protocol_versions(&versions)
-                .with_client_cert_verifier(client_verifier)
-                .with_single_cert(tls.server_cert_chain, tls.server_private_key)
-                .map_err(|e| TlsDistBlockingError::TlsConfiguration {
-                    source: ConfigError::TlsConfig { source: e },
-                })?
+            let builder = ServerConfig::builder_with_protocol_versions(&versions)
+                .with_client_cert_verifier(client_verifier);
+
+            if let Some(ocsp) = tls.ocsp_response {
+                builder
+                    .with_single_cert_with_ocsp(tls.server_cert_chain, tls.server_private_key, ocsp)
+                    .map_err(|e| TlsDistBlockingError::TlsConfiguration {
+                        source: ConfigError::TlsConfig { source: e },
+                    })?
+            } else {
+                builder
+                    .with_single_cert(tls.server_cert_chain, tls.server_private_key)
+                    .map_err(|e| TlsDistBlockingError::TlsConfiguration {
+                        source: ConfigError::TlsConfig { source: e },
+                    })?
+            }
         }
     };
 

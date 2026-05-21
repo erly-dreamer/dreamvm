@@ -46,8 +46,10 @@ pub use rizer_epmd_blocking::AddressFamily;
 
 pub use config::{
     ClientCertVerifier, ServerCertVerifier, TlsAcceptOptions, TlsClientMode, TlsConfig,
-    TlsConnectOptions, TlsServerConfig, TlsServerMode, tls_config_mutual_auth_from_pem_files,
-    tls_config_server_auth_from_pem_files, tls_server_config_mutual_auth_from_pem_files,
+    TlsConnectOptions, TlsServerConfig, TlsServerMode, tls_config_mutual_auth_from_pem_bytes,
+    tls_config_mutual_auth_from_pem_files, tls_config_server_auth_from_pem_bytes,
+    tls_config_server_auth_from_pem_files, tls_server_config_mutual_auth_from_pem_bytes,
+    tls_server_config_mutual_auth_from_pem_files, tls_server_config_server_auth_from_pem_bytes,
     tls_server_config_server_auth_from_pem_files,
 };
 

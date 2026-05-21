@@ -57,6 +57,18 @@ pub enum ConfigError {
         /// Path that was parsed.
         path: PathBuf,
     },
+    /// The PEM bytes supplied in memory could not be parsed.
+    InvalidPemBytes {
+        /// Human-readable label for the source (e.g. `"ca"`, `"cert"`, `"key"`).
+        label: &'static str,
+        /// Reason string from the PEM parser.
+        reason: String,
+    },
+    /// The PEM bytes supplied in memory are valid PEM but contain no certificates.
+    NoCertsInBytes {
+        /// Human-readable label for the source (e.g. `"ca"`, `"cert"`).
+        label: &'static str,
+    },
     /// rustls's WebPki verifier builder rejected the configured root store
     /// (no anchors, invalid CRL).
     VerifierBuild {
@@ -82,6 +94,12 @@ impl fmt::Display for ConfigError {
             }
             Self::NoCertsInChain { path } => {
                 write!(f, "no certificates found in {}", path.display())
+            }
+            Self::InvalidPemBytes { label, reason } => {
+                write!(f, "invalid PEM in {label} bytes: {reason}")
+            }
+            Self::NoCertsInBytes { label } => {
+                write!(f, "no certificates found in {label} bytes")
             }
             Self::VerifierBuild { source } => {
                 write!(f, "rustls WebPki verifier build failed: {source}")

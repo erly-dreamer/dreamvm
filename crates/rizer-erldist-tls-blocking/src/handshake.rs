@@ -342,6 +342,7 @@ impl TlsListener {
             server_cert_chain: options.tls.server_cert_chain.clone(),
             server_private_key: options.tls.server_private_key.clone_key(),
             allowed_versions: options.tls.allowed_versions.clone(),
+            ocsp_response: options.tls.ocsp_response.clone(),
         };
         let server_config = Arc::new(build_server_config(tls_for_build)?);
 

@@ -333,6 +333,7 @@ fn connect_tls_and_rpc_call_returns_node_name() {
             rustls::pki_types::ServerName::try_from("127.0.0.1".to_owned()).expect("valid SNI"),
         ),
         allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        require_ocsp_staple: false,
     };
 
     let opts = TlsConnectOptions {

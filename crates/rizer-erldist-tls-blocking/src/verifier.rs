@@ -138,11 +138,17 @@ fn ring_supported_schemes() -> Vec<SignatureScheme> {
 
 /// rustls [`ServerCertVerifier`] shim that:
 /// 1. Delegates chain validation to the inner WebPki verifier.
-/// 2. Calls the consumer's [`ConsumerServerVerifier`] hook under `catch_unwind`.
+/// 2. If `require_ocsp_staple` is set, rejects servers that do not staple an
+///    OCSP response (enforced via the `ocsp_response` slice passed to
+///    `verify_server_cert` by rustls 0.23).
+/// 3. Calls the consumer's [`ConsumerServerVerifier`] hook under `catch_unwind`
+///    (only when `extra` is `Some`).
 pub(crate) struct CatchUnwindServerVerifier {
     pub(crate) inner: Arc<rustls::client::WebPkiServerVerifier>,
-    pub(crate) extra: Arc<dyn ConsumerServerVerifier>,
+    pub(crate) extra: Option<Arc<dyn ConsumerServerVerifier>>,
     pub(crate) peer_node: NodeName,
+    /// When `true`, reject a server that sends an empty OCSP response.
+    pub(crate) require_ocsp_staple: bool,
 }
 
 impl fmt::Debug for CatchUnwindServerVerifier {
@@ -171,16 +177,30 @@ impl ServerCertVerifier for CatchUnwindServerVerifier {
             now,
         )?;
 
-        // Step 2: consumer hook under catch_unwind.
-        let cert_bytes = end_entity.to_vec();
-        let intermediates_bytes: Vec<Vec<u8>> = intermediates.iter().map(|c| c.to_vec()).collect();
+        // Step 2: OCSP staple requirement check.
+        // rustls 0.23 passes the server's stapled CertificateStatus bytes
+        // (empty slice when not stapled) as `ocsp_response` here.
+        // Rejection returns `rustls::Error::General` which the adapter maps to
+        // `TlsDistBlockingError::TlsCertVerification` via the existing path.
+        if self.require_ocsp_staple && ocsp_response.is_empty() {
+            return Err(Error::General(
+                "server did not staple an OCSP response (require_ocsp_staple = true)".to_owned(),
+            ));
+        }
 
-        call_server_hook_catching_panic(
-            &self.extra,
-            cert_bytes,
-            intermediates_bytes,
-            self.peer_node.clone(),
-        )?;
+        // Step 3: consumer hook under catch_unwind (when provided).
+        if let Some(extra) = &self.extra {
+            let cert_bytes = end_entity.to_vec();
+            let intermediates_bytes: Vec<Vec<u8>> =
+                intermediates.iter().map(|c| c.to_vec()).collect();
+
+            call_server_hook_catching_panic(
+                extra,
+                cert_bytes,
+                intermediates_bytes,
+                self.peer_node.clone(),
+            )?;
+        }
 
         Ok(ServerCertVerified::assertion())
     }
