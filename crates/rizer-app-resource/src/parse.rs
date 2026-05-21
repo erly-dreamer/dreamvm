@@ -8,7 +8,7 @@ use rizer_etf::Term;
 use rizer_symbols::Atom;
 
 use crate::error::AppResourceError;
-use crate::types::{App, ModCallback, StartPhase, Vsn};
+use crate::types::{ApiSurface, App, ModCallback, StartPhase, Vsn};
 
 // ---------------------------------------------------------------------------
 // Public entry points
@@ -75,7 +75,7 @@ fn parse_properties(name: Atom, props: Vec<&Term>) -> Result<App, AppResourceErr
     let mut start_phases: Option<Vec<StartPhase>> = None;
     let mut included_applications: Vec<Atom> = Vec::new();
     let mut runtime_dependencies: Vec<String> = Vec::new();
-    let mut api_funs: Vec<(Atom, u8)> = Vec::new();
+    let mut api_funs_pairs: Vec<(Atom, u8)> = Vec::new();
     let mut other: Vec<(Atom, Term)> = Vec::new();
 
     for prop in props {
@@ -127,7 +127,7 @@ fn parse_properties(name: Atom, props: Vec<&Term>) -> Result<App, AppResourceErr
                 runtime_dependencies = parse_charlist_list(val, "runtime_dependencies")?;
             }
             "api_funs" => {
-                api_funs = parse_api_funs(val)?;
+                api_funs_pairs = parse_api_funs(val)?;
             }
             _ => {
                 other.push((key, val.clone()));
@@ -147,7 +147,7 @@ fn parse_properties(name: Atom, props: Vec<&Term>) -> Result<App, AppResourceErr
         start_phases,
         included_applications,
         runtime_dependencies,
-        api_funs,
+        api_funs: ApiSurface::new(api_funs_pairs),
         other,
     })
 }

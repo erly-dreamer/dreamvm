@@ -11,7 +11,7 @@
 use rizer_etf::Term;
 use rizer_symbols::Atom;
 
-use crate::types::{App, ModCallback, StartPhase, Vsn};
+use crate::types::{ApiSurface, App, ModCallback, StartPhase, Vsn};
 
 // ---------------------------------------------------------------------------
 // Public entry point
@@ -207,9 +207,9 @@ fn push_string_list_inner(out: &mut String, strings: &[String]) {
     }
 }
 
-fn push_api_funs_inner(out: &mut String, funs: &[(Atom, u8)]) {
+fn push_api_funs_inner(out: &mut String, surface: &ApiSurface) {
     let mut first = true;
-    for (name, arity) in funs {
+    for (name, arity) in surface.iter() {
         if !first {
             out.push_str(", ");
         }

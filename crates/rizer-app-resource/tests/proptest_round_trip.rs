@@ -11,7 +11,9 @@
 //! property tests are the load-bearing coverage complement.
 
 use proptest::prelude::*;
-use rizer_app_resource::{App, ModCallback, StartPhase, Vsn, from_source_bytes, render};
+use rizer_app_resource::{
+    ApiSurface, App, ModCallback, StartPhase, Vsn, from_source_bytes, render,
+};
 use rizer_etf::Term;
 use rizer_symbols::Atom;
 
@@ -178,7 +180,7 @@ fn arb_app() -> impl Strategy<Value = App> {
     );
     let ext = (
         prop::collection::vec(arb_runtime_dep_string(), 0..=5),
-        prop::collection::vec(arb_api_fun(), 0..=5),
+        prop::collection::vec(arb_api_fun(), 0..=5).prop_map(ApiSurface::new),
         prop::collection::vec(arb_other_entry(), 0..=5),
     );
     (base, ext).prop_map(

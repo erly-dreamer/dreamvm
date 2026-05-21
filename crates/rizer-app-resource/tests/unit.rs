@@ -1,6 +1,6 @@
 //! Unit tests: per-error-variant coverage and per-property happy-path tests.
 
-use rizer_app_resource::{AppResourceError, Vsn, from_source_bytes, from_term, render};
+use rizer_app_resource::{ApiSurface, AppResourceError, Vsn, from_source_bytes, from_term, render};
 use rizer_etf::{EtfFloat, Term};
 use rizer_symbols::Atom;
 
@@ -294,7 +294,10 @@ fn happy_minimal_empty_props() {
     assert!(app.start_phases.is_none());
     assert!(app.included_applications.is_empty());
     assert!(app.runtime_dependencies.is_empty());
-    assert!(app.api_funs.is_empty());
+    assert!(
+        app.api_funs.is_empty(),
+        "api_funs must be empty for a minimal app"
+    );
     assert!(app.other.is_empty());
 }
 
@@ -565,8 +568,20 @@ fn happy_api_funs() {
     let term = app_tuple("foo", vec![kv("api_funs", list)]);
     let app = from_term(&term).expect("api_funs parses");
     assert_eq!(app.api_funs.len(), 1);
-    assert_eq!(app.api_funs[0].0.as_str(), "my_fun");
-    assert_eq!(app.api_funs[0].1, 3);
+    let pairs: Vec<_> = app.api_funs.iter().collect();
+    assert_eq!(pairs[0].0.as_str(), "my_fun");
+    assert_eq!(pairs[0].1, 3);
+}
+
+#[test]
+fn happy_api_funs_empty() {
+    // Property present but with an empty list yields an empty ApiSurface.
+    let list = nil();
+    let term = app_tuple("foo", vec![kv("api_funs", list)]);
+    let app = from_term(&term).expect("empty api_funs parses");
+    assert!(app.api_funs.is_empty());
+    assert_eq!(app.api_funs.len(), 0);
+    assert_eq!(app.api_funs.iter().count(), 0);
 }
 
 #[test]
@@ -578,7 +593,46 @@ fn happy_api_funs_arity_255() {
     };
     let term = app_tuple("foo", vec![kv("api_funs", list)]);
     let app = from_term(&term).expect("api_funs arity 255 parses");
-    assert_eq!(app.api_funs[0].1, 255);
+    let pairs: Vec<_> = app.api_funs.iter().collect();
+    assert_eq!(pairs[0].1, 255);
+}
+
+#[test]
+fn happy_api_funs_multiple_entries() {
+    // Multiple entries iterate in source order.
+    let entry1 = tuple(vec![atom("start"), Term::SmallInteger(0)]);
+    let entry2 = tuple(vec![atom("stop"), Term::SmallInteger(1)]);
+    let entry3 = tuple(vec![atom("info"), Term::SmallInteger(2)]);
+    let list = Term::List {
+        elements: vec![entry1, entry2, entry3],
+        tail: Box::new(nil()),
+    };
+    let term = app_tuple("foo", vec![kv("api_funs", list)]);
+    let app = from_term(&term).expect("multi-entry api_funs parses");
+    assert_eq!(app.api_funs.len(), 3);
+    let pairs: Vec<_> = app.api_funs.iter().collect();
+    assert_eq!(pairs[0].0.as_str(), "start");
+    assert_eq!(pairs[0].1, 0);
+    assert_eq!(pairs[1].0.as_str(), "stop");
+    assert_eq!(pairs[1].1, 1);
+    assert_eq!(pairs[2].0.as_str(), "info");
+    assert_eq!(pairs[2].1, 2);
+}
+
+#[test]
+fn api_surface_into_vec_roundtrips() {
+    // into_vec() gives back the underlying pairs.
+    let entry = tuple(vec![atom("ping"), Term::SmallInteger(0)]);
+    let list = Term::List {
+        elements: vec![entry],
+        tail: Box::new(nil()),
+    };
+    let term = app_tuple("foo", vec![kv("api_funs", list)]);
+    let app = from_term(&term).expect("api_funs parses");
+    let v = app.api_funs.into_vec();
+    assert_eq!(v.len(), 1);
+    assert_eq!(v[0].0.as_str(), "ping");
+    assert_eq!(v[0].1, 0);
 }
 
 #[test]
@@ -645,7 +699,7 @@ fn render_map_in_other_does_not_silently_round_trip() {
         start_phases: None,
         included_applications: vec![],
         runtime_dependencies: vec![],
-        api_funs: vec![],
+        api_funs: ApiSurface::default(),
         other: vec![(key, map_term)],
     };
     let rendered = render(&app);
@@ -683,7 +737,7 @@ fn render_bignum_larger_than_u128_does_not_silently_truncate() {
         start_phases: None,
         included_applications: vec![],
         runtime_dependencies: vec![],
-        api_funs: vec![],
+        api_funs: ApiSurface::default(),
         other: vec![(key, Term::BigInt(big))],
     };
     let rendered = render(&app);
@@ -721,7 +775,7 @@ fn render_reserved_key_in_other_is_dropped() {
         start_phases: None,
         included_applications: vec![],
         runtime_dependencies: vec![],
-        api_funs: vec![],
+        api_funs: ApiSurface::default(),
         other: vec![(applications_key, bogus)],
     };
     let rendered = render(&app);
