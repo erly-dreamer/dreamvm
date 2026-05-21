@@ -1092,6 +1092,186 @@ fn failing_probe_routes_through_reconnect_not_up() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// Periodic liveness probe (with_liveness_probe_interval)
+// ---------------------------------------------------------------------------
+
+/// A silently-wedged `Up` peer (poll returns empty, no Closed/Err) is torn
+/// down by the periodic probe once it has been silent past the interval --
+/// the mechanism that catches a hung peer before net_ticktime would.
+#[test]
+fn silent_peer_torn_down_by_failing_probe() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let config = PoolConfig {
+        reconnect: ReconnectPolicy::None,
+        tick_interval: SHORT,
+        max_pending_events: 128,
+        fan_out_wait_connecting: false,
+        jitter_rng: None,
+    };
+
+    // Probe passes at connect (call 1), fails on every periodic probe after.
+    let calls = Rc::new(RefCell::new(0u32));
+    let c = calls.clone();
+    let mut pool: Pool<MockAdapter> = Pool::with_connector(config, |_| Ok(healthy_adapter()))
+        .with_liveness_probe(move |_: &mut MockAdapter| {
+            let mut n = c.borrow_mut();
+            *n += 1;
+            if *n == 1 {
+                Ok(())
+            } else {
+                Err(ConnectError::Underlying(String::from("wedged")))
+            }
+        })
+        .with_liveness_probe_interval(Duration::from_millis(5));
+
+    let n = node("target@127.0.0.1");
+    pool.add_peer(n.clone());
+
+    // Tick 1: connect, connect-time probe passes -> Up.
+    let events = pool.tick(SHORT);
+    assert!(events.iter().any(is_peer_up), "{events:?}");
+    assert!(matches!(pool.peers()[0].state, PeerState::Up));
+
+    // Stay silent past the interval, then tick: periodic probe fires and fails.
+    std::thread::sleep(Duration::from_millis(10));
+    let events = pool.tick(SHORT);
+    let down = events.iter().find_map(|e| match e {
+        PoolEvent::PeerDown { reason, .. } => Some(reason.clone()),
+        _ => None,
+    });
+    assert!(
+        matches!(down, Some(PeerDownReason::LivenessProbeFailed(_))),
+        "expected PeerDown(LivenessProbeFailed), got events {events:?}"
+    );
+    assert!(
+        matches!(pool.peers()[0].state, PeerState::Failed { .. }),
+        "ReconnectPolicy::None -> Failed after probe teardown, got {:?}",
+        pool.peers()[0].state
+    );
+}
+
+/// A silent peer whose periodic probe keeps succeeding stays `Up`, and the
+/// probe fires on the interval cadence (silence timer resets on each success).
+#[test]
+fn silent_peer_kept_up_by_passing_probe() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let config = PoolConfig {
+        reconnect: ReconnectPolicy::None,
+        tick_interval: SHORT,
+        max_pending_events: 128,
+        fan_out_wait_connecting: false,
+        jitter_rng: None,
+    };
+
+    let calls = Rc::new(RefCell::new(0u32));
+    let c = calls.clone();
+    let mut pool: Pool<MockAdapter> = Pool::with_connector(config, |_| Ok(healthy_adapter()))
+        .with_liveness_probe(move |_: &mut MockAdapter| {
+            *c.borrow_mut() += 1;
+            Ok(())
+        })
+        .with_liveness_probe_interval(Duration::from_millis(5));
+
+    let n = node("target@127.0.0.1");
+    pool.add_peer(n.clone());
+    let _ = pool.tick(SHORT); // connect + connect-time probe (call 1)
+
+    // Two silent windows, each past the interval: two periodic probes.
+    for _ in 0..2 {
+        std::thread::sleep(Duration::from_millis(10));
+        let events = pool.tick(SHORT);
+        assert!(
+            !events.iter().any(is_peer_down),
+            "passing probe must keep peer Up: {events:?}"
+        );
+    }
+    assert!(matches!(pool.peers()[0].state, PeerState::Up));
+    assert_eq!(
+        *calls.borrow(),
+        3,
+        "1 connect-time probe + 2 periodic probes"
+    );
+}
+
+/// A peer that emits dist ticks is never probed: inbound ticks count as
+/// liveness and keep the silence timer fresh, so a healthy-but-quiet peer is
+/// not subjected to (or torn down by) the periodic probe.
+#[test]
+fn ticking_peer_never_periodically_probed() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let config = PoolConfig {
+        reconnect: ReconnectPolicy::None,
+        tick_interval: SHORT,
+        max_pending_events: 128,
+        fan_out_wait_connecting: false,
+        jitter_rng: None,
+    };
+
+    let calls = Rc::new(RefCell::new(0u32));
+    let c = calls.clone();
+    // Probe would FAIL if ever run periodically; the test asserts it is not.
+    let mut pool: Pool<MockAdapter> =
+        Pool::with_connector(config, |_| Ok(MockAdapter::ticking().0))
+            .with_liveness_probe(move |_: &mut MockAdapter| {
+                let mut n = c.borrow_mut();
+                *n += 1;
+                if *n == 1 {
+                    Ok(()) // connect-time probe passes
+                } else {
+                    Err(ConnectError::Underlying(String::from("should not run")))
+                }
+            })
+            .with_liveness_probe_interval(Duration::from_millis(5));
+
+    let n = node("target@127.0.0.1");
+    pool.add_peer(n.clone());
+    let _ = pool.tick(SHORT); // connect (probe call 1)
+
+    // Tick repeatedly across several intervals; each tick the ticking adapter
+    // emits a Tick, refreshing last_activity, so the periodic probe never fires.
+    for _ in 0..5 {
+        std::thread::sleep(Duration::from_millis(10));
+        let events = pool.tick(SHORT);
+        assert!(!events.iter().any(is_peer_down), "{events:?}");
+    }
+    assert!(matches!(pool.peers()[0].state, PeerState::Up));
+    assert_eq!(
+        *calls.borrow(),
+        1,
+        "only the connect-time probe ran; ticks kept the peer non-silent"
+    );
+}
+
+/// Setting an interval without a probe is a no-op: a silent peer stays `Up`.
+#[test]
+fn interval_without_probe_is_noop() {
+    let config = PoolConfig {
+        reconnect: ReconnectPolicy::None,
+        tick_interval: SHORT,
+        max_pending_events: 128,
+        fan_out_wait_connecting: false,
+        jitter_rng: None,
+    };
+    let mut pool: Pool<MockAdapter> = Pool::with_connector(config, |_| Ok(healthy_adapter()))
+        .with_liveness_probe_interval(Duration::from_millis(5));
+
+    let n = node("target@127.0.0.1");
+    pool.add_peer(n.clone());
+    let _ = pool.tick(SHORT);
+
+    std::thread::sleep(Duration::from_millis(10));
+    let events = pool.tick(SHORT);
+    assert!(!events.iter().any(is_peer_down), "{events:?}");
+    assert!(matches!(pool.peers()[0].state, PeerState::Up));
+}
+
 /// With no probe attached, a connector `Ok` marks the peer `Up` directly --
 /// the hook is opt-in and changes nothing when absent.
 #[test]

@@ -194,6 +194,10 @@ pub enum PeerDownReason {
     PeerNotResponding,
     /// The peer closed the connection cleanly.
     Closed,
+    /// A periodic liveness probe (see
+    /// [`Pool::with_liveness_probe_interval`](crate::Pool::with_liveness_probe_interval))
+    /// failed on a peer that had gone silent. Carries the stringified detail.
+    LivenessProbeFailed(String),
     /// Some other adapter-level error. Carries the stringified detail.
     AdapterError(String),
 }

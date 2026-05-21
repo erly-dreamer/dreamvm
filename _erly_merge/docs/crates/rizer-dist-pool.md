@@ -50,8 +50,11 @@ A `Pool<A>` value generic over the sans-io `Adapter` trait, a
 `PoolConfig` for reconnect + tick + event-buffer parameters, a
 `PoolEvent` stream describing lifecycle transitions, a
 fan-out primitive that runs a closure against every healthy
-peer with per-target failure isolation, and a small set of
-typed errors.
+peer with per-target failure isolation, an optional
+consumer-supplied liveness probe (verified at connect time, and
+optionally on a periodic cadence for silent peers, since the
+sans-io `Adapter` cannot health-check generically), and a small
+set of typed errors.
 
 ### Public surface
 
@@ -108,9 +111,10 @@ pub enum PoolEvent {
 // a first-class variant.
 
 pub enum PeerDownReason {
-    PeerNotResponding,    // tick deadline exceeded
-    Closed,               // peer closed cleanly
-    AdapterError(String), // any other adapter-side error
+    PeerNotResponding,         // tick deadline exceeded
+    Closed,                    // peer closed cleanly
+    LivenessProbeFailed(String), // periodic liveness probe failed on a silent peer
+    AdapterError(String),      // any other adapter-side error
 }
 
 impl<A: rizer_erldist::Adapter> Pool<A> {
@@ -125,6 +129,15 @@ impl<A: rizer_erldist::Adapter> Pool<A> {
     // generically); a typical probe is a one-shot DistConnection::health_check.
     pub fn with_liveness_probe<P>(self, probe: P) -> Self
     where P: FnMut(&mut A) -> Result<(), ConnectError> + 'static;
+
+    // Builder: enable PERIODIC probing of established `Up` peers, reusing
+    // the probe above. When an Up peer produces no inbound event (not even
+    // a dist tick) for >= interval, the pool runs the probe; failure tears
+    // the peer down (PeerDownReason::LivenessProbeFailed) and reconnects.
+    // Off by default; no-op without a probe. Detects a silently-wedged peer
+    // before net_ticktime (~60s) without lowering net_ticktime (the wrong
+    // lever -- it is dual-purpose idle-tolerance and dead-detection).
+    pub fn with_liveness_probe_interval(self, interval: Duration) -> Self;
 
     pub fn get(&mut self, node: &NodeName) -> Option<&mut A>;
     pub fn get_or_connect(&mut self, node: &NodeName) -> Result<&mut A, PoolError>;
@@ -701,15 +714,16 @@ trigger for revisiting.
    `PoolConnector` trait carrying a per-peer config method)
    would help. Trigger: a consumer surfaces the use case.
 3. **Connection-level health probes beyond tick keepalive.**
-   `with_liveness_probe` now runs a consumer-supplied probe
-   (e.g. `DistConnection::health_check`) on every freshly-
-   connected adapter before the peer is declared `Up` -- this
-   closes the connect-time hole (dead-on-arrival / `up_pending`
-   connections). The remaining piece is *periodic* probing of
-   an established `Up` peer to catch one that goes silent
-   mid-session (detectable today only after net_ticktime). The
-   probe mechanism is in place; the missing surface is a cadence
-   knob that reuses it. Trigger: in progress (Tier 2 follow-up).
+   *Resolved.* `with_liveness_probe` runs a consumer-supplied
+   probe (e.g. `DistConnection::health_check`) on every freshly-
+   connected adapter before the peer is declared `Up` (closes the
+   connect-time dead-on-arrival / `up_pending` hole), and
+   `with_liveness_probe_interval` reuses that probe to *periodically*
+   check an established `Up` peer that has gone silent, catching a
+   wedged peer before net_ticktime would and without lowering
+   net_ticktime. A probe failure surfaces as
+   `PeerDownReason::LivenessProbeFailed`. See Open Q8 (same hole,
+   application level) for what remains.
 4. **Closure connector vs typed `PoolConnector` trait.** The
    closure shape is the right v0.1 choice (one adapter to
    wire; closure captures the config). When the second
@@ -742,15 +756,21 @@ trigger for revisiting.
    default. Not earned at v0.1; the global-policy shape
    covers the common case. Trigger: a consumer surfaces
    the heterogeneous-criticality pattern.
-8. **Application-level health probes.** The adapter's tick
-   keepalive proves the dist channel is alive; it does not
-   prove application-level liveness on the peer (a peer
-   whose `gen_server` mailbox is wedged still ticks). A
-   periodic synthetic RPC (e.g. `erlang:node()` or a
-   consumer-supplied closure) would catch
-   tick-passing-but-degraded peers. Open question 3 names
-   the same hole at a different level; this entry is the
-   shape the surface would take if it lands.
+8. **Application-level health probes.** *Largely resolved by
+   the consumer-supplied probe.* The adapter's tick keepalive
+   proves only the dist channel is alive, not that a peer's
+   `gen_server` is responsive. `with_liveness_probe_interval`
+   runs the consumer's own probe closure on a silent peer, and
+   that closure can check whatever the consumer wants -- a bare
+   `erlang:node()`, or a deeper application-level RPC against a
+   specific registered process. The pool does not prescribe the
+   probe's depth. What is NOT yet offered: probing a peer that
+   is *not* silent (the probe only fires after `interval` of no
+   inbound events, on the assumption a ticking peer is healthy
+   enough). A consumer needing unconditional periodic
+   application health checks regardless of tick traffic would
+   drive that from their own loop via `fan_out`. Trigger: a
+   consumer surfaces the always-probe-regardless pattern.
 9. **Bounded peer count with eviction policy.** A service-
    discovery scenario where the candidate set is unbounded
    wants the pool to hold "at most N healthy peers"

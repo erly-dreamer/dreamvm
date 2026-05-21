@@ -127,6 +127,12 @@ enum Mode {
     /// adapters via `poll` in their lifecycle loop without ever calling
     /// `send` on the adapter being closed.
     Closing { closed_emitted: bool },
+    /// Every `poll` emits a single [`DistEvent::Tick`]. Models a healthy
+    /// idle peer that sends periodic dist ticks (every `net_ticktime/4`)
+    /// without application traffic. Pool-style consumers use it to assert
+    /// that inbound ticks count as liveness and keep an `Up` peer's
+    /// silence timer fresh.
+    Ticking,
 }
 
 impl MockAdapter {
@@ -221,6 +227,23 @@ impl MockAdapter {
         (adapter, sent)
     }
 
+    /// Build a `MockAdapter` whose every `poll` emits a single
+    /// [`DistEvent::Tick`], modelling a healthy idle peer that sends
+    /// periodic dist ticks without application traffic.
+    ///
+    /// Pool-style consumers (`rizer-dist-pool`) use this to assert that
+    /// inbound ticks register as liveness -- e.g. that a peer ticking
+    /// faster than the periodic-liveness-probe interval is never probed.
+    /// `send` silently records into `sent`.
+    pub fn ticking() -> (Self, Rc<RefCell<Vec<DistMessage>>>) {
+        let sent = Rc::new(RefCell::new(Vec::new()));
+        let adapter = Self {
+            sent: sent.clone(),
+            mode: Mode::Ticking,
+        };
+        (adapter, sent)
+    }
+
     /// Build a `MockAdapter` that replies normally for the first
     /// `replies.len()` sends, then on the next send (the (N+1)th)
     /// records the envelope but does NOT capture an alias; the
@@ -257,7 +280,7 @@ impl Adapter for MockAdapter {
                 self.sent.borrow_mut().push(msg);
                 Ok(())
             }
-            Mode::DroppingAfterSend { .. } | Mode::Closing { .. } => {
+            Mode::DroppingAfterSend { .. } | Mode::Closing { .. } | Mode::Ticking => {
                 // No alias capture: no reply will be delivered.
                 self.sent.borrow_mut().push(msg);
                 Ok(())
@@ -296,6 +319,7 @@ impl Adapter for MockAdapter {
     fn poll(&mut self, _timeout: Duration) -> Result<Vec<DistEvent>, MockError> {
         match &mut self.mode {
             Mode::Failing => Ok(vec![]),
+            Mode::Ticking => Ok(vec![DistEvent::Tick]),
             Mode::DroppingAfterSend { closed_emitted } => {
                 if !*closed_emitted && !self.sent.borrow().is_empty() {
                     *closed_emitted = true;

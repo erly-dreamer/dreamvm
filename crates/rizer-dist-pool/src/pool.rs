@@ -21,7 +21,15 @@ enum InternalState<A> {
     /// Peer registered; initial connection attempt pending.
     Connecting,
     /// Connected and healthy; holds the live adapter.
-    Up { adapter: A, connected_at: Instant },
+    ///
+    /// `last_activity` is the most recent time an inbound event (tick, message,
+    /// or a successful liveness probe) was observed from this peer; the
+    /// periodic liveness probe uses it to decide when the peer has gone silent.
+    Up {
+        adapter: A,
+        connected_at: Instant,
+        last_activity: Instant,
+    },
     /// Disconnected; will retry at `next_try_at`.
     Reconnecting {
         attempt: u32,
@@ -105,6 +113,11 @@ pub struct Pool<A: Adapter> {
     /// [`Pool::with_liveness_probe`].
     #[allow(clippy::type_complexity)]
     liveness_probe: Option<Box<dyn FnMut(&mut A) -> Result<(), ConnectError>>>,
+    /// When set, the pool runs [`liveness_probe`](Self::liveness_probe) on an
+    /// `Up` peer that has produced no inbound traffic for at least this long,
+    /// catching a silently-wedged peer before `net_ticktime` would. No effect
+    /// without a probe. See [`Pool::with_liveness_probe_interval`].
+    liveness_probe_interval: Option<Duration>,
     /// Stable insertion-order list of node names.
     peer_order: Vec<NodeName>,
     peers: HashMap<NodeName, PeerEntry<A>>,
@@ -152,6 +165,7 @@ impl<A: Adapter> Pool<A> {
             config,
             connector: Box::new(connector),
             liveness_probe: None,
+            liveness_probe_interval: None,
             peer_order: Vec::new(),
             peers: HashMap::new(),
             pending_events: Vec::new(),
@@ -192,6 +206,37 @@ impl<A: Adapter> Pool<A> {
         P: FnMut(&mut A) -> Result<(), ConnectError> + 'static,
     {
         self.liveness_probe = Some(Box::new(probe));
+        self
+    }
+
+    /// Enable *periodic* liveness probing of established `Up` peers, reusing
+    /// the probe set by [`with_liveness_probe`](Self::with_liveness_probe).
+    ///
+    /// The dist channel only reveals a dead peer two ways on its own: a clean
+    /// close (FIN, surfaced promptly as [`DistEvent::Closed`]) or `net_ticktime`
+    /// expiry (~60s) when no FIN arrives. A peer that wedges with the socket
+    /// still open -- no data, no FIN -- is therefore invisible for up to
+    /// `net_ticktime`. Lowering `net_ticktime` is the wrong lever (it is
+    /// dual-purpose idle-tolerance *and* dead-detection; shortening it makes
+    /// the pool intolerant of legitimately-idle peers). An active probe is the
+    /// right one: when an `Up` peer has produced no inbound event (not even a
+    /// dist tick, which a healthy peer emits every `net_ticktime/4`) for at
+    /// least `interval`, the pool runs the liveness probe; a failure tears the
+    /// peer down (and reconnects per the [`ReconnectPolicy`](crate::ReconnectPolicy)),
+    /// a success resets the silence timer.
+    ///
+    /// Choose `interval` comfortably above realistic peer pauses (GC, a busy
+    /// scheduler): a probe failure means teardown, so an interval shorter than
+    /// a peer's worst-case quiet period risks evicting a healthy-but-busy peer.
+    /// A value at or above `net_ticktime` is pointless (the dist layer already
+    /// detects death by then); the useful range is "well below `net_ticktime`,
+    /// well above peer jitter" -- single-digit to low-tens of seconds.
+    ///
+    /// Off by default, and a no-op unless a probe is also set. The probe blocks
+    /// the `tick` it runs in for up to the probe's own timeout, but only for a
+    /// peer that has actually gone silent.
+    pub fn with_liveness_probe_interval(mut self, interval: Duration) -> Self {
+        self.liveness_probe_interval = Some(interval);
         self
     }
 
@@ -429,6 +474,7 @@ impl<A: Adapter> Pool<A> {
                 entry.state = InternalState::Up {
                     adapter,
                     connected_at: now,
+                    last_activity: now,
                 };
                 self.push_event(PoolEvent::PeerUp {
                     node: node.clone(),
@@ -507,6 +553,10 @@ impl<A: Adapter> Pool<A> {
 
         match adapter.poll(tick_interval) {
             Ok(events) => {
+                // Any inbound event -- including a dist tick -- proves the peer
+                // is alive; record it so the periodic liveness probe knows the
+                // peer is not silent.
+                let had_activity = !events.is_empty();
                 for event in events {
                     if let DistEvent::Closed = event {
                         self.transition_peer_down(
@@ -521,12 +571,80 @@ impl<A: Adapter> Pool<A> {
                     // not act on message-level events; consumers drive message
                     // processing themselves via their own adapter reference.
                 }
+                if had_activity
+                    && let Some(PeerEntry {
+                        state: InternalState::Up { last_activity, .. },
+                        ..
+                    }) = self.peers.get_mut(node)
+                {
+                    *last_activity = now;
+                }
             }
             Err(e) => {
                 let reason = classify_adapter_error(&e);
                 let msg = e.to_string();
                 self.transition_peer_down(node, reason, now, msg);
+                return;
             }
+        }
+
+        // After servicing inbound data, probe a peer that has gone silent.
+        self.maybe_probe_silent_peer(node, now);
+    }
+
+    /// Run the liveness probe on an `Up` peer that has produced no inbound
+    /// event for at least `liveness_probe_interval`. A probe failure tears the
+    /// peer down (reconnect per policy); a success refreshes the silence timer.
+    /// No-op unless both an interval and a probe are configured.
+    fn maybe_probe_silent_peer(&mut self, node: &NodeName, now: Instant) {
+        let Some(interval) = self.liveness_probe_interval else {
+            return;
+        };
+        if self.liveness_probe.is_none() {
+            return;
+        }
+
+        // Borrow the probe and the peers map disjointly (distinct fields), run
+        // the probe iff the peer is Up and silent past the interval, and take
+        // the owned result out before touching `self` again.
+        let probe_result: Option<Result<(), ConnectError>> = {
+            let probe = self.liveness_probe.as_mut().unwrap();
+            match self.peers.get_mut(node) {
+                Some(PeerEntry {
+                    state:
+                        InternalState::Up {
+                            adapter,
+                            last_activity,
+                            ..
+                        },
+                    ..
+                }) if now.saturating_duration_since(*last_activity) >= interval => {
+                    Some(probe(adapter))
+                }
+                _ => None,
+            }
+        };
+
+        match probe_result {
+            Some(Ok(())) => {
+                if let Some(PeerEntry {
+                    state: InternalState::Up { last_activity, .. },
+                    ..
+                }) = self.peers.get_mut(node)
+                {
+                    *last_activity = now;
+                }
+            }
+            Some(Err(e)) => {
+                let detail = e.to_string();
+                self.transition_peer_down(
+                    node,
+                    PeerDownReason::LivenessProbeFailed(detail.clone()),
+                    now,
+                    detail,
+                );
+            }
+            None => {}
         }
     }
 
