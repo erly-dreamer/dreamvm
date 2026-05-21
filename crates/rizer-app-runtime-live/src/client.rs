@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use rizer_app_runtime::{
-    AppKeys, ApplicationEntry, ApplicationKey, ApplicationKeyValue, RpcEnvelope,
+    AppKeys, ApplicationEntry, ApplicationKey, ApplicationKeyValue, PidOrModule, RpcEnvelope,
     encode_get_all_env_call, encode_get_all_key_call, encode_get_application_call,
     encode_get_key_call, encode_which_applications_call, parse_get_all_env_reply,
     parse_get_all_key_reply, parse_get_application_reply, parse_get_key_reply,
@@ -13,7 +13,7 @@ use rizer_erldist::{DistMessage, HandshakeIdentity, PeerInfo};
 use rizer_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use rizer_etf::Term;
 use rizer_rpc::{LocalCaller, PendingId, Rpc};
-use rizer_symbols::{Atom, NodeName, Pid};
+use rizer_symbols::{Atom, NodeName};
 
 use crate::error::AppRuntimeLiveError;
 
@@ -149,16 +149,23 @@ impl<A: Adapter> AppRuntimeLive<A> {
 
     // ----- get_application -----
 
-    /// Query `application:get_application(Pid)`.
+    /// Query `application:get_application(PidOrModule)`.
     ///
-    /// Returns the application the pid's group leader belongs to.
-    /// `Ok(None)` = atom `undefined` (pid not in any application).
+    /// Accepts either a `pid()` (the application the process belongs to, via
+    /// its group leader) or a module atom (the application that declared the
+    /// module in its `.app` resource). Use [`PidOrModule::Pid`] or
+    /// [`PidOrModule::Module`] to select the form.
+    ///
+    /// `Ok(None)` = atom `undefined` (not in any application).
     /// `Ok(Some(name))` = `{ok, Name}`.
     ///
-    /// Reference: `lib/kernel/src/application.erl::get_application/1` spec,
-    /// lines 1017-1024.
-    pub fn get_application(&mut self, pid: Pid) -> Result<Option<Atom>, AppRuntimeLiveError> {
-        let env = encode_get_application_call(pid);
+    /// Reference: `lib/kernel/src/application.erl::get_application/1` spec
+    /// and clauses, lines 1017-1029.
+    pub fn get_application(
+        &mut self,
+        arg: PidOrModule,
+    ) -> Result<Option<Atom>, AppRuntimeLiveError> {
+        let env = encode_get_application_call(arg);
         let reply = self.run_rpc(env)?;
         parse_get_application_reply(reply, "application:get_application").map_err(Into::into)
     }

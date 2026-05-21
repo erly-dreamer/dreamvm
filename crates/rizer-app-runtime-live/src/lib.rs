@@ -60,7 +60,7 @@ pub use rizer_erldist_blocking::Adapter;
 // crate matches what the pre-split `rizer-app-runtime` exposed.
 pub use rizer_app_runtime::{
     AppKeys, AppRuntimeError, ApplicationEntry, ApplicationKey, ApplicationKeyValue, ErrorKey,
-    IntegerOrInfinity, ModCallback, RpcEnvelope, StartPhase, TermDescription,
+    IntegerOrInfinity, ModCallback, PidOrModule, RpcEnvelope, StartPhase, TermDescription,
 };
 
 // Re-export upstream dist / connection types consumers compose with.

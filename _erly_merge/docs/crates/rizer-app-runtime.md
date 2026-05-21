@@ -23,7 +23,8 @@ The sans-io codec for the runtime-only-query surface of the OTP
 - `application:get_all_key/1` -- the full application-spec key
   set for one application
 - `application:get_application/1` -- the application name a pid
-  belongs to (via its group leader)
+  or module belongs to (pid form via group leader; module form
+  via `.app` resource declaration)
 - `application:get_key/2` -- one application-spec key looked up
   by name
 
@@ -57,7 +58,7 @@ References:
   - `loaded_applications/0` spec lines 746-749
   - `get_all_env/1` spec lines 948-953
   - `get_all_key/1` spec lines 996-1002
-  - `get_application/1` spec lines 1017-1024
+  - `get_application/1` spec and clauses lines 1017-1029
   - `get_key/2` spec lines 972-980
 - `~/github/erlang/otp/lib/kernel/src/application_controller.erl`:
   - `maxP`/`maxT` wire-atom shape lines 387-390
@@ -75,7 +76,7 @@ pub fn encode_which_applications_call() -> RpcEnvelope;
 pub fn encode_loaded_applications_call() -> RpcEnvelope;
 pub fn encode_get_all_env_call(app: Atom) -> RpcEnvelope;
 pub fn encode_get_all_key_call(app: Atom) -> RpcEnvelope;
-pub fn encode_get_application_call(pid: Pid) -> RpcEnvelope;
+pub fn encode_get_application_call(arg: PidOrModule) -> RpcEnvelope;
 pub fn encode_get_key_call(app: Atom, key: ApplicationKey) -> RpcEnvelope;
 
 pub struct RpcEnvelope {
@@ -126,6 +127,25 @@ Wire shape: `{Name, Description, Vsn}` where `Description` and
 `Vsn` arrive as charlists (list of Unicode codepoints) or
 binaries. `decode_string` handles both forms; charlist elements
 may exceed Latin-1 (Erlang `string() :: [char()]`).
+
+### PidOrModule
+
+```text
+pub enum PidOrModule {
+    Pid(Pid),
+    Module(Atom),
+}
+```
+
+Argument type for `encode_get_application_call`. OTP's
+`application:get_application/1` has two distinct clauses:
+`when is_pid(Pid)` (looks up via group leader) and
+`when is_atom(Module)` (looks up via the `.app` resource
+declaration). `PidOrModule` maps each clause to a variant;
+the encoder places the inner value in the args list at the
+correct position per clause.
+
+Reference: `lib/kernel/src/application.erl` lines 1017-1029.
 
 ### ApplicationKey enum
 
@@ -294,11 +314,6 @@ path cannot fail.
   a consumer profile surfaces that needs the (currently
   opaque) information enough to accept the per-OTP-version
   decoder maintenance cost.
-- **`get_application(Module)` module form.** The BIF accepts a
-  module atom (returning `get_application_module`); the
-  encoder restricts to pid for v0.1. *Engineering reason:*
-  surfacing the module form requires adding a single
-  atom-vs-pid branch; lands when a consumer profile asks.
 - **`Custom(Atom)` escape hatch for `get_key`.** A vendor-key
   variant on `ApplicationKey` that takes an arbitrary atom and
   returns the raw `Term`. *Engineering reason:* the typed enum
@@ -384,9 +399,6 @@ foundation-tier for the application-BIF codec.
    surfacing for v0.2? Trigger: a tool builder needs to fetch
    a vendor key via `get_key` rather than walking
    `AppKeys::other`.
-2. **`get_application(Module)` module form.** See *Deferred*.
-   Trigger: a static-analysis consumer wants to map a module
-   reference to its owning application at runtime.
 
 ## Notes on design choices
 

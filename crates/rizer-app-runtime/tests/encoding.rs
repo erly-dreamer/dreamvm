@@ -4,8 +4,9 @@
 //! `RpcEnvelope`. The args list is decoded to confirm element shape.
 
 use rizer_app_runtime::{
-    ApplicationKey, encode_get_all_env_call, encode_get_all_key_call, encode_get_application_call,
-    encode_get_key_call, encode_loaded_applications_call, encode_which_applications_call,
+    ApplicationKey, PidOrModule, encode_get_all_env_call, encode_get_all_key_call,
+    encode_get_application_call, encode_get_key_call, encode_loaded_applications_call,
+    encode_which_applications_call,
 };
 use rizer_etf::Term;
 use rizer_symbols::{Atom, Pid};
@@ -127,21 +128,21 @@ fn get_all_key_args_is_list_with_app_atom() {
 }
 
 // ---------------------------------------------------------------------------
-// get_application
+// get_application -- pid form (regression)
 // ---------------------------------------------------------------------------
 
 #[test]
-fn get_application_module_and_function() {
+fn get_application_pid_module_and_function() {
     let pid = make_pid();
-    let env = encode_get_application_call(pid);
+    let env = encode_get_application_call(PidOrModule::Pid(pid));
     assert_eq!(env.module.as_str(), "application");
     assert_eq!(env.function.as_str(), "get_application");
 }
 
 #[test]
-fn get_application_args_contains_pid() {
+fn get_application_pid_args_contains_pid() {
     let pid = make_pid();
-    let env = encode_get_application_call(pid.clone());
+    let env = encode_get_application_call(PidOrModule::Pid(pid.clone()));
     let elems = extract_list_elements(&env.args);
     assert_eq!(elems.len(), 1);
     assert!(
@@ -149,6 +150,36 @@ fn get_application_args_contains_pid() {
         "expected Pid in args, got {:?}",
         elems[0]
     );
+}
+
+// ---------------------------------------------------------------------------
+// get_application -- module atom form
+// ---------------------------------------------------------------------------
+
+#[test]
+fn get_application_module_atom_module_and_function() {
+    let env = encode_get_application_call(PidOrModule::Module(atom("gen_server")));
+    assert_eq!(env.module.as_str(), "application");
+    assert_eq!(env.function.as_str(), "get_application");
+}
+
+#[test]
+fn get_application_module_atom_args_contains_atom() {
+    let env = encode_get_application_call(PidOrModule::Module(atom("gen_server")));
+    let elems = extract_list_elements(&env.args);
+    assert_eq!(elems.len(), 1);
+    assert_eq!(
+        elems[0],
+        atom_term("gen_server"),
+        "expected module atom in args, got {:?}",
+        elems[0]
+    );
+}
+
+#[test]
+fn get_application_module_atom_label() {
+    let env = encode_get_application_call(PidOrModule::Module(atom("lists")));
+    assert_eq!(env.label, "application:get_application");
 }
 
 // ---------------------------------------------------------------------------

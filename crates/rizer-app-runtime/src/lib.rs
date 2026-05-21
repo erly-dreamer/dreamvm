@@ -45,5 +45,6 @@ pub use encoding::{
 pub use error::{AppRuntimeError, ErrorKey, TermDescription};
 pub use keys::ApplicationKey;
 pub use types::{
-    AppKeys, ApplicationEntry, ApplicationKeyValue, IntegerOrInfinity, ModCallback, StartPhase,
+    AppKeys, ApplicationEntry, ApplicationKeyValue, IntegerOrInfinity, ModCallback, PidOrModule,
+    StartPhase,
 };

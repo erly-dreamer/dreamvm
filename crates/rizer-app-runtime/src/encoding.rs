@@ -6,13 +6,14 @@
 //! - [`encode_loaded_applications_call`] -- `application:loaded_applications()`
 //! - [`encode_get_all_env_call`] -- `application:get_all_env(App)`
 //! - [`encode_get_all_key_call`] -- `application:get_all_key(App)`
-//! - [`encode_get_application_call`] -- `application:get_application(Pid)`
+//! - [`encode_get_application_call`] -- `application:get_application(PidOrModule)`
 //! - [`encode_get_key_call`] -- `application:get_key(App, Key)`
 
 use rizer_etf::Term;
-use rizer_symbols::{Atom, Pid};
+use rizer_symbols::Atom;
 
 use crate::keys::{ApplicationKey, known_atom};
+use crate::types::PidOrModule;
 
 pub use rizer_rpc::RpcEnvelope;
 
@@ -85,17 +86,25 @@ pub fn encode_get_all_key_call(app: Atom) -> RpcEnvelope {
     }
 }
 
-/// Encode an `application:get_application(Pid)` envelope.
+/// Encode an `application:get_application(PidOrModule)` envelope.
 ///
-/// Reply is `undefined` (atom) or `{ok, AppName}`.
+/// OTP accepts either a `pid()` (the application the process belongs to, via
+/// its group leader) or a `module()` atom (the application that declared the
+/// module in its `.app` resource).
 ///
-/// Reference: `lib/kernel/src/application.erl::get_application/1` spec,
-/// lines 1017-1024.
-pub fn encode_get_application_call(pid: Pid) -> RpcEnvelope {
+/// Reply is `undefined` (atom) or `{ok, AppName}` for both forms.
+///
+/// Reference: `lib/kernel/src/application.erl::get_application/1` spec and
+/// clauses, lines 1017-1029.
+pub fn encode_get_application_call(arg: PidOrModule) -> RpcEnvelope {
+    let arg_term = match arg {
+        PidOrModule::Pid(pid) => Term::Pid(pid),
+        PidOrModule::Module(module) => Term::Atom(module),
+    };
     RpcEnvelope {
         module: known_atom("application"),
         function: known_atom("get_application"),
-        args: list1(Term::Pid(pid)),
+        args: list1(arg_term),
         label: "application:get_application",
     }
 }

@@ -17,7 +17,7 @@ use rizer_etf::Term;
 use rizer_otp_harness::mock::{MockAdapter, atom, atom_term, mock_peer_info, mock_rpc};
 use rizer_symbols::Pid;
 
-use rizer_app_runtime_live::{AppRuntimeLive, AppRuntimeLiveError, ApplicationKey};
+use rizer_app_runtime_live::{AppRuntimeLive, AppRuntimeLiveError, ApplicationKey, PidOrModule};
 
 fn build_live_with_replies(
     replies: Vec<Term>,
@@ -105,7 +105,8 @@ fn sequential_calls_send_five_envelopes_in_order() {
     live.which_applications().expect("which_applications");
     live.get_all_env(atom("kernel")).expect("get_all_env");
     live.get_all_key(atom("kernel")).expect("get_all_key");
-    live.get_application(make_pid()).expect("get_application");
+    live.get_application(PidOrModule::Pid(make_pid()))
+        .expect("get_application");
     live.get_key(atom("kernel"), ApplicationKey::Vsn)
         .expect("get_key");
 
@@ -191,7 +192,8 @@ fn get_key_sends_application_module() {
 #[test]
 fn get_application_sends_correct_function() {
     let (mut live, sent) = build_live_with_replies(vec![get_application_reply()]);
-    live.get_application(make_pid()).expect("get_application");
+    live.get_application(PidOrModule::Pid(make_pid()))
+        .expect("get_application");
     let messages = sent.borrow();
     let (m, f) = extract_call_target(&messages[0]);
     assert_eq!(m, "application");

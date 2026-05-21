@@ -103,14 +103,25 @@ fn build_status(status: &[u8]) -> Vec<u8> {
     frame(&body)
 }
 
-/// Invoke `gen_digest` via the public-but-crate-internal path through a
-/// re-exported alias. Since `gen_digest` is `pub(crate)`, we replicate
-/// the formula here for test vectors:
-///   MD5(cookie_bytes ++ challenge_decimal_string)
+/// Replicate the OTP `gen_digest` formula for test vectors.
+///
+/// OTP formula: `erlang:md5([atom_to_list(Cookie)|integer_to_list(Challenge)])`
+/// `atom_to_list/1` yields Unicode codepoints; `erlang:md5/1` treats each
+/// as a single byte (Latin-1). The challenge is formatted as its decimal
+/// ASCII representation.  Codepoints outside 0x00-0xFF are not valid in
+/// this context; this helper panics on them (tests should not use such
+/// cookies).
 fn test_digest(cookie: &str, challenge: u32) -> [u8; 16] {
     use md5::{Digest, Md5};
     let mut h = Md5::new();
-    h.update(cookie.as_bytes());
+    for ch in cookie.chars() {
+        let cp = ch as u32;
+        assert!(
+            cp <= 0xFF,
+            "test cookie contains non-Latin-1 char U+{cp:04X}"
+        );
+        h.update([cp as u8]);
+    }
     h.update(challenge.to_string().as_bytes());
     h.finalize().into()
 }
@@ -121,8 +132,9 @@ fn test_digest(cookie: &str, challenge: u32) -> [u8; 16] {
 
 #[test]
 fn gen_digest_md5_known_vector_cookie12345() {
-    // MD5("cookie12345") = 5563360ee47f359fc1cb107e01052d08
-    // Verified: echo -n "cookie12345" | md5sum
+    // MD5(Latin-1("cookie") ++ "12345") = 5563360ee47f359fc1cb107e01052d08
+    // Verified: printf 'cookie12345' | md5sum
+    // ASCII-only cookie: Latin-1 and UTF-8 encodings are identical.
     let got = test_digest("cookie", 12345);
     let expected: [u8; 16] = [
         0x55, 0x63, 0x36, 0x0e, 0xe4, 0x7f, 0x35, 0x9f, 0xc1, 0xcb, 0x10, 0x7e, 0x01, 0x05, 0x2d,
@@ -133,8 +145,9 @@ fn gen_digest_md5_known_vector_cookie12345() {
 
 #[test]
 fn gen_digest_md5_known_vector_secret99999() {
-    // MD5("secret99999") = 966d591d9b2289eb4f2bd3a4ef94bc96
-    // Verified: echo -n "secret99999" | md5sum
+    // MD5(Latin-1("secret") ++ "99999") = 966d591d9b2289eb4f2bd3a4ef94bc96
+    // Verified: printf 'secret99999' | md5sum
+    // ASCII-only cookie: Latin-1 and UTF-8 encodings are identical.
     let got = test_digest("secret", 99999);
     let expected: [u8; 16] = [
         0x96, 0x6d, 0x59, 0x1d, 0x9b, 0x22, 0x89, 0xeb, 0x4f, 0x2b, 0xd3, 0xa4, 0xef, 0x94, 0xbc,
@@ -143,7 +156,94 @@ fn gen_digest_md5_known_vector_secret99999() {
     assert_eq!(got, expected, "MD5(\"secret99999\") mismatch");
 }
 
+#[test]
+fn gen_digest_latin1_non_ascii_cookie() {
+    // Cookie containing U+00E9 (e-acute). OTP hashes the byte 0xE9 (Latin-1),
+    // NOT the UTF-8 encoding [0xC3, 0xA9].
+    //
+    // Expected: MD5([99,97,102,0xE9,52,50]) = 19b5019e41098ab374e38ae276cbb33d
+    // Verified: printf 'caf\xe942' | md5sum
+    let got = test_digest("caf\u{00E9}", 42);
+    let expected: [u8; 16] = [
+        0x19, 0xb5, 0x01, 0x9e, 0x41, 0x09, 0x8a, 0xb3, 0x74, 0xe3, 0x8a, 0xe2, 0x76, 0xcb, 0xb3,
+        0x3d,
+    ];
+    assert_eq!(
+        got, expected,
+        "gen_digest must hash non-ASCII cookie chars as Latin-1 bytes, not UTF-8"
+    );
+}
+
+#[test]
+fn gen_digest_ascii_regression_latin1_unchanged() {
+    // ASCII-only cookies: Latin-1 and UTF-8 encodings are identical.
+    // This test ensures the Latin-1 fix does not regress ASCII cookies.
+    let got = test_digest("mysecret", 999);
+    // Verified: printf 'mysecret999' | md5sum
+    let expected: [u8; 16] = [
+        0xb4, 0x37, 0x1f, 0xa1, 0xb7, 0x2d, 0x2e, 0x25, 0x2b, 0xec, 0x0a, 0x24, 0x76, 0x6f, 0x5d,
+        0x33,
+    ];
+    assert_eq!(
+        got, expected,
+        "ASCII cookie digest must be unchanged by Latin-1 fix"
+    );
+}
+
 // ---------------------------------------------------------------------------
+// gen_digest Latin-1 encoding: handshake path
+// ---------------------------------------------------------------------------
+
+#[test]
+fn initiator_challenge_reply_uses_latin1_digest_for_non_ascii_cookie() {
+    // Regression test: gen_digest must encode cookie chars as Latin-1 bytes
+    // (one byte per codepoint), matching OTP's atom_to_list/1 -> erlang:md5/1.
+    //
+    // For cookie "caf\u{E9}" (e-acute, U+00E9) and acceptor_challenge=42 OTP
+    // computes MD5([99,97,102,0xE9,52,50]) = 19b5019e41098ab374e38ae276cbb33d.
+    // A UTF-8 implementation would hash [99,97,102,0xC3,0xA9,52,50] ->
+    // 315387407e48846b176d5608e8a53939 (different value).
+    //
+    // This test drives the initiator through recv_challenge and extracts the
+    // raw digest bytes from the emitted challenge-reply frame.  It fails when
+    // gen_digest uses UTF-8 and passes only after the Latin-1 fix.
+    let local = local_identity("local@host", 1, HandshakeRole::Initiator);
+    let peer_name = node("peer@host");
+    let cookie = "caf\u{00E9}"; // e-acute
+    let acceptor_challenge: u32 = 42;
+    let initiator_challenge: u32 = 7;
+
+    let (mut hs, _) =
+        Handshake::with_initiate_challenge(local, peer_name, cookie, 1, initiator_challenge);
+
+    hs.feed_bytes(&build_status(b"ok"));
+
+    let challenge_frame =
+        build_send_challenge(DFlags::default().bits(), acceptor_challenge, 3, "peer@host");
+    let events = hs.feed_bytes(&challenge_frame);
+    let reply_bytes = events
+        .iter()
+        .find_map(|e| match e {
+            HandshakeEvent::WriteBytes(b) => Some(b.clone()),
+            _ => None,
+        })
+        .expect("should emit WriteBytes(challenge_reply)");
+
+    // reply_bytes: [len:u16][r][challenge:u32][digest:16]
+    let reply_digest: [u8; 16] = reply_bytes[7..23].try_into().expect("16 bytes");
+
+    // Latin-1 expected: MD5([99,97,102,0xE9,52,50]) = 19b5019e41098ab374e38ae276cbb33d
+    // Verified: printf 'caf\xe942' | md5sum
+    let expected_latin1: [u8; 16] = [
+        0x19, 0xb5, 0x01, 0x9e, 0x41, 0x09, 0x8a, 0xb3, 0x74, 0xe3, 0x8a, 0xe2, 0x76, 0xcb, 0xb3,
+        0x3d,
+    ];
+    assert_eq!(
+        reply_digest, expected_latin1,
+        "challenge reply digest must use Latin-1 cookie encoding, not UTF-8"
+    );
+}
+
 // encode_send_name: canonical layout checks
 // ---------------------------------------------------------------------------
 

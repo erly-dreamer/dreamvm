@@ -848,8 +848,16 @@ impl Handshake {
         self.peer_creation = Some(creation);
 
         // Compute and send challenge reply.
-        // Digest = MD5(cookie ++ peer_challenge_as_decimal_string)
-        let digest = gen_digest(&self.cookie, challenge);
+        // Digest = MD5(Latin-1(cookie) ++ peer_challenge_as_decimal_string)
+        let digest = match gen_digest(&self.cookie, challenge) {
+            Ok(d) => d,
+            Err(e) => {
+                self.state = HandshakeState::Failed(e);
+                return vec![HandshakeEvent::AuthFailed {
+                    stage: AuthStage::ChallengeReply,
+                }];
+            }
+        };
         let our_challenge = self
             .challenge_sent
             .expect("challenge_sent always set on initiator");
@@ -896,7 +904,15 @@ impl Handshake {
         let our_challenge = self
             .challenge_sent
             .expect("challenge_sent always set on initiator");
-        let expected_digest = gen_digest(&self.cookie, our_challenge);
+        let expected_digest = match gen_digest(&self.cookie, our_challenge) {
+            Ok(d) => d,
+            Err(e) => {
+                self.state = HandshakeState::Failed(e);
+                return vec![HandshakeEvent::AuthFailed {
+                    stage: AuthStage::ChallengeAck,
+                }];
+            }
+        };
 
         if received_digest != expected_digest {
             self.state = HandshakeState::Failed(DistError::BadCookieDigest);
@@ -1116,9 +1132,17 @@ impl Handshake {
         let peer_challenge = u32::from_be_bytes(body[0..4].try_into().expect("slice is 4 bytes"));
         let received_digest: [u8; 16] = body[4..20].try_into().expect("slice is 16 bytes");
 
-        // Validate the digest: MD5(cookie ++ our_challenge_as_decimal)
+        // Validate the digest: MD5(Latin-1(cookie) ++ our_challenge_as_decimal)
         let our_challenge = self.challenge_sent.expect("challenge_sent set in accept");
-        let expected_digest = gen_digest(&self.cookie, our_challenge);
+        let expected_digest = match gen_digest(&self.cookie, our_challenge) {
+            Ok(d) => d,
+            Err(e) => {
+                self.state = HandshakeState::Failed(e);
+                return vec![HandshakeEvent::AuthFailed {
+                    stage: AuthStage::ChallengeReply,
+                }];
+            }
+        };
 
         if received_digest != expected_digest {
             self.state = HandshakeState::Failed(DistError::BadCookieDigest);
@@ -1133,8 +1157,16 @@ impl Handshake {
             ];
         }
 
-        // Valid. Send challenge_ack: MD5(cookie ++ peer_challenge_as_decimal)
-        let ack_digest = gen_digest(&self.cookie, peer_challenge);
+        // Valid. Send challenge_ack: MD5(Latin-1(cookie) ++ peer_challenge_as_decimal)
+        let ack_digest = match gen_digest(&self.cookie, peer_challenge) {
+            Ok(d) => d,
+            Err(e) => {
+                self.state = HandshakeState::Failed(e);
+                return vec![HandshakeEvent::AuthFailed {
+                    stage: AuthStage::ChallengeAck,
+                }];
+            }
+        };
         let ack_bytes = self.framed(&encode_send_challenge_ack_body(&ack_digest));
 
         let peer_name = self.peer_name.clone().expect("filled during recv_name");
@@ -1248,17 +1280,28 @@ fn encode_send_challenge_ack_body(digest: &[u8; 16]) -> Vec<u8> {
 
 /// Compute the MD5 cookie digest.
 ///
-/// OTP formula: `md5(cookie_bytes ++ integer_to_list(challenge))`
+/// OTP formula: `erlang:md5([atom_to_list(Cookie)|integer_to_list(Challenge)])`
 ///
-/// The cookie is already a string (OTP uses atom_to_list which is byte-equivalent
-/// for ASCII cookies). The challenge is formatted as its ASCII decimal representation.
+/// `atom_to_list/1` yields a list of Unicode codepoints and `erlang:md5/1`
+/// treats each list element as a single byte -- i.e. Latin-1, not UTF-8.
+/// The challenge is formatted as its ASCII decimal representation.
+///
+/// Returns `Err(DistError::BadCookieDigest)` if the cookie contains a
+/// codepoint above U+00FF; such a cookie cannot be represented as a
+/// single Latin-1 byte and would produce a different digest than OTP.
 ///
 /// Reference: `dist_util.erl` `gen_digest/2` line 546-547.
-pub(crate) fn gen_digest(cookie: &str, challenge: u32) -> [u8; 16] {
+pub(crate) fn gen_digest(cookie: &str, challenge: u32) -> Result<[u8; 16], DistError> {
     let mut hasher = Md5::new();
-    hasher.update(cookie.as_bytes());
+    for ch in cookie.chars() {
+        let cp = ch as u32;
+        if cp > 0xFF {
+            return Err(DistError::BadCookieDigest);
+        }
+        hasher.update([cp as u8]);
+    }
     hasher.update(challenge.to_string().as_bytes());
-    hasher.finalize().into()
+    Ok(hasher.finalize().into())
 }
 
 /// Expand `DFLAG_MANDATORY_25_DIGEST` shorthand into the full set of flags

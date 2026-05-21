@@ -24,6 +24,7 @@ use std::time::Duration;
 
 use rizer_app_runtime_live::{
     AppRuntimeLive, AppRuntimeLiveError, ApplicationKey, ApplicationKeyValue, IntegerOrInfinity,
+    PidOrModule,
 };
 use rizer_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep};
 use rizer_symbols::{Atom, Pid};
@@ -188,7 +189,7 @@ fn app_runtime_live_against_real_otp() {
         1, // creation (any; the BIF checks for live processes, not encoding)
     );
     let app_of_pid = live
-        .get_application(bogus_pid)
+        .get_application(PidOrModule::Pid(bogus_pid))
         .expect("get_application(bogus_pid)");
     eprintln!("get_application(bogus_pid): {app_of_pid:?}");
     assert!(

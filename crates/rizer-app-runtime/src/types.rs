@@ -5,7 +5,30 @@
 //! absent key set).
 
 use rizer_etf::Term;
-use rizer_symbols::Atom;
+use rizer_symbols::{Atom, Pid};
+
+// ---------------------------------------------------------------------------
+// PidOrModule
+// ---------------------------------------------------------------------------
+
+/// The argument to `application:get_application/1`.
+///
+/// OTP accepts either a `pid()` (the application a process belongs to, via its
+/// group leader) or a `module()` atom (the application that declared `Module`
+/// in its `.app` resource).
+///
+/// Reference: `lib/kernel/src/application.erl::get_application/1` spec,
+/// lines 1017-1024; two distinct clauses, one `when is_pid(Pid)` and one
+/// `when is_atom(Module)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PidOrModule {
+    /// A process identifier. OTP looks up the group leader and delegates to
+    /// `application_controller:get_application/1`.
+    Pid(Pid),
+    /// A module atom. OTP delegates to
+    /// `application_controller:get_application_module/1`.
+    Module(Atom),
+}
 
 // ---------------------------------------------------------------------------
 // ApplicationEntry
