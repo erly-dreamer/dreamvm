@@ -605,6 +605,24 @@ messages do not embed entire decoded terms.
   exists to delegate to per ADR 0017; today's `rizer-dets`
   scope is file-format only, not RPC.
 
+### Must build before ready
+
+- **Extended `ProcessInfoKeys` / `SystemInfoKey` /
+  `EtsInfoKey` / `StatisticsKey` variants.** The four typed
+  enums cover a curated subset of the full OTP-supported key
+  axes. The full surfaces (every key OTP documents for
+  `process_info/2`, `system_info/1`, `ets:info/2`, and
+  `statistics/1`) are in-domain: a tool builder reaching for
+  any of these four enums expects the full key set, not a
+  subset chosen for a particular internal consumer. The work
+  to expand them is mechanical -- each variant is one
+  OTP-source-cited atom, one typed reply shape, and one
+  parser match arm -- but there are many of them and the
+  aggregate is a substantial body of type-design work plus
+  reply-parser coverage per variant. Lands before the crate
+  ships ready; the per-submodule notes above enumerate the
+  outstanding variants.
+
 ### Deferred (with engineering reason)
 
 - **Trace event streaming.** Lives in `rizer-trace-live`
@@ -632,19 +650,6 @@ messages do not embed entire decoded terms.
   `DistConnection` impl (the canonical impl lives in that
   crate, next to the type). Async lands when its adapter does
   (per `rizer-erldist-tokio`'s pace).
-- **Extended `ProcessInfoKeys` / `SystemInfoKey` /
-  `EtsInfoKey` / `StatisticsKey` variants.** The four typed
-  enums cover the curated subsets that `rizer-explorer`'s
-  first views exercise. The full OTP-supported axes (see the
-  per-submodule notes above) include additional variants that
-  are mechanically addable -- the wire shape is one extra
-  atom per key, the parser is one match arm per typed shape.
-  Engineering reason for deferral: each variant addition is a
-  small chunk of type-design work plus reply-parser coverage;
-  shipping the full surface without a forcing function
-  conflicts with the scope-doc-simplicity discipline. Each
-  variant lands when a consumer surfaces the need; the typed
-  enums grow over time without breaking the existing surface.
 - **Companion-side batched `supervision_tree`.** A single
   `rizer_companion:supervision_tree(Root)` RPC running the
   recursive walk peer-side would collapse N round trips into
