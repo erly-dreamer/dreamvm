@@ -11,7 +11,7 @@ use crate::atom_cache::{
     AtomCache, AtomCacheStats, collect_atoms, decode_dist_header, encode_dist_header,
     encode_term_with_refs,
 };
-use crate::message::{MonitorTarget, SpawnOption, SpawnReplyFlags, SpawnResult};
+use crate::message::{AltactTarget, MonitorTarget, SpawnOption, SpawnReplyFlags, SpawnResult};
 use crate::{DFlag, DFlags, DistError, DistMessage, IdentityKind};
 
 // ETF version magic byte.
@@ -36,23 +36,24 @@ const TAG_FRAG_CONT: u8 = b'F'; // 70
 /// state machine surfaces as [`DistEvent::UnsupportedOp`] rather than
 /// treating as a protocol error.
 ///
-/// Ops 1-3, 6-8, 12-13, 16, 18-27, 28-34, 35-36 are handled by v0.1.
+/// Ops 1-3, 6-8, 12-13, 16, 18-27, 28-37 are handled by v0.1 (op 37 is
+/// `DOP_ALTACT_SIG_SEND` -> [`DistMessage::AltactSigSend`]).
 /// The remainder (listed here) are decoded as no-ops that leave the
 /// connection open.
 pub const UNSUPPORTED_OPS: &[u8] = &[
     4, // DOP_UNLINK (obsolete since OTP 26)
-    // 5 is not in the enum ("was here, can be reused") -- treated as BadOp
-    // 12 (DOP_SEND_TT) is supported -- collapses onto DistMessage::Send.
-    // 13 (DOP_EXIT_TT) is supported -- collapses onto DistMessage::Exit.
-    // 16 (DOP_REG_SEND_TT) is supported -- collapses onto DistMessage::RegSend.
-    // 18 (DOP_EXIT2_TT) is supported -- collapses onto DistMessage::Exit2.
-    // 23 (DOP_SEND_SENDER_TT) is supported -- collapses onto DistMessage::SendSender.
-    // 25 (DOP_PAYLOAD_EXIT_TT) is supported -- collapses onto DistMessage::PayloadExit.
-    // 27 (DOP_PAYLOAD_EXIT2_TT) is supported -- collapses onto DistMessage::PayloadExit2.
-    // 29-32 (DOP_SPAWN_REQUEST, _TT, DOP_SPAWN_REPLY, _TT) are supported.
-    // 33 (DOP_ALIAS_SEND) is supported -- see DistMessage::AliasSend.
-    // 34 (DOP_ALIAS_SEND_TT) is supported -- collapses onto DistMessage::AliasSend.
-    37, // DOP_ALTACT_SIG_SEND
+      // 5 is not in the enum ("was here, can be reused") -- treated as BadOp
+      // 12 (DOP_SEND_TT) is supported -- collapses onto DistMessage::Send.
+      // 13 (DOP_EXIT_TT) is supported -- collapses onto DistMessage::Exit.
+      // 16 (DOP_REG_SEND_TT) is supported -- collapses onto DistMessage::RegSend.
+      // 18 (DOP_EXIT2_TT) is supported -- collapses onto DistMessage::Exit2.
+      // 23 (DOP_SEND_SENDER_TT) is supported -- collapses onto DistMessage::SendSender.
+      // 25 (DOP_PAYLOAD_EXIT_TT) is supported -- collapses onto DistMessage::PayloadExit.
+      // 27 (DOP_PAYLOAD_EXIT2_TT) is supported -- collapses onto DistMessage::PayloadExit2.
+      // 29-32 (DOP_SPAWN_REQUEST, _TT, DOP_SPAWN_REPLY, _TT) are supported.
+      // 33 (DOP_ALIAS_SEND) is supported -- see DistMessage::AliasSend.
+      // 34 (DOP_ALIAS_SEND_TT) is supported -- collapses onto DistMessage::AliasSend.
+      // 37 (DOP_ALTACT_SIG_SEND) is supported -- see DistMessage::AltactSigSend.
 ];
 
 /// Why an established distribution connection went down.
@@ -708,6 +709,39 @@ fn extract_u64(term: &Term) -> Result<u64, DistError> {
     }
 }
 
+/// Extract the least-significant byte of a non-negative integer term.
+///
+/// OTP documents that the Flags field of `DOP_ALTACT_SIG_SEND` "may be a
+/// bignum of arbitrary size; only the least significant byte is meaningful"
+/// (dist.c:2602). Negative values are a protocol error.
+fn extract_flag_byte(term: &Term) -> Result<u8, DistError> {
+    match term {
+        Term::SmallInteger(v) => Ok(*v),
+        Term::Integer(v) => {
+            if *v >= 0 {
+                Ok((*v & 0xff) as u8)
+            } else {
+                Err(DistError::BadFraming {
+                    reason: "ALTACT_SIG_SEND Flags is a negative integer",
+                })
+            }
+        }
+        Term::BigInt(b) => {
+            use rizer_etf::Sign;
+            if b.sign == Sign::Negative {
+                return Err(DistError::BadFraming {
+                    reason: "ALTACT_SIG_SEND Flags is a negative bignum",
+                });
+            }
+            // digits are little-endian base-256; LSB is digits[0].
+            Ok(b.digits.first().copied().unwrap_or(0))
+        }
+        _ => Err(DistError::BadFraming {
+            reason: "ALTACT_SIG_SEND Flags is not an integer",
+        }),
+    }
+}
+
 /// Decode the optional payload term from the remainder after the control tuple.
 ///
 /// When `has_version_prefix` is true the payload is prefixed with ETF version
@@ -1115,6 +1149,76 @@ fn dispatch_op(
             })))
         }
 
+        // Op 37: ALTACT_SIG_SEND
+        // Wire shape: {37, Flags, From, To} (4-tuple) or
+        //             {37, Flags, From, To, Token} (5-tuple when TOKEN flag set).
+        // Followed by a payload term (message or exit reason).
+        //
+        // OTP explicitly notes the tuple may be extended in future versions,
+        // so we require >= 4 elements rather than an exact arity.
+        // Reference: erts/emulator/beam/dist.c:2579 (decode), dist.c:1646 (encode),
+        // dist.h:182 (op), dist.h:188-192 (flag bits).
+        37 => {
+            if elements.len() < 4 {
+                return Err(DistError::BadFraming {
+                    reason: "ALTACT_SIG_SEND control tuple has fewer than 4 elements",
+                });
+            }
+            let flags = extract_flag_byte(&elements[1])?;
+            let from = extract_pid(&elements[2])?;
+
+            // Flag bit definitions (low byte):
+            //   0x01 PRIO  -- priority message
+            //   0x02 TOKEN -- trace token present (5-tuple)
+            //   0x04 ALIAS -- To is a reference (process alias)
+            //   0x08 NAME  -- To is an atom (registered name)
+            //   0x10 EXIT  -- exit signal (payload is exit reason)
+            let flag_alias = flags & 0x04 != 0;
+            let flag_name = flags & 0x08 != 0;
+            let flag_token = flags & 0x02 != 0;
+            let is_exit = flags & 0x10 != 0;
+            let prio = flags & 0x01 != 0;
+
+            // ALIAS and NAME are mutually exclusive; OTP does `goto invalid_message`
+            // if both are set (dist.c:2649-2651). Surface a typed error per
+            // resilience rules: do NOT coerce or fabricate.
+            if flag_alias && flag_name {
+                return Err(DistError::BadFraming {
+                    reason: "ALTACT_SIG_SEND has both ALIAS and NAME flags set (invalid per OTP)",
+                });
+            }
+
+            let to = if flag_alias {
+                AltactTarget::Alias(extract_ref(&elements[3])?)
+            } else if flag_name {
+                AltactTarget::Name(extract_atom(&elements[3])?)
+            } else {
+                AltactTarget::Pid(extract_pid(&elements[3])?)
+            };
+
+            let trace_token = if flag_token {
+                if elements.len() < 5 {
+                    return Err(DistError::BadFraming {
+                        reason: "ALTACT_SIG_SEND TOKEN flag set but control tuple has fewer than 5 elements",
+                    });
+                }
+                Some(elements[4].clone())
+            } else {
+                None
+            };
+
+            let payload = decode_payload(remainder, attab, has_version_prefix)?;
+
+            Ok(DistEvent::Message(Box::new(DistMessage::AltactSigSend {
+                from,
+                to,
+                is_exit,
+                prio,
+                payload,
+                trace_token,
+            })))
+        }
+
         // Totally unknown op (not in OTP's enum dop).
         other => Err(DistError::BadOp { op: other }),
     }
@@ -1453,6 +1557,59 @@ fn encode_dist_message(msg: DistMessage) -> (Term, Option<Term>) {
                 Term::Pid(to),
             ]);
             (tuple, None)
+        }
+
+        // Op 37: ALTACT_SIG_SEND
+        // Wire shape: {37, Flags, From, To} or {37, Flags, From, To, Token}
+        // followed by the payload term.
+        //
+        // Flag bits (low byte):
+        //   0x01 PRIO  -- priority message
+        //   0x02 TOKEN -- trace token present (5-tuple)
+        //   0x04 ALIAS -- To is a reference
+        //   0x08 NAME  -- To is an atom
+        //   0x10 EXIT  -- exit signal
+        DistMessage::AltactSigSend {
+            from,
+            to,
+            is_exit,
+            prio,
+            payload,
+            trace_token,
+        } => {
+            let mut flags: u8 = 0;
+            if prio {
+                flags |= 0x01;
+            }
+            if trace_token.is_some() {
+                flags |= 0x02;
+            }
+            if matches!(to, AltactTarget::Alias(_)) {
+                flags |= 0x04;
+            }
+            if matches!(to, AltactTarget::Name(_)) {
+                flags |= 0x08;
+            }
+            if is_exit {
+                flags |= 0x10;
+            }
+
+            let to_term = match to {
+                AltactTarget::Pid(p) => Term::Pid(p),
+                AltactTarget::Alias(r) => Term::Reference(r),
+                AltactTarget::Name(a) => Term::Atom(a),
+            };
+
+            let mut fields = vec![
+                Term::SmallInteger(37),
+                Term::SmallInteger(flags),
+                Term::Pid(from),
+                to_term,
+            ];
+            if let Some(token) = trace_token {
+                fields.push(token);
+            }
+            (Term::Tuple(fields), Some(payload))
         }
     }
 }

@@ -31,4 +31,6 @@ pub use handshake::{
     expand_mandatory_25_flag, gen_challenge,
 };
 pub use identity::{HandshakeIdentity, HandshakeRole, PeerInfo};
-pub use message::{DistMessage, MonitorTarget, SpawnOption, SpawnReplyFlags, SpawnResult};
+pub use message::{
+    AltactTarget, DistMessage, MonitorTarget, SpawnOption, SpawnReplyFlags, SpawnResult,
+};

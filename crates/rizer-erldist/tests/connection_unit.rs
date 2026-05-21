@@ -9,7 +9,7 @@
 //!   - `erts/emulator/beam/dist.h` -- enum dop opcode values
 //!   - `erts/emulator/beam/external.h` -- ETF tag bytes
 
-use rizer_erldist::{Connection, DFlags, DistEvent, DistMessage, MonitorTarget};
+use rizer_erldist::{AltactTarget, Connection, DFlags, DistEvent, DistMessage, MonitorTarget};
 use rizer_etf::{Term, encode_with_prefix};
 use rizer_symbols::{Atom, Pid, Ref};
 
@@ -1390,14 +1390,15 @@ fn unlink_id_large_u64_encode_roundtrip() {
 
 #[test]
 fn unsupported_op_surfaced() {
-    // Op 37 = DOP_ALTACT_SIG_SEND, known-but-unsupported.
-    // Previously this test used op 34 (DOP_ALIAS_SEND_TT), which is now
-    // fully handled by v0.1 alongside the other *_TT opcodes.
-    let pid = make_pid("a@host", 1, 0, 1);
+    // Op 4 = DOP_UNLINK (obsolete since OTP 26), still in UNSUPPORTED_OPS.
+    // Op 37 (DOP_ALTACT_SIG_SEND) was here previously but is now a supported
+    // variant (DistMessage::AltactSigSend).
+    let pid_a = make_pid("a@host", 1, 0, 1);
+    let pid_b = make_pid("b@host", 2, 0, 1);
     let control = Term::Tuple(vec![
-        Term::SmallInteger(37),
-        Term::Pid(pid),
-        Term::Atom(make_atom("anything")),
+        Term::SmallInteger(4),
+        Term::Pid(pid_a),
+        Term::Pid(pid_b),
     ]);
     let frame = make_frame(&control, None);
 
@@ -1406,9 +1407,9 @@ fn unsupported_op_surfaced() {
     assert_eq!(events.len(), 1);
     match &events[0] {
         DistEvent::UnsupportedOp { op, .. } => {
-            assert_eq!(*op, 37u8);
+            assert_eq!(*op, 4u8);
         }
-        other => panic!("expected UnsupportedOp(37), got {other:?}"),
+        other => panic!("expected UnsupportedOp(4), got {other:?}"),
     }
     // Connection must remain open after UnsupportedOp.
     assert!(!conn.is_failed());
@@ -2295,8 +2296,9 @@ fn alias_send_tt_round_trip() {
 /// exactly one `DistEvent::UnsupportedOp` with the correct opcode, and
 /// that the connection remains open afterwards.
 ///
-/// UNSUPPORTED_OPS now contains 4 (DOP_UNLINK) and 37 (DOP_ALTACT_SIG_SEND).
-/// The _TT opcodes (12, 13, 16, 18, 23, 25, 27, 34) are now handled and
+/// UNSUPPORTED_OPS now contains 4 (DOP_UNLINK) only.
+/// Op 37 (DOP_ALTACT_SIG_SEND) moved to handled (DistMessage::AltactSigSend).
+/// The _TT opcodes (12, 13, 16, 18, 23, 25, 27, 34) are also handled and
 /// have dedicated round-trip tests above.
 #[test]
 fn all_unsupported_ops_emit_unsupported_op_event() {
@@ -3498,4 +3500,275 @@ fn reg_send_cookie_field_is_empty_atom_not_nil() {
         "Cookie sentinel must be SMALL_ATOM_UTF8_EXT (119)"
     );
     assert_eq!(body[cookie_tag_pos + 1], 0, "empty atom must have length 0");
+}
+
+// ---------------------------------------------------------------------------
+// Tests: ALTACT_SIG_SEND (op 37, OTP 28+)
+//
+// Wire shape: {37, Flags, From, To} (4-tuple) or
+//             {37, Flags, From, To, Token} (5-tuple when TOKEN set),
+// followed by a payload term.
+//
+// Flag bits (low byte of Flags integer):
+//   0x01 PRIO  -- priority message
+//   0x02 TOKEN -- trace token present (5-tuple)
+//   0x04 ALIAS -- To is a reference (process alias)
+//   0x08 NAME  -- To is an atom (registered name)
+//   0x10 EXIT  -- exit signal (payload is the exit reason)
+//
+// Reference: erts/emulator/beam/dist.c:2579 (decode), dist.c:1646 (encode),
+// dist.h:182 (op), dist.h:188-192 (flag bits).
+// ---------------------------------------------------------------------------
+
+/// Build a Connection with AltactSig negotiated for encode/round-trip tests.
+///
+/// The default DFlags do not include AltactSig (intentionally -- the flag flip
+/// is a follow-up). We use Connection::establish with a custom flag set so the
+/// encode guard passes without touching the default.
+fn make_altact_connection() -> Connection {
+    use rizer_erldist::DFlag;
+    let flags = DFlags::default().set(DFlag::AltactSig);
+    Connection::establish(flags, 1, 2)
+}
+
+/// Test (a): message to a Pid target, no token.
+///
+/// Wire shape: {37, 0, From, ToPid} + payload. Flags=0 means no PRIO, no
+/// TOKEN, no ALIAS, no NAME, no EXIT -- a plain message to a pid.
+#[test]
+fn altact_sig_send_pid_target_round_trip() {
+    let from = make_pid("a@host", 1, 0, 1);
+    let to_pid = make_pid("b@host", 2, 0, 1);
+    let message = Term::Atom(make_atom("hello"));
+
+    let msg = DistMessage::AltactSigSend {
+        from: from.clone(),
+        to: AltactTarget::Pid(to_pid.clone()),
+        is_exit: false,
+        prio: false,
+        payload: message.clone(),
+        trace_token: None,
+    };
+
+    let mut encoder = make_altact_connection();
+    let frame_bytes = encoder.send(msg).expect("encode AltactSigSend/Pid");
+
+    // Decode side: a plain Connection::establish (no AltactSig needed to receive).
+    let mut decoder = Connection::establish(DFlags::default(), 1, 2);
+    let events = decoder.feed_bytes(&frame_bytes);
+    assert_eq!(events.len(), 1, "expected one event; got {events:?}");
+    match msg_of(&events[0]) {
+        DistMessage::AltactSigSend {
+            from: got_from,
+            to: AltactTarget::Pid(got_pid),
+            is_exit: false,
+            prio: false,
+            payload: got_payload,
+            trace_token: None,
+        } => {
+            assert_eq!(got_from, &from);
+            assert_eq!(got_pid, &to_pid);
+            assert_eq!(got_payload, &message);
+        }
+        other => panic!("expected AltactSigSend/Pid, got {other:?}"),
+    }
+}
+
+/// Test (b): alias target (Ref) with a trace token (ALIAS | TOKEN flags).
+///
+/// Wire shape: {37, 0x06, From, AliasRef, Token} + payload.
+/// flags = 0x04 (ALIAS) | 0x02 (TOKEN) = 0x06.
+#[test]
+fn altact_sig_send_alias_target_with_token_round_trip() {
+    let from = make_pid("a@host", 1, 0, 1);
+    let alias = make_ref("a@host", 1, 77);
+    let message = Term::Tuple(vec![Term::Atom(make_atom("reply")), Term::SmallInteger(42)]);
+    let token = Term::Atom(make_atom("trace_token"));
+
+    let msg = DistMessage::AltactSigSend {
+        from: from.clone(),
+        to: AltactTarget::Alias(alias.clone()),
+        is_exit: false,
+        prio: false,
+        payload: message.clone(),
+        trace_token: Some(token.clone()),
+    };
+
+    let mut encoder = make_altact_connection();
+    let frame_bytes = encoder.send(msg).expect("encode AltactSigSend/Alias+Token");
+
+    let mut decoder = Connection::establish(DFlags::default(), 1, 2);
+    let events = decoder.feed_bytes(&frame_bytes);
+    assert_eq!(events.len(), 1, "expected one event; got {events:?}");
+    match msg_of(&events[0]) {
+        DistMessage::AltactSigSend {
+            from: got_from,
+            to: AltactTarget::Alias(got_alias),
+            is_exit: false,
+            prio: false,
+            payload: got_payload,
+            trace_token: Some(got_token),
+        } => {
+            assert_eq!(got_from, &from);
+            assert_eq!(got_alias, &alias);
+            assert_eq!(got_payload, &message);
+            assert_eq!(got_token, &token);
+        }
+        other => panic!("expected AltactSigSend/Alias+Token, got {other:?}"),
+    }
+}
+
+/// Test (c): name target (Atom) -- NAME flag set.
+///
+/// Wire shape: {37, 0x08, From, ToName} + payload.
+/// flags = 0x08 (NAME).
+#[test]
+fn altact_sig_send_name_target_round_trip() {
+    let from = make_pid("a@host", 1, 0, 1);
+    let name = make_atom("my_server");
+    let message = Term::Atom(make_atom("ping"));
+
+    let msg = DistMessage::AltactSigSend {
+        from: from.clone(),
+        to: AltactTarget::Name(name.clone()),
+        is_exit: false,
+        prio: false,
+        payload: message.clone(),
+        trace_token: None,
+    };
+
+    let mut encoder = make_altact_connection();
+    let frame_bytes = encoder.send(msg).expect("encode AltactSigSend/Name");
+
+    let mut decoder = Connection::establish(DFlags::default(), 1, 2);
+    let events = decoder.feed_bytes(&frame_bytes);
+    assert_eq!(events.len(), 1, "expected one event; got {events:?}");
+    match msg_of(&events[0]) {
+        DistMessage::AltactSigSend {
+            from: got_from,
+            to: AltactTarget::Name(got_name),
+            is_exit: false,
+            prio: false,
+            payload: got_payload,
+            trace_token: None,
+        } => {
+            assert_eq!(got_from, &from);
+            assert_eq!(got_name, &name);
+            assert_eq!(got_payload, &message);
+        }
+        other => panic!("expected AltactSigSend/Name, got {other:?}"),
+    }
+}
+
+/// Test (d): exit signal (is_exit=true) to a Pid target -- EXIT flag set.
+///
+/// Wire shape: {37, 0x10, From, ToPid} + exit_reason payload.
+/// flags = 0x10 (EXIT).
+#[test]
+fn altact_sig_send_exit_signal_round_trip() {
+    let from = make_pid("a@host", 1, 0, 1);
+    let to_pid = make_pid("b@host", 2, 0, 1);
+    let reason = Term::Atom(make_atom("killed"));
+
+    let msg = DistMessage::AltactSigSend {
+        from: from.clone(),
+        to: AltactTarget::Pid(to_pid.clone()),
+        is_exit: true,
+        prio: false,
+        payload: reason.clone(),
+        trace_token: None,
+    };
+
+    let mut encoder = make_altact_connection();
+    let frame_bytes = encoder.send(msg).expect("encode AltactSigSend/Exit");
+
+    let mut decoder = Connection::establish(DFlags::default(), 1, 2);
+    let events = decoder.feed_bytes(&frame_bytes);
+    assert_eq!(events.len(), 1, "expected one event; got {events:?}");
+    match msg_of(&events[0]) {
+        DistMessage::AltactSigSend {
+            from: got_from,
+            to: AltactTarget::Pid(got_pid),
+            is_exit: true,
+            prio: false,
+            payload: got_payload,
+            trace_token: None,
+        } => {
+            assert_eq!(got_from, &from);
+            assert_eq!(got_pid, &to_pid);
+            assert_eq!(got_payload, &reason);
+        }
+        other => panic!("expected AltactSigSend/Exit, got {other:?}"),
+    }
+}
+
+/// Test (e): priority message (prio=true) to a Pid target -- PRIO flag set.
+///
+/// Wire shape: {37, 0x01, From, ToPid} + payload.
+/// flags = 0x01 (PRIO).
+#[test]
+fn altact_sig_send_prio_flag_round_trip() {
+    let from = make_pid("a@host", 1, 0, 1);
+    let to_pid = make_pid("b@host", 2, 0, 1);
+    let message = Term::Atom(make_atom("urgent"));
+
+    let msg = DistMessage::AltactSigSend {
+        from: from.clone(),
+        to: AltactTarget::Pid(to_pid.clone()),
+        is_exit: false,
+        prio: true,
+        payload: message.clone(),
+        trace_token: None,
+    };
+
+    let mut encoder = make_altact_connection();
+    let frame_bytes = encoder.send(msg).expect("encode AltactSigSend/Prio");
+
+    let mut decoder = Connection::establish(DFlags::default(), 1, 2);
+    let events = decoder.feed_bytes(&frame_bytes);
+    assert_eq!(events.len(), 1, "expected one event; got {events:?}");
+    match msg_of(&events[0]) {
+        DistMessage::AltactSigSend {
+            from: got_from,
+            to: AltactTarget::Pid(got_pid),
+            is_exit: false,
+            prio: true,
+            payload: got_payload,
+            trace_token: None,
+        } => {
+            assert_eq!(got_from, &from);
+            assert_eq!(got_pid, &to_pid);
+            assert_eq!(got_payload, &message);
+        }
+        other => panic!("expected AltactSigSend/Prio, got {other:?}"),
+    }
+}
+
+/// Test: both ALIAS (0x04) and NAME (0x08) flags set is an invalid wire shape.
+///
+/// OTP does `goto invalid_message` when both are set (dist.c:2649-2651).
+/// We must surface a typed error (BadFrame), not coerce or fabricate a value.
+#[test]
+fn altact_sig_send_both_alias_and_name_flags_is_bad_frame() {
+    let from = make_pid("a@host", 1, 0, 1);
+    let to_pid = make_pid("b@host", 2, 0, 1);
+    let payload = Term::Atom(make_atom("should_not_decode"));
+
+    // flags = 0x04 (ALIAS) | 0x08 (NAME) = 0x0c -- both set, invalid per OTP.
+    let control = Term::Tuple(vec![
+        Term::SmallInteger(37),
+        Term::SmallInteger(0x0c),
+        Term::Pid(from),
+        Term::Pid(to_pid),
+    ]);
+    let frame = make_frame(&control, Some(&payload));
+
+    let mut conn = Connection::establish(DFlags::default(), 1, 2);
+    let events = conn.feed_bytes(&frame);
+    assert_eq!(events.len(), 1, "expected one event; got {events:?}");
+    assert!(
+        matches!(events[0], DistEvent::BadFrame { .. }),
+        "expected BadFrame for both ALIAS+NAME set, got {:?}",
+        events[0]
+    );
 }

@@ -88,6 +88,23 @@ pub enum SpawnResult {
 // MonitorTarget is defined once in rizer-symbols per ADR 0004.
 pub use rizer_symbols::MonitorTarget;
 
+/// The target of an [`DistMessage::AltactSigSend`] signal (op 37).
+///
+/// The flag bits in the control tuple select which form `To` takes:
+/// neither ALIAS nor NAME => a process pid; ALIAS => a process alias
+/// (reference); NAME => a registered name. Reference:
+/// `erts/emulator/beam/dist.c:2649-2676`.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum AltactTarget {
+    /// Neither ALIAS nor NAME flag set: `To` is a process pid.
+    Pid(Pid),
+    /// ALIAS flag set: `To` is a process alias (a reference).
+    Alias(Ref),
+    /// NAME flag set: `To` is a registered name.
+    Name(Atom),
+}
+
 /// A typed distribution control message.
 ///
 /// Each variant corresponds to one `enum dop` value in
@@ -440,6 +457,32 @@ pub enum DistMessage {
         /// Trace token, present when op 32 (`_TT`) is in use.
         trace_token: Option<Term>,
     },
+
+    /// Alternative-action signal (op 37, OTP 28+, `DFLAG_ALTACT_SIG`).
+    ///
+    /// The unified signal the modern runtime uses in place of `ALIAS_SEND`,
+    /// priority sends, and some exits when `DFLAG_ALTACT_SIG` is negotiated.
+    /// Wire shape: `{37, Flags, From, To}` (4-tuple) or
+    /// `{37, Flags, From, To, Token}` (5-tuple when a trace token is present),
+    /// followed by the payload term (the message, or the exit reason when
+    /// `is_exit`). Reference: `erts/emulator/beam/dist.c:2579` (decode),
+    /// `dist.c:1646` (encode), `dist.h:182` (op), `dist.h:188-192` (flag bits).
+    AltactSigSend {
+        /// The sending process.
+        from: Pid,
+        /// The signal target (pid, alias, or registered name per the flags).
+        to: AltactTarget,
+        /// `true` => exit signal (payload is the exit reason);
+        /// `false` => message signal (payload is the message term).
+        /// `ERTS_DOP_ALTACT_SIG_FLG_EXIT` (0x10).
+        is_exit: bool,
+        /// Priority-message flag (`ERTS_DOP_ALTACT_SIG_FLG_PRIO`, 0x01).
+        prio: bool,
+        /// The payload: the message term, or the exit reason when `is_exit`.
+        payload: Term,
+        /// Trace token, present when `ERTS_DOP_ALTACT_SIG_FLG_TOKEN` (0x02).
+        trace_token: Option<Term>,
+    },
 }
 
 impl DistMessage {
@@ -453,6 +496,7 @@ impl DistMessage {
     pub fn required_dflag(&self) -> Option<DFlag> {
         match self {
             DistMessage::SpawnRequest { .. } | DistMessage::SpawnReply { .. } => Some(DFlag::Spawn),
+            DistMessage::AltactSigSend { .. } => Some(DFlag::AltactSig),
             _ => None,
         }
     }
