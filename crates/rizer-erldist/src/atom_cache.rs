@@ -120,28 +120,33 @@ impl AtomCache {
     ///
     /// - If the atom is already taught (cache hit), returns
     ///   `OutboundLookup::Hit { cix }`.
-    /// - If the slot is vacant or occupied by a different atom, returns
-    ///   `OutboundLookup::Miss { cix }` with the chosen slot index.
+    /// - If the slot is vacant, returns `OutboundLookup::Miss { cix }`.
     ///   The caller should include a new-entry record in the header and call
     ///   [`teach_outbound`] to install the atom after the header is built.
+    /// - If the slot is occupied by a *different* atom (hash collision),
+    ///   returns `OutboundLookup::Full`.  The caller must encode this atom in
+    ///   full on the wire and must NOT call [`teach_outbound`]; the existing
+    ///   entry is kept.
     ///
-    /// The slot is chosen by `prime_2039_hash`.  On collision (different
-    /// atom at the natural slot) we return `Miss` at that same slot so the
-    /// caller emits a new-entry record that overwrites it -- matching OTP,
-    /// which evicts on collision rather than probing.
+    /// This mirrors OTP's `insert_acache_map` (external.c:283-295): OTP only
+    /// inserts when `cache[ix].iix < 0` (slot empty); a collision does not
+    /// evict -- the colliding atom is encoded in full.
     pub fn lookup_outbound(&mut self, atom: &Atom) -> OutboundLookup {
-        // OTP never probes -- a different atom at the same slot is evicted on
-        // teach. We mirror that: single-slot lookup; miss returns the same
-        // slot so the caller emits a new-entry record that overwrites it.
         let cix = prime_2039_hash(atom.as_bytes()) as u16;
         match &self.out_arr[cix as usize] {
             Some(existing) if existing == atom => {
                 self.outbound_hits += 1;
                 OutboundLookup::Hit { cix }
             }
-            _ => {
+            None => {
                 self.outbound_misses += 1;
                 OutboundLookup::Miss { cix }
+            }
+            Some(_different) => {
+                // Slot occupied by a different atom: skip-cache, encode in full.
+                // OTP counts these as misses (no new iix assigned); we mirror that.
+                self.outbound_misses += 1;
+                OutboundLookup::Full
             }
         }
     }
@@ -199,8 +204,16 @@ impl AtomCache {
 pub enum OutboundLookup {
     /// The atom is already taught at the given slot.
     Hit { cix: u16 },
-    /// The atom is not yet taught; the caller must emit a new-entry record.
+    /// The slot is vacant; the caller must emit a new-entry record and call
+    /// [`AtomCache::teach_outbound`] to install the atom.
     Miss { cix: u16 },
+    /// The slot is occupied by a different atom (hash collision).  The caller
+    /// must encode this atom in full on the wire; [`AtomCache::teach_outbound`]
+    /// must NOT be called.  The existing entry is kept intact.
+    ///
+    /// OTP's `insert_acache_map` only inserts when the slot is empty
+    /// (`cache[ix].iix < 0`); it does not evict on collision.
+    Full,
 }
 
 /// An observability snapshot of the atom cache state.
@@ -335,6 +348,11 @@ pub struct EncodedHeader {
 /// `atoms` must contain at most `MAX_ENTRIES_PER_MSG` (255) distinct entries;
 /// duplicates in the slice are silently deduplicated (same atom appearing twice
 /// in the control tuple + payload produces one header entry).
+///
+/// Atoms that collide with an existing cache entry (`OutboundLookup::Full`)
+/// are omitted from the header and from `attab`; the body encoder will emit
+/// them in full because they have no tix assignment.  The existing entry at
+/// the colliding slot is kept -- OTP's `insert_acache_map` never evicts.
 pub fn encode_dist_header(atoms: Vec<Atom>, cache: &mut AtomCache) -> EncodedHeader {
     // Deduplicate while preserving the first-seen order.  OTP assigns tix by
     // insertion order, so we must be deterministic.
@@ -349,7 +367,37 @@ pub fn encode_dist_header(atoms: Vec<Atom>, cache: &mut AtomCache) -> EncodedHea
         }
     }
 
-    let n = ordered.len() as u8; // 0..=255
+    // Classify each deduplicated atom:
+    //   Hit  { cix } -- already cached; emit as cached ref (is_new = false).
+    //   Miss { cix } -- slot empty; emit as new-entry ref (is_new = true) and teach.
+    //   Full         -- slot occupied by a different atom; skip the cache entirely.
+    //                   The atom is not in the header and not in attab; the body
+    //                   encoder falls back to encoding it in full.
+    // Only Hit and Miss atoms enter the header and the attab.
+    let mut entries: Vec<(u16, bool, Atom)> = Vec::new();
+    let mut attab: Vec<Atom> = Vec::new();
+    let mut long_atoms = false;
+
+    for atom in &ordered {
+        match cache.lookup_outbound(atom) {
+            OutboundLookup::Hit { cix } => {
+                entries.push((cix, false, atom.clone()));
+                attab.push(atom.clone());
+            }
+            OutboundLookup::Miss { cix } => {
+                if atom.as_bytes().len() > 255 {
+                    long_atoms = true;
+                }
+                entries.push((cix, true, atom.clone()));
+                attab.push(atom.clone());
+            }
+            OutboundLookup::Full => {
+                // Collision: encode in full, do not touch the cache.
+            }
+        }
+    }
+
+    let n = entries.len() as u8; // 0..=255; may be less than ordered.len()
 
     // Assemble the full header:
     //   [0] VERSION_MAGIC (131)
@@ -363,23 +411,6 @@ pub fn encode_dist_header(atoms: Vec<Atom>, cache: &mut AtomCache) -> EncodedHea
     header.push(n);
 
     if n > 0 {
-        // Determine whether any new-entry atom requires a long length prefix.
-        // Collect per-entry: (cix, is_new, atom) -- carry the Atom directly so
-        // the post-commit teach loop avoids a redundant from_utf8 round-trip.
-        let mut entries: Vec<(u16, bool, Atom)> = Vec::with_capacity(ordered.len());
-        let mut long_atoms = false;
-
-        for atom in &ordered {
-            let (cix, is_new) = match cache.lookup_outbound(atom) {
-                OutboundLookup::Hit { cix } => (cix, false),
-                OutboundLookup::Miss { cix } => (cix, true),
-            };
-            if is_new && atom.as_bytes().len() > 255 {
-                long_atoms = true;
-            }
-            entries.push((cix, is_new, atom.clone()));
-        }
-
         // Flag-byte field size: floor(N/2) + 1 bytes per OTP's macro:
         //   ERTS_DIST_HDR_ATOM_CACHE_FLAG_BYTES(N) = ((N >> 1) & 0x7fffffff) + 1
         let flag_bytes = (n as usize / 2) + 1;
@@ -438,7 +469,7 @@ pub fn encode_dist_header(atoms: Vec<Atom>, cache: &mut AtomCache) -> EncodedHea
 
     EncodedHeader {
         bytes: header,
-        attab: ordered,
+        attab,
     }
 }
 
@@ -701,6 +732,75 @@ mod tests {
     use super::*;
     use rizer_etf::{Export, Term};
     use rizer_symbols::Atom;
+
+    /// OTP's `insert_acache_map` (external.c:283-295) only inserts an atom when
+    /// the target slot is empty (`cache[ix].iix < 0`).  When the slot is already
+    /// occupied by a *different* atom, the new atom is NOT cached -- it is
+    /// encoded in full on the wire and the existing entry is kept intact.
+    ///
+    /// This test uses two atoms that hash to the same slot (verified by
+    /// `prime_2039_hash`): `atom_67` and `atom_164` both land on slot 1726.
+    /// After encoding a message with `atom_67` (teaching it to slot 1726),
+    /// a second message with `atom_164` must:
+    ///   - encode `atom_164` in full (not as an ATOM_CACHE_REF)
+    ///   - leave `atom_67` still installed in slot 1726 (not evicted)
+    ///
+    /// Fails before the fix because `lookup_outbound` returns `Miss { cix }`
+    /// for both the empty-slot and collision cases, and `teach_outbound`
+    /// then overwrites the existing entry.
+    #[test]
+    fn collision_does_not_evict_existing_entry() {
+        let atom_first = Atom::from_utf8(b"atom_67").unwrap();
+        let atom_second = Atom::from_utf8(b"atom_164").unwrap();
+
+        // Verify both hash to the same slot (test precondition).
+        let slot_first = prime_2039_hash(atom_first.as_bytes()) as u16;
+        let slot_second = prime_2039_hash(atom_second.as_bytes()) as u16;
+        assert_eq!(
+            slot_first, slot_second,
+            "test precondition: both atoms must hash to the same slot; got {} vs {}",
+            slot_first, slot_second
+        );
+
+        let mut cache = AtomCache::default();
+
+        // Encode a header carrying atom_first -- teaches slot.
+        let _encoded_first = encode_dist_header(vec![atom_first.clone()], &mut cache);
+
+        // atom_first must now be cached at slot_first.
+        assert!(
+            matches!(
+                cache.lookup_outbound(&atom_first),
+                OutboundLookup::Hit { .. }
+            ),
+            "atom_first must be a cache Hit after teaching it"
+        );
+
+        // Now encode a header carrying atom_second (collides at same slot).
+        // OTP behaviour: collision -> atom_second is NOT cached; atom_first stays.
+        let encoded_second = encode_dist_header(vec![atom_second.clone()], &mut cache);
+
+        // atom_second must NOT be installed; it should still be a collision (not a Hit).
+        // After the fix, the caller treats collision as Full/SkipCache and does not
+        // call teach_outbound.  Check that atom_first is still the slot occupant.
+        assert!(
+            matches!(
+                cache.lookup_outbound(&atom_first),
+                OutboundLookup::Hit { .. }
+            ),
+            "atom_first must remain cached at its slot after a collision from atom_second"
+        );
+
+        // atom_second must not appear in the attab (no cache reference was assigned).
+        // If it is in attab, the header claimed a new-entry slot it should not have.
+        // (A correctly encoded collision emits atom_second in full; attab is empty.)
+        assert!(
+            encoded_second.attab.is_empty(),
+            "colliding atom must not be in attab (should be encoded in full, not via cache); \
+             attab: {:?}",
+            encoded_second.attab
+        );
+    }
 
     /// `collect_atoms` must not collect atoms from `Export` (or `NewFun`,
     /// or `Pid`/`Port`/`Reference`) because `encode_term_with_refs_inner`
