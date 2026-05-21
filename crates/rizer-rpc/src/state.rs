@@ -342,7 +342,6 @@ impl Rpc {
     ///
     /// [`NonZeroU32`]: std::num::NonZeroU32
     pub fn new(local: LocalCaller, spawn_negotiated: bool) -> Rpc {
-        let self_node_atom = atom_from_node_name(&local);
         // Claim a unique incarnation slice, modelling a freshly spawned
         // process getting a fresh pid + a private make_ref namespace on a
         // real node. `id`/`serial` split the 64-bit instance so the pid is
@@ -351,16 +350,48 @@ impl Rpc {
         // across `Rpc`s either.
         let instance = NEXT_RPC_INSTANCE.fetch_add(1, Ordering::Relaxed);
         let self_pid = Pid::new(
-            self_node_atom.clone(),
+            atom_from_node_name(&local),
             instance as u32,
             (instance >> 32) as u32,
             local.creation.get(),
         );
-        let ref_instance_word = (instance as u32) | 0x8000_0000;
+        Self::from_parts(
+            local,
+            spawn_negotiated,
+            self_pid,
+            (instance as u32) | 0x8000_0000,
+        )
+    }
 
+    /// Build an RPC state machine bound to a caller-supplied `self_pid`.
+    ///
+    /// Unlike [`Rpc::new`], which synthesises a fabricated `self_pid` from a
+    /// process-global counter, this binds the state machine to a pid the
+    /// caller already owns. The Node-bound construction path
+    /// (`rizer_node::Node::start_X`) passes the real local pid allocated from
+    /// the Node's `ProcessRegistry`, so the wire `from` / `group_leader` is a
+    /// registered identity and peer-side `process_info` / IO routing become
+    /// honest (ADR 0022 / 0025). The reference namespace is still drawn from
+    /// the global counter, so references never collide across `Rpc`s.
+    pub fn with_self_pid(local: LocalCaller, spawn_negotiated: bool, self_pid: Pid) -> Rpc {
+        let instance = NEXT_RPC_INSTANCE.fetch_add(1, Ordering::Relaxed);
+        Self::from_parts(
+            local,
+            spawn_negotiated,
+            self_pid,
+            (instance as u32) | 0x8000_0000,
+        )
+    }
+
+    fn from_parts(
+        local: LocalCaller,
+        spawn_negotiated: bool,
+        self_pid: Pid,
+        ref_instance_word: u32,
+    ) -> Rpc {
         Rpc {
             self_pid,
-            self_node_atom,
+            self_node_atom: atom_from_node_name(&local),
             self_creation: local.creation.get(),
             rex_atom: known_atom("rex"),
             gen_call_atom: known_atom("$gen_call"),

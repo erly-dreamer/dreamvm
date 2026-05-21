@@ -91,6 +91,44 @@ fn distinct_rpcs_get_distinct_self_pids() {
     );
 }
 
+/// The Node-bound construction path supplies a real, Node-allocated pid;
+/// `with_self_pid` must bind it verbatim instead of synthesising one.
+#[test]
+fn with_self_pid_binds_the_supplied_pid() {
+    let supplied = Pid::new(Atom::from_utf8(b"rizer@host").expect("atom"), 42, 3, 7);
+    let r = Rpc::with_self_pid(local_caller(), false, supplied.clone());
+    assert_eq!(r.self_pid(), &supplied);
+}
+
+/// Even with the same injected `self_pid`, two `Rpc`s draw independent
+/// reference namespaces from the global counter, so their alias refs differ.
+#[test]
+fn with_self_pid_keeps_distinct_reference_namespaces() {
+    fn call_alias(msg: &DistMessage) -> Ref {
+        let DistMessage::RegSend { message, .. } = msg else {
+            panic!("expected RegSend, got {msg:?}");
+        };
+        let Term::Tuple(top) = message else {
+            panic!("envelope not a tuple");
+        };
+        let Term::Tuple(from_with_alias) = &top[1] else {
+            panic!("second element not a tuple");
+        };
+        alias_ref(&from_with_alias[1]).clone()
+    }
+
+    let supplied = Pid::new(Atom::from_utf8(b"rizer@host").expect("atom"), 1, 0, 7);
+    let mut a = Rpc::with_self_pid(local_caller(), false, supplied.clone());
+    let mut b = Rpc::with_self_pid(local_caller(), false, supplied);
+    let (_, ma) = a.call(atom("erlang"), atom("node"), Term::Nil);
+    let (_, mb) = b.call(atom("erlang"), atom("node"), Term::Nil);
+    assert_ne!(
+        call_alias(&ma),
+        call_alias(&mb),
+        "injected-pid Rpcs must still emit distinct alias refs"
+    );
+}
+
 /// References must be unique across `Rpc`s, like node-wide `make_ref/0` --
 /// two `Rpc`s issuing their first call must not emit the same alias ref.
 #[test]
