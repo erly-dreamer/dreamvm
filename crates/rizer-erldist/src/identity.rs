@@ -52,6 +52,21 @@ impl HandshakeIdentity {
     pub fn creation(&self) -> u32 {
         self.creation
     }
+
+    /// Replace this identity's node name and creation with the values an
+    /// acceptor assigned during a `DFLAG_NAME_ME` (`'named:'`) dynamic-name
+    /// handshake.
+    ///
+    /// A node that initiates with `DFLAG_NAME_ME` sends only its host and lets
+    /// the acceptor pick its full node name and creation; once the `'named:'`
+    /// status arrives, the initiator adopts that identity (mirrors
+    /// `dist_util.erl` `recv_status`, which sets `this_node` / `this_creation`
+    /// from the `snamed:` reply). Crate-internal: only the handshake state
+    /// machine calls this, after validating the assigned name's host.
+    pub(crate) fn assign_dynamic(&mut self, node_name: NodeName, creation: u32) {
+        self.node_name = node_name;
+        self.creation = creation;
+    }
 }
 
 /// The identity of a remote peer after a successful handshake.

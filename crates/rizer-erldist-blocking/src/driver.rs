@@ -265,6 +265,19 @@ impl BlockingDistState {
         self.negotiated_flags
     }
 
+    /// This node's name as established by the handshake. For a dynamic-name
+    /// (`DFLAG_NAME_ME`) connection this is the name the acceptor assigned,
+    /// not the placeholder host the initiator started with.
+    pub fn local_node_name(&self) -> &NodeName {
+        &self.local_node_name
+    }
+
+    /// This node's creation as established by the handshake (the
+    /// acceptor-assigned value on a dynamic-name connection).
+    pub fn local_creation(&self) -> u32 {
+        self.local_creation
+    }
+
     /// Number of bytes currently queued in the write buffer.
     pub fn write_buf_len(&self) -> usize {
         self.write_buf.len()

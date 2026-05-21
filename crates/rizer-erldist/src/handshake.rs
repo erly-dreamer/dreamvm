@@ -592,14 +592,27 @@ impl Handshake {
     /// Internal constructor that accepts an explicit challenge value.
     /// Used by `initiate` (random) and the test constructor (deterministic).
     fn initiate_with_challenge(
-        local: HandshakeIdentity,
+        mut local: HandshakeIdentity,
         peer_name: NodeName,
         cookie: &str,
         _peer_creation: u32,
         challenge: u32,
         framing: Framing,
     ) -> (Handshake, Vec<u8>) {
-        let name_str = local.node_name.to_string();
+        // Dynamic-name (`DFLAG_NAME_ME`) initiation: when the caller requests a
+        // dynamic name, OTP's `make_this_flags` / `publish_flag` advertise
+        // `NAME_ME` *instead of* `PUBLISHED` (`dist_util.erl:148`), and the
+        // `send_name` carries only the host -- the acceptor assigns the full
+        // node name (`dist_util.erl:443`, `handshake_we_started`). We mirror
+        // both: clear PUBLISHED so the wire flags and the negotiated flags
+        // agree, and send `host` rather than `name@host`. The assigned identity
+        // is adopted when the `'named:'` status arrives (see `handle_status`).
+        let name_str = if local.dflags.contains(DFlag::NameMe) {
+            local.dflags = local.dflags.clear(DFlag::Published);
+            local.node_name.host().to_owned()
+        } else {
+            local.node_name.to_string()
+        };
         let send_name_body =
             encode_send_name_body(local.dflags.bits(), local.creation(), &name_str);
         let send_name_bytes = framing.frame(&send_name_body);
@@ -757,10 +770,22 @@ impl Handshake {
                 vec![HandshakeEvent::StatusAlive { peer: peer_name }]
             }
             rest if rest.starts_with(b"named:") => {
-                // Dynamic name assignment: the initiator parses the peer's
-                // `named:` status response.  This code is on the initiator
-                // path inside `handle_status`; "acceptor side" referred to the
-                // remote acceptor that assigned the name, not this node's role.
+                // Dynamic name assignment: the acceptor assigned us a node name
+                // in response to our `DFLAG_NAME_ME` request. OTP's `recv_status`
+                // first asserts `dynamic = name_type(MyFlgs)` (`dist_util.erl:1046`)
+                // -- a `named:` status when we did not request a dynamic name is a
+                // protocol violation. Mirror that guard.
+                if !self.local.dflags.contains(DFlag::NameMe) {
+                    let err = DistError::BadFraming {
+                        reason: "received named: status but DFLAG_NAME_ME was not requested",
+                    };
+                    self.state = HandshakeState::Failed(DistError::BadFraming {
+                        reason: "received named: status but DFLAG_NAME_ME was not requested",
+                    });
+                    return vec![HandshakeEvent::Closed {
+                        reason: CloseReason::ProtocolError(Box::new(err)),
+                    }];
+                }
                 // Body after "named:" is: NameLen:16, Name:NameLen, Creation:32
                 let named_body = &rest[6..]; // strip "named:"
                 if named_body.len() < 2 {
@@ -799,6 +824,27 @@ impl Handshake {
                     .and_then(|s| NodeName::parse(s).ok())
                 {
                     Some(name) => {
+                        // OTP asserts the assigned name's host matches the host
+                        // we sent (`Host = HSData#hs_data.this_node`,
+                        // `dist_util.erl:1048`): the acceptor only fills in the
+                        // name part. A mismatch means the acceptor rewrote our
+                        // host -- a protocol violation, not a name we adopt.
+                        if name.host() != self.local.node_name.host() {
+                            let err = DistError::BadFraming {
+                                reason: "named: assigned name's host does not match the host sent",
+                            };
+                            self.state = HandshakeState::Failed(DistError::BadFraming {
+                                reason: "named: assigned name's host does not match the host sent",
+                            });
+                            return vec![HandshakeEvent::Closed {
+                                reason: CloseReason::ProtocolError(Box::new(err)),
+                            }];
+                        }
+                        // Adopt the assigned identity (the latent-bug fix): OTP
+                        // sets `this_node` / `this_creation` here so the
+                        // post-handshake `Connection` encodes our pids/refs with
+                        // the granted creation, not the placeholder `0`.
+                        self.local.assign_dynamic(name.clone(), creation);
                         self.state = HandshakeState::AwaitingChallenge;
                         vec![HandshakeEvent::DynamicNameAssigned { name, creation }]
                     }

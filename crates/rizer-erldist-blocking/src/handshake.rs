@@ -176,6 +176,12 @@ fn run_handshake(
 
     let mut read_buf = vec![0u8; 4096];
 
+    // On a dynamic-name (`DFLAG_NAME_ME`) connection the acceptor assigns our
+    // node name and creation mid-handshake; capture them so the resulting
+    // DistConnection records the granted identity rather than the
+    // `undefined@host` / 0 placeholder we started with.
+    let mut assigned_identity: Option<(NodeName, u32)> = None;
+
     // Run the handshake loop, breaking out with (PeerInfo, DFlags) on success.
     let (peer_info, negotiated_flags) = 'hs: loop {
         let n = match socket.read(&mut read_buf) {
@@ -248,8 +254,12 @@ fn run_handshake(
                         return Err(DistBlockingError::ConnectionAliveDeclined);
                     }
                 }
-                // DynamicNameAssigned: not initiated by us; loop.
-                HandshakeEvent::DynamicNameAssigned { .. } => {}
+                // DynamicNameAssigned: the acceptor granted us a name in
+                // response to our DFLAG_NAME_ME request. Record it for the
+                // DistConnection; the handshake continues with recv_challenge.
+                HandshakeEvent::DynamicNameAssigned { name, creation } => {
+                    assigned_identity = Some((name, creation));
+                }
                 // EarlyStatus: unrecognised status string; Closed follows.
                 HandshakeEvent::EarlyStatus { .. } => {}
                 // ChallengeReplyMismatch: extra diagnostics; AuthFailed follows.
@@ -279,6 +289,10 @@ fn run_handshake(
         .map_err(|source| DistBlockingError::Write { source })?;
 
     let now = options.tick.clock_now();
+    // Use the acceptor-assigned identity on a dynamic-name connection; otherwise
+    // the configured local identity.
+    let (local_node_name, local_creation) =
+        assigned_identity.unwrap_or_else(|| (local.node_name.clone(), local.creation()));
     let mut dist_conn = build_dist_connection(
         socket,
         connection,
@@ -286,8 +300,8 @@ fn run_handshake(
         negotiated_flags,
         options.tick.clone(),
         now,
-        local.node_name.clone(),
-        local.creation(),
+        local_node_name,
+        local_creation,
     );
 
     // If the peer pipelined post-handshake bytes, process them now so they

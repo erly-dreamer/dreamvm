@@ -3,6 +3,7 @@ use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 use rizer_erldist::{Adapter, Connection, DFlags, DistEvent, DistMessage, PeerInfo};
+use rizer_symbols::NodeName;
 
 use crate::driver::{self, BlockingDistState, DriverError};
 use crate::error::DistBlockingError;
@@ -58,6 +59,22 @@ impl DistConnection {
     /// The capability flags negotiated during the handshake.
     pub fn negotiated_flags(&self) -> DFlags {
         self.state.negotiated_flags()
+    }
+
+    /// This node's name as established by the handshake.
+    ///
+    /// For a dynamic-name (`DFLAG_NAME_ME`) connection this returns the name
+    /// the acceptor assigned, not the `undefined@host` placeholder the
+    /// initiator started with. For a static connection it is the configured
+    /// local name.
+    pub fn local_node_name(&self) -> &NodeName {
+        self.state.local_node_name()
+    }
+
+    /// This node's creation as established by the handshake (the
+    /// acceptor-assigned value on a dynamic-name connection).
+    pub fn local_creation(&self) -> u32 {
+        self.state.local_creation()
     }
 
     /// Number of bytes currently queued in the write buffer.

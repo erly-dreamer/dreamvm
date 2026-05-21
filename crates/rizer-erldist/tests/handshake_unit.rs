@@ -318,6 +318,121 @@ fn encode_send_name_with_published_only_flag() {
 }
 
 // ---------------------------------------------------------------------------
+// Dynamic node names (DFLAG_NAME_ME / `named:` status)
+// ---------------------------------------------------------------------------
+
+/// Build a `named:` status frame assigning `name` and `creation`.
+///
+/// Body shape (after the `s` tag): `named:` + NameLen:u16 + Name + Creation:u32.
+/// Reference: `dist_util.erl` `send_status(_, named)` line 1121.
+fn build_named_status(name: &str, creation: u32) -> Vec<u8> {
+    let name_bytes = name.as_bytes();
+    let mut status = b"named:".to_vec();
+    status.extend_from_slice(&(name_bytes.len() as u16).to_be_bytes());
+    status.extend_from_slice(name_bytes);
+    status.extend_from_slice(&creation.to_be_bytes());
+    build_status(&status)
+}
+
+#[test]
+fn initiate_dynamic_sends_host_only_and_name_me_without_published() {
+    // When DFLAG_NAME_ME is requested, OTP advertises NAME_ME instead of
+    // PUBLISHED and the send_name carries only the host (dist_util.erl:148,443).
+    let flags = default_flags().set(DFlag::NameMe);
+    let local =
+        HandshakeIdentity::new(node("undefined@myhost"), 0, HandshakeRole::Initiator, flags);
+    let (_, send_bytes) =
+        Handshake::with_initiate_challenge(local, node("peer@host"), "cookie", 0, 99);
+
+    let sent_flags = u64::from_be_bytes(send_bytes[3..11].try_into().unwrap());
+    assert!(
+        sent_flags & DFlag::NameMe.bits() != 0,
+        "NAME_ME must be advertised"
+    );
+    assert!(
+        sent_flags & DFlag::Published.bits() == 0,
+        "PUBLISHED must be cleared for a dynamic node"
+    );
+    let name_len = u16::from_be_bytes(send_bytes[15..17].try_into().unwrap()) as usize;
+    assert_eq!(
+        &send_bytes[17..17 + name_len],
+        b"myhost",
+        "send_name carries only the host, not name@host"
+    );
+}
+
+#[test]
+fn named_status_adopts_assigned_identity_and_creation_flows_to_connection() {
+    // The latent-bug regression test: after a `named:` assignment the initiator
+    // must adopt the granted creation so the post-handshake Connection encodes
+    // our pids/refs with it, not the placeholder 0.
+    let cookie = "testcookie";
+    let init_chal = 42u32;
+    let flags = default_flags().set(DFlag::NameMe);
+    let local =
+        HandshakeIdentity::new(node("undefined@myhost"), 0, HandshakeRole::Initiator, flags);
+    let (mut hs, _) =
+        Handshake::with_initiate_challenge(local, node("peer@host"), cookie, 0, init_chal);
+
+    let events = hs.feed_bytes(&build_named_status("dyn-abc123@myhost", 4242));
+    assert!(
+        matches!(
+            events.as_slice(),
+            [HandshakeEvent::DynamicNameAssigned { creation: 4242, .. }]
+        ),
+        "expected DynamicNameAssigned, got {events:?}"
+    );
+    assert!(matches!(hs.state(), HandshakeState::AwaitingChallenge));
+
+    // Drive to completion; the acceptor's own creation (7) is unrelated to ours.
+    hs.feed_bytes(&build_send_challenge(
+        default_flags().bits(),
+        99,
+        7,
+        "peer@host",
+    ));
+    hs.feed_bytes(&build_challenge_ack(&test_digest(cookie, init_chal)));
+    let conn = hs.into_connection().expect("handshake completes");
+    assert_eq!(
+        conn.local_creation(),
+        4242,
+        "the acceptor-assigned creation must flow to the Connection"
+    );
+}
+
+#[test]
+fn named_status_without_name_me_request_is_rejected() {
+    // A `named:` status when we did not request DFLAG_NAME_ME is a protocol
+    // violation (dist_util.erl:1046 asserts `dynamic = name_type(MyFlgs)`).
+    let local = local_identity("local@host", 1, HandshakeRole::Initiator);
+    let (mut hs, _) = Handshake::with_initiate_challenge(local, node("peer@host"), "cookie", 1, 42);
+    let events = hs.feed_bytes(&build_named_status("dyn@host", 5));
+    assert!(matches!(hs.state(), HandshakeState::Failed(_)));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, HandshakeEvent::Closed { .. }))
+    );
+}
+
+#[test]
+fn named_status_with_mismatched_host_is_rejected() {
+    // OTP asserts the assigned name's host matches the host we sent
+    // (dist_util.erl:1048). A rewritten host is a protocol violation.
+    let flags = default_flags().set(DFlag::NameMe);
+    let local =
+        HandshakeIdentity::new(node("undefined@myhost"), 0, HandshakeRole::Initiator, flags);
+    let (mut hs, _) = Handshake::with_initiate_challenge(local, node("peer@host"), "cookie", 0, 42);
+    let events = hs.feed_bytes(&build_named_status("dyn@otherhost", 5));
+    assert!(matches!(hs.state(), HandshakeState::Failed(_)));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, HandshakeEvent::Closed { .. }))
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Initiator happy path
 // ---------------------------------------------------------------------------
 

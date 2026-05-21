@@ -18,7 +18,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rizer_epmd_blocking::PortResponse;
-use rizer_erldist::{DFlags, HandshakeIdentity, HandshakeRole};
+use rizer_erldist::{DFlag, DFlags, HandshakeIdentity, HandshakeRole};
 use rizer_erldist_blocking::{AddressFamily, ConnectOptions, connect};
 use rizer_rpc::{LocalCaller, Rpc, Status};
 use rizer_symbols::NodeName;
@@ -154,6 +154,32 @@ fn erl_available() -> bool {
     }
 }
 
+/// Start an OTP node with a pinned dist port, pointed at our private EPMD.
+/// Returns the child process on success (caller wraps it in an `OtpNodeGuard`).
+fn start_otp_node(epmd_port: u16, dist_port: u16, node_name: &str, cookie: &str) -> Option<Child> {
+    Command::new("erl")
+        .env("ERL_EPMD_PORT", epmd_port.to_string())
+        .arg("-name")
+        .arg(node_name)
+        .arg("-setcookie")
+        .arg(cookie)
+        .arg("-noshell")
+        .arg("-noinput")
+        .arg("-kernel")
+        .arg("inet_dist_listen_min")
+        .arg(dist_port.to_string())
+        .arg("-kernel")
+        .arg("inet_dist_listen_max")
+        .arg(dist_port.to_string())
+        .arg("-epmd_port")
+        .arg(epmd_port.to_string())
+        .arg("-eval")
+        .arg("timer:sleep(infinity)")
+        .spawn()
+        .map_err(|e| eprintln!("hint: could not start erl: {e}; skipping"))
+        .ok()
+}
+
 // ---------------------------------------------------------------------------
 // Integration test
 // ---------------------------------------------------------------------------
@@ -188,32 +214,9 @@ fn connect_and_rpc_call_returns_node_name() {
     let node_name = "target@127.0.0.1";
     let cookie = "rizer_testcookie";
 
-    let erl_child = Command::new("erl")
-        .env("ERL_EPMD_PORT", epmd_port.to_string())
-        .arg("-name")
-        .arg(node_name)
-        .arg("-setcookie")
-        .arg(cookie)
-        .arg("-noshell")
-        .arg("-noinput")
-        .arg("-kernel")
-        .arg("inet_dist_listen_min")
-        .arg(dist_port.to_string())
-        .arg("-kernel")
-        .arg("inet_dist_listen_max")
-        .arg(dist_port.to_string())
-        .arg("-epmd_port")
-        .arg(epmd_port.to_string())
-        .arg("-eval")
-        .arg("timer:sleep(infinity)")
-        .spawn();
-
-    let erl_child = match erl_child {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("hint: could not start erl: {e}; skipping");
-            return;
-        }
+    let erl_child = match start_otp_node(epmd_port, dist_port, node_name, cookie) {
+        Some(c) => c,
+        None => return,
     };
 
     let _node_guard = OtpNodeGuard { child: erl_child };
@@ -375,6 +378,105 @@ fn try_rpc_call_node(
                 // connection and let the caller retry.
                 return Err("connection closed before rpc reply (rex race)".to_owned());
             }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic node name (DFLAG_NAME_ME) against a real OTP acceptor
+// ---------------------------------------------------------------------------
+
+/// Connect to a real OTP node requesting a dynamic node name
+/// (`DFLAG_NAME_ME`) and confirm the acceptor assigns one.
+///
+/// This is the real-OTP differential for the initiator-side dynamic-name
+/// path: rizer sends a host-only `send_name` with `DFLAG_NAME_ME`, OTP
+/// replies with a `named:` status carrying a generated `Name@Host` and a
+/// creation, and the resulting connection records that assigned identity
+/// (the host we sent, a non-`undefined` name part, and a nonzero creation).
+#[test]
+fn connect_with_dynamic_name_gets_acceptor_assigned_name() {
+    if !epmd_available() || !erl_available() {
+        return;
+    }
+
+    let epmd_port = free_port();
+    let dist_port = free_port();
+
+    let _epmd = match EpmdGuard::start(epmd_port) {
+        Some(d) => d,
+        None => {
+            eprintln!("hint: could not start epmd on port {epmd_port}; skipping");
+            return;
+        }
+    };
+
+    let node_name = "dyntarget@127.0.0.1";
+    let cookie = "rizer_testcookie";
+
+    let erl_child = match start_otp_node(epmd_port, dist_port, node_name, cookie) {
+        Some(c) => c,
+        None => return,
+    };
+    let _node_guard = OtpNodeGuard { child: erl_child };
+
+    let node_short = node_name.split('@').next().expect("split node name");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    if !wait_for_node_registered(epmd_port, node_short, deadline) {
+        panic!("OTP node {node_name} did not register with epmd in 10 s");
+    }
+
+    // Dynamic-name local identity: `undefined@<host>` with DFLAG_NAME_ME set.
+    // `initiate` sends only the host and clears PUBLISHED; the acceptor picks
+    // the name part. Creation starts at 0 (the placeholder) and is replaced by
+    // the assigned value.
+    let local = HandshakeIdentity::new(
+        NodeName::parse("undefined@127.0.0.1").expect("valid node name"),
+        0,
+        HandshakeRole::Initiator,
+        DFlags::default().set(DFlag::NameMe),
+    );
+    let peer = NodeName::parse(node_name).expect("valid node name");
+
+    let opts = ConnectOptions {
+        epmd: rizer_epmd_blocking::ConnectOptions {
+            port: epmd_port,
+            address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            address_family: AddressFamily::V4,
+            connect_timeout: Duration::from_secs(5),
+            read_timeout: Duration::from_secs(5),
+            write_timeout: Duration::from_secs(5),
+        },
+        address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        address_family: AddressFamily::V4,
+        connect_timeout: Duration::from_secs(10),
+        ..Default::default()
+    };
+
+    // The net_kernel startup race applies here too; retry the fresh connect.
+    for attempt in 1..=5 {
+        match connect(&local, &peer, cookie, &opts) {
+            Ok(conn) => {
+                let assigned = conn.local_node_name();
+                assert_eq!(
+                    assigned.host(),
+                    "127.0.0.1",
+                    "the acceptor must keep the host we sent"
+                );
+                assert_ne!(
+                    assigned.name(),
+                    "undefined",
+                    "the acceptor must assign a real name part, got {assigned}"
+                );
+                assert_ne!(
+                    conn.local_creation(),
+                    0,
+                    "the acceptor must assign a nonzero creation"
+                );
+                return;
+            }
+            Err(_) if attempt < 5 => thread::sleep(Duration::from_millis(100)),
+            Err(e) => panic!("5 attempts at dynamic-name connect failed; last: {e}"),
         }
     }
 }
