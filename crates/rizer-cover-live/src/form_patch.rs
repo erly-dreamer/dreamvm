@@ -41,7 +41,7 @@ use rizer_erl_rewrite::{
     BranchKind, BumpArgsTemplate, BumpCall, Instrument, InstrumentContext, InstrumentSite, Pass,
 };
 use rizer_etf::{Term, TermDescription};
-use rizer_rpc::{PendingId, Rpc, Status};
+use rizer_rpc::{PendingId, Rpc};
 use rizer_symbols::Atom;
 
 use crate::error::CoverLiveError;
@@ -113,45 +113,17 @@ pub(crate) fn drive_pending<A: rizer_erldist::Adapter>(
     timeout: Duration,
     context: &'static str,
 ) -> Result<Term, CoverLiveError> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        let now = Instant::now();
-        let remaining = deadline.saturating_duration_since(now);
-        if remaining.is_zero() {
-            return Err(CoverLiveError::UnexpectedReply {
-                context,
-                term: TermDescription::Atom("timeout".to_owned()),
-            });
-        }
-        let events = adapter
-            .poll(remaining.min(Duration::from_millis(200)))
-            .map_err(|e| CoverLiveError::Adapter(e.to_string()))?;
-        for ev in &events {
-            rpc.on_event(ev);
-        }
-        while let Some(out) = rpc.take_outbound() {
-            adapter
-                .send(out)
-                .map_err(|e| CoverLiveError::Adapter(e.to_string()))?;
-        }
-        match rpc.poll(pending_id) {
-            Status::Ready(reply) => return Ok(reply),
-            Status::Pending => {
-                if Instant::now() >= deadline {
-                    return Err(CoverLiveError::UnexpectedReply {
-                        context,
-                        term: TermDescription::Atom("timeout".to_owned()),
-                    });
-                }
-            }
-            Status::Unknown => {
-                return Err(CoverLiveError::UnexpectedReply {
-                    context,
-                    term: TermDescription::OtherShape,
-                });
-            }
-        }
-    }
+    rizer_rpc_blocking::drive(adapter, rpc, pending_id, timeout).map_err(|e| match e {
+        rizer_rpc_blocking::DriveError::Timeout => CoverLiveError::UnexpectedReply {
+            context,
+            term: TermDescription::Atom("timeout".to_owned()),
+        },
+        rizer_rpc_blocking::DriveError::NodeDown => CoverLiveError::UnexpectedReply {
+            context,
+            term: TermDescription::OtherShape,
+        },
+        rizer_rpc_blocking::DriveError::Adapter(e) => CoverLiveError::Adapter(e.to_string()),
+    })
 }
 
 // ---------------------------------------------------------------------------

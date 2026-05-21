@@ -3,9 +3,9 @@
 use std::time::{Duration, Instant};
 
 use rizer_anchor::{Anchor, AnchorError, CleanupAction};
-use rizer_erldist::{Adapter, DistEvent, DistMessage};
+use rizer_erldist::{Adapter, DistMessage};
 use rizer_etf::{Term, TermDescription};
-use rizer_rpc::{PendingId, Rpc, Status};
+use rizer_rpc::{PendingId, Rpc};
 use rizer_symbols::{Atom, NodeName, Pid};
 
 use crate::error::CoverLiveError;
@@ -37,15 +37,6 @@ fn send_msg<A: Adapter>(adapter: &mut A, msg: DistMessage) -> Result<(), CoverLi
         .map_err(|e| CoverLiveError::Adapter(e.to_string()))
 }
 
-fn poll_events<A: Adapter>(
-    adapter: &mut A,
-    timeout: Duration,
-) -> Result<Vec<DistEvent>, CoverLiveError> {
-    adapter
-        .poll(timeout)
-        .map_err(|e| CoverLiveError::Adapter(e.to_string()))
-}
-
 fn drive_pending<A: Adapter>(
     adapter: &mut A,
     rpc: &mut Rpc,
@@ -53,41 +44,17 @@ fn drive_pending<A: Adapter>(
     timeout: Duration,
     context: &'static str,
 ) -> Result<Term, CoverLiveError> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        let now = Instant::now();
-        let remaining = deadline.saturating_duration_since(now);
-        if remaining.is_zero() {
-            return Err(CoverLiveError::UnexpectedReply {
-                context,
-                term: TermDescription::Atom("timeout".to_owned()),
-            });
-        }
-        let events = poll_events(adapter, remaining.min(Duration::from_millis(200)))?;
-        for ev in &events {
-            rpc.on_event(ev);
-        }
-        while let Some(out) = rpc.take_outbound() {
-            send_msg(adapter, out)?;
-        }
-        match rpc.poll(pending_id) {
-            Status::Ready(reply) => return Ok(reply),
-            Status::Pending => {
-                if Instant::now() >= deadline {
-                    return Err(CoverLiveError::UnexpectedReply {
-                        context,
-                        term: TermDescription::Atom("timeout".to_owned()),
-                    });
-                }
-            }
-            Status::Unknown => {
-                return Err(CoverLiveError::UnexpectedReply {
-                    context,
-                    term: TermDescription::OtherShape,
-                });
-            }
-        }
-    }
+    rizer_rpc_blocking::drive(adapter, rpc, pending_id, timeout).map_err(|e| match e {
+        rizer_rpc_blocking::DriveError::Timeout => CoverLiveError::UnexpectedReply {
+            context,
+            term: TermDescription::Atom("timeout".to_owned()),
+        },
+        rizer_rpc_blocking::DriveError::NodeDown => CoverLiveError::UnexpectedReply {
+            context,
+            term: TermDescription::OtherShape,
+        },
+        rizer_rpc_blocking::DriveError::Adapter(e) => CoverLiveError::Adapter(e.to_string()),
+    })
 }
 
 /// Map an [`AnchorError`] to [`CoverLiveError::AnchorRequired`].

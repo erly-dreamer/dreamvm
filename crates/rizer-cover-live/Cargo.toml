@@ -19,6 +19,7 @@ description = "Live runtime control plane for BEAM coverage (native OTP 27+ path
 rizer-symbols = { path = "../rizer-symbols" }
 rizer-erldist = { path = "../rizer-erldist" }
 rizer-rpc = { path = "../rizer-rpc" }
+rizer-rpc-blocking = { path = "../rizer-rpc-blocking" }
 rizer-cluster = { path = "../rizer-cluster" }
 rizer-cluster-fanout = { path = "../rizer-cluster-fanout" }
 rizer-dist-pool = { path = "../rizer-dist-pool" }
