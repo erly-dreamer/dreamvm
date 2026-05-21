@@ -115,6 +115,21 @@ this loop. See *Last completed*.)
   Borderline costumes spotted for the sweep: rizer-cookie
   XDG-fallback, rizer-erldist-tls-blocking native-certs helper,
   rizer-rpc's consumer-gated accessor entry.
+- **rizer-erldist must-build backlog (toward ready).** The
+  scrub reclassified four in-domain features from "deferred" to
+  must-build-before-ready (now in the crate's pending-
+  implementation section): dynamic node names (DFLAG_NAME_ME
+  initiation -- needs probe-side `'named:'` fixture capture plus
+  the identity-update wiring the acceptor-side path is missing),
+  the inflight traffic-capture hook (ship the obvious
+  `Send + Sync` callback; consumer owns buffering), full
+  mandatory-flag-set enforcement (DFLAG_DIST_MANDATORY_25 +
+  V4_NC), and ALTACT_SIG_SEND (op 37, OTP 28+, in range). The
+  encode-direction differential oracle (Open Q10) is the
+  test-discipline half. erldist cannot claim `ready` until this
+  set lands; FRAGMENTS stays a legitimate expensive-but-bounded
+  deferral, and the typed TraceToken is out-of-domain
+  (-> future `rizer-seqtrace`).
 - **OTP 29 adoption (supported range 26-29).** Policy decision:
   rizer supports OTP 26-29 and fixes whatever surfaces from 29.
   Reactive fixes flow from the BEAM-fidelity audit (which now
