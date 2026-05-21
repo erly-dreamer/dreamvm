@@ -18,9 +18,10 @@ rizer-etf = { path = "../rizer-etf" }
 rizer-erldist = { path = "../rizer-erldist" }
 rizer-erldist-blocking = { path = "../rizer-erldist-blocking" }
 rizer-epmd-blocking = { path = "../rizer-epmd-blocking" }
+# Node-bound RPC client construction (`Node::start_rpc` returns `rizer_rpc::Rpc`
+# bound to a Node-allocated pid via `Rpc::with_self_pid`). Layer 4, downward.
+rizer-rpc = { path = "../rizer-rpc" }
 thiserror.workspace = true
 
 [dev-dependencies]
 rizer-otp-harness = { path = "../rizer-otp-harness", features = ["mock"] }
-rizer-rpc = { path = "../rizer-rpc" }
-rizer-epmd-blocking = { path = "../rizer-epmd-blocking" }

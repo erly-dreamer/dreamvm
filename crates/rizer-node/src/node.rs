@@ -12,7 +12,10 @@ use rizer_erldist_blocking::{
     DistListenerNoEpmd, bind, bind_without_epmd, connect, connect_at,
 };
 use rizer_etf::Term;
+use rizer_rpc::{LocalCaller, Rpc};
 use rizer_symbols::{Atom, NodeName, Pid, Ref};
+
+use crate::client_host::NodePeerHandle;
 
 use crate::config::{NetKernelStrategy, NodeConfig, NodeMode};
 use crate::error::NodeError;
@@ -147,6 +150,16 @@ pub(crate) struct NodeCore {
     global_strategy: GlobalStrategy,
     net_kernel_strategy: NetKernelStrategy,
     system_message_handler: Option<Arc<dyn SystemMessageHandler>>,
+}
+
+/// The synthetic `Closed` event a hosted client's poll returns when its peer
+/// connection is gone or has failed. The `Rpc` turns any `Closed` into
+/// `Status::Unknown` (NodeDown) regardless of the reason payload; the precise
+/// cause is reported on the Node's consumer-facing `PeerDisconnected` event.
+fn client_closed() -> DistEvent {
+    DistEvent::Closed {
+        reason: rizer_erldist::NodeDownReason::ConnectionClosed,
+    }
 }
 
 impl Node {
@@ -891,6 +904,123 @@ impl NodeCore {
         self.pending_events.drain(..).collect()
     }
 
+    // -----------------------------------------------------------------------
+    // Node-hosted client support (ADR 0025 `Node::start_X` / `NodePeerHandle`)
+    // -----------------------------------------------------------------------
+
+    /// Send one message on `peer`'s connection on behalf of a hosted client.
+    ///
+    /// Fire-and-forget if the peer is gone (matching `Node::send` semantics):
+    /// the client's next [`Self::poll_peer_for_client`] surfaces the
+    /// disconnect as a `Closed` event, which the client's `Rpc` turns into
+    /// `Status::Unknown` (NodeDown).
+    pub(crate) fn send_to_peer(
+        &mut self,
+        peer: &NodeName,
+        msg: DistMessage,
+    ) -> Result<(), DistBlockingError> {
+        match self.peer_registry.get_mut(peer) {
+            Some(entry) => entry.connection.send(msg),
+            None => Ok(()),
+        }
+    }
+
+    /// Poll `peer` once on behalf of a hosted client whose pid is `self_pid`.
+    ///
+    /// Returns only the events the client's `Rpc` should claim -- its RPC
+    /// replies. Every other inbound event is dispatched into the Node's normal
+    /// routing via [`Self::route_dist_event`] (so the Node's own mailbox /
+    /// link / monitor / handler traffic is never lost while a client RPC
+    /// drives). On disconnect the Node's peer cleanup runs and a synthetic
+    /// `Closed` is returned so the client's drive loop sees NodeDown.
+    ///
+    /// See ADR 0025 (amended) for the split rationale.
+    pub(crate) fn poll_peer_for_client(
+        &mut self,
+        peer: &NodeName,
+        self_pid: &Pid,
+        timeout: Duration,
+    ) -> Vec<DistEvent> {
+        let events = match self.peer_registry.get_mut(peer) {
+            Some(entry) => match entry.connection.poll(timeout) {
+                Ok(events) => events,
+                Err(DistBlockingError::PeerNotResponding) => {
+                    self.peer_down_cleanup(peer, NodeDownReason::PeerNotResponding);
+                    return vec![client_closed()];
+                }
+                Err(e) => {
+                    self.peer_down_cleanup(peer, NodeDownReason::Error(e.to_string()));
+                    return vec![client_closed()];
+                }
+            },
+            // Peer already gone: the client sees NodeDown on the next poll.
+            None => return vec![client_closed()],
+        };
+
+        let mut for_client = Vec::new();
+        for ev in events {
+            match &ev {
+                DistEvent::Message(m) if Self::is_rpc_reply(m, self_pid) => for_client.push(ev),
+                // A disconnect is terminal: clean up the Node and surface a
+                // `Closed` to the client's drive loop (-> Rpc Status::Unknown).
+                DistEvent::Closed { .. } => {
+                    self.peer_down_cleanup(peer, NodeDownReason::Closed);
+                    for_client.push(ev); // preserve the original reason payload
+                }
+                DistEvent::BadFrame { .. } => {
+                    self.peer_down_cleanup(peer, NodeDownReason::Closed);
+                    for_client.push(client_closed());
+                }
+                // Everything else (peer-side IO and other sends to self_pid,
+                // monitors on self_pid, sends to other pids, RegSend, links,
+                // ticks) belongs to the Node, not this client's Rpc.
+                _ => self.route_dist_event(peer, ev),
+            }
+        }
+        for_client
+    }
+
+    /// Tear down a peer that went down under a hosted client's poll: emit the
+    /// consumer-facing `PeerDisconnected` event and run the disconnect cleanup.
+    /// Mirrors the disconnect handling in [`Self::poll_peer`].
+    fn peer_down_cleanup(&mut self, peer: &NodeName, reason: NodeDownReason) {
+        self.pending_events.push_back(NodeEvent::PeerDisconnected {
+            node: peer.clone(),
+            reason,
+        });
+        self.peer_registry.remove(peer);
+        self.on_peer_disconnect(peer);
+    }
+
+    /// Drop the mailbox slot a hosted client's pid was allocated. Called from
+    /// `NodePeerHandle`'s `Drop`.
+    pub(crate) fn unregister_client_pid(&mut self, pid: &Pid) {
+        self.mailbox_manager.unsubscribe(pid);
+    }
+
+    /// Whether an inbound message is an RPC reply for the hosted client whose
+    /// pid is `self_pid` (return it to the client's `Rpc`), vs Node traffic to
+    /// route normally.
+    ///
+    /// Only the RPC-reply carriers qualify: `AliasSend` (the modern
+    /// `gen_server:call` / `rpc:call` reply -- returned without a target check
+    /// since the alias `Ref` names no pid; safe because at most one alias
+    /// request is outstanding at a time in the single-threaded blocking tier,
+    /// ADR 0025) and the erpc / spawn replies `SpawnReply` / `MonitorPExit` /
+    /// `PayloadMonitorPExit` addressed to `self_pid`. Everything else --
+    /// including `Send` / `MonitorP` to `self_pid` (peer-side IO and real
+    /// monitors, which belong to the Node's mailbox / monitor machinery) --
+    /// routes to the Node.
+    pub(crate) fn is_rpc_reply(m: &DistMessage, self_pid: &Pid) -> bool {
+        match m {
+            DistMessage::AliasSend { .. } => true,
+            DistMessage::SpawnReply { to, .. }
+            | DistMessage::MonitorPExit { to, .. }
+            | DistMessage::PayloadMonitorPExit { to, .. } => to == self_pid,
+            _ => false,
+        }
+    }
+
     /// Insert an established outbound connection into the peer registry.
     ///
     /// Split out of [`Node::connect`] / [`Node::connect_at_addr`] so the
@@ -1063,6 +1193,49 @@ impl Node {
     /// Disconnect from `peer`.
     pub fn disconnect(&mut self, peer: &NodeName) -> Result<(), NodeError> {
         self.core.borrow_mut().disconnect(peer)
+    }
+
+    /// Start a Node-bound RPC client targeting `peer` (ADR 0022 / 0024 / 0025).
+    ///
+    /// Allocates a real local pid + mailbox from this Node and binds a fresh
+    /// [`Rpc`] to that pid via [`Rpc::with_self_pid`], so the wire
+    /// `from` / `group_leader` is a registered identity -- peer-side
+    /// `process_info` sees a live pid and IO routing is honest. Returns the
+    /// `Rpc`, a [`NodePeerHandle`] that shares this Node's connection to
+    /// `peer`, the allocated [`Pid`], and its [`Mailbox`].
+    ///
+    /// Drive RPCs with `rizer_rpc_blocking::drive(&mut handle, &mut rpc, ..)`:
+    /// the handle reads `peer`'s socket, returns this client's replies, and
+    /// routes all other inbound (the Node's own mailbox / link / monitor /
+    /// handler traffic) into the Node. Peer-side IO sent to the client's pid
+    /// lands in the returned `Mailbox`. Dropping the handle releases the pid.
+    ///
+    /// Replies must be alias-based (`rpc:call` / `gen_server:call` / `erpc`);
+    /// the legacy `rpc:server_call`'s bare-`Send` reply is not supported
+    /// Node-hosted (it routes to the mailbox). See ADR 0025.
+    ///
+    /// `spawn_negotiated` must reflect whether the peer negotiated
+    /// `DFLAG_SPAWN` (required for the erpc entry points).
+    ///
+    /// Returns [`NodeError::PeerNotConnected`] if `peer` has no live
+    /// connection.
+    pub fn start_rpc(
+        &mut self,
+        peer: &NodeName,
+        spawn_negotiated: bool,
+    ) -> Result<(Rpc, NodePeerHandle, Pid, Mailbox), NodeError> {
+        let (pid, mailbox) = {
+            let mut core = self.core.borrow_mut();
+            if !core.peer_registry.contains(peer) {
+                return Err(NodeError::PeerNotConnected { node: peer.clone() });
+            }
+            core.allocate_client_pid()
+        };
+        let local = LocalCaller::try_from_raw(self.name.clone(), self.creation)
+            .expect("Node creation is non-zero by construction");
+        let rpc = Rpc::with_self_pid(local, spawn_negotiated, pid.clone());
+        let handle = NodePeerHandle::new(Rc::clone(&self.core), peer.clone(), pid.clone());
+        Ok((rpc, handle, pid, mailbox))
     }
 
     /// Close the listener and drop all peer connections.
@@ -2539,5 +2712,94 @@ fn global_phase_kind(phase: &GlobalPhase) -> GlobalPhaseKind {
         GlobalPhase::Exchange { .. } => GlobalPhaseKind::Exchange,
         GlobalPhase::Resolved { .. } => GlobalPhaseKind::Resolved,
         GlobalPhase::InSync { .. } => GlobalPhaseKind::InSync,
+    }
+}
+
+#[cfg(test)]
+mod client_split_tests {
+    //! Unit coverage for the `NodeCore::is_rpc_reply` split classifier that
+    //! `NodePeerHandle::poll` uses (ADR 0025). Documents exactly which inbound
+    //! messages a Node-hosted client's `Rpc` claims vs which route to the Node.
+    use super::*;
+
+    fn atom(s: &str) -> Atom {
+        Atom::from_utf8(s.as_bytes()).expect("test atom")
+    }
+    fn pid(id: u32) -> Pid {
+        Pid::new(atom("n@h"), id, 0, 4)
+    }
+    fn aref() -> Ref {
+        Ref::new(atom("n@h"), 4, &[1, 2, 3]).expect("test ref")
+    }
+
+    #[test]
+    fn alias_send_goes_to_client() {
+        // The modern gen_server:call / rpc:call reply carrier. Returned to the
+        // client regardless of target (the alias Ref names no pid); safe under
+        // the one-outstanding-alias invariant.
+        let m = DistMessage::AliasSend {
+            from: pid(9),
+            alias: aref(),
+            message: Term::Nil,
+            trace_token: None,
+        };
+        assert!(NodeCore::is_rpc_reply(&m, &pid(1)));
+    }
+
+    #[test]
+    fn spawn_and_monitor_exit_replies_filtered_by_target() {
+        let me = pid(1);
+        let mpx_me = DistMessage::MonitorPExit {
+            from: MonitorTarget::Pid(pid(9)),
+            to: me.clone(),
+            ref_: aref(),
+            reason: Term::Nil,
+        };
+        let mpx_other = DistMessage::MonitorPExit {
+            from: MonitorTarget::Pid(pid(9)),
+            to: pid(2),
+            ref_: aref(),
+            reason: Term::Nil,
+        };
+        assert!(NodeCore::is_rpc_reply(&mpx_me, &me));
+        assert!(!NodeCore::is_rpc_reply(&mpx_other, &me));
+
+        let pmx_me = DistMessage::PayloadMonitorPExit {
+            from: MonitorTarget::Pid(pid(9)),
+            to: me.clone(),
+            ref_: aref(),
+            reason: Term::Nil,
+        };
+        assert!(NodeCore::is_rpc_reply(&pmx_me, &me));
+    }
+
+    #[test]
+    fn send_and_monitor_to_self_pid_route_to_node() {
+        // Send-to-self_pid is peer-side IO (group_leader = self_pid) or another
+        // message -> the Node's mailbox, NOT the Rpc (which would drop it).
+        let me = pid(1);
+        let send_me = DistMessage::Send {
+            to: me.clone(),
+            message: Term::Nil,
+            trace_token: None,
+        };
+        assert!(!NodeCore::is_rpc_reply(&send_me, &me));
+
+        // MonitorP-to-self_pid is a real monitor on a real pid -> the Node.
+        let mon_me = DistMessage::MonitorP {
+            from: pid(9),
+            to: MonitorTarget::Pid(me.clone()),
+            ref_: aref(),
+        };
+        assert!(!NodeCore::is_rpc_reply(&mon_me, &me));
+
+        // RegSend (incoming named send / call) -> the Node.
+        let reg = DistMessage::RegSend {
+            from: pid(9),
+            to_name: atom("svc"),
+            message: Term::Nil,
+            trace_token: None,
+        };
+        assert!(!NodeCore::is_rpc_reply(&reg, &me));
     }
 }

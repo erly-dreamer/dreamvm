@@ -15,6 +15,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod client_host;
 mod config;
 mod error;
 mod events;
@@ -33,6 +34,7 @@ mod send_target;
 mod spawn;
 mod system;
 
+pub use client_host::NodePeerHandle;
 pub use config::{NetKernelStrategy, NodeConfig, NodeMode};
 pub use error::NodeError;
 pub use events::{

@@ -413,11 +413,17 @@ Node's thread), not shared locking.
 `Arc<Mutex<Node>>` (serialises everything for false concurrency)
 and per-peer `Arc<Mutex>` + a shared mailbox manager (a
 speculative redesign of a `ready` crate with no consumer demand)
-are both rejected. No re-entrant `RefCell` panic: the handle never
-holds a cell borrow across a blocking socket read or across a
-`route_dist_event` call (each is a discrete `borrow_mut` scope),
-and `route_dist_event` touches only `NodeCore` fields -- it never
-calls back out through an adapter handle.
+are both rejected. No re-entrant `RefCell` panic: `route_dist_event`
+and the disconnect-cleanup helpers touch only `NodeCore` fields and
+never call back out through an adapter handle, so a borrow taken by
+`NodePeerHandle::poll`/`send` is never re-entered. The poll borrow
+*is* held across the blocking `connection.poll(timeout)` (the peer
+connection lives inside the cell, so the read happens under the
+borrow) -- this is safe precisely because the tier is single-threaded
+and `!Send`: while the consumer is blocked in the client call no
+other borrow of the cell can occur. (A concurrent-Node redesign
+would have to drop the borrow across the read; see the revisit
+trigger below.)
 
 ### 3. Real signatures, and the `Rpc::self_pid` prerequisite
 

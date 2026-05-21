@@ -34,8 +34,9 @@ use rizer_epmd_blocking::ConnectOptions as EpmdConnectOptions;
 use rizer_etf::Term;
 use rizer_node::{
     GenCallEnvelope, GlobalStrategy, MailboxEvent, MailboxOptions, MailboxOverflowPolicy,
-    NetKernelStrategy, Node, NodeConfig, NodeEvent, NodeMode, PeerDirection, SendTarget,
-    SpawnDecision, SpawnHandler, SpawnRequest, SpawnResponse, SystemMessage, SystemMessageHandler,
+    NetKernelStrategy, Node, NodeConfig, NodeEvent, NodeMode, NodePeerHandle, PeerDirection,
+    SendTarget, SpawnDecision, SpawnHandler, SpawnRequest, SpawnResponse, SystemMessage,
+    SystemMessageHandler,
 };
 use rizer_otp_harness::{
     OtpFixture, OtpNodeSpec, SentinelStep, epmd_available, erl_available, try_with_retry,
@@ -1675,5 +1676,206 @@ fn outbound_reg_send_over_inbound_connection() {
          not delivered over inbound connection",
     );
 
+    node.shutdown().ok();
+}
+
+/// Drive one Node-hosted RPC to completion over a `NodePeerHandle`.
+///
+/// Mirrors `rpc_call` but uses the handle (which reads the Node's connection
+/// to the peer and split-routes inbound) as the `Adapter`.
+fn drive_handle_rpc(
+    handle: &mut NodePeerHandle,
+    rpc: &mut Rpc,
+    module: Atom,
+    function: Atom,
+    args: Term,
+) -> Result<Term, String> {
+    use rizer_erldist::Adapter;
+    let (id, msg) = rpc.call(module, function, args);
+    handle.send(msg).map_err(|e| format!("send: {e}"))?;
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err("Node-hosted RPC timed out".into());
+        }
+        let events = handle
+            .poll(
+                deadline
+                    .saturating_duration_since(now)
+                    .min(Duration::from_millis(200)),
+            )
+            .map_err(|e| format!("poll: {e}"))?;
+        for ev in &events {
+            rpc.on_event(ev);
+        }
+        match rpc.poll(id) {
+            Status::Ready(t) => return Ok(t),
+            Status::Pending => continue,
+            Status::Unknown => return Err("RPC status Unknown -- connection dropped".into()),
+        }
+    }
+}
+
+/// `Node::start_rpc` round-trip: a Node-hosted RPC client drives
+/// `erlang:node/0` against a real peer over the Node's own connection. Proves
+/// the modern alias reply is split-routed back to the client's `Rpc` while the
+/// connection is owned by the Node (ADR 0025). Wrapped in `try_with_retry` to
+/// absorb the fresh-connection NodeDown race.
+#[test]
+fn start_rpc_drives_node_hosted_call() {
+    if !epmd_available() || !erl_available() {
+        return;
+    }
+    let _lock = TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let fixture = match OtpFixture::start(&OtpNodeSpec::new("nodetest_startrpc")) {
+        Some(f) => f,
+        None => return,
+    };
+    let fixture_peer = fixture.peer_node_name();
+
+    let config = node_config_for_fixture("rizer_srpc", &fixture, NodeMode::Visible);
+    let mut node = Node::start(config).expect("Node::start failed");
+
+    let result: Result<(), String> = try_with_retry(
+        5,
+        Duration::from_millis(300),
+        |_e: &String| true,
+        || {
+            // (Re)establish + warm the connection so the dist control plane is
+            // stable before the first RPC.
+            if !node.peers().contains(&fixture_peer) {
+                node.connect(&fixture_peer)
+                    .map_err(|e| format!("connect: {e}"))?;
+            }
+            drain_node(&mut node, Duration::from_millis(400));
+
+            let (mut rpc, mut handle, pid, _mailbox) = node
+                .start_rpc(&fixture_peer, false)
+                .map_err(|e| format!("start_rpc: {e}"))?;
+
+            // The client's pid must carry the Node's real creation, not a
+            // fabricated one (Rpc::with_self_pid binding).
+            if pid.creation() != node.creation() {
+                return Err(format!(
+                    "client pid creation {} != node creation {}",
+                    pid.creation(),
+                    node.creation()
+                ));
+            }
+
+            let reply = drive_handle_rpc(
+                &mut handle,
+                &mut rpc,
+                atom("erlang"),
+                atom("node"),
+                Term::Nil,
+            )?;
+            match reply {
+                Term::Atom(a) if a.as_str() == fixture_peer.as_str() => Ok(()),
+                other => Err(format!(
+                    "erlang:node/0 should return {fixture_peer:?}, got {other:?}"
+                )),
+            }
+        },
+    );
+
+    result.expect("Node-hosted erlang:node/0 round-trip failed");
+    node.shutdown().ok();
+}
+
+/// Split-routing under a Node-hosted RPC: the called fun sends a message to
+/// its `group_leader` (which `rpc:call` sets to the client's `self_pid`). That
+/// `Send`-to-`self_pid` must route to the client's MAILBOX (peer-side IO
+/// honesty, ADR 0025), NOT be claimed by the `Rpc` -- while the `done` reply
+/// (an `AliasSend`) IS claimed by the `Rpc`. Proves the handle's split routes
+/// non-reply traffic to the Node even though it arrives interleaved with the
+/// RPC reply on the same socket.
+#[test]
+fn start_rpc_routes_self_pid_send_to_mailbox() {
+    if !epmd_available() || !erl_available() {
+        return;
+    }
+    let _lock = TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let fixture = match OtpFixture::start(&OtpNodeSpec::new("nodetest_glsend")) {
+        Some(f) => f,
+        None => return,
+    };
+    let fixture_peer = fixture.peer_node_name();
+
+    // A fun that sends to its group leader (= the client's self_pid) and
+    // returns. `!` is asynchronous, so no io-protocol deadlock.
+    fixture
+        .compile_and_load(
+            "-module(rizer_glsend).\n\
+             -export([ping_gl/0]).\n\
+             ping_gl() -> group_leader() ! rizer_node_gl_ping, done.\n",
+        )
+        .expect("compile_and_load failed");
+
+    let config = node_config_for_fixture("rizer_gls", &fixture, NodeMode::Visible);
+    let mut node = Node::start(config).expect("Node::start failed");
+
+    let outcome: Result<(), String> = try_with_retry(
+        5,
+        Duration::from_millis(300),
+        |_e: &String| true,
+        || {
+            if !node.peers().contains(&fixture_peer) {
+                node.connect(&fixture_peer)
+                    .map_err(|e| format!("connect: {e}"))?;
+            }
+            drain_node(&mut node, Duration::from_millis(400));
+
+            let (mut rpc, mut handle, _pid, mut mailbox) = node
+                .start_rpc(&fixture_peer, false)
+                .map_err(|e| format!("start_rpc: {e}"))?;
+
+            let reply = drive_handle_rpc(
+                &mut handle,
+                &mut rpc,
+                atom("rizer_glsend"),
+                atom("ping_gl"),
+                Term::Nil,
+            )?;
+            if !matches!(&reply, Term::Atom(a) if a.as_str() == "done") {
+                return Err(format!("expected `done`, got {reply:?}"));
+            }
+
+            // The fun runs `group_leader() ! msg, done` -- the `!` fires before
+            // the fun returns, so the `Send` to self_pid normally arrives in
+            // the same poll batch as the `done` reply and is already routed to
+            // the mailbox by the time `drive_handle_rpc` returns. Flush the
+            // handle a few more times (which routes any straggler into the
+            // mailbox) to cover the rare case the two land in separate TCP
+            // segments -- `mailbox.recv` waits on the slot but does not itself
+            // read the socket, so the assertion must not depend on batch
+            // boundaries.
+            {
+                use rizer_erldist::Adapter;
+                for _ in 0..5 {
+                    let _ = handle.poll(Duration::from_millis(50));
+                }
+            }
+
+            // The group_leader send routed to the client's mailbox.
+            match mailbox.recv(Duration::from_secs(2)) {
+                Ok(Some(MailboxEvent::Message(Term::Atom(a))))
+                    if a.as_str() == "rizer_node_gl_ping" =>
+                {
+                    Ok(())
+                }
+                Ok(Some(other)) => Err(format!("unexpected mailbox event: {other:?}")),
+                Ok(None) => {
+                    Err("mailbox empty -- group_leader send was not routed to it".to_string())
+                }
+                Err(e) => Err(format!("mailbox recv: {e:?}")),
+            }
+        },
+    );
+
+    outcome.expect("group_leader send should route to the client's mailbox");
     node.shutdown().ok();
 }
