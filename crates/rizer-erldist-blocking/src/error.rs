@@ -152,7 +152,10 @@ pub enum DistBlockingError {
     /// Surface of `DistError::PeerStatusNotAllowed` at the blocking adapter boundary.
     PeerStatusNotAllowed,
 
-    /// The acceptor reported `alive` and we auto-declined the takeover.
+    /// The acceptor reported `alive` and we declined the takeover.
+    ///
+    /// Raised when `AliveResolution::Decline` is in effect (the default) and
+    /// the acceptor sends status `"alive"`.
     ///
     /// Surface of `DistError::ConnectionAliveDeclined` at the blocking adapter boundary.
     ConnectionAliveDeclined,
@@ -260,7 +263,7 @@ impl fmt::Display for DistBlockingError {
             Self::ConnectionAliveDeclined => {
                 write!(
                     f,
-                    "acceptor reported existing connection alive; auto-declined takeover"
+                    "acceptor reported existing connection alive; initiator declined takeover"
                 )
             }
             Self::HandshakeFrameTooLarge { len, max } => {

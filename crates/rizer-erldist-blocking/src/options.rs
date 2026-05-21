@@ -5,6 +5,35 @@ use rizer_epmd_blocking::AddressFamily;
 use crate::error::DistBlockingError;
 use crate::tick::TickConfig;
 
+/// How the initiator resolves a simultaneous-connect `"alive"` status reply.
+///
+/// When the acceptor reports status `"alive"`, it is asking whether this
+/// initiator wants to replace the existing connection. This enum controls
+/// the answer.
+///
+/// Reference: `dist_util.erl` `recv_status_reply` ~line 1092 -- the
+/// acceptor receives `"true"` (proceed / replace) or `"false"` (abort).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AliveResolution {
+    /// Decline the takeover: reply `"false"` and fail with
+    /// [`crate::DistBlockingError::ConnectionAliveDeclined`].
+    ///
+    /// This is the safe default: if you are not prepared to replace an
+    /// existing connection, declining is the conservative choice and
+    /// prevents a split-brain scenario where two logical connections to
+    /// the same peer coexist.
+    #[default]
+    Decline,
+    /// Claim / replace the existing connection: reply `"true"` and
+    /// continue the handshake normally.
+    ///
+    /// Choose this when you want to re-establish a connection and are
+    /// certain the peer side has moved on from the old one. The acceptor
+    /// will proceed with the handshake and eventually drop the old
+    /// connection.
+    Replace,
+}
+
 /// Options for [`crate::connect`].
 ///
 /// Use `ConnectOptions::default()` for OTP-compatible defaults, or construct
@@ -36,6 +65,13 @@ pub struct ConnectOptions {
     ///
     /// Default: `TickConfig::default()`.
     pub tick: TickConfig,
+    /// How to handle a simultaneous-connect `"alive"` status from the acceptor.
+    ///
+    /// Default: [`AliveResolution::Decline`] -- refuse the takeover and
+    /// return `DistBlockingError::ConnectionAliveDeclined`. Set to
+    /// [`AliveResolution::Replace`] to claim the existing connection and
+    /// continue the handshake.
+    pub alive_resolution: AliveResolution,
 }
 
 impl Default for ConnectOptions {
@@ -46,6 +82,7 @@ impl Default for ConnectOptions {
             address_family: AddressFamily::Auto,
             address: None,
             tick: TickConfig::default(),
+            alive_resolution: AliveResolution::Decline,
         }
     }
 }

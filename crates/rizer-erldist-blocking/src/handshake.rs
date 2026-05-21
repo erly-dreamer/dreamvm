@@ -17,7 +17,7 @@ use crate::internal::{
     build_challenge_ack_frame, build_send_challenge_frame, compute_digest, encode_status_frame,
     handshake_write_err, is_timeout_error,
 };
-use crate::options::{AcceptDecision, AcceptOptions, ConnectOptions};
+use crate::options::{AcceptDecision, AcceptOptions, AliveResolution, ConnectOptions};
 use crate::tick::TickConfig;
 
 /// Establish an Erlang distribution connection to `peer`.
@@ -218,8 +218,36 @@ fn run_handshake(
                 HandshakeEvent::Closed { reason } => {
                     return Err(map_close_reason(reason));
                 }
-                // StatusAlive: state machine already emitted decline WriteBytes; loop.
-                HandshakeEvent::StatusAlive { .. } => {}
+                // StatusAlive: machine paused in AwaitingAliveDecision.
+                // Resolve per the consumer's knob, write the resulting bytes,
+                // and continue the loop.  resolve_alive(true) -> "strue" ->
+                // AwaitingChallenge; resolve_alive(false) -> "sfalse" ->
+                // Failed(ConnectionAliveDeclined), which will surface as
+                // ConnectionAliveDeclined on the next WriteBytes / Closed / ...
+                // event -- or here since resolve_alive(false) transitions to
+                // Failed and the next feed_bytes will return Closed.
+                HandshakeEvent::StatusAlive { .. } => {
+                    let accept = matches!(options.alive_resolution, AliveResolution::Replace);
+                    let resolve_events = handshake.resolve_alive(accept);
+                    for rev in resolve_events {
+                        match rev {
+                            HandshakeEvent::WriteBytes(bytes) => {
+                                socket.write_all(&bytes).map_err(handshake_write_err)?;
+                            }
+                            HandshakeEvent::Closed { reason } => {
+                                return Err(map_close_reason(reason));
+                            }
+                            _ => {}
+                        }
+                    }
+                    // If we declined, the state machine is now Failed. The
+                    // next read will produce a Closed event which will call
+                    // map_close_reason -> ConnectionAliveDeclined. Return
+                    // early to avoid an unnecessary read.
+                    if !accept {
+                        return Err(DistBlockingError::ConnectionAliveDeclined);
+                    }
+                }
                 // DynamicNameAssigned: not initiated by us; loop.
                 HandshakeEvent::DynamicNameAssigned { .. } => {}
                 // EarlyStatus: unrecognised status string; Closed follows.

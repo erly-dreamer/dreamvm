@@ -19,8 +19,9 @@ use std::time::Duration;
 use rizer_erldist::{DFlag, DFlags, DistEvent, HandshakeIdentity, HandshakeRole, NodeDownReason};
 use rizer_erldist_blocking::connect_at;
 use rizer_erldist_blocking::{
-    AcceptDecision, AcceptOptions, AddressFamily, AuthStage, ConnectOptions, DistBlockingError,
-    DistConnectionEvent, DistMessage, TickConfig, TimeoutStage, bind_without_epmd, connect,
+    AcceptDecision, AcceptOptions, AddressFamily, AliveResolution, AuthStage, ConnectOptions,
+    DistBlockingError, DistConnectionEvent, DistMessage, TickConfig, TimeoutStage,
+    bind_without_epmd, connect,
 };
 use rizer_symbols::NodeName;
 
@@ -1791,5 +1792,143 @@ fn allow_simultaneous_expands_mandatory_25_before_intersection() {
         neg.contains(DFlag::BigCreation),
         "BigCreation must survive flag negotiation when peer sends only \
          MANDATORY_25_DIGEST on AllowSimultaneous path; negotiated = {neg:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// AliveResolution knob: decline (default) and replace
+// ---------------------------------------------------------------------------
+
+/// Spawn a harness that sends status "alive" and then, on "true", continues
+/// with a normal handshake. On "false" it closes the connection.
+///
+/// Returns (SocketAddr, JoinHandle). The JoinHandle yields whether the
+/// harness received "true" (true) or "false" / EOF (false).
+fn spawn_alive_harness() -> (SocketAddr, JoinHandle<bool>) {
+    let (listener, addr) = bind_loopback();
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
+
+        // Drain send_name.
+        let mut len_buf = [0u8; 2];
+        stream.read_exact(&mut len_buf).expect("read len");
+        let flen = u16::from_be_bytes(len_buf) as usize;
+        let mut _fbuf = vec![0u8; flen];
+        stream.read_exact(&mut _fbuf).expect("read frame");
+
+        // Send status "alive".
+        stream
+            .write_all(&build_status(b"alive"))
+            .expect("write alive");
+
+        // Read the reply: one status frame [len:u16][s][true|false].
+        let mut rlen_buf = [0u8; 2];
+        if stream.read_exact(&mut rlen_buf).is_err() {
+            return false;
+        }
+        let rlen = u16::from_be_bytes(rlen_buf) as usize;
+        let mut rbuf = vec![0u8; rlen];
+        if stream.read_exact(&mut rbuf).is_err() {
+            return false;
+        }
+        // rbuf: [s][true|false]
+        if rbuf.first().copied() != Some(b's') {
+            return false;
+        }
+        let accepted_reply = &rbuf[1..] == b"true";
+
+        if accepted_reply {
+            // Initiator replied "true": continue with a full handshake.
+            let challenge_bytes = build_send_challenge(
+                DFlags::default().bits(),
+                HARNESS_CHALLENGE,
+                HARNESS_CREATION,
+                "peer@127.0.0.1",
+            );
+            stream
+                .write_all(&challenge_bytes)
+                .expect("write challenge after alive/true");
+
+            // Read challenge_reply.
+            let mut rlen2 = [0u8; 2];
+            if stream.read_exact(&mut rlen2).is_err() {
+                return true;
+            }
+            let rlen2_n = u16::from_be_bytes(rlen2) as usize;
+            let mut rbuf2 = vec![0u8; rlen2_n];
+            if stream.read_exact(&mut rbuf2).is_err() {
+                return true;
+            }
+            // Extract initiator's challenge from [r][challenge:4][digest:16].
+            if rbuf2.len() < 5 || rbuf2[0] != b'r' {
+                return true;
+            }
+            let init_challenge = u32::from_be_bytes([rbuf2[1], rbuf2[2], rbuf2[3], rbuf2[4]]);
+            let ack_digest = test_digest(COOKIE, init_challenge);
+            stream
+                .write_all(&build_challenge_ack(&ack_digest))
+                .expect("write ack after alive/true");
+        }
+
+        accepted_reply
+    });
+    (addr, handle)
+}
+
+#[test]
+fn alive_resolution_decline_default_fails_with_connection_alive_declined() {
+    // Default AliveResolution is Decline: when the acceptor sends "alive",
+    // the initiator must reply "false" and return ConnectionAliveDeclined.
+    let (addr, harness_handle) = spawn_alive_harness();
+
+    let opts = ConnectOptions {
+        address: Some(addr.ip()),
+        address_family: AddressFamily::V4,
+        connect_timeout: Duration::from_secs(5),
+        // Default alive_resolution = Decline.
+        ..Default::default()
+    };
+
+    let err = connect_at(addr, &local_identity(), &peer_name(), COOKIE, &opts)
+        .expect_err("Decline must return an error");
+
+    assert!(
+        matches!(err, DistBlockingError::ConnectionAliveDeclined),
+        "expected ConnectionAliveDeclined with Decline knob, got: {err}"
+    );
+
+    let harness_accepted = harness_handle.join().expect("harness thread");
+    assert!(
+        !harness_accepted,
+        "harness must have received 'false' with Decline knob"
+    );
+}
+
+#[test]
+fn alive_resolution_replace_sends_true_and_completes_handshake() {
+    // AliveResolution::Replace: when the acceptor sends "alive", the
+    // initiator must reply "true" and the handshake must complete.
+    let (addr, harness_handle) = spawn_alive_harness();
+
+    let opts = ConnectOptions {
+        address: Some(addr.ip()),
+        address_family: AddressFamily::V4,
+        connect_timeout: Duration::from_secs(5),
+        alive_resolution: AliveResolution::Replace,
+        ..Default::default()
+    };
+
+    let conn = connect_at(addr, &local_identity(), &peer_name(), COOKIE, &opts)
+        .expect("Replace must succeed and complete the handshake");
+
+    assert_eq!(conn.peer().name, peer_name());
+    assert_eq!(conn.peer().creation, HARNESS_CREATION);
+
+    let harness_accepted = harness_handle.join().expect("harness thread");
+    assert!(
+        harness_accepted,
+        "harness must have received 'true' with Replace knob"
     );
 }
