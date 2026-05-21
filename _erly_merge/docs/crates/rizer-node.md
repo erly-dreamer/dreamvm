@@ -1828,14 +1828,28 @@ crate does not pick these up.
   connection over TLS, matching OTP's `inet_tls_dist`-acceptor
   posture. A node that can initiate TLS dist but cannot accept
   inbound TLS connections is incomplete for any deployment
-  where peers are configured TLS-only. `rizer-erldist-tls-blocking`
-  exposes the acceptor surface via `TlsListener::bind` and the
-  `TlsServerConfig` shape; the wiring into `Node::start` is
-  named and straightforward: `pub tls: Option<TlsServerConfig>`
-  on `NodeConfig`, `Node::start` dispatching to
-  `rizer_erldist_tls_blocking::bind` when `Some`. The inbound
-  message-plane and lifecycle remain unchanged. Lands before
-  the crate ships ready.
+  where peers are configured TLS-only. **Complexity correction (the
+  original "named and straightforward / message-plane unchanged"
+  framing understated this):** `NodeListener` and `PeerEntry` are
+  concretely typed to `rizer_erldist_blocking::DistConnection`
+  throughout (`accept_with_timeout` returns it; the peer registry
+  stores it; `send_to_peer` / `poll_peer_for_client` / the route path
+  all name it). A TLS acceptor yields `TlsDistConnection` -- a
+  *different* concrete type with its own `Adapter` impl -- so inbound
+  TLS is **not** a config field plus a `bind` branch; it requires a
+  connection-type abstraction (an enum `PeerConn::{Plain, Tls}` or a
+  generic `Node<A: Adapter>`) threaded through `NodeCore`, `PeerEntry`,
+  `NodePeerHandle` (ADR 0025), and every send/poll/route site. A
+  mitigating fact: OTP `proto_dist` is **node-wide**, not per-peer, so
+  the node is homogeneous (all peers TLS or all plaintext) -- which
+  favours the generic `Node<A>` shape over a per-peer enum, but either
+  is a Node-internals refactor, not a small wiring task. *This entry is
+  reclassified out of the "small single-feature gaps" bucket: it needs
+  a focused design pass (enum-vs-generic, plus a TLS-acceptor realotp
+  test with server-cert fixtures) before implementation.* The
+  `rizer-erldist-tls-blocking` acceptor surface (`TlsListener::bind`,
+  `TlsServerConfig`) is the right dependency; the work is in this
+  crate's connection-type plumbing.
 
 ### Deferred (with engineering reason)
 

@@ -47,17 +47,31 @@ per-family on demand (ADR-0025 sequencing), not pending work.
 in-domain features reclassified must-build-before-ready. Highest-value remaining
 by tool-builder-test impact:
 
-- Smaller single-feature gaps remaining: `rizer-node` TLS *listener*;
-  `rizer-hcr-safety` supervision-tree findings. (Done: `rizer-supervisor`
-  `get_callback_module/1`; `rizer-code-server-model` `code:atomic_load/1`;
-  `rizer-config` `sys.config` include resolution.) Each: verify the scope-doc
-  claim against the code first (the overstatement pattern keeps recurring --
-  crashdump-diff claimed scheduler-reductions / typed-allocator-stats /
-  typed-MFA data the parent crate does not expose; the supervisor doc claimed
-  `get_callback_module` returns `{ok, atom()}` when OTP returns a bare atom;
-  the code-server doc framed atomic_load as auto-purging `would_load` when it
-  is strict / not_purged; rizer-config already surfaced include *paths* and
-  needed only sans-io *resolution*), then build to the real data.
+- **Small single-feature gaps -- DONE.** `rizer-supervisor`
+  `get_callback_module/1`, `rizer-code-server-model` `code:atomic_load/1`,
+  and `rizer-config` `sys.config` include resolution all shipped (each with an
+  OTP-grounded scope-doc correction -- see the per-crate docs). The
+  verify-scope-doc-against-code discipline paid off every time: crashdump-diff
+  claimed source data the parent crate does not expose; supervisor claimed
+  `{ok, atom()}` when OTP returns a bare atom; code-server framed atomic_load
+  as auto-purging when it is strict/not_purged; config already surfaced
+  include paths and needed only sans-io resolution.
+- **The two remaining "gaps" are NOT small -- both reclassified to
+  design-pass threads** (the scope docs were over-optimistic; details now in
+  each crate doc's must-build entry):
+  - **`rizer-node` TLS listener** is a Node-internals refactor, not a config
+    field + `bind` branch: `NodeListener`/`PeerEntry`/`NodePeerHandle` are
+    concretely `DistConnection`; inbound TLS yields a different concrete
+    `TlsDistConnection`, so it needs a connection-type abstraction threaded
+    through. OTP `proto_dist` is node-wide (homogeneous node), which favours a
+    generic `Node<A: Adapter>` over a per-peer enum. Needs a design pass +
+    a TLS-acceptor realotp test with server-cert fixtures.
+  - **`rizer-hcr-safety` supervision-tree findings** rests on a false premise:
+    child specs are not in `.app` files (they are in `supervisor:init/1`
+    source), and `rizer-app-resource` exposes only `mod_callback`. Split into
+    a buildable slice (module-is-an-app's-root-supervisor-callback, from
+    `mod_callback`) and a genuinely-deferred slice (child-spec-module
+    detection, blocked on a non-existent source-level child-spec extractor).
 - **Shared `-live` RPC-client base** (architectural; its own thread below) --
   per-instance `rpc_timeout` + async-loop + error patterns land there.
 
@@ -70,25 +84,22 @@ OTP-29 / multi-OTP / serde threads remain below.
 
 ## Last completed
 
-**`rizer-crashdump-diff` scheduler / allocator / atom-table / stack-trace axes
-(must-build chunk).** Closed the four in-domain diff axes the deferral scrub had
-reclassified must-build, built to the parent crate's *real* data shapes after
-grounding overturned three scope-doc claims: `SchedulerInfo` has no per-scheduler
-reductions (run-queue length deltas only); `AllocatorInfo.stats` is untyped
-`Vec<(String,String)>` (key->value diff with numeric-or-text `StatChange`, not a
-typed mbcs/sbcs schema); `StackFrame.mfa` is `Option<String>` (normalise by
-stripping ` + offset`, sequence-diff per pid). Added `SchedulerDelta`,
-`DirtyRunQueueDelta`, `AllocatorDelta`/`AllocatorStatChange`/`StatChange`,
-`AtomTableDelta`, `StackTraceDelta`/`StackChange` + 9 `CrashDumpDiff` fields,
-mirroring the existing `EtsTableDelta` keyed-by-identity pattern; all outputs
-sorted for determinism. +22 unit tests, +2 proptests, digest regenerated
-(`gen-crashdump-diff-fixtures`). Fresh-eyes review clean (3 NITs fixed: the
-regression digest only counted `Diverged` stacks so `ProcessAdded`/`Removed` were
-invisible on disjoint-pid fixtures -- added `stacks_added`/`stacks_removed` digest
-fields, now guarding the 43<->1543 stack delta; stale crate doc; sharpened the
-`DirtyRunQueueKind` isolation comment). Scope doc reconciled with the three
-corrections noted inline. `just gate` + `cargo test -p rizer-crashdump-diff` green
-(49 unit + 6 realfixture + 6 proptest).
+**Small single-feature must-build gaps (chunk: 3 crates).** Closed three
+in-domain must-build items, each with an OTP-grounded scope-doc correction
+caught by verifying the doc against code/OTP source before building:
+`rizer-supervisor::get_callback_module/1` (codec + live + realotp; OTP returns
+a *bare atom* via a `sys:get_status/1` wrapper, not `{ok, atom()|undefined}`),
+`rizer-code-server-model::would_atomic_load` (`code:atomic_load/1` is *strict* /
+`not_purged`, not auto-purging -- it aborts where `would_load` would
+auto-purge), and `rizer-config::SysConfig::resolved_with` (sans-io
+caller-supplied resolver; OTP `check_conf_sys/4` is positional, one-level /
+non-recursive, last-wins -- nested includes surface as a typed `NestedInclude`
+error). The two remaining backlog "gaps" (rizer-node TLS listener,
+rizer-hcr-safety supervision-tree) were investigated and **reclassified out of
+the small-gaps bucket** -- both scope docs were over-optimistic (a Node
+connection-type refactor; a false "child specs are in .app files" premise) and
+now carry corrected must-build entries describing the real design work. All
+gates green; full `just preflight` green earlier in the session (5938 tests).
 
 ## Up next
 

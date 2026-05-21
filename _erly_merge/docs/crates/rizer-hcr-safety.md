@@ -451,13 +451,36 @@ or add new variants (per the additive-evolution discipline).
 
 ### Must build before ready
 
-- **Supervision-tree-aware findings.** When a child spec's
-  `Module` is the module being upgraded, the supervisor
-  needs to be told. Detecting this requires walking the
-  release's `.app` files for child specs via `rizer-app-resource`.
-  That external dependency ships at v0.1; the blocker is
-  resolved. This is unfinished wiring work in this crate.
-  Lands before the crate ships ready.
+- **Supervision-tree-aware findings.** *The original framing here was
+  built on a false premise and needs a design decision before any
+  implementation.* It claimed the finding ("a child spec's `Module` is
+  the module being upgraded") could be detected by "walking the
+  release's `.app` files for child specs via `rizer-app-resource`," with
+  the blocker "resolved" because that crate ships at v0.1. **It is
+  not:** child specs are not in `.app` files -- they live in the
+  supervisor's `init/1` source. `rizer-app-resource::App` exposes only
+  `mod_callback` (the `{mod, {Mod, Args}}` application-callback / root
+  supervisor module), never child specs. So two distinct features hide
+  under this entry:
+    1. **App-callback-module finding (buildable now).** "The module
+       under upgrade is an application's root supervisor / `mod`
+       callback" *is* detectable from `App.mod_callback`. This is an
+       OTP-meaningful HCR signal (changing the app-controller's callback
+       behaviour across an upgrade) and uses data that exists. This is
+       the in-scope, must-build slice -- but it must be named for what
+       it is (app-callback module), not "child spec module."
+    2. **Child-spec-module finding (genuinely deferred, real blocker).**
+       Detecting "this module is named in a `supervisor:init/1` child
+       spec" requires source-level supervisor analysis (parsing
+       `init/1` child-spec maps/tuples) -- a capability no current crate
+       provides (`rizer-app-resource` is `.app`-resource only;
+       `rizer-callgraph` is call edges, not child-spec extraction).
+       *Engineering reason:* the child-spec extractor does not exist;
+       building it is its own crate-sized effort. Defer with this
+       trigger: a child-spec source analyzer lands.
+  Decide between shipping slice 1 (and moving slice 2 to *Deferred*) vs
+  leaving the whole entry blocked; do not implement against the
+  non-existent child-spec data.
 
 ### Deferred (with engineering reason)
 
