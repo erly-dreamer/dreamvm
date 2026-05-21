@@ -1,8 +1,8 @@
 //! `PortInfoLive` connection type and BIF wrappers.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use rizer_erldist::{DistEvent, DistMessage, HandshakeIdentity, PeerInfo};
+use rizer_erldist::{DistMessage, HandshakeIdentity, PeerInfo};
 use rizer_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use rizer_etf::Term;
 use rizer_port_info::{
@@ -10,7 +10,7 @@ use rizer_port_info::{
     encode_port_info_call_item, encode_ports_call, parse_port_info_item_reply,
     parse_port_info_reply, parse_ports_reply,
 };
-use rizer_rpc::{LocalCaller, PendingId, Rpc, Status};
+use rizer_rpc::{LocalCaller, PendingId, Rpc};
 use rizer_symbols::{NodeName, Port};
 
 use crate::error::PortInfoLiveError;
@@ -187,15 +187,6 @@ fn send_msg<A: Adapter>(adapter: &mut A, msg: DistMessage) -> Result<(), PortInf
         .map_err(|e| PortInfoLiveError::Adapter(Box::new(e)))
 }
 
-fn poll_events<A: Adapter>(
-    adapter: &mut A,
-    timeout: Duration,
-) -> Result<Vec<DistEvent>, PortInfoLiveError> {
-    adapter
-        .poll(timeout)
-        .map_err(|e| PortInfoLiveError::Adapter(Box::new(e)))
-}
-
 fn drive_pending<A: Adapter>(
     adapter: &mut A,
     rpc: &mut Rpc,
@@ -203,28 +194,9 @@ fn drive_pending<A: Adapter>(
     label: &'static str,
     rpc_timeout: Duration,
 ) -> Result<Term, PortInfoLiveError> {
-    let deadline = Instant::now() + rpc_timeout;
-    loop {
-        let now = Instant::now();
-        let remaining = deadline.saturating_duration_since(now);
-        if remaining.is_zero() {
-            return Err(PortInfoLiveError::RpcTimeout { call: label });
-        }
-        let events = poll_events(adapter, remaining.min(Duration::from_millis(200)))?;
-        for ev in &events {
-            rpc.on_event(ev);
-        }
-        while let Some(out) = rpc.take_outbound() {
-            send_msg(adapter, out)?;
-        }
-        match rpc.poll(pending_id) {
-            Status::Ready(reply) => return Ok(reply),
-            Status::Pending => {
-                if Instant::now() >= deadline {
-                    return Err(PortInfoLiveError::RpcTimeout { call: label });
-                }
-            }
-            Status::Unknown => return Err(PortInfoLiveError::NodeDown { call: label }),
-        }
-    }
+    rizer_rpc_blocking::drive(adapter, rpc, pending_id, rpc_timeout).map_err(|e| match e {
+        rizer_rpc_blocking::DriveError::Timeout => PortInfoLiveError::RpcTimeout { call: label },
+        rizer_rpc_blocking::DriveError::NodeDown => PortInfoLiveError::NodeDown { call: label },
+        rizer_rpc_blocking::DriveError::Adapter(e) => PortInfoLiveError::Adapter(Box::new(e)),
+    })
 }

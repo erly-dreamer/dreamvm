@@ -17,6 +17,7 @@ rizer-persistent-term = { path = "../rizer-persistent-term" }
 rizer-symbols = { path = "../rizer-symbols" }
 rizer-etf = { path = "../rizer-etf" }
 rizer-rpc = { path = "../rizer-rpc" }
+rizer-rpc-blocking = { path = "../rizer-rpc-blocking" }
 rizer-erldist = { path = "../rizer-erldist" }
 rizer-erldist-blocking = { path = "../rizer-erldist-blocking" }
 thiserror = { workspace = true }

@@ -1,15 +1,15 @@
 //! `PersistentTermLive` connection type and BIF wrappers.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use rizer_erldist::{DistEvent, DistMessage, HandshakeIdentity, PeerInfo};
+use rizer_erldist::{DistMessage, HandshakeIdentity, PeerInfo};
 use rizer_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use rizer_etf::Term;
 use rizer_persistent_term::{
     RpcEnvelope, encode_get_all_call, encode_get_call, encode_get_default_call, encode_info_call,
     parse_get_all_reply, parse_get_default_reply, parse_get_reply, parse_info_reply,
 };
-use rizer_rpc::{LocalCaller, PendingId, Rpc, Status};
+use rizer_rpc::{LocalCaller, PendingId, Rpc};
 use rizer_symbols::NodeName;
 
 use crate::error::PersistentTermLiveError;
@@ -204,15 +204,6 @@ fn send_msg<A: Adapter>(adapter: &mut A, msg: DistMessage) -> Result<(), Persist
         .map_err(|e| PersistentTermLiveError::Adapter(Box::new(e)))
 }
 
-fn poll_events<A: Adapter>(
-    adapter: &mut A,
-    timeout: Duration,
-) -> Result<Vec<DistEvent>, PersistentTermLiveError> {
-    adapter
-        .poll(timeout)
-        .map_err(|e| PersistentTermLiveError::Adapter(Box::new(e)))
-}
-
 fn drive_pending<A: Adapter>(
     adapter: &mut A,
     rpc: &mut Rpc,
@@ -220,28 +211,15 @@ fn drive_pending<A: Adapter>(
     label: &'static str,
     rpc_timeout: Duration,
 ) -> Result<Term, PersistentTermLiveError> {
-    let deadline = Instant::now() + rpc_timeout;
-    loop {
-        let now = Instant::now();
-        let remaining = deadline.saturating_duration_since(now);
-        if remaining.is_zero() {
-            return Err(PersistentTermLiveError::RpcTimeout { call: label });
+    rizer_rpc_blocking::drive(adapter, rpc, pending_id, rpc_timeout).map_err(|e| match e {
+        rizer_rpc_blocking::DriveError::Timeout => {
+            PersistentTermLiveError::RpcTimeout { call: label }
         }
-        let events = poll_events(adapter, remaining.min(Duration::from_millis(200)))?;
-        for ev in &events {
-            rpc.on_event(ev);
+        rizer_rpc_blocking::DriveError::NodeDown => {
+            PersistentTermLiveError::NodeDown { call: label }
         }
-        while let Some(out) = rpc.take_outbound() {
-            send_msg(adapter, out)?;
+        rizer_rpc_blocking::DriveError::Adapter(e) => {
+            PersistentTermLiveError::Adapter(Box::new(e))
         }
-        match rpc.poll(pending_id) {
-            Status::Ready(reply) => return Ok(reply),
-            Status::Pending => {
-                if Instant::now() >= deadline {
-                    return Err(PersistentTermLiveError::RpcTimeout { call: label });
-                }
-            }
-            Status::Unknown => return Err(PersistentTermLiveError::NodeDown { call: label }),
-        }
-    }
+    })
 }
