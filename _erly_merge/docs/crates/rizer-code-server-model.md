@@ -328,17 +328,20 @@ node satisfy these invariants by construction.
 
 ### Must build before ready
 
-- **`code:atomic_load/1` (multi-module atomic load).** OTP-21+
-  added an atomic loader for sets of modules; this is the
-  standard mechanism for relup-safe hot-code reload since OTP
-  21. Static modelling of the atomic operation requires
-  extending `Snapshot` with a `would_load_atomic` operation
-  that accepts a set of module pairs and computes the combined
-  effect -- no module in the set observes the others mid-load,
-  so the post-condition is: each module transitions as if
-  `would_load` ran, with all transitions succeeding or none
-  applied. The OTP-faithful shape is clear. Lands before the
-  crate ships ready.
+(None outstanding.) `code:atomic_load/1` shipped as
+`would_atomic_load(snap, &[(Atom, ModuleVersion)]) -> (Snapshot,
+AtomicLoadOutcome)`. **Refinement to the original framing:** atomic_load
+is *strict*, not auto-purging -- the underlying `erlang:finish_loading/1`
+returns `{not_purged, Ms}` for any module whose old slot is still
+occupied (`code_server.erl::do_finish_loading/2`), rather than purging
+it. That is exactly the case `would_load` reports as
+`LoadOutcome::LoadedWithAutoPurge`, so the operation runs `would_load`
+per module and aborts the whole batch (`AtomicLoadOutcome::NotPurged`,
+snapshot unchanged) if any module would auto-purge; otherwise it applies
+all and reports per-module `LoadOutcome`s (never `LoadedWithAutoPurge` on
+the success path). Failure conditions outside the version-slot model
+(`sticky_directory`, `pending_on_load`, `badfile`) are not represented --
+the same boundary `would_load` already draws.
 
 ### Deferred (with engineering reason)
 

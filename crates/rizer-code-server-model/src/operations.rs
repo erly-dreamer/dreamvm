@@ -1,4 +1,4 @@
-//! The four pure-function operations modelling OTP code server transitions.
+//! The pure-function operations modelling OTP code server transitions.
 //!
 //! Each function takes an immutable [`Snapshot`] reference and returns a new
 //! snapshot plus a typed outcome. The original snapshot is never modified.
@@ -326,6 +326,91 @@ pub fn would_delete(snap: &Snapshot, module: &Atom) -> (Snapshot, DeleteOutcome)
             }
         },
     }
+}
+
+// ---------------------------------------------------------------------------
+// Atomic load (code:atomic_load/1)
+// ---------------------------------------------------------------------------
+
+/// Outcome of [`would_atomic_load`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AtomicLoadOutcome {
+    /// All modules loaded atomically. Per-module sub-outcomes are listed in
+    /// input order. None of these is [`LoadOutcome::LoadedWithAutoPurge`] --
+    /// that case is exactly the abort condition (see `NotPurged`), so a
+    /// successful atomic load never auto-purges.
+    Loaded {
+        /// Per-module sub-outcome, in the order the modules were supplied.
+        outcomes: Vec<(Atom, LoadOutcome)>,
+    },
+
+    /// Aborted: at least one module already has old code, so loading it would
+    /// require purging a still-occupied old slot. Unlike `code:load_binary/3`,
+    /// `code:atomic_load/1` does **not** auto-purge -- the underlying
+    /// `erlang:finish_loading/1` BIF returns `{not_purged, Ms}`
+    /// (`code_server.erl:do_finish_loading/2`). The whole batch is rejected
+    /// and the snapshot is unchanged. Lists the offending modules.
+    NotPurged {
+        /// Modules that would have required a purge to load.
+        modules: BTreeSet<Atom>,
+    },
+}
+
+/// Predict the outcome of `code:atomic_load(Modules)` -- the all-or-nothing
+/// multi-module loader (OTP-21+, the relup-safe load mechanism).
+///
+/// Atomic-load semantics differ from [`would_load`] in one way that this
+/// version-slot model can represent: it is **strict**, not auto-purging. A
+/// module that already has old code present (both version slots occupied)
+/// fails with `not_purged` rather than auto-purging the old version. That is
+/// precisely the case [`would_load`] reports as
+/// [`LoadOutcome::LoadedWithAutoPurge`], so the check reduces to: run
+/// `would_load` for each module; if any would auto-purge, abort the whole
+/// batch ([`AtomicLoadOutcome::NotPurged`], snapshot unchanged); otherwise
+/// apply every load and report the per-module sub-outcomes
+/// ([`AtomicLoadOutcome::Loaded`]).
+///
+/// Modules are independent (distinct atoms touch distinct slots), so "no
+/// module observes the others mid-load" holds; duplicates in `modules` are
+/// processed in order. Failure conditions outside the version-slot model
+/// (`sticky_directory`, `pending_on_load`, `badfile`) are not represented --
+/// the same boundary [`would_load`] draws.
+///
+/// Reference: `lib/kernel/src/code_server.erl::finish_loading/3` and
+/// `do_finish_loading/2`; the atomicity and `not_purged` reason originate in
+/// the `erlang:finish_loading/1` BIF.
+pub fn would_atomic_load(
+    snap: &Snapshot,
+    modules: &[(Atom, ModuleVersion)],
+) -> (Snapshot, AtomicLoadOutcome) {
+    let mut acc = snap.clone();
+    let mut outcomes: Vec<(Atom, LoadOutcome)> = Vec::new();
+    let mut not_purged: BTreeSet<Atom> = BTreeSet::new();
+
+    for (module, version) in modules {
+        let (next, outcome) = would_load(&acc, module, version.clone());
+        if matches!(outcome, LoadOutcome::LoadedWithAutoPurge { .. }) {
+            // This module has old code that atomic_load will not purge.
+            // Record it and do not advance the accumulator for it; the whole
+            // batch is rejected once the scan completes.
+            not_purged.insert(module.clone());
+        } else {
+            acc = next;
+            outcomes.push((module.clone(), outcome));
+        }
+    }
+
+    if !not_purged.is_empty() {
+        // All-or-nothing: nothing is applied, original snapshot returned.
+        return (
+            snap.clone(),
+            AtomicLoadOutcome::NotPurged {
+                modules: not_purged,
+            },
+        );
+    }
+
+    (acc, AtomicLoadOutcome::Loaded { outcomes })
 }
 
 // ---------------------------------------------------------------------------

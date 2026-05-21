@@ -7,8 +7,9 @@
 //! and std only. Sans-io per ADR 0002: no I/O, no async, no logging.
 //!
 //! The entry point is [`Snapshot`], which describes what the BEAM code server
-//! currently has loaded on a given node. The four [`would_load`], [`would_purge`],
-//! [`would_soft_purge`], and [`would_delete`] operations each take a snapshot and
+//! currently has loaded on a given node. The [`would_load`], [`would_purge`],
+//! [`would_soft_purge`], [`would_delete`], and [`would_atomic_load`]
+//! (multi-module, all-or-nothing) operations each take a snapshot and
 //! return a new snapshot plus a typed outcome describing what OTP's code server
 //! would do. Predicate queries ([`is_safe_to_load`], [`processes_holding_old`],
 //! [`versions_present`], [`is_holding_old`]) answer specific analyzer questions
@@ -30,7 +31,7 @@ mod queries;
 pub use error::CodeServerModelError;
 pub use model::{ModuleState, ModuleVersion, Snapshot};
 pub use operations::{
-    DeleteOutcome, LoadOutcome, PurgeOutcome, SoftPurgeOutcome, would_delete, would_load,
-    would_purge, would_soft_purge,
+    AtomicLoadOutcome, DeleteOutcome, LoadOutcome, PurgeOutcome, SoftPurgeOutcome,
+    would_atomic_load, would_delete, would_load, would_purge, would_soft_purge,
 };
 pub use queries::{is_holding_old, is_safe_to_load, processes_holding_old, versions_present};

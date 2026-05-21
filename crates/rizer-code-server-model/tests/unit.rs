@@ -10,9 +10,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use rizer_symbols::{Atom, Pid};
 
 use rizer_code_server_model::{
-    CodeServerModelError, DeleteOutcome, LoadOutcome, ModuleState, ModuleVersion, PurgeOutcome,
-    Snapshot, SoftPurgeOutcome, is_holding_old, is_safe_to_load, processes_holding_old,
-    versions_present, would_delete, would_load, would_purge, would_soft_purge,
+    AtomicLoadOutcome, CodeServerModelError, DeleteOutcome, LoadOutcome, ModuleState,
+    ModuleVersion, PurgeOutcome, Snapshot, SoftPurgeOutcome, is_holding_old, is_safe_to_load,
+    processes_holding_old, versions_present, would_atomic_load, would_delete, would_load,
+    would_purge, would_soft_purge,
 };
 
 // ---------------------------------------------------------------------------
@@ -594,4 +595,121 @@ fn load_zombie_entry_treated_as_initial_load() {
     new_snap
         .validate()
         .expect("valid after load from zombie state");
+}
+
+// ---------------------------------------------------------------------------
+// would_atomic_load (code:atomic_load/1) -- all-or-nothing, strict (no purge)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn atomic_load_fresh_modules_all_load() {
+    let a = atom("mod_a");
+    let b = atom("mod_b");
+    let (new_snap, outcome) = would_atomic_load(
+        &empty_snap(),
+        &[(a.clone(), ver("1.0.0")), (b.clone(), ver("1.0.0"))],
+    );
+
+    match outcome {
+        AtomicLoadOutcome::Loaded { outcomes } => {
+            assert_eq!(outcomes.len(), 2);
+            assert_eq!(outcomes[0], (a.clone(), LoadOutcome::InitialLoad));
+            assert_eq!(outcomes[1], (b.clone(), LoadOutcome::InitialLoad));
+        }
+        other => panic!("expected Loaded, got {other:?}"),
+    }
+    assert_eq!(new_snap.modules[&a].current, Some(ver("1.0.0")));
+    assert_eq!(new_snap.modules[&b].current, Some(ver("1.0.0")));
+    new_snap.validate().expect("valid after atomic load");
+}
+
+#[test]
+fn atomic_load_aborts_when_a_module_has_old_code() {
+    // mod_b already has both slots full; loading a new version would need a
+    // purge, which atomic_load refuses. The whole batch (including the
+    // otherwise-loadable mod_a) is rejected and the snapshot is unchanged.
+    let a = atom("mod_a");
+    let b = atom("mod_b");
+    let mut modules = BTreeMap::new();
+    modules.insert(b.clone(), state_current_and_old("2.0.0", "1.0.0"));
+    let original = Snapshot { modules };
+
+    let (new_snap, outcome) = would_atomic_load(
+        &original,
+        &[(a.clone(), ver("1.0.0")), (b.clone(), ver("3.0.0"))],
+    );
+
+    match outcome {
+        AtomicLoadOutcome::NotPurged { modules } => {
+            assert!(modules.contains(&b), "mod_b needs a purge");
+            assert!(!modules.contains(&a), "mod_a does not");
+            assert_eq!(modules.len(), 1);
+        }
+        other => panic!("expected NotPurged, got {other:?}"),
+    }
+    // Atomicity: nothing applied, mod_a never loaded.
+    assert_eq!(new_snap, original, "snapshot must be unchanged on abort");
+    assert!(!new_snap.modules.contains_key(&a));
+}
+
+#[test]
+fn atomic_load_collects_every_not_purged_module() {
+    let a = atom("mod_a");
+    let b = atom("mod_b");
+    let mut modules = BTreeMap::new();
+    modules.insert(a.clone(), state_current_and_old("2.0.0", "1.0.0"));
+    modules.insert(b.clone(), state_current_and_old("2.0.0", "1.0.0"));
+    let original = Snapshot { modules };
+
+    let (_snap, outcome) = would_atomic_load(
+        &original,
+        &[(a.clone(), ver("3.0.0")), (b.clone(), ver("3.0.0"))],
+    );
+
+    match outcome {
+        AtomicLoadOutcome::NotPurged { modules } => {
+            assert!(modules.contains(&a) && modules.contains(&b));
+            assert_eq!(modules.len(), 2, "both offending modules reported");
+        }
+        other => panic!("expected NotPurged, got {other:?}"),
+    }
+}
+
+#[test]
+fn atomic_load_shift_into_empty_old_slot_succeeds() {
+    // current-only module: loading a new version shifts current->old (the old
+    // slot was empty), no purge needed, so atomic load succeeds.
+    let a = atom("mod_a");
+    let original = snap_with(a.clone(), state_current_only("1.0.0"));
+
+    let (new_snap, outcome) = would_atomic_load(&original, &[(a.clone(), ver("2.0.0"))]);
+
+    match outcome {
+        AtomicLoadOutcome::Loaded { outcomes } => {
+            assert_eq!(outcomes, vec![(a.clone(), LoadOutcome::LoadedAfterShift)]);
+        }
+        other => panic!("expected Loaded, got {other:?}"),
+    }
+    assert_eq!(new_snap.modules[&a].current, Some(ver("2.0.0")));
+    assert_eq!(new_snap.modules[&a].old, Some(ver("1.0.0")));
+}
+
+#[test]
+fn atomic_load_already_current_is_not_a_failure() {
+    // Loading the version already current is a no-op, not a not_purged abort.
+    let a = atom("mod_a");
+    let original = snap_with(a.clone(), state_current_only("1.0.0"));
+
+    let (new_snap, outcome) = would_atomic_load(&original, &[(a.clone(), ver("1.0.0"))]);
+
+    match outcome {
+        AtomicLoadOutcome::Loaded { outcomes } => {
+            assert_eq!(outcomes, vec![(a.clone(), LoadOutcome::AlreadyCurrent)]);
+        }
+        other => panic!("expected Loaded, got {other:?}"),
+    }
+    assert_eq!(
+        new_snap, original,
+        "no-op load leaves the snapshot unchanged"
+    );
 }
