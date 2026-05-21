@@ -2,13 +2,15 @@
 //!
 //! Each axis has a private helper; the public entry point is [`diff`].
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use rizer_crashdump::{CrashDump, EtsTableEntry, LoadedModuleEntry, MemoryInfo, MfaArgsKind};
 
 use crate::types::{
-    CrashDumpDiff, EtsChange, EtsTableDelta, HeaderDelta, HeapDelta, MemoryCategoryDelta,
-    ModuleChange, ModuleDelta, SpawnedAsDelta,
+    AllocatorDelta, AllocatorStatChange, AtomTableDelta, CrashDumpDiff, DirtyRunQueueDelta,
+    DirtyRunQueueKind, EtsChange, EtsTableDelta, HeaderDelta, HeapDelta, MemoryCategoryDelta,
+    ModuleChange, ModuleDelta, SchedulerDelta, SpawnedAsDelta, StackChange, StackTraceDelta,
+    StatChange,
 };
 
 /// Walk two crash dumps once and produce a [`CrashDumpDiff`].
@@ -19,6 +21,7 @@ use crate::types::{
 ///
 /// See `docs/crates/rizer-crashdump-diff.md` for full diff semantics.
 pub fn diff<'a>(a: &CrashDump<'a>, b: &CrashDump<'a>) -> CrashDumpDiff {
+    let (allocator_deltas, allocators_added, allocators_removed) = compute_allocator_deltas(a, b);
     CrashDumpDiff {
         header: compute_header_delta(a, b),
         memory: compute_memory_deltas(a, b),
@@ -28,6 +31,13 @@ pub fn diff<'a>(a: &CrashDump<'a>, b: &CrashDump<'a>) -> CrashDumpDiff {
         modules: compute_module_deltas(a, b),
         spawned_as: compute_spawned_as_deltas(a, b),
         ets_tables: compute_ets_deltas(a, b),
+        scheduler_deltas: compute_scheduler_deltas(a, b),
+        dirty_run_queue_deltas: compute_dirty_run_queue_deltas(a, b),
+        allocator_deltas,
+        allocators_added,
+        allocators_removed,
+        atom_table_delta: compute_atom_table_delta(a, b),
+        stack_trace_deltas: compute_stack_trace_deltas(a, b),
     }
 }
 
@@ -415,6 +425,315 @@ fn compute_ets_deltas<'a>(a: &CrashDump<'a>, b: &CrashDump<'a>) -> Vec<EtsTableD
                 deltas.push(EtsTableDelta {
                     name: b_tbl.registered_name.clone().unwrap(),
                     change,
+                });
+            }
+            (None, None) => {}
+        }
+    }
+
+    deltas
+}
+
+// ---------------------------------------------------------------------------
+// Scheduler deltas (Axis 1)
+// ---------------------------------------------------------------------------
+
+fn compute_scheduler_deltas<'a>(a: &CrashDump<'a>, b: &CrashDump<'a>) -> Vec<SchedulerDelta> {
+    // Index a-side by scheduler_id.
+    let a_map: HashMap<u32, _> = a.schedulers.iter().map(|s| (s.scheduler_id, s)).collect();
+
+    let mut deltas: Vec<SchedulerDelta> = Vec::new();
+
+    for sched_b in &b.schedulers {
+        let Some(sched_a) = a_map.get(&sched_b.scheduler_id) else {
+            // Only in b: scheduler count is node-stable; skip unmatched.
+            continue;
+        };
+
+        let max_delta =
+            i64::from(sched_b.run_queue_max_length) - i64::from(sched_a.run_queue_max_length);
+        let high_delta =
+            i64::from(sched_b.run_queue_high_length) - i64::from(sched_a.run_queue_high_length);
+        let normal_delta =
+            i64::from(sched_b.run_queue_normal_length) - i64::from(sched_a.run_queue_normal_length);
+        let low_delta =
+            i64::from(sched_b.run_queue_low_length) - i64::from(sched_a.run_queue_low_length);
+        let port_delta =
+            i64::from(sched_b.run_queue_port_length) - i64::from(sched_a.run_queue_port_length);
+
+        // Only emit when at least one queue length changed.
+        if max_delta == 0
+            && high_delta == 0
+            && normal_delta == 0
+            && low_delta == 0
+            && port_delta == 0
+        {
+            continue;
+        }
+
+        deltas.push(SchedulerDelta {
+            scheduler_id: sched_b.scheduler_id,
+            max_delta,
+            high_delta,
+            normal_delta,
+            low_delta,
+            port_delta,
+        });
+    }
+
+    // Sort ascending by scheduler_id for determinism.
+    deltas.sort_by_key(|d| d.scheduler_id);
+    deltas
+}
+
+fn compute_dirty_run_queue_deltas<'a>(
+    a: &CrashDump<'a>,
+    b: &CrashDump<'a>,
+) -> Vec<DirtyRunQueueDelta> {
+    let mut deltas = Vec::new();
+
+    let mut maybe_push = |kind: DirtyRunQueueKind,
+                          a_rq: &rizer_crashdump::DirtyRunQueue,
+                          b_rq: &rizer_crashdump::DirtyRunQueue| {
+        let max_delta = i64::from(b_rq.run_queue_max_length) - i64::from(a_rq.run_queue_max_length);
+        let high_delta =
+            i64::from(b_rq.run_queue_high_length) - i64::from(a_rq.run_queue_high_length);
+        let normal_delta =
+            i64::from(b_rq.run_queue_normal_length) - i64::from(a_rq.run_queue_normal_length);
+        let low_delta = i64::from(b_rq.run_queue_low_length) - i64::from(a_rq.run_queue_low_length);
+        let port_delta =
+            i64::from(b_rq.run_queue_port_length) - i64::from(a_rq.run_queue_port_length);
+
+        if max_delta != 0
+            || high_delta != 0
+            || normal_delta != 0
+            || low_delta != 0
+            || port_delta != 0
+        {
+            deltas.push(DirtyRunQueueDelta {
+                queue_type: kind,
+                max_delta,
+                high_delta,
+                normal_delta,
+                low_delta,
+                port_delta,
+            });
+        }
+    };
+
+    if let (Some(a_cpu), Some(b_cpu)) = (&a.dirty_cpu_run_queue, &b.dirty_cpu_run_queue) {
+        maybe_push(DirtyRunQueueKind::Cpu, a_cpu, b_cpu);
+    }
+    if let (Some(a_io), Some(b_io)) = (&a.dirty_io_run_queue, &b.dirty_io_run_queue) {
+        maybe_push(DirtyRunQueueKind::Io, a_io, b_io);
+    }
+
+    deltas
+}
+
+// ---------------------------------------------------------------------------
+// Allocator deltas (Axis 2)
+// ---------------------------------------------------------------------------
+
+fn compute_allocator_deltas<'a>(
+    a: &CrashDump<'a>,
+    b: &CrashDump<'a>,
+) -> (Vec<AllocatorDelta>, Vec<String>, Vec<String>) {
+    // Build name -> AllocatorInfo maps for each side.
+    // First-wins for duplicate names: real allocator sections do not
+    // duplicate names, but if they do, we keep the first occurrence.
+    let mut a_map: HashMap<String, &rizer_crashdump::AllocatorInfo> = HashMap::new();
+    for alloc in &a.allocators {
+        a_map.entry(alloc.name.clone()).or_insert(alloc);
+    }
+    let mut b_map: HashMap<String, &rizer_crashdump::AllocatorInfo> = HashMap::new();
+    for alloc in &b.allocators {
+        b_map.entry(alloc.name.clone()).or_insert(alloc);
+    }
+
+    let mut allocators_removed: Vec<String> = Vec::new();
+    let mut allocators_added: Vec<String> = Vec::new();
+    let mut allocator_deltas: Vec<AllocatorDelta> = Vec::new();
+
+    let mut all_names: Vec<String> = a_map
+        .keys()
+        .chain(b_map.keys())
+        .cloned()
+        .collect::<std::collections::HashSet<_>>()
+        .into_iter()
+        .collect();
+    all_names.sort_unstable();
+
+    for name in &all_names {
+        match (a_map.get(name.as_str()), b_map.get(name.as_str())) {
+            (Some(_), None) => allocators_removed.push(name.clone()),
+            (None, Some(_)) => allocators_added.push(name.clone()),
+            (Some(a_alloc), Some(b_alloc)) => {
+                let stat_changes = diff_stats(&a_alloc.stats, &b_alloc.stats);
+                if !stat_changes.is_empty() {
+                    allocator_deltas.push(AllocatorDelta {
+                        name: name.clone(),
+                        stat_changes,
+                    });
+                }
+            }
+            (None, None) => {}
+        }
+    }
+
+    (allocator_deltas, allocators_added, allocators_removed)
+}
+
+/// Diff two stat vecs (Vec<(key, value)>) and return per-key changes.
+///
+/// First-wins policy for duplicate keys within a single vec: real allocator
+/// sections do not duplicate keys, but the `Vec<(String, String)>` type
+/// allows it. We build the map with first-wins semantics.
+fn diff_stats(
+    a_stats: &[(String, String)],
+    b_stats: &[(String, String)],
+) -> Vec<AllocatorStatChange> {
+    // Build key -> value maps (first-wins for duplicates).
+    let mut a_map: HashMap<&str, &str> = HashMap::new();
+    for (k, v) in a_stats {
+        a_map.entry(k.as_str()).or_insert(v.as_str());
+    }
+    let mut b_map: HashMap<&str, &str> = HashMap::new();
+    for (k, v) in b_stats {
+        b_map.entry(k.as_str()).or_insert(v.as_str());
+    }
+
+    let mut all_keys: Vec<&str> = a_map
+        .keys()
+        .chain(b_map.keys())
+        .copied()
+        .collect::<std::collections::HashSet<_>>()
+        .into_iter()
+        .collect();
+    all_keys.sort_unstable();
+
+    let mut changes = Vec::new();
+
+    for key in all_keys {
+        let a_val = a_map.get(key).copied();
+        let b_val = b_map.get(key).copied();
+
+        let change = match (a_val, b_val) {
+            (Some(av), Some(bv)) => {
+                if av == bv {
+                    // Unchanged: skip.
+                    continue;
+                }
+                // Both present, values differ. Treat as Numeric only when
+                // the WHOLE trimmed string parses as i64 (no unit stripping).
+                if let (Ok(ai), Ok(bi)) = (av.trim().parse::<i64>(), bv.trim().parse::<i64>()) {
+                    StatChange::Numeric { from: ai, to: bi }
+                } else {
+                    StatChange::Text {
+                        from: av.to_string(),
+                        to: bv.to_string(),
+                    }
+                }
+            }
+            (None, Some(bv)) => StatChange::Added(bv.to_string()),
+            (Some(av), None) => StatChange::Removed(av.to_string()),
+            (None, None) => continue,
+        };
+        changes.push(AllocatorStatChange {
+            key: key.to_string(),
+            change,
+        });
+    }
+
+    changes
+}
+
+// ---------------------------------------------------------------------------
+// Atom-table delta (Axis 3)
+// ---------------------------------------------------------------------------
+
+fn compute_atom_table_delta<'a>(a: &CrashDump<'a>, b: &CrashDump<'a>) -> AtomTableDelta {
+    let a_set: BTreeSet<rizer_symbols::Atom> = a.atoms.atoms.iter().cloned().collect();
+    let b_set: BTreeSet<rizer_symbols::Atom> = b.atoms.atoms.iter().cloned().collect();
+
+    // added = in b but not a; removed = in a but not b.
+    let added: Vec<rizer_symbols::Atom> = b_set.difference(&a_set).cloned().collect();
+    let removed: Vec<rizer_symbols::Atom> = a_set.difference(&b_set).cloned().collect();
+
+    AtomTableDelta { added, removed }
+}
+
+// ---------------------------------------------------------------------------
+// Stack-trace deltas (Axis 4)
+// ---------------------------------------------------------------------------
+
+/// Normalise a process's stack to a vec of MFA strings.
+///
+/// Each frame's `mfa` field that is `Some` has its trailing ` + <offset>`
+/// stripped by splitting once on `" + "` and taking the head. Frames
+/// with `mfa == None` are dropped.
+fn normalise_stack(stack: &rizer_crashdump::ProcessStack) -> Vec<String> {
+    stack
+        .frames
+        .iter()
+        .filter_map(|f| {
+            f.mfa.as_deref().map(|mfa| {
+                // Split once on " + " and take the head, trimmed.
+                match mfa.split_once(" + ") {
+                    Some((head, _)) => head.trim().to_string(),
+                    None => mfa.trim().to_string(),
+                }
+            })
+        })
+        .collect()
+}
+
+fn compute_stack_trace_deltas<'a>(a: &CrashDump<'a>, b: &CrashDump<'a>) -> Vec<StackTraceDelta> {
+    // Index each side by pid string.
+    let a_map: HashMap<String, &rizer_crashdump::ProcessStack> =
+        a.stacks.iter().map(|s| (s.pid.to_string(), s)).collect();
+    let b_map: HashMap<String, &rizer_crashdump::ProcessStack> =
+        b.stacks.iter().map(|s| (s.pid.to_string(), s)).collect();
+
+    let mut all_pids: Vec<String> = a_map
+        .keys()
+        .chain(b_map.keys())
+        .cloned()
+        .collect::<std::collections::HashSet<_>>()
+        .into_iter()
+        .collect();
+    all_pids.sort_unstable();
+
+    let mut deltas: Vec<StackTraceDelta> = Vec::new();
+
+    for pid_str in &all_pids {
+        match (a_map.get(pid_str.as_str()), b_map.get(pid_str.as_str())) {
+            (Some(a_stack), Some(b_stack)) => {
+                let a_frames = normalise_stack(a_stack);
+                let b_frames = normalise_stack(b_stack);
+                if a_frames != b_frames {
+                    deltas.push(StackTraceDelta {
+                        pid: b_stack.pid.clone(),
+                        change: StackChange::Diverged {
+                            from: a_frames,
+                            to: b_frames,
+                        },
+                    });
+                }
+                // Identical frames -> nothing.
+            }
+            (None, Some(b_stack)) => {
+                let frames = normalise_stack(b_stack);
+                deltas.push(StackTraceDelta {
+                    pid: b_stack.pid.clone(),
+                    change: StackChange::ProcessAdded { frames },
+                });
+            }
+            (Some(a_stack), None) => {
+                let frames = normalise_stack(a_stack);
+                deltas.push(StackTraceDelta {
+                    pid: a_stack.pid.clone(),
+                    change: StackChange::ProcessRemoved { frames },
                 });
             }
             (None, None) => {}

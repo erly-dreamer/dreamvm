@@ -8,7 +8,7 @@
 //! explicitly to regenerate the committed digest.
 
 use rizer_crashdump::from_bytes;
-use rizer_crashdump_diff::diff;
+use rizer_crashdump_diff::{StackChange, diff};
 
 fn read_fixture(name: &str) -> Vec<u8> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -44,6 +44,14 @@ struct PairDigest {
     ets_shrunk: usize,
     slogan_changed: bool,
     system_version_changed: bool,
+    schedulers_changed: usize,
+    dirty_run_queues_changed: usize,
+    allocators_changed: usize,
+    allocators_added: usize,
+    allocators_removed: usize,
+    atoms_added: usize,
+    atoms_removed: usize,
+    stacks_changed: usize,
 }
 
 impl PairDigest {
@@ -63,7 +71,15 @@ impl PairDigest {
              ets_grew = {}\n\
              ets_shrunk = {}\n\
              slogan_changed = {}\n\
-             system_version_changed = {}\n",
+             system_version_changed = {}\n\
+             schedulers_changed = {}\n\
+             dirty_run_queues_changed = {}\n\
+             allocators_changed = {}\n\
+             allocators_added = {}\n\
+             allocators_removed = {}\n\
+             atoms_added = {}\n\
+             atoms_removed = {}\n\
+             stacks_changed = {}\n",
             self.pair,
             self.memory_count,
             self.process_count_delta,
@@ -79,6 +95,14 @@ impl PairDigest {
             self.ets_shrunk,
             self.slogan_changed,
             self.system_version_changed,
+            self.schedulers_changed,
+            self.dirty_run_queues_changed,
+            self.allocators_changed,
+            self.allocators_added,
+            self.allocators_removed,
+            self.atoms_added,
+            self.atoms_removed,
+            self.stacks_changed,
         )
     }
 }
@@ -141,6 +165,11 @@ fn compute_digest(name_a: &str, name_b: &str, pair_key: &str) -> PairDigest {
         .iter()
         .filter(|t| matches!(t.change, rizer_crashdump_diff::EtsChange::Shrunk { .. }))
         .count();
+    let stacks_changed = d
+        .stack_trace_deltas
+        .iter()
+        .filter(|s| matches!(s.change, StackChange::Diverged { .. }))
+        .count();
 
     PairDigest {
         pair: pair_key.to_string(),
@@ -158,6 +187,14 @@ fn compute_digest(name_a: &str, name_b: &str, pair_key: &str) -> PairDigest {
         ets_shrunk,
         slogan_changed: d.header.slogan_changed,
         system_version_changed: d.header.system_version_changed,
+        schedulers_changed: d.scheduler_deltas.len(),
+        dirty_run_queues_changed: d.dirty_run_queue_deltas.len(),
+        allocators_changed: d.allocator_deltas.len(),
+        allocators_added: d.allocators_added.len(),
+        allocators_removed: d.allocators_removed.len(),
+        atoms_added: d.atom_table_delta.added.len(),
+        atoms_removed: d.atom_table_delta.removed.len(),
+        stacks_changed,
     }
 }
 

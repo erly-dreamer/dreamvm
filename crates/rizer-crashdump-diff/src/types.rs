@@ -44,6 +44,35 @@ pub struct CrashDumpDiff {
     /// only at v0.1 (unnamed tables skipped; see scope doc open questions).
     /// Sorted ascending by table name.
     pub ets_tables: Vec<EtsTableDelta>,
+
+    /// Per-scheduler run-queue length deltas. One entry per `scheduler_id`
+    /// present in both dumps where at least one run-queue length changed.
+    /// Schedulers present in only one dump are skipped (count is node-stable).
+    /// Sorted ascending by `scheduler_id`.
+    pub scheduler_deltas: Vec<SchedulerDelta>,
+
+    /// Dirty run-queue deltas for CPU and IO queues. One entry per queue type
+    /// present in both dumps where at least one length changed.
+    pub dirty_run_queue_deltas: Vec<DirtyRunQueueDelta>,
+
+    /// Per-allocator stat deltas. One entry per allocator name present in
+    /// both dumps with at least one changed, added, or removed stat.
+    /// Sorted ascending by allocator name.
+    pub allocator_deltas: Vec<AllocatorDelta>,
+
+    /// Allocator instance names present only in dump b.
+    pub allocators_added: Vec<String>,
+
+    /// Allocator instance names present only in dump a.
+    pub allocators_removed: Vec<String>,
+
+    /// Atoms added and removed between the two atom tables.
+    pub atom_table_delta: AtomTableDelta,
+
+    /// Per-process coarse stack-trace deltas. One entry per process whose
+    /// normalised frame sequence changed, or that appeared/disappeared.
+    /// Sorted ascending by pid string.
+    pub stack_trace_deltas: Vec<StackTraceDelta>,
 }
 
 /// Header field deltas between two crash dumps.
@@ -210,6 +239,183 @@ pub struct EtsTableDelta {
     pub name: rizer_symbols::Atom,
     /// The nature of the change.
     pub change: EtsChange,
+}
+
+// ---------------------------------------------------------------------------
+// Scheduler axes
+// ---------------------------------------------------------------------------
+
+/// Run-queue length delta for one regular scheduler.
+///
+/// One entry per `scheduler_id` present in both dumps where at least one
+/// run-queue length changed. Delta = b - a; negative when the queue shrank.
+/// Sorted ascending by `scheduler_id`.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone)]
+pub struct SchedulerDelta {
+    /// Scheduler number (from the `=scheduler:N` section tag).
+    pub scheduler_id: u32,
+    /// Max run-queue length delta (b - a).
+    pub max_delta: i64,
+    /// High-priority run-queue length delta (b - a).
+    pub high_delta: i64,
+    /// Normal-priority run-queue length delta (b - a).
+    pub normal_delta: i64,
+    /// Low-priority run-queue length delta (b - a).
+    pub low_delta: i64,
+    /// Port run-queue length delta (b - a).
+    pub port_delta: i64,
+}
+
+/// Run-queue length delta for a dirty (CPU or IO) run queue.
+///
+/// One entry per queue type present in both dumps where at least one
+/// length changed.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone)]
+pub struct DirtyRunQueueDelta {
+    /// Whether this is the CPU or IO dirty run queue.
+    pub queue_type: DirtyRunQueueKind,
+    /// Max run-queue length delta (b - a).
+    pub max_delta: i64,
+    /// High-priority run-queue length delta (b - a).
+    pub high_delta: i64,
+    /// Normal-priority run-queue length delta (b - a).
+    pub normal_delta: i64,
+    /// Low-priority run-queue length delta (b - a).
+    pub low_delta: i64,
+    /// Port run-queue length delta (b - a).
+    pub port_delta: i64,
+}
+
+/// Discriminates the two dirty run queues.
+///
+/// A local 2-variant enum mirroring `rizer_crashdump::DirtySchedulerType`
+/// without pulling that crate's internal enum across the boundary.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirtyRunQueueKind {
+    /// Dirty CPU run queue (`=dirty_cpu_run_queue`).
+    Cpu,
+    /// Dirty IO run queue (`=dirty_io_run_queue`).
+    Io,
+}
+
+// ---------------------------------------------------------------------------
+// Allocator axis
+// ---------------------------------------------------------------------------
+
+/// Stat deltas for one allocator instance.
+///
+/// One entry per allocator name present in both dumps with at least one
+/// changed, added, or removed stat. Sorted ascending by allocator name.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone)]
+pub struct AllocatorDelta {
+    /// Allocator instance name (verbatim from the section tag, e.g.
+    /// `"temp_alloc[0]"`, `"sys_alloc"`).
+    pub name: String,
+    /// Per-stat changes. Only stats that changed, appeared, or disappeared
+    /// are included.
+    pub stat_changes: Vec<AllocatorStatChange>,
+}
+
+/// Change for one stat key within an allocator instance.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone)]
+pub struct AllocatorStatChange {
+    /// Stat key (e.g. `"mbcs blocks[temp_alloc] count"`).
+    pub key: String,
+    /// The nature of the change.
+    pub change: StatChange,
+}
+
+/// Classification of a single allocator-stat change.
+///
+/// When a key is present in both dumps with differing values: `Numeric` if
+/// both sides parse as `i64` (whole trimmed string, no unit stripping),
+/// otherwise `Text`. A key only in b is `Added`; only in a is `Removed`.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone)]
+pub enum StatChange {
+    /// Both sides parsed as integers; the numeric delta is available.
+    Numeric {
+        /// Value in dump a.
+        from: i64,
+        /// Value in dump b.
+        to: i64,
+    },
+    /// Values differ but at least one is not a bare integer.
+    Text {
+        /// Value in dump a.
+        from: String,
+        /// Value in dump b.
+        to: String,
+    },
+    /// Key present only in dump b (new stat in newer OTP version).
+    Added(String),
+    /// Key present only in dump a (stat removed in newer OTP version).
+    Removed(String),
+}
+
+// ---------------------------------------------------------------------------
+// Atom-table axis
+// ---------------------------------------------------------------------------
+
+/// Set-difference between the atom tables of two crash dumps.
+///
+/// Both sets are sorted (atoms are `Ord` by their string representation).
+/// A self-diff produces empty vecs for both fields.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, Default)]
+pub struct AtomTableDelta {
+    /// Atoms present in dump b but not dump a.
+    pub added: Vec<rizer_symbols::Atom>,
+    /// Atoms present in dump a but not dump b.
+    pub removed: Vec<rizer_symbols::Atom>,
+}
+
+// ---------------------------------------------------------------------------
+// Stack-trace axis
+// ---------------------------------------------------------------------------
+
+/// Coarse stack-trace delta for one process.
+///
+/// Sorted ascending by pid string.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone)]
+pub struct StackTraceDelta {
+    /// The process identifier.
+    pub pid: rizer_symbols::Pid,
+    /// The nature of the change.
+    pub change: StackChange,
+}
+
+/// Classification of a process stack-trace change.
+///
+/// Frames are normalised: each `StackFrame.mfa` that is `Some` has its
+/// trailing ` + <offset>` stripped (split once on `" + "`, take the head).
+/// Frames with `mfa == None` are dropped from the comparison.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone)]
+pub enum StackChange {
+    /// Process present in both dumps but normalised frame sequences differ.
+    Diverged {
+        /// Normalised frames from dump a.
+        from: Vec<String>,
+        /// Normalised frames from dump b.
+        to: Vec<String>,
+    },
+    /// Process present only in dump b.
+    ProcessAdded {
+        /// Normalised frames from dump b.
+        frames: Vec<String>,
+    },
+    /// Process present only in dump a.
+    ProcessRemoved {
+        /// Normalised frames from dump a.
+        frames: Vec<String>,
+    },
 }
 
 /// Classification of an ETS table change between two dumps.

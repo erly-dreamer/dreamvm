@@ -16,6 +16,14 @@ ets_grew = 0
 ets_shrunk = 0
 slogan_changed = false
 system_version_changed = false
+schedulers_changed = 0
+dirty_run_queues_changed = 0
+allocators_changed = 0
+allocators_added = 0
+allocators_removed = 0
+atoms_added = 0
+atoms_removed = 0
+stacks_changed = 0
 
 [with_distribution_self]
 memory_count = 0
@@ -32,6 +40,14 @@ ets_grew = 0
 ets_shrunk = 0
 slogan_changed = false
 system_version_changed = false
+schedulers_changed = 0
+dirty_run_queues_changed = 0
+allocators_changed = 0
+allocators_added = 0
+allocators_removed = 0
+atoms_added = 0
+atoms_removed = 0
+stacks_changed = 0
 
 [with_many_processes_self]
 memory_count = 0
@@ -48,6 +64,14 @@ ets_grew = 0
 ets_shrunk = 0
 slogan_changed = false
 system_version_changed = false
+schedulers_changed = 0
+dirty_run_queues_changed = 0
+allocators_changed = 0
+allocators_added = 0
+allocators_removed = 0
+atoms_added = 0
+atoms_removed = 0
+stacks_changed = 0
 
 [minimal_vs_with_distribution]
 memory_count = 9
@@ -64,6 +88,14 @@ ets_grew = 0
 ets_shrunk = 0
 slogan_changed = true
 system_version_changed = true
+schedulers_changed = 0
+dirty_run_queues_changed = 0
+allocators_changed = 0
+allocators_added = 0
+allocators_removed = 337
+atoms_added = 3
+atoms_removed = 9977
+stacks_changed = 0
 
 [minimal_vs_with_many_processes]
 memory_count = 5
@@ -80,6 +112,14 @@ ets_grew = 0
 ets_shrunk = 0
 slogan_changed = true
 system_version_changed = false
+schedulers_changed = 2
+dirty_run_queues_changed = 0
+allocators_changed = 130
+allocators_added = 0
+allocators_removed = 0
+atoms_added = 0
+atoms_removed = 0
+stacks_changed = 0
 
 [with_distribution_vs_with_many_processes]
 memory_count = 9
@@ -96,3 +136,11 @@ ets_grew = 0
 ets_shrunk = 0
 slogan_changed = true
 system_version_changed = true
+schedulers_changed = 0
+dirty_run_queues_changed = 0
+allocators_changed = 0
+allocators_added = 337
+allocators_removed = 0
+atoms_added = 9977
+atoms_removed = 3
+stacks_changed = 0

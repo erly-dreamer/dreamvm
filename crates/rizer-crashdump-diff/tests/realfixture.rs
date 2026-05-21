@@ -9,7 +9,7 @@
 //!   cargo test --test gen_digest -- generate --nocapture --ignored
 
 use rizer_crashdump::from_bytes;
-use rizer_crashdump_diff::{EtsChange, ModuleChange, diff};
+use rizer_crashdump_diff::{EtsChange, ModuleChange, StackChange, diff};
 use serde::Deserialize;
 use std::collections::HashMap;
 
@@ -46,6 +46,14 @@ struct PairDigest {
     ets_shrunk: usize,
     slogan_changed: bool,
     system_version_changed: bool,
+    schedulers_changed: usize,
+    dirty_run_queues_changed: usize,
+    allocators_changed: usize,
+    allocators_added: usize,
+    allocators_removed: usize,
+    atoms_added: usize,
+    atoms_removed: usize,
+    stacks_changed: usize,
 }
 
 fn run_pair_test(name_a: &str, name_b: &str, key: &str, expected: &PairDigest) {
@@ -94,6 +102,11 @@ fn run_pair_test(name_a: &str, name_b: &str, key: &str, expected: &PairDigest) {
         .ets_tables
         .iter()
         .filter(|t| matches!(t.change, EtsChange::Shrunk { .. }))
+        .count();
+    let stacks_changed = d
+        .stack_trace_deltas
+        .iter()
+        .filter(|s| matches!(s.change, StackChange::Diverged { .. }))
         .count();
 
     assert_eq!(
@@ -148,6 +161,45 @@ fn run_pair_test(name_a: &str, name_b: &str, key: &str, expected: &PairDigest) {
     assert_eq!(
         d.header.system_version_changed, expected.system_version_changed,
         "{key}: system_version_changed mismatch"
+    );
+    assert_eq!(
+        d.scheduler_deltas.len(),
+        expected.schedulers_changed,
+        "{key}: schedulers_changed mismatch"
+    );
+    assert_eq!(
+        d.dirty_run_queue_deltas.len(),
+        expected.dirty_run_queues_changed,
+        "{key}: dirty_run_queues_changed mismatch"
+    );
+    assert_eq!(
+        d.allocator_deltas.len(),
+        expected.allocators_changed,
+        "{key}: allocators_changed mismatch"
+    );
+    assert_eq!(
+        d.allocators_added.len(),
+        expected.allocators_added,
+        "{key}: allocators_added mismatch"
+    );
+    assert_eq!(
+        d.allocators_removed.len(),
+        expected.allocators_removed,
+        "{key}: allocators_removed mismatch"
+    );
+    assert_eq!(
+        d.atom_table_delta.added.len(),
+        expected.atoms_added,
+        "{key}: atoms_added mismatch"
+    );
+    assert_eq!(
+        d.atom_table_delta.removed.len(),
+        expected.atoms_removed,
+        "{key}: atoms_removed mismatch"
+    );
+    assert_eq!(
+        stacks_changed, expected.stacks_changed,
+        "{key}: stacks_changed mismatch"
     );
 }
 

@@ -12,7 +12,7 @@
 //!    the swap.
 
 use rizer_crashdump::from_bytes;
-use rizer_crashdump_diff::{EtsChange, ModuleChange, diff};
+use rizer_crashdump_diff::{EtsChange, ModuleChange, StackChange, diff};
 
 fn read_fixture(name: &str) -> Vec<u8> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -76,6 +76,44 @@ fn assert_empty_diff(dump_name: &str) {
         d.ets_tables.is_empty(),
         "{dump_name}: self-diff ets_tables should be empty (got {} entries)",
         d.ets_tables.len()
+    );
+    assert!(
+        d.scheduler_deltas.is_empty(),
+        "{dump_name}: self-diff scheduler_deltas should be empty (got {} entries)",
+        d.scheduler_deltas.len()
+    );
+    assert!(
+        d.dirty_run_queue_deltas.is_empty(),
+        "{dump_name}: self-diff dirty_run_queue_deltas should be empty (got {} entries)",
+        d.dirty_run_queue_deltas.len()
+    );
+    assert!(
+        d.allocator_deltas.is_empty(),
+        "{dump_name}: self-diff allocator_deltas should be empty (got {} entries)",
+        d.allocator_deltas.len()
+    );
+    assert!(
+        d.allocators_added.is_empty(),
+        "{dump_name}: self-diff allocators_added should be empty"
+    );
+    assert!(
+        d.allocators_removed.is_empty(),
+        "{dump_name}: self-diff allocators_removed should be empty"
+    );
+    assert!(
+        d.atom_table_delta.added.is_empty(),
+        "{dump_name}: self-diff atom_table_delta.added should be empty (got {} atoms)",
+        d.atom_table_delta.added.len()
+    );
+    assert!(
+        d.atom_table_delta.removed.is_empty(),
+        "{dump_name}: self-diff atom_table_delta.removed should be empty (got {} atoms)",
+        d.atom_table_delta.removed.len()
+    );
+    assert!(
+        d.stack_trace_deltas.is_empty(),
+        "{dump_name}: self-diff stack_trace_deltas should be empty (got {} entries)",
+        d.stack_trace_deltas.len()
     );
 }
 
@@ -176,6 +214,100 @@ fn swap_invariant_all_pairs() {
     for (i, name_a) in FIXTURE_NAMES.iter().enumerate() {
         for name_b in FIXTURE_NAMES.iter().skip(i + 1) {
             run_swap_invariant(name_a, name_b);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Invariant 3: atom-table added/removed are always disjoint
+//
+// For any pair (a, b), the added and removed atom sets share no members.
+// This is a structural guarantee of BTreeSet::difference semantics.
+// ---------------------------------------------------------------------------
+
+fn assert_atom_sets_disjoint(name_a: &str, name_b: &str) {
+    let bytes_a = read_fixture(name_a);
+    let bytes_b = read_fixture(name_b);
+    let cd_a = from_bytes(&bytes_a).unwrap_or_else(|e| panic!("parse {name_a}: {e}"));
+    let cd_b = from_bytes(&bytes_b).unwrap_or_else(|e| panic!("parse {name_b}: {e}"));
+
+    let d = diff(&cd_a, &cd_b);
+
+    let added: std::collections::HashSet<_> = d
+        .atom_table_delta
+        .added
+        .iter()
+        .map(|a| a.as_str())
+        .collect();
+    let removed: std::collections::HashSet<_> = d
+        .atom_table_delta
+        .removed
+        .iter()
+        .map(|a| a.as_str())
+        .collect();
+
+    let intersection: Vec<_> = added.intersection(&removed).collect();
+    assert!(
+        intersection.is_empty(),
+        "({name_a}, {name_b}): atom added/removed sets are not disjoint: {intersection:?}"
+    );
+}
+
+#[test]
+fn atom_sets_disjoint_all_pairs() {
+    for (i, name_a) in FIXTURE_NAMES.iter().enumerate() {
+        for name_b in FIXTURE_NAMES.iter().skip(i + 1) {
+            assert_atom_sets_disjoint(name_a, name_b);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Invariant 4: stack ProcessAdded(a,b) == ProcessRemoved(b,a)
+//
+// Processes only in b appear as ProcessAdded(a->b) and as ProcessRemoved(b->a).
+// Counts must invert under swap.
+// ---------------------------------------------------------------------------
+
+fn count_stack_by_kind(deltas: &[rizer_crashdump_diff::StackTraceDelta]) -> (usize, usize) {
+    let added = deltas
+        .iter()
+        .filter(|s| matches!(s.change, StackChange::ProcessAdded { .. }))
+        .count();
+    let removed = deltas
+        .iter()
+        .filter(|s| matches!(s.change, StackChange::ProcessRemoved { .. }))
+        .count();
+    (added, removed)
+}
+
+fn assert_stack_inversion(name_a: &str, name_b: &str) {
+    let bytes_a = read_fixture(name_a);
+    let bytes_b = read_fixture(name_b);
+    let cd_a = from_bytes(&bytes_a).unwrap_or_else(|e| panic!("parse {name_a}: {e}"));
+    let cd_b = from_bytes(&bytes_b).unwrap_or_else(|e| panic!("parse {name_b}: {e}"));
+
+    let d_ab = diff(&cd_a, &cd_b);
+    let d_ba = diff(&cd_b, &cd_a);
+
+    let (ab_added, ab_removed) = count_stack_by_kind(&d_ab.stack_trace_deltas);
+    let (ba_added, ba_removed) = count_stack_by_kind(&d_ba.stack_trace_deltas);
+
+    assert_eq!(
+        ab_added, ba_removed,
+        "({name_a}, {name_b}): stack ProcessAdded(a,b) != ProcessRemoved(b,a)"
+    );
+    assert_eq!(
+        ab_removed, ba_added,
+        "({name_a}, {name_b}): stack ProcessRemoved(a,b) != ProcessAdded(b,a)"
+    );
+}
+
+#[test]
+fn stack_inversion_all_pairs() {
+    for (i, name_a) in FIXTURE_NAMES.iter().enumerate() {
+        for name_b in FIXTURE_NAMES.iter().skip(i + 1) {
+            assert_stack_inversion(name_a, name_b);
         }
     }
 }

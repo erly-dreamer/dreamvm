@@ -8,7 +8,9 @@
 //!   - Each `ModuleChange` and `EtsChange` variant is reachable.
 
 use rizer_crashdump::from_bytes;
-use rizer_crashdump_diff::{EtsChange, ModuleChange, diff};
+use rizer_crashdump_diff::{
+    DirtyRunQueueKind, EtsChange, ModuleChange, StackChange, StatChange, diff,
+};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -64,6 +66,14 @@ fn identity_minimal_dump_is_empty() {
     assert!(d.modules.is_empty());
     assert!(d.spawned_as.is_empty());
     assert!(d.ets_tables.is_empty());
+    assert!(d.scheduler_deltas.is_empty());
+    assert!(d.dirty_run_queue_deltas.is_empty());
+    assert!(d.allocator_deltas.is_empty());
+    assert!(d.allocators_added.is_empty());
+    assert!(d.allocators_removed.is_empty());
+    assert!(d.atom_table_delta.added.is_empty());
+    assert!(d.atom_table_delta.removed.is_empty());
+    assert!(d.stack_trace_deltas.is_empty());
 }
 
 // ---------------------------------------------------------------------------
@@ -807,4 +817,524 @@ fn spawned_as_sorted_ascending_by_mfa() {
     assert_eq!(d.spawned_as.len(), 2);
     assert_eq!(d.spawned_as[0].mfa, "alpha:start/0");
     assert_eq!(d.spawned_as[1].mfa, "zebra:run/0");
+}
+
+// ---------------------------------------------------------------------------
+// Scheduler axis (Axis 1)
+// ---------------------------------------------------------------------------
+
+/// Build a scheduler section body with the given run-queue lengths.
+///
+/// Format verified against `=scheduler:N` from the committed fixtures and
+/// `crates/rizer-crashdump/src/parse/scheduler.rs`.
+fn make_scheduler_section(
+    id: u32,
+    normal: u32,
+    max: u32,
+    high: u32,
+    low: u32,
+    port: u32,
+) -> String {
+    format!(
+        "=scheduler:{id}\n\
+         Scheduler Sleep Info Flags: \n\
+         Scheduler Sleep Info Aux Work: \n\
+         Current Port: \n\
+         Run Queue Max Length: {max}\n\
+         Run Queue High Length: {high}\n\
+         Run Queue Normal Length: {normal}\n\
+         Run Queue Low Length: {low}\n\
+         Run Queue Port Length: {port}\n\
+         Run Queue Flags: \n\
+         Current Process: \n"
+    )
+}
+
+/// Build a dirty_cpu_run_queue or dirty_io_run_queue section.
+fn make_dirty_run_queue_section(kind: &str, normal: u32, max: u32) -> String {
+    format!(
+        "={kind}\n\
+         Run Queue Max Length: {max}\n\
+         Run Queue High Length: 0\n\
+         Run Queue Normal Length: {normal}\n\
+         Run Queue Low Length: 0\n\
+         Run Queue Port Length: 0\n\
+         Run Queue Flags: OUT_OF_WORK\n"
+    )
+}
+
+#[test]
+fn scheduler_normal_length_changed() {
+    // Scheduler 1: normal_length goes from 0 to 3.
+    let body_a = make_scheduler_section(1, 0, 0, 0, 0, 0);
+    let body_b = make_scheduler_section(1, 3, 0, 0, 0, 0);
+
+    let bytes_a = build_dump(&body_a);
+    let bytes_b = build_dump(&body_b);
+
+    let cd_a = from_bytes(&bytes_a).expect("parse a");
+    let cd_b = from_bytes(&bytes_b).expect("parse b");
+    let d = diff(&cd_a, &cd_b);
+
+    assert_eq!(d.scheduler_deltas.len(), 1);
+    let sd = &d.scheduler_deltas[0];
+    assert_eq!(sd.scheduler_id, 1);
+    assert_eq!(sd.normal_delta, 3, "normal_delta should be 3");
+    assert_eq!(sd.max_delta, 0);
+    assert_eq!(sd.high_delta, 0);
+    assert_eq!(sd.low_delta, 0);
+    assert_eq!(sd.port_delta, 0);
+}
+
+#[test]
+fn scheduler_no_delta_when_identical() {
+    let body = make_scheduler_section(1, 0, 0, 0, 0, 0);
+    let bytes = build_dump(&body);
+    let cd = from_bytes(&bytes).expect("parse");
+    let d = diff(&cd, &cd);
+    assert!(
+        d.scheduler_deltas.is_empty(),
+        "self-diff: no scheduler deltas"
+    );
+}
+
+#[test]
+fn scheduler_sorted_ascending_by_id() {
+    // Schedulers 5 and 2 both change; expect sorted output (2, 5).
+    let body_a = format!(
+        "{}{}",
+        make_scheduler_section(5, 0, 0, 0, 0, 0),
+        make_scheduler_section(2, 0, 0, 0, 0, 0),
+    );
+    let body_b = format!(
+        "{}{}",
+        make_scheduler_section(5, 2, 0, 0, 0, 0),
+        make_scheduler_section(2, 1, 0, 0, 0, 0),
+    );
+
+    let bytes_a = build_dump(&body_a);
+    let bytes_b = build_dump(&body_b);
+
+    let cd_a = from_bytes(&bytes_a).expect("parse a");
+    let cd_b = from_bytes(&bytes_b).expect("parse b");
+    let d = diff(&cd_a, &cd_b);
+
+    assert_eq!(d.scheduler_deltas.len(), 2);
+    assert_eq!(
+        d.scheduler_deltas[0].scheduler_id, 2,
+        "should sort ascending by id"
+    );
+    assert_eq!(d.scheduler_deltas[1].scheduler_id, 5);
+}
+
+#[test]
+fn dirty_cpu_run_queue_normal_length_changed() {
+    let body_a = make_dirty_run_queue_section("dirty_cpu_run_queue", 0, 0);
+    let body_b = make_dirty_run_queue_section("dirty_cpu_run_queue", 2, 0);
+
+    let bytes_a = build_dump(&body_a);
+    let bytes_b = build_dump(&body_b);
+
+    let cd_a = from_bytes(&bytes_a).expect("parse a");
+    let cd_b = from_bytes(&bytes_b).expect("parse b");
+    let d = diff(&cd_a, &cd_b);
+
+    assert_eq!(d.dirty_run_queue_deltas.len(), 1);
+    let drq = &d.dirty_run_queue_deltas[0];
+    assert_eq!(drq.queue_type, DirtyRunQueueKind::Cpu);
+    assert_eq!(drq.normal_delta, 2);
+    assert_eq!(drq.max_delta, 0);
+}
+
+#[test]
+fn dirty_io_run_queue_max_length_changed() {
+    let body_a = make_dirty_run_queue_section("dirty_io_run_queue", 0, 0);
+    let body_b = make_dirty_run_queue_section("dirty_io_run_queue", 0, 5);
+
+    let bytes_a = build_dump(&body_a);
+    let bytes_b = build_dump(&body_b);
+
+    let cd_a = from_bytes(&bytes_a).expect("parse a");
+    let cd_b = from_bytes(&bytes_b).expect("parse b");
+    let d = diff(&cd_a, &cd_b);
+
+    assert_eq!(d.dirty_run_queue_deltas.len(), 1);
+    let drq = &d.dirty_run_queue_deltas[0];
+    assert_eq!(drq.queue_type, DirtyRunQueueKind::Io);
+    assert_eq!(drq.max_delta, 5);
+    assert_eq!(drq.normal_delta, 0);
+}
+
+#[test]
+fn dirty_run_queue_no_delta_when_identical() {
+    let body = make_dirty_run_queue_section("dirty_cpu_run_queue", 0, 0);
+    let bytes = build_dump(&body);
+    let cd = from_bytes(&bytes).expect("parse");
+    let d = diff(&cd, &cd);
+    assert!(
+        d.dirty_run_queue_deltas.is_empty(),
+        "self-diff: no dirty run queue deltas"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Allocator axis (Axis 2)
+// ---------------------------------------------------------------------------
+
+/// Build an allocator section. `stats` is a slice of `(key, value)` pairs
+/// to emit as stat lines (not option or versions lines).
+///
+/// Format verified against `=allocator:Name` from the committed fixtures and
+/// `crates/rizer-crashdump/src/parse/allocator.rs`.
+fn make_allocator_section(name: &str, stats: &[(&str, &str)]) -> String {
+    let stat_lines: String = stats.iter().map(|(k, v)| format!("{k}: {v}\n")).collect();
+    format!("=allocator:{name}\n{stat_lines}")
+}
+
+#[test]
+fn allocator_numeric_stat_changed() {
+    // temp_alloc[0]: one stat changes from 10 to 42 (both parse as i64).
+    let body_a = make_allocator_section("temp_alloc[0]", &[("mbcs carriers", "10")]);
+    let body_b = make_allocator_section("temp_alloc[0]", &[("mbcs carriers", "42")]);
+
+    let bytes_a = build_dump(&body_a);
+    let bytes_b = build_dump(&body_b);
+
+    let cd_a = from_bytes(&bytes_a).expect("parse a");
+    let cd_b = from_bytes(&bytes_b).expect("parse b");
+    let d = diff(&cd_a, &cd_b);
+
+    assert_eq!(d.allocator_deltas.len(), 1, "expected one allocator delta");
+    let ad = &d.allocator_deltas[0];
+    assert_eq!(ad.name, "temp_alloc[0]");
+    assert_eq!(ad.stat_changes.len(), 1);
+    let sc = &ad.stat_changes[0];
+    assert_eq!(sc.key, "mbcs carriers");
+    assert!(
+        matches!(sc.change, StatChange::Numeric { from: 10, to: 42 }),
+        "expected Numeric(10->42), got {:?}",
+        sc.change
+    );
+}
+
+#[test]
+fn allocator_text_stat_changed() {
+    // A stat with a non-integer value changes text.
+    let body_a = make_allocator_section("sys_alloc", &[("status", "online")]);
+    let body_b = make_allocator_section("sys_alloc", &[("status", "degraded")]);
+
+    let bytes_a = build_dump(&body_a);
+    let bytes_b = build_dump(&body_b);
+
+    let cd_a = from_bytes(&bytes_a).expect("parse a");
+    let cd_b = from_bytes(&bytes_b).expect("parse b");
+    let d = diff(&cd_a, &cd_b);
+
+    let ad = d.allocator_deltas.iter().find(|a| a.name == "sys_alloc");
+    assert!(ad.is_some(), "expected allocator delta for sys_alloc");
+    let sc = &ad.unwrap().stat_changes[0];
+    assert!(
+        matches!(
+            &sc.change,
+            StatChange::Text { from, to } if from == "online" && to == "degraded"
+        ),
+        "expected Text change, got {:?}",
+        sc.change
+    );
+}
+
+#[test]
+fn allocator_added_in_b() {
+    // Allocator present only in b.
+    let body_b = make_allocator_section("new_alloc", &[("mbcs carriers", "5")]);
+
+    let bytes_a = minimal_dump();
+    let bytes_b = build_dump(&body_b);
+
+    let cd_a = from_bytes(&bytes_a).expect("parse a");
+    let cd_b = from_bytes(&bytes_b).expect("parse b");
+    let d = diff(&cd_a, &cd_b);
+
+    assert!(
+        d.allocators_added.contains(&"new_alloc".to_string()),
+        "expected new_alloc in allocators_added"
+    );
+    assert!(d.allocators_removed.is_empty());
+}
+
+#[test]
+fn allocator_removed_in_b() {
+    // Allocator present only in a.
+    let body_a = make_allocator_section("old_alloc", &[("mbcs carriers", "5")]);
+
+    let bytes_a = build_dump(&body_a);
+    let bytes_b = minimal_dump();
+
+    let cd_a = from_bytes(&bytes_a).expect("parse a");
+    let cd_b = from_bytes(&bytes_b).expect("parse b");
+    let d = diff(&cd_a, &cd_b);
+
+    assert!(
+        d.allocators_removed.contains(&"old_alloc".to_string()),
+        "expected old_alloc in allocators_removed"
+    );
+    assert!(d.allocators_added.is_empty());
+}
+
+#[test]
+fn allocator_no_delta_when_identical() {
+    let body = make_allocator_section("temp_alloc[0]", &[("mbcs carriers", "10")]);
+    let bytes = build_dump(&body);
+    let cd = from_bytes(&bytes).expect("parse");
+    let d = diff(&cd, &cd);
+    assert!(
+        d.allocator_deltas.is_empty(),
+        "self-diff: no allocator deltas"
+    );
+    assert!(d.allocators_added.is_empty());
+    assert!(d.allocators_removed.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Atom-table axis (Axis 3)
+// ---------------------------------------------------------------------------
+
+/// Build an atoms section with extra atoms beyond the two in dump_prefix().
+///
+/// The dump_prefix already includes `=atoms\nnonode@nohost\nok\n` with
+/// `Atoms: 2` in the header. For unit tests we want to change the atom set;
+/// we override the full dump rather than using build_dump() here, because
+/// the header's `Atoms:` count and the `=atoms` body must agree.
+fn build_dump_with_atoms(atom_names: &[&str]) -> Vec<u8> {
+    let count = atom_names.len();
+    let atom_lines: String = atom_names.iter().map(|a| format!("{a}\n")).collect();
+    let dump = format!(
+        "=erl_crash_dump:0.5\n\
+         Mon Jan  1 00:00:00 2025\n\
+         Slogan: test crash\n\
+         System version: Erlang/OTP 28 [erts-16.2]\n\
+         Taints: \n\
+         Atoms: {count}\n\
+         Calling Thread: scheduler:1\n\
+         =no_distribution\n\
+         =memory\n\
+         total: 1000\n\
+         processes: 100\n\
+         =atoms\n\
+         {atom_lines}\
+         =end\n"
+    );
+    dump.into_bytes()
+}
+
+#[test]
+fn atom_table_atom_added_in_b() {
+    // a has {nonode@nohost, ok}; b adds "my_app".
+    let bytes_a = build_dump_with_atoms(&["nonode@nohost", "ok"]);
+    let bytes_b = build_dump_with_atoms(&["nonode@nohost", "ok", "my_app"]);
+
+    let cd_a = from_bytes(&bytes_a).expect("parse a");
+    let cd_b = from_bytes(&bytes_b).expect("parse b");
+    let d = diff(&cd_a, &cd_b);
+
+    assert_eq!(d.atom_table_delta.added.len(), 1, "expected 1 added atom");
+    assert_eq!(d.atom_table_delta.added[0].as_str(), "my_app");
+    assert!(d.atom_table_delta.removed.is_empty());
+}
+
+#[test]
+fn atom_table_atom_removed_in_b() {
+    // a has {nonode@nohost, ok, old_atom}; b drops old_atom.
+    let bytes_a = build_dump_with_atoms(&["nonode@nohost", "ok", "old_atom"]);
+    let bytes_b = build_dump_with_atoms(&["nonode@nohost", "ok"]);
+
+    let cd_a = from_bytes(&bytes_a).expect("parse a");
+    let cd_b = from_bytes(&bytes_b).expect("parse b");
+    let d = diff(&cd_a, &cd_b);
+
+    assert_eq!(
+        d.atom_table_delta.removed.len(),
+        1,
+        "expected 1 removed atom"
+    );
+    assert_eq!(d.atom_table_delta.removed[0].as_str(), "old_atom");
+    assert!(d.atom_table_delta.added.is_empty());
+}
+
+#[test]
+fn atom_table_no_delta_when_identical() {
+    let bytes = build_dump_with_atoms(&["nonode@nohost", "ok"]);
+    let cd = from_bytes(&bytes).expect("parse");
+    let d = diff(&cd, &cd);
+    assert!(
+        d.atom_table_delta.added.is_empty(),
+        "self-diff: no atoms added"
+    );
+    assert!(
+        d.atom_table_delta.removed.is_empty(),
+        "self-diff: no atoms removed"
+    );
+}
+
+#[test]
+fn atom_table_added_and_removed_are_disjoint() {
+    // Structural invariant: the two sets should always be disjoint.
+    let bytes_a = build_dump_with_atoms(&["nonode@nohost", "ok", "alpha"]);
+    let bytes_b = build_dump_with_atoms(&["nonode@nohost", "ok", "beta"]);
+
+    let cd_a = from_bytes(&bytes_a).expect("parse a");
+    let cd_b = from_bytes(&bytes_b).expect("parse b");
+    let d = diff(&cd_a, &cd_b);
+
+    let added_set: std::collections::HashSet<_> = d
+        .atom_table_delta
+        .added
+        .iter()
+        .map(|a| a.as_str())
+        .collect();
+    let removed_set: std::collections::HashSet<_> = d
+        .atom_table_delta
+        .removed
+        .iter()
+        .map(|a| a.as_str())
+        .collect();
+
+    let intersection: Vec<_> = added_set.intersection(&removed_set).collect();
+    assert!(
+        intersection.is_empty(),
+        "added and removed sets must be disjoint; intersection: {intersection:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Stack-trace axis (Axis 4)
+// ---------------------------------------------------------------------------
+
+/// Build a proc_stack section for a given pid with given MFA frames.
+///
+/// Format verified against `=proc_stack:Pid` in the committed fixtures and
+/// `crates/rizer-crashdump/src/parse/proc_stack.rs`. Each MFA frame is
+/// emitted as `<hex_addr>:SReturn addr 0x0 (<mfa>)`. A sentinel
+/// `<terminate process normally>` line is appended to match real dumps.
+fn make_proc_stack_section(pid: &str, mfas: &[&str]) -> String {
+    let mut lines = format!("=proc_stack:{pid}\n");
+    for (i, mfa) in mfas.iter().enumerate() {
+        // Use a synthetic address; the parser only requires "0x...:" prefix.
+        lines.push_str(&format!("0x{i:016x}:SReturn addr 0x0 ({mfa})\n"));
+    }
+    // Append sentinel line (non-MFA, so it is dropped during normalisation).
+    lines.push_str(&format!(
+        "0x{:016x}:SReturn addr 0x0 (<terminate process normally>)\n",
+        mfas.len()
+    ));
+    lines
+}
+
+#[test]
+fn stack_trace_diverged_when_frames_differ() {
+    // Process <0.1.0> has different frames in each dump.
+    let body_a = make_proc_stack_section("<0.1.0>", &["lists:foldl/3 + 24", "mymod:run/0 + 8"]);
+    let body_b = make_proc_stack_section("<0.1.0>", &["lists:map/2 + 4"]);
+
+    let bytes_a = build_dump(&body_a);
+    let bytes_b = build_dump(&body_b);
+
+    let cd_a = from_bytes(&bytes_a).expect("parse a");
+    let cd_b = from_bytes(&bytes_b).expect("parse b");
+    let d = diff(&cd_a, &cd_b);
+
+    let stk = d
+        .stack_trace_deltas
+        .iter()
+        .find(|s| s.pid.to_string().contains(".1.0>"));
+    assert!(stk.is_some(), "expected stack trace delta for <0.1.0>");
+    let stk = stk.unwrap();
+    // Offsets must be stripped: "lists:foldl/3 + 24" -> "lists:foldl/3"
+    if let StackChange::Diverged { from, to } = &stk.change {
+        assert_eq!(from, &["lists:foldl/3", "mymod:run/0"]);
+        assert_eq!(to, &["lists:map/2"]);
+    } else {
+        panic!("expected Diverged, got {:?}", stk.change);
+    }
+}
+
+#[test]
+fn stack_trace_process_added() {
+    // Process present only in b.
+    let body_b = make_proc_stack_section("<0.2.0>", &["init:loop/0"]);
+
+    let bytes_a = minimal_dump();
+    let bytes_b = build_dump(&body_b);
+
+    let cd_a = from_bytes(&bytes_a).expect("parse a");
+    let cd_b = from_bytes(&bytes_b).expect("parse b");
+    let d = diff(&cd_a, &cd_b);
+
+    let stk = d
+        .stack_trace_deltas
+        .iter()
+        .find(|s| s.pid.to_string().contains(".2.0>"));
+    assert!(stk.is_some(), "expected stack trace delta for <0.2.0>");
+    assert!(
+        matches!(&stk.unwrap().change, StackChange::ProcessAdded { frames } if frames == &["init:loop/0"]),
+        "expected ProcessAdded with frames=[\"init:loop/0\"], got {:?}",
+        stk.unwrap().change
+    );
+}
+
+#[test]
+fn stack_trace_process_removed() {
+    // Process present only in a.
+    let body_a = make_proc_stack_section("<0.3.0>", &["gen_server:loop/7"]);
+
+    let bytes_a = build_dump(&body_a);
+    let bytes_b = minimal_dump();
+
+    let cd_a = from_bytes(&bytes_a).expect("parse a");
+    let cd_b = from_bytes(&bytes_b).expect("parse b");
+    let d = diff(&cd_a, &cd_b);
+
+    let stk = d
+        .stack_trace_deltas
+        .iter()
+        .find(|s| s.pid.to_string().contains(".3.0>"));
+    assert!(stk.is_some(), "expected stack trace delta for <0.3.0>");
+    assert!(
+        matches!(&stk.unwrap().change, StackChange::ProcessRemoved { frames } if frames == &["gen_server:loop/7"]),
+        "expected ProcessRemoved, got {:?}",
+        stk.unwrap().change
+    );
+}
+
+#[test]
+fn stack_trace_no_delta_when_identical() {
+    let body = make_proc_stack_section("<0.1.0>", &["lists:foldl/3 + 24"]);
+    let bytes = build_dump(&body);
+    let cd = from_bytes(&bytes).expect("parse");
+    let d = diff(&cd, &cd);
+    assert!(
+        d.stack_trace_deltas.is_empty(),
+        "self-diff: no stack trace deltas"
+    );
+}
+
+#[test]
+fn stack_trace_offset_stripped_from_mfa() {
+    // "lists:foldl/3 + 24" normalises to "lists:foldl/3" in both sides;
+    // different offsets alone must NOT produce a Diverged entry.
+    let body_a = make_proc_stack_section("<0.1.0>", &["lists:foldl/3 + 24"]);
+    let body_b = make_proc_stack_section("<0.1.0>", &["lists:foldl/3 + 48"]);
+
+    let bytes_a = build_dump(&body_a);
+    let bytes_b = build_dump(&body_b);
+
+    let cd_a = from_bytes(&bytes_a).expect("parse a");
+    let cd_b = from_bytes(&bytes_b).expect("parse b");
+    let d = diff(&cd_a, &cd_b);
+
+    assert!(
+        d.stack_trace_deltas.is_empty(),
+        "different offsets only -> no stack delta; got {:?}",
+        d.stack_trace_deltas
+    );
 }
