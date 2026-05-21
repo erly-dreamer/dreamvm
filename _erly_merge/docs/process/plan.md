@@ -127,21 +127,30 @@ this loop. See *Last completed*.)
   duplication, ADR-0010 misapplication. Trigger a pass on demand
   (the doc-drift this session -- three scope docs overstating undone
   work -- is exactly what axis 1 catches).
-- **rizer-erldist must-build backlog (toward ready).** The
-  scrub reclassified four in-domain features from "deferred" to
-  must-build-before-ready (now in the crate's pending-
-  implementation section): dynamic node names (DFLAG_NAME_ME
-  initiation -- needs probe-side `'named:'` fixture capture plus
-  the identity-update wiring the acceptor-side path is missing),
-  the inflight traffic-capture hook (ship the obvious
-  `Send + Sync` callback; consumer owns buffering), full
-  mandatory-flag-set enforcement (DFLAG_DIST_MANDATORY_25 +
-  V4_NC), and ALTACT_SIG_SEND (op 37, OTP 28+, in range). The
-  encode-direction differential oracle (Open Q10) is the
-  test-discipline half. erldist cannot claim `ready` until this
-  set lands; FRAGMENTS stays a legitimate expensive-but-bounded
-  deferral, and the typed TraceToken is out-of-domain
-  (-> future `rizer-seqtrace`).
+- **rizer-erldist is DISHONESTLY `ready` -- top integrity priority.**
+  Its scope doc says `Status: ready (v0.1)` but carries an explicit
+  "In-domain, not yet implemented (**must land before ready**)"
+  subsection with four items, each with stated reasons the doc *itself*
+  rebuts as non-blockers: (1) **dynamic node names** (DFLAG_NAME_ME
+  initiation -- and the acceptor-side path has a *latent bug*: it does
+  not update `self.local` after a name is granted); (2) **ALTACT_SIG_SEND**
+  (op 37, OTP 28+, in range; currently surfaced as `UnsupportedOp`);
+  (3) the **inflight traffic-capture hook** (ship the obvious `Send + Sync`
+  callback; consumer owns buffering); (4) **full mandatory-flag-set
+  enforcement** (DFLAG_DIST_MANDATORY_25 + V4_NC). These are genuinely
+  must-build (the doc's own deferral reasons are "undone work / shape
+  costume", not blockers), so a *foundational protocol crate* is falsely
+  `ready`. **The new coherence gate MISSES this** -- the items live under
+  `## Currently implemented / Pending implementation`, not the
+  `### Must build before ready` heading the gate keys on (verified: only
+  erldist evades this way). Next step is a coupled chunk: build the four
+  items (+ fix the DFLAG_NAME_ME latent bug; needs OTP `'named:'` fixture
+  capture), THEN broaden `check-roadmap-status` to also catch the
+  marker-phrase ("must land/build before ready") form so the heading-
+  convention blind spot can't recur. Broadening the gate before erldist
+  is honest would (correctly) red the build. The encode-direction oracle
+  (Open Q10) is the test-discipline half; FRAGMENTS stays a bounded
+  deferral; the typed TraceToken is out-of-domain (-> `rizer-seqtrace`).
 - **Encode-direction differential oracle (rizer-erldist +
   rizer-rpc).** ADR-0008 audit found these two are the only
   live-encoder crates whose oracle is decode-direction-only
@@ -156,19 +165,23 @@ this loop. See *Last completed*.)
   bounded (the canon machinery doesn't exist yet). Interim
   mitigation: erldist hand-asserted byte tests, rpc structural
   assertions. Recorded as erldist Open Q10 + rpc Open Q5.
-- **Shared `-live` RPC-client base (~18 crates).** The `-live`
-  clients each duplicate the RPC-client pattern (own
-  `DEFAULT_RPC_TIMEOUT`, own client struct/options) with no shared
-  base -- template-propagation. Two in-domain gaps land there
-  rather than as blind 18x field-adds: a per-instance configurable
-  `rpc_timeout: Duration` (decided shape; OTP's
-  per-call-with-default idiom -- `rpc:call/5` per-call override is a
-  deferred refinement with a real trigger), and the duplicated
-  async-drive-loop + error-mapping. Forcing function met; needs a
-  design pass (what abstraction: a `LiveClient` core + per-crate
-  typed wrappers?), not a rushed extraction. NB: `NodePeerHandle`
-  (ADR-0025) is the *Node-bound* driver; this base is the
-  *standalone* one -- relate the two when designing.
+- **Shared `-live` RPC-client base (`rizer-rpc-live`).** See *Now* for
+  the authoritative description (the 17/19 survey + the `LiveClient<A>` /
+  `LiveError`-trait shape). NB still applies: `NodePeerHandle` (ADR-0025)
+  is the *Node-bound* driver, this base is the *standalone* one --
+  relate them when designing; and per-instance `rpc_timeout` lands here.
+- **OTP-`inet_tls` inbound differential test (rizer-node).** Deferred:
+  the TLS-accept path is proven by a real rizer-TLS-client loopback test
+  and the TLS/dist protocol is OTP-validated in `rizer-erldist-tls-blocking`,
+  but an OTP-peer-dials-in-over-`inet_tls` differential needs TLS-dist
+  OTP-node support in `rizer-otp-harness` (its own infra task). Trigger:
+  that harness support lands. (In the rizer-node scope doc's Deferred.)
+- **`api_funs` provenance (rizer-app-resource).** The `ApiSurface` typed
+  shape shipped, but `api_funs` was not found anywhere in OTP-29 source
+  (no `xref_parser.erl`, no `.app` references); origin unresolved.
+  Recorded in the crate's Open questions. Low-priority: confirm whether
+  it is a real (older-OTP / rebar3 / third-party) property or should be
+  dropped.
 - **OTP 29 adoption (supported range 26-29).** Policy decision:
   rizer supports OTP 26-29 and fixes whatever surfaces from 29.
   Reactive fixes flow from the BEAM-fidelity audit (which now
