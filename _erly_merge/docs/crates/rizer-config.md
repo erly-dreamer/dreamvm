@@ -267,17 +267,27 @@ OTP's `check_conf_sys/4`:
   env vars do so post-parse.
 - **Salsa, async, logging.** ADRs 0002 / 0003.
 
-### Deferred (with engineering reason)
+### Must build before ready
 
-- **`SysConfig::resolved_with` helper.** A method
-  `resolved_with(&self, resolver: &dyn IncludeResolver)` that
-  walks include directives and returns a flattened
-  `merged_env` is a natural follow-on. v0.1 surfaces includes
-  as typed entries; consumers writing the resolver pattern is
-  ergonomic. *Engineering reason:* the resolver shape needs at
-  least one consumer to validate (filesystem-relative? URL
-  relative? bytes-by-id?); designing in advance risks shipping
-  a trait nobody wants.
+- **`sys.config` include resolution (`SysConfig::resolved_with`
+  or equivalent).** OTP's `check_conf_sys/4` resolves string-
+  include entries filesystem-relative to the directory that
+  contains the sys.config file (`filename:dirname/1` of the
+  config path, per `~/github/erlang/otp/lib/kernel/src/config.erl`
+  lines 1979-2005). This is load-bearing for any release-config
+  analysis that spans multiple app config files included from a
+  root sys.config: without include resolution the `merged_env`
+  is incomplete and callers cannot correctly compute the full
+  application environment. The resolution shape is dictated by
+  OTP: filesystem-relative includes re-parse the included file
+  via the same `parse_sys_config` path. A sans-io design
+  surfaces the flattened result via a caller-supplied resolver
+  callback (takes a path string, returns bytes), keeping the
+  crate sans-io while making filesystem-based resolution a
+  thin wrapper at the call site. Lands before the crate ships
+  ready.
+
+### Deferred (with engineering reason)
 - **vm.args `-erl_args` boundary.** OTP's `erl` accepts
   `-extra <args>` and `-erl_args` boundary markers that change
   how subsequent tokens are dispatched. v0.1 surfaces these as
