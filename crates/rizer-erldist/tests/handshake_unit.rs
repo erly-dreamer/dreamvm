@@ -1770,3 +1770,197 @@ fn acceptor_missing_mandatory_flag_sends_not_allowed_before_failure() {
 
     assert!(matches!(hs.state(), HandshakeState::Failed(_)));
 }
+
+// ---------------------------------------------------------------------------
+// Finding 1: into_connection_with_remainder preserves post-handshake bytes
+// ---------------------------------------------------------------------------
+
+/// `into_connection_with_remainder` must return buffered bytes that arrived
+/// alongside the final `challenge_ack` frame.
+///
+/// Scenario: a post-handshake dist tick frame [0,0,0,0] is pipelined in the
+/// same delivery as `challenge_ack`.  The state machine transitions to
+/// `Complete` after consuming the ack, but the extra bytes remain in its
+/// internal buffer.  `into_connection_with_remainder` must return those bytes
+/// so the caller can feed them into the `Connection` instead of discarding
+/// them silently.
+///
+/// Fail-when-reverted: if the implementation reverts to `into_connection`
+/// (which drops the buffer), `remainder.len()` would be 0 and the assert
+/// below would fail.
+#[test]
+fn into_connection_with_remainder_returns_buffered_bytes() {
+    let cookie = "testcookie";
+    let initiator_challenge: u32 = 42;
+    let acceptor_challenge: u32 = 99;
+    let acceptor_creation: u32 = 7;
+
+    let (mut hs, _) = Handshake::with_initiate_challenge(
+        local_identity("local@host", 1, HandshakeRole::Initiator),
+        node("peer@host"),
+        cookie,
+        1,
+        initiator_challenge,
+    );
+
+    hs.feed_bytes(&build_status(b"ok"));
+    hs.feed_bytes(&build_send_challenge(
+        DFlags::default().bits(),
+        acceptor_challenge,
+        acceptor_creation,
+        "peer@host",
+    ));
+
+    // Build challenge_ack.
+    let ack_digest = test_digest(cookie, initiator_challenge);
+    let ack_frame = build_challenge_ack(&ack_digest);
+
+    // A post-handshake tick frame pipelined immediately after challenge_ack.
+    // Post-handshake tick frame is a 4-byte body of zeroes with a 4-byte
+    // length prefix of zero: [0, 0, 0, 0].
+    let tick_frame: &[u8] = &[0u8, 0, 0, 0];
+
+    // Deliver both in the same feed_bytes call, simulating TCP coalescing.
+    let mut combined = ack_frame.clone();
+    combined.extend_from_slice(tick_frame);
+
+    let events = hs.feed_bytes(&combined);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, HandshakeEvent::HandshakeComplete { .. })),
+        "HandshakeComplete should fire; got {events:?}"
+    );
+    assert!(matches!(hs.state(), HandshakeState::Complete));
+
+    let (_, remainder) = hs
+        .into_connection_with_remainder()
+        .expect("handshake is Complete");
+
+    assert_eq!(
+        remainder, tick_frame,
+        "remainder must contain the pipelined post-handshake bytes; got {remainder:?}"
+    );
+}
+
+/// `into_connection_with_remainder` returns an empty remainder when no bytes
+/// were buffered beyond the final handshake frame.
+#[test]
+fn into_connection_with_remainder_empty_when_no_extra_bytes() {
+    let cookie = "testcookie";
+    let initiator_challenge: u32 = 42;
+    let acceptor_challenge: u32 = 99;
+    let acceptor_creation: u32 = 7;
+
+    let (mut hs, _) = Handshake::with_initiate_challenge(
+        local_identity("local@host", 1, HandshakeRole::Initiator),
+        node("peer@host"),
+        cookie,
+        1,
+        initiator_challenge,
+    );
+
+    hs.feed_bytes(&build_status(b"ok"));
+    hs.feed_bytes(&build_send_challenge(
+        DFlags::default().bits(),
+        acceptor_challenge,
+        acceptor_creation,
+        "peer@host",
+    ));
+    let ack_digest = test_digest(cookie, initiator_challenge);
+    hs.feed_bytes(&build_challenge_ack(&ack_digest));
+
+    assert!(matches!(hs.state(), HandshakeState::Complete));
+
+    let (_, remainder) = hs
+        .into_connection_with_remainder()
+        .expect("handshake is Complete");
+
+    assert!(
+        remainder.is_empty(),
+        "no extra bytes were fed; remainder must be empty, got {remainder:?}"
+    );
+}
+
+/// `into_connection_with_remainder` returns `Err` when the handshake is not
+/// yet complete, boxing the `Handshake` so the caller can continue feeding bytes.
+#[test]
+fn into_connection_with_remainder_returns_err_when_incomplete() {
+    let (hs, _) = Handshake::with_initiate_challenge(
+        local_identity("local@host", 1, HandshakeRole::Initiator),
+        node("peer@host"),
+        "cookie",
+        1,
+        42,
+    );
+    let result = hs.into_connection_with_remainder();
+    assert!(
+        result.is_err(),
+        "incomplete handshake must return Err from into_connection_with_remainder"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Finding 3: expand_mandatory_25_flag applied before intersection
+// (manual acceptor path -- unit test at the rizer-erldist level)
+// ---------------------------------------------------------------------------
+
+/// A peer that sends only `DFLAG_MANDATORY_25_DIGEST` (without the individual
+/// flags) must have those flags expanded before the local & peer AND is applied.
+/// This is the state-machine path; the manual-acceptor tests are in
+/// rizer-erldist-blocking/tests/unit.rs.
+///
+/// This test is distinct from `mandatory_25_digest_expands_before_negotiation`
+/// in that it focuses on a PEER that ONLY sends the digest shorthand -- no
+/// individual mandatory-25 flags at all -- and verifies the negotiated set
+/// includes individual flags like `BigCreation`.
+///
+/// Fail-when-reverted: if `expand_mandatory_25_flag` is not applied before the
+/// AND in `negotiated_flags()`, the individual bits would be absent from the
+/// peer's raw flag set and would be AND-ed away.
+#[test]
+fn expand_mandatory_25_applied_before_intersection_state_machine() {
+    let cookie = "cookiex";
+
+    // Peer sends only MANDATORY_25_DIGEST + the two individually-required
+    // flags (Handshake23 + UnlinkId) so mandatory-flag validation passes.
+    // BigCreation is NOT set explicitly -- it must appear via expansion.
+    let peer_flags_raw = DFlag::Mandatory25Digest.bits()
+        | DFlag::Handshake23.bits()
+        | DFlag::UnlinkId.bits()
+        | DFlag::V4Nc.bits();
+
+    let local_id = local_identity("local@host", 1, HandshakeRole::Initiator);
+    let peer_name = node("peer@host");
+
+    let (mut hs, _) = Handshake::with_initiate_challenge(local_id, peer_name, cookie, 1, 0x1234);
+
+    hs.feed_bytes(&build_status(b"ok"));
+
+    let challenge_frame = build_send_challenge(peer_flags_raw, 0x5678, 3, "peer@host");
+    let _events = hs.feed_bytes(&challenge_frame);
+    // State machine proceeds to AwaitingChallengeAck (peer flags are valid
+    // after expansion; mandatory flags Handshake23 + UnlinkId are present).
+
+    // Now feed the ack to reach Complete.
+    let ack_digest = test_digest(cookie, 0x1234);
+    let ack_frame = build_challenge_ack(&ack_digest);
+    let events = hs.feed_bytes(&ack_frame);
+
+    let negotiated = events
+        .iter()
+        .find_map(|e| match e {
+            HandshakeEvent::HandshakeComplete {
+                negotiated_flags, ..
+            } => Some(*negotiated_flags),
+            _ => None,
+        })
+        .expect("HandshakeComplete should fire");
+
+    assert!(
+        negotiated.contains(DFlag::BigCreation),
+        "BigCreation (in MANDATORY_DFLAGS_25 expansion set) must be present \
+         in the negotiated flags when peer sends only MANDATORY_25_DIGEST; \
+         negotiated = {negotiated:?}"
+    );
+}

@@ -468,6 +468,43 @@ impl Handshake {
         events
     }
 
+    /// Consume the handshake and return the post-handshake [`Connection`]
+    /// driver together with any bytes that were buffered beyond the final
+    /// handshake frame.
+    ///
+    /// Returns `Ok((Connection, remainder))` if the state machine reached
+    /// [`HandshakeState::Complete`]; returns `Err(Box<Handshake>)` if the
+    /// handshake is not yet complete.
+    ///
+    /// `remainder` is the slice of bytes that were fed via
+    /// [`Handshake::feed_bytes`] but belong to the post-handshake message
+    /// stream.  This arises when the peer pipelines the first dist message
+    /// in the same TCP segment as the final `challenge_ack` frame: the
+    /// initiator's read loop pulls a 4096-byte chunk that may contain both
+    /// the `challenge_ack` and the first post-handshake frame.  The adapter
+    /// must feed `remainder` into the returned `Connection` before entering
+    /// the steady-state read loop, so no pipelined messages are lost.
+    ///
+    /// The adapter must drain `feed_bytes` until
+    /// [`HandshakeEvent::HandshakeComplete`] is emitted before calling
+    /// this method.
+    pub fn into_connection_with_remainder(self) -> Result<(Connection, Vec<u8>), Box<Handshake>> {
+        if matches!(self.state, HandshakeState::Complete) {
+            let negotiated_flags = self.negotiated_flags();
+            // peer_creation is set during the recv_challenge / recv_name
+            // path before the state transitions to Complete, so this is an
+            // invariant guard rather than a fallback.
+            let peer_creation = self
+                .peer_creation
+                .expect("peer_creation set before HandshakeState::Complete");
+            let connection =
+                Connection::from_handshake(negotiated_flags, self.local.creation(), peer_creation);
+            Ok((connection, self.buffer))
+        } else {
+            Err(Box::new(self))
+        }
+    }
+
     /// Consume the handshake and return the post-handshake
     /// [`Connection`] driver.
     ///
@@ -479,26 +516,12 @@ impl Handshake {
     /// The adapter must drain `feed_bytes` until
     /// [`HandshakeEvent::HandshakeComplete`] is emitted before calling
     /// this method. Any post-handshake bytes already in the internal
-    /// buffer are discarded; the adapter must re-buffer them (see Open
-    /// question 2 in the scope doc for the `into_connection_with_remainder`
-    /// shape that avoids this in v0.2).
+    /// buffer are discarded; use [`Handshake::into_connection_with_remainder`]
+    /// to preserve them when the peer pipelines post-handshake data in the
+    /// same segment as `challenge_ack`.
     pub fn into_connection(self) -> Result<Connection, Box<Handshake>> {
-        if matches!(self.state, HandshakeState::Complete) {
-            let negotiated_flags = self.negotiated_flags();
-            // peer_creation is set during the recv_challenge / recv_name
-            // path before the state transitions to Complete, so this is an
-            // invariant guard rather than a fallback.
-            let peer_creation = self
-                .peer_creation
-                .expect("peer_creation set before HandshakeState::Complete");
-            Ok(Connection::from_handshake(
-                negotiated_flags,
-                self.local.creation(),
-                peer_creation,
-            ))
-        } else {
-            Err(Box::new(self))
-        }
+        self.into_connection_with_remainder()
+            .map(|(conn, _remainder)| conn)
     }
 
     // -------------------------------------------------------------------------
