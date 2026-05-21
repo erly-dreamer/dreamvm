@@ -2180,6 +2180,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-rpc-blocking"
+version = "0.0.0"
+dependencies = [
+ "rizer-erldist",
+ "rizer-etf",
+ "rizer-otp-harness",
+ "rizer-rpc",
+ "thiserror",
+]
+
+[[package]]
 name = "rizer-source"
 version = "0.0.0"
 dependencies = [

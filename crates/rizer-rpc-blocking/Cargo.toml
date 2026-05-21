@@ -1,0 +1,23 @@
+[package]
+name = "rizer-rpc-blocking"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Synchronously drive a sans-io rizer-rpc Rpc to completion over a blocking rizer-erldist Adapter (std-only, no async)."
+
+# Layer 5: blocking driver over rizer-rpc (layer 4) and rizer-erldist (layer 4).
+# Same-layer DAG with the -live client crates (also layer 5) per ADR 0009; this
+# crate depends only on layer-4 crates, so there is no cycle. Sans-io rule: std
+# only, no tokio / async-std. The blocking lives in the consumer's Adapter; this
+# crate only orchestrates the sans-io Rpc poll/drain/send loop.
+# See docs/crates/rizer-rpc-blocking.md for scope and open questions.
+
+[dependencies]
+rizer-rpc = { path = "../rizer-rpc" }
+rizer-erldist = { path = "../rizer-erldist" }
+rizer-etf = { path = "../rizer-etf" }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+rizer-otp-harness = { path = "../rizer-otp-harness", features = ["mock"] }

@@ -996,6 +996,10 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-epmd-blocking", 5),
         ("rizer-erldist-blocking", 5),
         ("rizer-erldist-tls-blocking", 5),
+        // Blocking RPC drive loop over rizer-rpc (4) + rizer-erldist (4).
+        // Same-layer DAG with the -live client crates (also layer 5) per
+        // ADR 0009; depends only on layer-4 crates, so no cycle.
+        ("rizer-rpc-blocking", 5),
         ("rizer-code-server-model", 5),
         ("rizer-callgraph", 5),
         ("rizer-xref", 5),
