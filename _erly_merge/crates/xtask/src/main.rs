@@ -8,8 +8,9 @@
 //!                              workspace crate. Same-layer DAGs are allowed per
 //!                              ADR 0009. The layer map below is authoritative.
 //!   check-roadmap-status       Verify every scope doc's Status: line matches
-//!                              the at-a-glance table in docs/design/02-roadmap.md.
-//!                              Errors on first mismatch; part of `preflight`.
+//!                              the at-a-glance table in docs/design/02-roadmap.md,
+//!                              AND that no `ready` crate still lists pending
+//!                              "Must build before ready" items. Part of `preflight`.
 //!   gen-atom-oracle            Regenerate the rizer-symbols atom oracle by driving
 //!                              `oracles/atom/probe.erl` against the curated input set
 //!                              in `oracles/atom/inputs.toml`. Requires OTP on PATH
@@ -1124,12 +1125,20 @@ fn cmd_check_layers() -> Result<(), String> {
     }
 }
 
-/// Checks that every crate's `Status:` line in `docs/crates/<name>.md`
-/// matches the at-a-glance status column in `docs/design/02-roadmap.md`.
+/// Checks two scope-doc invariants:
 ///
-/// Mismatches are the main drift vector: someone flips a scope-doc status
-/// without updating the table, or vice versa. Running this gate in
-/// `preflight` catches it before it accumulates.
+/// 1. Every crate's `Status:` line in `docs/crates/<name>.md` matches the
+///    at-a-glance status column in `docs/design/02-roadmap.md`.
+/// 2. **Ready/must-build coherence**: no `Status: ready` crate still lists
+///    pending items under "### Must build before ready" -- that section must
+///    be absent or carry only a "(None outstanding)" sentinel. This enforces
+///    the scope-and-completeness axis mechanically; historically, several
+///    crates shipped `ready` with outstanding must-build items because the
+///    Status flag was flipped without walking the section back (ADR 0005's
+///    release-readiness checklist is the prose discipline; this is its teeth).
+///
+/// Both are drift vectors caught before they accumulate by running in
+/// `preflight`.
 ///
 /// ### Normalisation
 ///
@@ -1163,6 +1172,10 @@ fn cmd_check_roadmap_status() -> Result<(), String> {
     // membership is known.
     let scope_docs_dir = root.join("docs/crates");
     let mut scope_raw: HashMap<String, (String, Option<String>)> = HashMap::new();
+    // Coherence rule (scope-and-completeness): a `ready` crate must not still
+    // carry pending "Must build before ready" items. Accumulated here and
+    // reported alongside the roadmap/scope mismatches below.
+    let mut must_build_errors: Vec<String> = Vec::new();
 
     let entries = std::fs::read_dir(&scope_docs_dir)
         .map_err(|e| format!("cannot read {}: {e}", scope_docs_dir.display()))?;
@@ -1191,6 +1204,17 @@ fn cmd_check_roadmap_status() -> Result<(), String> {
             // No Status line -- skip.
             continue;
         };
+
+        // Coherence: a `ready` crate's "Must build before ready" section must
+        // be empty or carry only a "(None outstanding)" sentinel.
+        let pending = pending_must_build_bullets(&content, &status);
+        if !pending.is_empty() {
+            must_build_errors.push(format!(
+                "  {crate_name}: Status is `ready` but \"Must build before ready\" still lists {} pending item(s): {}",
+                pending.len(),
+                pending.join("; ")
+            ));
+        }
 
         scope_raw.insert(crate_name, (status, raw_release));
     }
@@ -1275,17 +1299,76 @@ fn cmd_check_roadmap_status() -> Result<(), String> {
         }
     }
 
-    if errors.is_empty() {
-        eprintln!("check-roadmap-status: ok ({compared} crates checked)");
+    if errors.is_empty() && must_build_errors.is_empty() {
+        eprintln!(
+            "check-roadmap-status: ok ({compared} crates checked, ready/must-build coherence verified)"
+        );
         Ok(())
     } else {
-        for err in &errors {
-            eprintln!("{err}");
+        if !errors.is_empty() {
+            eprintln!("roadmap/scope status mismatches:");
+            for err in &errors {
+                eprintln!("{err}");
+            }
+        }
+        if !must_build_errors.is_empty() {
+            eprintln!("ready crates with pending \"Must build before ready\" items:");
+            for err in &must_build_errors {
+                eprintln!("{err}");
+            }
         }
         Err(format!(
-            "{} roadmap-status mismatch(es) (of {compared} checked)",
-            errors.len()
+            "{} roadmap-status mismatch(es) + {} ready/must-build coherence violation(s)",
+            errors.len(),
+            must_build_errors.len()
         ))
+    }
+}
+
+/// Pending "Must build before ready" bullets for a `ready` crate, or empty.
+///
+/// Enforces the scope-and-completeness coherence rule: once a crate's
+/// `Status:` is `ready`, its "### Must build before ready" section must be
+/// absent or contain only a "(None outstanding)" sentinel -- no pending
+/// `- ` bullets. Returns the (truncated) offending bullet texts so the gate
+/// can name them. Non-`ready` crates never trip this (the section is
+/// expected to list real work). The sentinel guard lets a ready crate keep
+/// descriptive "shipped" prose under the heading as long as it affirms
+/// nothing is outstanding.
+fn pending_must_build_bullets(content: &str, raw_status: &str) -> Vec<String> {
+    if !raw_status
+        .trim_start()
+        .to_ascii_lowercase()
+        .starts_with("ready")
+    {
+        return Vec::new();
+    }
+    let mut in_section = false;
+    let mut bullets: Vec<String> = Vec::new();
+    let mut has_none_sentinel = false;
+    for line in content.lines() {
+        let t = line.trim_start();
+        if t.starts_with("### Must build before ready") {
+            in_section = true;
+            continue;
+        }
+        if in_section && (t.starts_with("## ") || t.starts_with("### ")) {
+            break;
+        }
+        if in_section {
+            let lower = t.to_ascii_lowercase();
+            if lower.contains("none outstanding") || lower.contains("(none") {
+                has_none_sentinel = true;
+            }
+            if let Some(rest) = t.strip_prefix("- ") {
+                bullets.push(rest.trim().chars().take(60).collect::<String>());
+            }
+        }
+    }
+    if has_none_sentinel {
+        Vec::new()
+    } else {
+        bullets
     }
 }
 
