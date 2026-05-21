@@ -142,6 +142,17 @@ one that links the old.
   feature-gated dep (Cargo cycle + layer rule) and sibling
   `rizer-X-live-node` adapter crates (shapeless-new-crates
   non-goal).
+- [0026](0026-closed-event-carries-nodedown-reason.md) --
+  `DistEvent::Closed` carries an OTP-`nodedown_reason`-faithful
+  `NodeDownReason` (`ConnectionClosed` / `NetTickTimeout` /
+  `SendNetTickFailed`) so consumers learn *why* a link went down
+  at event time without a second poll, and the pool maps it onto
+  `PeerDownReason` faithfully (a missed-tick close is now
+  `PeerNotResponding`, not generic `Closed`). Scoped to NOT
+  collapse the per-shape `DistBlockingError` post-handshake
+  variants (they carry typed sources used outside closure) nor
+  thread the reason through `rizer-rpc` to the `-live` wrappers'
+  `NodeDown` (deep ripple, marginal value).
 
 ## Format
 

@@ -881,7 +881,7 @@ impl Rpc {
     /// and the [`PendingId`] is returned. All other shapes are ignored;
     /// returns `None`.
     pub fn on_event(&mut self, event: &DistEvent) -> Option<PendingId> {
-        if let DistEvent::Closed = event {
+        if let DistEvent::Closed { .. } = event {
             let _ = self.on_disconnect();
             return None;
         }

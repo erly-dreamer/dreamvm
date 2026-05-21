@@ -12,7 +12,7 @@ use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use rizer_erldist::{Connection, DFlags, DistEvent, DistMessage, PeerInfo};
+use rizer_erldist::{Connection, DFlags, DistEvent, DistMessage, NodeDownReason, PeerInfo};
 use rizer_symbols::NodeName;
 
 use crate::error::DistBlockingError;
@@ -329,8 +329,34 @@ impl BlockingDistState {
         }
         self.closed_signaled = true;
         self.push_lifecycle(DistConnectionEvent::Closed);
-        self.event_queue.push_back(DistEvent::Closed);
+        self.event_queue.push_back(DistEvent::Closed {
+            reason: node_down_reason(&err),
+        });
         Ok(self.event_queue.drain(..).collect())
+    }
+}
+
+/// Map the `DriverError` that triggered closure to the OTP-faithful
+/// [`NodeDownReason`] carried on [`DistEvent::Closed`].
+///
+/// Only four `DriverError` shapes reach `signal_closed_or_err` (the closure-
+/// detection sites in `poll`): a missed-tick deadline, a tick/flush write
+/// failure, a read EOF/error, and a post-handshake decode failure. The first
+/// maps to `net_tick_timeout`, the second to `send_net_tick_failed` (the only
+/// writes `poll` performs are keepalive ticks / queued-tick flushes), and the
+/// last two to `connection_closed` -- OTP folds a transport reset and a
+/// corrupt frame into the same `connection_closed` reason; the precise typed
+/// cause survives on the `Err(..)` returned on the next poll. The catch-all is
+/// defensive: any other `DriverError` reaching here still means the link is
+/// going down.
+fn node_down_reason(err: &DriverError) -> NodeDownReason {
+    match err {
+        DriverError::PeerNotResponding => NodeDownReason::NetTickTimeout,
+        DriverError::Write { .. } => NodeDownReason::SendNetTickFailed,
+        DriverError::Read { .. } | DriverError::DecodeAfterHandshake { .. } => {
+            NodeDownReason::ConnectionClosed
+        }
+        _ => NodeDownReason::ConnectionClosed,
     }
 }
 
@@ -849,7 +875,7 @@ pub fn health_check<T: BlockingTransport>(
                     // reached. Unreachable in practice; retained defensively.
                     return Err(DriverError::HealthCheckMismatch);
                 }
-                DistEvent::Closed => {
+                DistEvent::Closed { .. } => {
                     return Err(DriverError::Closed);
                 }
             }

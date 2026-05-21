@@ -47,34 +47,29 @@ decision. Candidates:
 
 ## Last completed
 
-**health_check fidelity + drive-loop consistency follow-ups.** The tail of the
-pool/RPC thread: the items surfaced when discussing what was left after the
-Tier 1/2 consolidation. Full `just preflight` green (98 crates):
+**`DistEvent::Closed` carries an OTP-faithful `NodeDownReason` (ADR 0026).**
+`Closed` was payload-free; consumers needed a second `poll` to learn why a
+link went down, and the pool could not take it (it always reported
+`PeerDownReason::Closed`, even for a missed-tick death). Now
+`Closed { reason: NodeDownReason }` carries the coarse cause OTP itself
+surfaces -- `ConnectionClosed` / `NetTickTimeout` / `SendNetTickFailed`,
+mirroring `net_kernel`'s `nodedown_reason` (post-handshake subset). Derived
+once at `driver::signal_closed_or_err` from the triggering `DriverError`; the
+pool maps it onto `PeerDownReason` faithfully (missed-tick -> `PeerNotResponding`,
+not generic `Closed`). ~12 match sites updated (rpc/pool/anchor/mock/tests);
+`MockAdapter::closing_with_reason` added; dead-peer + pool-mapping tests pin
+the reasons. Deliberately NOT collapsing `DistBlockingError` post-handshake
+variants (they carry typed sources, used outside closure) nor threading the
+reason through `rizer-rpc` to `-live` `NodeDown` (deep ripple, marginal value)
+-- both recorded in ADR 0026 and the plan open question. `just preflight` green.
 
-- **`health_check` matches its own reply** (rizer-erldist-blocking). The probe
-  returned `Ok` on the *first inbound message of any kind* -- which is exactly
-  why the gleader-crash `badrpc` reply read as success. Now it matches the
-  reply against the probe's alias (canonical `ALIAS_SEND`, or legacy `Send` /
-  `SendSender` for pre-alias peers); non-matching messages are ignored, a
-  reply to our alias is alive regardless of payload, no reply -> Timeout.
-  Matters because the probe is now hot (every pooled connect runs it). Direct
-  real-OTP round-trip test added; `health_reply_matches` unit-tested incl. the
-  negative path. Resolved scope-doc Open Q4.
-- **Bad-gleader audit** -- swept the tree for hand-built `{call,M,F,A,Gleader}`
-  rex envelopes; the driver probe was the only one with a literal gleader
-  (fixed earlier). rizer-rpc / eprof / fprof handle the gleader correctly;
-  rizer-node is server-side. Bug class closed.
-- **OtpFixture drive loops** (rizer-otp-harness) migrated to
-  `rizer_rpc_blocking::drive` -- the last RPC-drive loops outside anchor's
-  orphan-aware variant. `wait_for_registered_name` and `load_binary` keep
-  their retry/sentinel logic on top; behaviour preserved (eprof + cover-live
-  realotp pass).
-
-Preceding chunk (git history): the Tier 1/2 pool-liveness + drive-loop
-consolidation -- `Pool::with_liveness_probe` / `with_liveness_probe_interval`,
-the `driver::health_check` per-connection identity + gleader fix, and the new
-**`rizer-rpc-blocking`** crate that holds the blocking RPC drive loop once
-(23 duplicated copies migrated onto it). Each chunk fresh-eyes reviewed.
+Preceding chunks (git history), same pool/RPC thread: health_check
+reply-matching + bad-gleader audit + OtpFixture drive-loop migration; before
+that, the Tier 1/2 pool-liveness + drive-loop consolidation
+(`Pool::with_liveness_probe` / `with_liveness_probe_interval`, the
+`health_check` per-connection identity + gleader fix, and the new
+**`rizer-rpc-blocking`** crate holding the drive loop once, 23 copies migrated).
+Each chunk fresh-eyes reviewed.
 
 ## Up next
 
@@ -159,21 +154,20 @@ runs.
   a strict-subset enum; rizer-appup defines a unified enum.
   Reconciliation earns its place when rizer-hcr-safety confirms
   which representation consumers prefer.
-- **`DistEvent::Closed` reason payload + post-handshake error
-  consolidation.** Today `Closed` is payload-free; consumers
-  call `Adapter::poll` again to get the reason. A
-  `Closed { reason: ClosedReason }` variant would surface the
-  reason at event-emission time AND collapse the per-shape
-  `DistBlockingError` post-handshake variants. ADR-tier API
-  change; earns its place when a consumer pattern surfaces
-  that matches on specific channel-down variants frequently
-  enough that variant-count surface is friction. Touches
-  rizer-erldist, rizer-erldist-blocking, rizer-rpc, harness
-  mock, plus phase-9.5 live wrappers' `NodeDown` variants.
-  Third data point landed with the anchor buildout:
-  `drive_install_pending` silently discards the adapter `Err`
-  into `OrphanedInstall { DisconnectFired }` because there is
-  no typed-source slot to carry it.
+- **Post-handshake `DistBlockingError` variant consolidation.**
+  *The `DistEvent::Closed` reason-payload half is done* -- ADR 0026:
+  `Closed { reason: NodeDownReason }` carries an OTP-faithful reason
+  at event time, and the pool maps it onto `PeerDownReason`. What
+  was deliberately *not* done (and remains a deferred candidate):
+  collapsing the per-shape `DistBlockingError` post-handshake
+  variants (`PeerNotResponding`, `Read`, `Write`,
+  `DecodeAfterHandshake`). ADR 0026 declined it because those carry
+  typed sources and are returned outside the closure path; revisit
+  only if a consumer surfaces real friction from the variant count.
+  Likewise, threading the reason through `rizer-rpc` ->
+  `DriveError::NodeDown` -> the `-live` wrappers' `NodeDown` was
+  scoped out (deep ripple, marginal value); revisit if a consumer
+  needs to branch on the reason from inside a `-live` call.
 - **rizer-spec-diff per-position consumer-facing data.** Lands
   when `rizer-types` provides typed-lattice support. Detail in
   `docs/crates/rizer-spec-diff.md`.

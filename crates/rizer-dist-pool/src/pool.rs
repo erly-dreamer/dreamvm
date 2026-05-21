@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use rand::Rng as _;
-use rizer_erldist::{Adapter, DistEvent};
+use rizer_erldist::{Adapter, DistEvent, NodeDownReason};
 use rizer_symbols::NodeName;
 
 use crate::error::{ConnectError, PoolError};
@@ -568,13 +568,27 @@ impl<A: Adapter> Pool<A> {
                 // peer is not silent.
                 let had_activity = !events.is_empty();
                 for event in events {
-                    if let DistEvent::Closed = event {
-                        self.transition_peer_down(
-                            node,
-                            PeerDownReason::Closed,
-                            now,
-                            String::from("peer closed"),
-                        );
+                    if let DistEvent::Closed { reason } = event {
+                        // Map OTP's nodedown reason onto the pool's PeerDownReason
+                        // faithfully: a missed-tick close is "peer not responding",
+                        // not a generic close (which is what the pool reported
+                        // before the reason was carried on the event).
+                        let (peer_reason, detail) = match reason {
+                            NodeDownReason::NetTickTimeout => (
+                                PeerDownReason::PeerNotResponding,
+                                String::from("net tick timeout"),
+                            ),
+                            NodeDownReason::ConnectionClosed => {
+                                (PeerDownReason::Closed, String::from("connection closed"))
+                            }
+                            NodeDownReason::SendNetTickFailed => (
+                                PeerDownReason::AdapterError(String::from(
+                                    "failed to send net tick",
+                                )),
+                                String::from("send net tick failed"),
+                            ),
+                        };
+                        self.transition_peer_down(node, peer_reason, now, detail);
                         return;
                     }
                     // Tick, Message, UnsupportedOp: the pool does not act on

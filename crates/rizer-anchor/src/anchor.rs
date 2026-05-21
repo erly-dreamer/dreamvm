@@ -300,7 +300,9 @@ fn drive_install_pending<A: Adapter>(
             }
         }
         // Check if the connection was reported closed in this batch.
-        let closed = events.iter().any(|ev| matches!(ev, DistEvent::Closed));
+        let closed = events
+            .iter()
+            .any(|ev| matches!(ev, DistEvent::Closed { .. }));
         match rpc.poll(pending_id) {
             Status::Ready(reply) => {
                 // Happy path: reply arrived -- decode it.

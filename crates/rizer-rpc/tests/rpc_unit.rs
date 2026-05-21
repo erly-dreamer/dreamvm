@@ -6,7 +6,7 @@
 //! the next reader can spot drift between the test suite and the wire
 //! shape it claims to validate.
 
-use rizer_erldist::{DistEvent, DistMessage, MonitorTarget, SpawnResult};
+use rizer_erldist::{DistEvent, DistMessage, MonitorTarget, NodeDownReason, SpawnResult};
 use rizer_etf::Term;
 use rizer_rpc::{ErpcReply, GenServerTarget, LocalCaller, Rpc, SpawnNotNegotiated, Status};
 use rizer_symbols::{Atom, NodeName, Pid, Ref};
@@ -921,7 +921,9 @@ fn on_event_closed_drains_pending_state_and_polls_return_unknown() {
     let (id_a, _) = r.call(atom("erlang"), atom("node"), Term::Nil);
     let (id_b, _) = r.call(atom("erlang"), atom("nodes"), Term::Nil);
 
-    let pending = r.on_event(&DistEvent::Closed);
+    let pending = r.on_event(&DistEvent::Closed {
+        reason: NodeDownReason::ConnectionClosed,
+    });
     assert!(
         pending.is_none(),
         "Closed event matches no specific pending id; got {pending:?}"
@@ -937,7 +939,9 @@ fn on_event_closed_drains_pending_state_and_polls_return_unknown() {
 #[test]
 fn on_event_closed_on_empty_state_is_a_noop_with_unknown_for_unknown_ids() {
     let mut r = rpc();
-    let pending = r.on_event(&DistEvent::Closed);
+    let pending = r.on_event(&DistEvent::Closed {
+        reason: NodeDownReason::ConnectionClosed,
+    });
     assert!(pending.is_none());
 }
 

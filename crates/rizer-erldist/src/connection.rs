@@ -55,6 +55,32 @@ pub const UNSUPPORTED_OPS: &[u8] = &[
     37, // DOP_ALTACT_SIG_SEND
 ];
 
+/// Why an established distribution connection went down.
+///
+/// Mirrors OTP's `net_kernel` `nodedown_reason` vocabulary (the post-handshake
+/// subset a dist link can actually produce), so a consumer familiar with
+/// `net_kernel:monitor_nodes/2`'s `nodedown_reason` recognises these directly.
+/// Carried by [`DistEvent::Closed`]. Handshake-phase closure has its own,
+/// transport-shaped [`CloseReason`](crate::CloseReason) -- this type is for an
+/// already-established link going down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NodeDownReason {
+    /// The connection was closed: the peer sent EOF, the transport failed
+    /// (reset / broken pipe), or a post-handshake frame failed to decode and
+    /// the socket had to be torn down. OTP folds all of these into one reason;
+    /// the precise typed cause (an `io::Error` or a [`DistError`]), when there
+    /// is one, is on the `Err(..)` the adapter returns on the poll/operation
+    /// that detected the closure. OTP `nodedown_reason`: `connection_closed`.
+    ConnectionClosed,
+    /// No inbound traffic -- not even a keepalive tick -- arrived within
+    /// `net_ticktime`; the peer is presumed dead.
+    /// OTP `nodedown_reason`: `net_tick_timeout`.
+    NetTickTimeout,
+    /// Sending a keepalive tick to the peer failed (the transport write
+    /// errored). OTP `nodedown_reason`: `send_net_tick_failed`.
+    SendNetTickFailed,
+}
+
 /// Events emitted by [`Connection::feed_bytes`].
 #[derive(Debug)]
 pub enum DistEvent {
@@ -108,14 +134,17 @@ pub enum DistEvent {
     /// Consumers that drive the wire directly without `Rpc` can match on
     /// this variant themselves.
     ///
-    /// The variant currently carries no payload. Consumers wanting the
-    /// specific closure reason (missed-tick vs EOF vs I/O error vs
-    /// post-handshake decode failure) call `Adapter::poll` again and
-    /// inspect the canonical `Err(...)` that follows. A `reason`
-    /// payload is captured as a deferred Open question in plan.md;
-    /// it earns its place when a consumer wants the reason without
-    /// the second-poll round trip.
-    Closed,
+    /// `reason` carries the OTP-`nodedown_reason`-faithful coarse cause at
+    /// event-emission time, so a consumer no longer needs a second `poll` to
+    /// learn *why* the channel went down. The precise typed cause (an
+    /// `io::Error` or a [`DistError`]), where there is one, is still available
+    /// on the `Err(..)` the adapter returns on the next poll/operation; the
+    /// reason here mirrors the coarse vocabulary OTP itself reports via
+    /// `net_kernel:monitor_nodes`.
+    Closed {
+        /// Why the channel went down. See [`NodeDownReason`].
+        reason: NodeDownReason,
+    },
 }
 
 /// The post-handshake distribution connection state machine.

@@ -23,7 +23,7 @@ mod identity;
 mod message;
 
 pub use atom_cache::{AtomCache, AtomCacheError, AtomCacheStats};
-pub use connection::{Adapter, Connection, DistEvent, UNSUPPORTED_OPS};
+pub use connection::{Adapter, Connection, DistEvent, NodeDownReason, UNSUPPORTED_OPS};
 pub use dflags::{DFlag, DFlags};
 pub use error::{AuthStage, CloseReason, DistError, IdentityKind};
 pub use handshake::{Framing, Handshake, HandshakeEvent, HandshakeState};

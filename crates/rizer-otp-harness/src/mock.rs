@@ -34,7 +34,7 @@ use std::fmt;
 use std::rc::Rc;
 use std::time::Duration;
 
-use rizer_erldist::{DistEvent, DistMessage, PeerInfo};
+use rizer_erldist::{DistEvent, DistMessage, NodeDownReason, PeerInfo};
 use rizer_erldist_blocking::Adapter;
 use rizer_etf::Term;
 use rizer_rpc::{LocalCaller, Rpc};
@@ -126,7 +126,10 @@ enum Mode {
     /// style consumers (e.g. `rizer-dist-pool`) that drive owned
     /// adapters via `poll` in their lifecycle loop without ever calling
     /// `send` on the adapter being closed.
-    Closing { closed_emitted: bool },
+    Closing {
+        closed_emitted: bool,
+        reason: NodeDownReason,
+    },
     /// Every `poll` emits a single [`DistEvent::Tick`]. Models a healthy
     /// idle peer that sends periodic dist ticks (every `net_ticktime/4`)
     /// without application traffic. Pool-style consumers use it to assert
@@ -215,13 +218,24 @@ impl MockAdapter {
     /// records into `sent` so non-pool consumers that send before
     /// polling still get a usable handle.
     ///
-    /// Subsequent polls return `[]`.
+    /// Subsequent polls return `[]`. The close carries
+    /// [`NodeDownReason::ConnectionClosed`]; use
+    /// [`MockAdapter::closing_with_reason`] to model a different reason.
     pub fn closing() -> (Self, Rc<RefCell<Vec<DistMessage>>>) {
+        Self::closing_with_reason(NodeDownReason::ConnectionClosed)
+    }
+
+    /// Like [`MockAdapter::closing`] but the emitted [`DistEvent::Closed`]
+    /// carries `reason`. Lets pool-style consumers assert that an OTP
+    /// nodedown reason (e.g. `NetTickTimeout`) maps onto the right
+    /// consumer-facing down-reason.
+    pub fn closing_with_reason(reason: NodeDownReason) -> (Self, Rc<RefCell<Vec<DistMessage>>>) {
         let sent = Rc::new(RefCell::new(Vec::new()));
         let adapter = Self {
             sent: sent.clone(),
             mode: Mode::Closing {
                 closed_emitted: false,
+                reason,
             },
         };
         (adapter, sent)
@@ -324,15 +338,20 @@ impl Adapter for MockAdapter {
             Mode::DroppingAfterSend { closed_emitted } => {
                 if !*closed_emitted && !self.sent.borrow().is_empty() {
                     *closed_emitted = true;
-                    Ok(vec![DistEvent::Closed])
+                    Ok(vec![DistEvent::Closed {
+                        reason: NodeDownReason::ConnectionClosed,
+                    }])
                 } else {
                     Ok(vec![])
                 }
             }
-            Mode::Closing { closed_emitted } => {
+            Mode::Closing {
+                closed_emitted,
+                reason,
+            } => {
                 if !*closed_emitted {
                     *closed_emitted = true;
-                    Ok(vec![DistEvent::Closed])
+                    Ok(vec![DistEvent::Closed { reason: *reason }])
                 } else {
                     Ok(vec![])
                 }
@@ -350,7 +369,9 @@ impl Adapter for MockAdapter {
                     synthesise_alias_reply(pending_alias, replies)
                 } else if !*closed_emitted && !self.sent.borrow().is_empty() {
                     *closed_emitted = true;
-                    Ok(vec![DistEvent::Closed])
+                    Ok(vec![DistEvent::Closed {
+                        reason: NodeDownReason::ConnectionClosed,
+                    }])
                 } else {
                     Ok(vec![])
                 }
@@ -536,7 +557,7 @@ mod tests {
         let events = adapter.poll(NO_WAIT).expect("poll ok");
         assert_eq!(events.len(), 1);
         assert!(
-            matches!(events[0], DistEvent::Closed),
+            matches!(events[0], DistEvent::Closed { .. }),
             "expected Closed, got {events:?}"
         );
     }

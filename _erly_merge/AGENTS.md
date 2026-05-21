@@ -279,7 +279,7 @@ For deeper orientation (when designing or evaluating proposals):
    self-evident.
 6. `docs/by-design.md` for specific callouts.
 7. `docs/decisions/README.md` -> ADR index, then any ADRs
-   touching the area you are working on. ADRs 0001-0025 are the
+   touching the area you are working on. ADRs 0001-0026 are the
    current set; 0008 is the differential-testing / oracle
    discipline; 0009 amends ADR 0001's sibling clause to allow
    same-layer DAGs; 0010 amends ADR 0008 with the view-crate
@@ -313,7 +313,13 @@ For deeper orientation (when designing or evaluating proposals):
    the Node-bound constructor on `rizer-node` as
    `Node::start_X` (the layer rule blocks client-crate
    ownership of `with_node(&Node, ...)`; sibling adapter
-   crates per family fail the shapeless-new-crates non-goal).
+   crates per family fail the shapeless-new-crates non-goal);
+   0026 gives `DistEvent::Closed` an OTP-`nodedown_reason`-
+   faithful `NodeDownReason` payload (`ConnectionClosed` /
+   `NetTickTimeout` / `SendNetTickFailed`), derived at
+   `signal_closed_or_err` and mapped onto the pool's
+   `PeerDownReason`; scoped to not collapse `DistBlockingError`
+   variants nor thread through `rizer-rpc` to `-live` `NodeDown`.
 8. `docs/design/00-overview.md` -> ecosystem vision, planned
    tiers; includes the future `erly-` / `rizer-` split
    direction (generic BEAM building blocks vs analysis-

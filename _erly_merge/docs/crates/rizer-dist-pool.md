@@ -557,9 +557,12 @@ crate does not pick these up.
 - `PoolEvent` emission ordered consistently with the state
   transitions (`PeerUp` after a successful `Up` transition;
   `PeerDown` before any subsequent `ReconnectAttempt`).
-- `PeerDownReason::PeerNotResponding` propagates from the
-  underlying adapter's `PeerNotResponding` error, distinct
-  from `Closed` and `AdapterError`.
+- `PeerDownReason` is derived from the `DistEvent::Closed`
+  event's `NodeDownReason` (ADR 0026): `NetTickTimeout` ->
+  `PeerNotResponding`, `ConnectionClosed` -> `Closed`,
+  `SendNetTickFailed` -> `AdapterError`. A missed-tick death
+  therefore reports `PeerNotResponding`, not the generic
+  `Closed` it reported before the reason rode on the event.
 - `fan_out` per-target failure isolation: a failing peer
   records in `failures` and does not interrupt subsequent
   peers; an erroring peer transitions to `Failed` and emits

@@ -783,14 +783,22 @@ Events emerging from `Connection::feed_bytes`:
   closes the socket. EOF / socket closure is the adapter's
   concern, not the state machine's; the state machine sees
   only bytes.
-- `Closed` -- the dist channel has closed. Emitted at most
-  once per connection lifetime, at the moment the adapter
-  detects closure (peer EOF, missed-tick timeout, socket I/O
-  error, post-handshake decode failure). The companion
-  `rizer-rpc::Rpc::on_event` handles `Closed` by calling
-  `Rpc::on_disconnect()` internally, so `drive_pending`-style
-  loops surface it as `Status::Unknown` without per-consumer
-  bridging.
+- `Closed { reason: NodeDownReason }` -- the dist channel has
+  closed. Emitted at most once per connection lifetime, at the
+  moment the adapter detects closure. `reason` is the
+  OTP-`nodedown_reason`-faithful coarse cause (ADR 0026):
+  `NetTickTimeout` (missed-tick death), `SendNetTickFailed`
+  (tick write failed), or `ConnectionClosed` (peer EOF, socket
+  I/O error, or post-handshake decode failure -- OTP folds these
+  into `connection_closed`; the precise typed cause stays on the
+  follow-up `Err`). The companion `rizer-rpc::Rpc::on_event`
+  handles `Closed` by calling `Rpc::on_disconnect()` internally,
+  so `drive_pending`-style loops surface it as `Status::Unknown`
+  without per-consumer bridging.
+
+`NodeDownReason` is a public `Copy` enum mirroring `net_kernel`'s
+`nodedown_reason` (post-handshake subset); it is distinct from
+the handshake-phase `CloseReason`.
 
 ### `Adapter` trait
 

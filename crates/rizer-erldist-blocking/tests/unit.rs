@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use rizer_erldist::{DFlags, DistEvent, HandshakeIdentity, HandshakeRole};
+use rizer_erldist::{DFlags, DistEvent, HandshakeIdentity, HandshakeRole, NodeDownReason};
 use rizer_erldist_blocking::connect_at;
 use rizer_erldist_blocking::{
     AcceptDecision, AcceptOptions, AddressFamily, AuthStage, ConnectOptions, DistBlockingError,
@@ -515,8 +515,13 @@ fn dead_peer_detection() {
         .poll(Duration::from_secs(2))
         .expect("first poll should emit Closed event");
     assert!(
-        events.iter().any(|e| matches!(e, DistEvent::Closed)),
-        "expected DistEvent::Closed in events; got: {events:?}"
+        events.iter().any(|e| matches!(
+            e,
+            DistEvent::Closed {
+                reason: NodeDownReason::NetTickTimeout
+            }
+        )),
+        "expected DistEvent::Closed {{ NetTickTimeout }} (dead-peer path); got: {events:?}"
     );
 
     // Second poll returns the canonical PeerNotResponding error.
