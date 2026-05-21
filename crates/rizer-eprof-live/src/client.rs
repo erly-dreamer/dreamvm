@@ -1,13 +1,13 @@
 //! `EprofLive` connection type and BIF wrappers.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rizer_eprof::{EprofAnalysis, parse};
-use rizer_erldist::{DistEvent, DistMessage, HandshakeIdentity, PeerInfo};
+use rizer_erldist::{DistMessage, HandshakeIdentity, PeerInfo};
 use rizer_erldist_blocking::{ConnectOptions, DistConnection};
 use rizer_etf::Term;
 use rizer_file::encode_read_file_call;
-use rizer_rpc::{LocalCaller, PendingId, Rpc, Status};
+use rizer_rpc::{LocalCaller, PendingId, Rpc};
 use rizer_symbols::{Atom, NodeName, Pid};
 
 use crate::error::EprofLiveError;
@@ -666,15 +666,6 @@ fn send_msg<A: Adapter>(adapter: &mut A, msg: DistMessage) -> Result<(), EprofLi
         .map_err(|e| EprofLiveError::Adapter(Box::new(e)))
 }
 
-fn poll_events<A: Adapter>(
-    adapter: &mut A,
-    timeout: Duration,
-) -> Result<Vec<DistEvent>, EprofLiveError> {
-    adapter
-        .poll(timeout)
-        .map_err(|e| EprofLiveError::Adapter(Box::new(e)))
-}
-
 fn drive_pending<A: Adapter>(
     adapter: &mut A,
     rpc: &mut Rpc,
@@ -682,30 +673,11 @@ fn drive_pending<A: Adapter>(
     label: &'static str,
     total_timeout: Duration,
 ) -> Result<Term, EprofLiveError> {
-    let deadline = Instant::now() + total_timeout;
-    loop {
-        let now = Instant::now();
-        let remaining = deadline.saturating_duration_since(now);
-        if remaining.is_zero() {
-            return Err(EprofLiveError::RpcTimeout { call: label });
-        }
-        let events = poll_events(adapter, remaining.min(Duration::from_millis(200)))?;
-        for ev in &events {
-            rpc.on_event(ev);
-        }
-        while let Some(out) = rpc.take_outbound() {
-            send_msg(adapter, out)?;
-        }
-        match rpc.poll(pending_id) {
-            Status::Ready(reply) => return Ok(reply),
-            Status::Pending => {
-                if Instant::now() >= deadline {
-                    return Err(EprofLiveError::RpcTimeout { call: label });
-                }
-            }
-            Status::Unknown => return Err(EprofLiveError::NodeDown { call: label }),
-        }
-    }
+    rizer_rpc_blocking::drive(adapter, rpc, pending_id, total_timeout).map_err(|e| match e {
+        rizer_rpc_blocking::DriveError::Timeout => EprofLiveError::RpcTimeout { call: label },
+        rizer_rpc_blocking::DriveError::NodeDown => EprofLiveError::NodeDown { call: label },
+        rizer_rpc_blocking::DriveError::Adapter(e) => EprofLiveError::Adapter(Box::new(e)),
+    })
 }
 
 /// Trait extension for chaining a closure over a value inline.

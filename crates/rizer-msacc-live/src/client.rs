@@ -1,12 +1,12 @@
 //! `MsaccLive` connection type and BIF wrappers.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use rizer_erldist::{DistEvent, DistMessage, HandshakeIdentity, PeerInfo};
+use rizer_erldist::{DistMessage, HandshakeIdentity, PeerInfo};
 use rizer_erldist_blocking::{ConnectOptions, DistConnection};
 use rizer_etf::Term;
 use rizer_msacc::{MsaccData, parse_term};
-use rizer_rpc::{LocalCaller, PendingId, Rpc, Status};
+use rizer_rpc::{LocalCaller, PendingId, Rpc};
 use rizer_symbols::NodeName;
 
 use crate::error::MsaccLiveError;
@@ -233,15 +233,6 @@ fn send_msg<A: Adapter>(adapter: &mut A, msg: DistMessage) -> Result<(), MsaccLi
         .map_err(|e| MsaccLiveError::Adapter(Box::new(e)))
 }
 
-fn poll_events<A: Adapter>(
-    adapter: &mut A,
-    timeout: Duration,
-) -> Result<Vec<DistEvent>, MsaccLiveError> {
-    adapter
-        .poll(timeout)
-        .map_err(|e| MsaccLiveError::Adapter(Box::new(e)))
-}
-
 fn drive_pending<A: Adapter>(
     adapter: &mut A,
     rpc: &mut Rpc,
@@ -249,28 +240,9 @@ fn drive_pending<A: Adapter>(
     label: &'static str,
     total_timeout: Duration,
 ) -> Result<Term, MsaccLiveError> {
-    let deadline = Instant::now() + total_timeout;
-    loop {
-        let now = Instant::now();
-        let remaining = deadline.saturating_duration_since(now);
-        if remaining.is_zero() {
-            return Err(MsaccLiveError::RpcTimeout { call: label });
-        }
-        let events = poll_events(adapter, remaining.min(Duration::from_millis(200)))?;
-        for ev in &events {
-            rpc.on_event(ev);
-        }
-        while let Some(out) = rpc.take_outbound() {
-            send_msg(adapter, out)?;
-        }
-        match rpc.poll(pending_id) {
-            Status::Ready(reply) => return Ok(reply),
-            Status::Pending => {
-                if Instant::now() >= deadline {
-                    return Err(MsaccLiveError::RpcTimeout { call: label });
-                }
-            }
-            Status::Unknown => return Err(MsaccLiveError::NodeDown { call: label }),
-        }
-    }
+    rizer_rpc_blocking::drive(adapter, rpc, pending_id, total_timeout).map_err(|e| match e {
+        rizer_rpc_blocking::DriveError::Timeout => MsaccLiveError::RpcTimeout { call: label },
+        rizer_rpc_blocking::DriveError::NodeDown => MsaccLiveError::NodeDown { call: label },
+        rizer_rpc_blocking::DriveError::Adapter(e) => MsaccLiveError::Adapter(Box::new(e)),
+    })
 }
