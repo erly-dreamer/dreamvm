@@ -757,7 +757,17 @@ pub fn health_check<T: BlockingTransport>(
     let call_atom: Atom = "call".parse().expect("static valid atom");
     let erlang_atom: Atom = "erlang".parse().expect("static valid atom");
     let node_atom: Atom = "node".parse().expect("static valid atom");
-    let none_atom: Atom = "none".parse().expect("static valid atom");
+    // Group leader for the rex `{call, M, F, A, Gleader}` worker. `rex`'s
+    // `set_group_leader/1` (`rpc.erl`) accepts only a pid,
+    // `{send_stdout_to_caller, _}`, or the atom `user`; anything else (the
+    // `none` this previously sent) is a `function_clause` that crashes the
+    // spawned worker on every probe -- the probe then "succeeds" only because
+    // the receive loop accepts the resulting DOWN-driven `badrpc` reply as any
+    // inbound message. `user` is OTP's documented "no IO wanted" choice (used
+    // by hidden C nodes) and is robust to `user` being unregistered (it falls
+    // back to `proxy_user/0`), so the worker runs `erlang:node/0` cleanly and
+    // replies with the real result. We do not own a real local pid to offer.
+    let user_atom: Atom = "user".parse().expect("static valid atom");
     let gen_call_atom: Atom = "$gen_call".parse().expect("static valid atom");
     let alias_atom: Atom = "alias".parse().expect("static valid atom");
 
@@ -771,7 +781,7 @@ pub fn health_check<T: BlockingTransport>(
         tail: Box::new(Term::Reference(ref_id)),
     };
 
-    // {$gen_call, {FromPid, [alias|Mref]}, {call, erlang, node, [], none}}
+    // {$gen_call, {FromPid, [alias|Mref]}, {call, erlang, node, [], user}}
     let probe = Term::Tuple(vec![
         Term::Atom(gen_call_atom),
         Term::Tuple(vec![Term::Pid(from_pid.clone()), tag]),
@@ -780,7 +790,7 @@ pub fn health_check<T: BlockingTransport>(
             Term::Atom(erlang_atom),
             Term::Atom(node_atom),
             Term::Nil,
-            Term::Atom(none_atom),
+            Term::Atom(user_atom),
         ]),
     ]);
 
