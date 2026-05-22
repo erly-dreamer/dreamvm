@@ -510,9 +510,11 @@ the child's restart strategy and code_change ordering are in play.
 Conservative unknown handling: `Resolved::Unknown` and `Modules::Dynamic`
 are never matched -- a finding is only emitted from statically-known
 values. `StartModule` is preferred over `ModulesList` when a single child
-matches both (start is checked first; one finding per child). Dedup
-across multiple children in the same supervisor that match identically
-(one finding per `(supervisor, via)` pair regardless of child count).
+matches both (start is checked first; one finding per child). Dedup is
+keyed on the `(supervisor, via)` pair: multiple children in the *same*
+supervisor that match identically collapse to one finding, but two
+*distinct* supervisors that each reference the module yield two findings
+(one per supervisor) -- distinct supervisors are never collapsed.
 
 ### Deferred (with engineering reason)
 
