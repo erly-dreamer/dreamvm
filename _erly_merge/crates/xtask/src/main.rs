@@ -80,6 +80,14 @@
 //!                              extracts the absform list, then computes a
 //!                              spec-focused fingerprint. Requires OTP on PATH
 //!                              (pinned via `mise.toml`). See ADR 0008.
+//!   gen-types-stdlib           Generate the rizer-types-stdlib signature corpus:
+//!                              drive the spec-lowering pipeline over the pinned
+//!                              OTP stdlib (pilot: lists, maps) and emit committed
+//!                              builder source under src/generated/. Requires the
+//!                              mise-pinned OTP + rustfmt on PATH.
+//!   check-types-stdlib         Re-render the rizer-types-stdlib corpus and
+//!                              byte-compare against the committed source (drift
+//!                              gate; the corpus's check-companion-beams).
 //!   gen-elixir-spec-oracle     Compile the rizer-elixir-spec cross-language
 //!                              differential oracle fixtures: elixir_spec_sample.ex
 //!                              (Elixir) and rizer_elixir_spec_sample.erl (Erlang)
@@ -494,6 +502,7 @@ fn usage() {
          gen-companion-beams, \
          check-companion-beams, gen-erl-ast-oracle, \
          gen-epmd-oracle, gen-erldist-oracle, gen-rpc-oracle, gen-spec-oracle, \
+         gen-types-stdlib, check-types-stdlib, \
          gen-appup-fixtures, gen-relup-fixtures, gen-release-fixtures, gen-erl-term-oracle, \
          gen-boot-script-fixtures, \
          gen-hcr-safety-fixtures, gen-app-resource-fixtures, gen-crashdump-fixtures, \
