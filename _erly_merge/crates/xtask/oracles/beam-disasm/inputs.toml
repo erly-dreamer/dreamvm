@@ -1,0 +1,18 @@
+# inputs.toml -- curated beam-disasm oracle inputs.
+#
+# Each entry is the workspace-relative path to a committed real-fixture
+# .beam. The probe runs beam_disasm:file/1 on each and captures the
+# whole disassembly term as hex-encoded ETF. The Rust differential test
+# decodes that term and compares it, through an explicit adapter, against
+# our own `disassemble` output.
+#
+# Adding an input here, then running `cargo xtask gen-beam-disasm-oracle`,
+# is the only sanctioned way to grow the committed oracle. See ADR 0008.
+
+[[input]]
+description = "disasm_corpus_core.beam (ext calls, bif/gc_bif, select_val/select_tuple_arity, maps, bs_create_bin/bs_match, make_fun3/call_fun2, floats; +debug_info Line chunk)"
+path = "crates/rizer-beam-disasm/tests/fixtures/disasm_corpus_core.beam"
+
+[[input]]
+description = "disasm_corpus_frames.beam (multi-clause stack frames: allocate, test_heap, init_yregs z=1 list; +debug_info Line chunk)"
+path = "crates/rizer-beam-disasm/tests/fixtures/disasm_corpus_frames.beam"

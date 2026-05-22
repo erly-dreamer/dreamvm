@@ -35,6 +35,11 @@
 //!                              curated BEAM fixtures in
 //!                              `oracles/beam-format/inputs.toml`. Requires OTP on
 //!                              PATH (pinned via `mise.toml`). See ADR 0008.
+//!   gen-beam-disasm-oracle     Regenerate the rizer-beam-disasm differential oracle by
+//!                              driving `oracles/beam-disasm/probe.erl`
+//!                              (beam_disasm:file/1) against the curated BEAM fixtures in
+//!                              `oracles/beam-disasm/inputs.toml`. Requires OTP on
+//!                              PATH (pinned via `mise.toml`). See ADR 0008.
 //!   gen-cookie-oracle          Regenerate the rizer-cookie validation oracle by
 //!                              driving `oracles/cookie/probe.erl` (verbatim copy of
 //!                              OTP auth.erl's check_cookie / check_attributes
@@ -401,6 +406,7 @@ fn main() {
         Some("gen-elixir-dbgi-oracle") => exit_on_err(oracle::gen_elixir_dbgi_oracle()),
         Some("gen-etf-oracle") => exit_on_err(oracle::gen_etf_oracle()),
         Some("gen-beam-format-oracle") => exit_on_err(oracle::gen_beam_format_oracle()),
+        Some("gen-beam-disasm-oracle") => exit_on_err(oracle::gen_beam_disasm_oracle()),
         Some("gen-cookie-oracle") => exit_on_err(oracle::gen_cookie_oracle()),
         Some("gen-companion-beams") => exit_on_err(oracle::gen_companion_beams()),
         Some("check-companion-beams") => exit_on_err(oracle::check_companion_beams()),
@@ -482,7 +488,8 @@ fn usage() {
         "available: preflight, check-layers, check-roadmap-status, check-fixtures-compile, \
          sync-fixture-cache, \
          gen-atom-oracle, gen-elixir-module-oracle, gen-elixir-dbgi-oracle, \
-         gen-etf-oracle, gen-beam-format-oracle, gen-cookie-oracle, gen-companion-beams, \
+         gen-etf-oracle, gen-beam-format-oracle, gen-beam-disasm-oracle, gen-cookie-oracle, \
+         gen-companion-beams, \
          check-companion-beams, gen-erl-ast-oracle, \
          gen-epmd-oracle, gen-erldist-oracle, gen-rpc-oracle, gen-spec-oracle, \
          gen-appup-fixtures, gen-relup-fixtures, gen-release-fixtures, gen-erl-term-oracle, \

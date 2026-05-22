@@ -17,3 +17,7 @@ description = "BEAM generic-instruction (Code chunk) disassembler for the rizer 
 rizer-symbols = { path = "../rizer-symbols" }
 rizer-etf = { path = "../rizer-etf" }
 rizer-beam-format = { path = "../rizer-beam-format" }
+
+[dev-dependencies]
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
