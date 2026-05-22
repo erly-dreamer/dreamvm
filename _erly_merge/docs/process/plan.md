@@ -70,21 +70,28 @@ threads retained below.
 
 ## Last completed
 
-**`rizer-types-stdlib` flipped to `ready` (reviewed).** Closed the
-substrate tier. The empirical finding that reframed the work: a corpus-wide
-sweep (committed as the `check-types-stdlib-coverage` gate) showed the
-"path to ready" item -- `erl_bif_types.erl`-sourced overrides for spec-less
-`erlang` BIFs -- rested on a false premise. Of 114 spec-less exported
-functions across the module set, **zero are documented**: 108 are
-`-doc false` internals and 6 are compiler-injected `behaviour_info/1`, all
-out-of-domain (no authoritative type source; `erl_bif_types.erl` is the
-value-dependent refinement table for *spec-carrying* BIFs, itself
-inference-layer work). So no override mechanism was needed. Built the
-completeness gate (escript discriminator: exports vs `.beam` `-spec`s vs
-EEP-48 doc chunk) + wired it and the previously-unwired `check-types-stdlib`
-determinism gate into `just preflight` (a real CI gap). Walked the ADR-0005
-checklist; reclassified the spec-less surface as out-of-domain; trimmed the
-speculative override prose. `just preflight` green (80.7s).
+**`rizer-spec-diff` subtyping wired onto the `rizer-types` lattice (reviewed).**
+The first real in-rizer consumer of the substrate -- a deliberate dry-run of
+the substrate-consumer wiring before the diarizer port leans on it. Replaced
+the hand-rolled "simple predicate" with lattice `is_subtype` (lower both
+`TypeExpr`s via `rizer-spec-lower`, compare both directions), shrinking the
+`Ambiguous` rate; the old `subtype_table` stayed green as the correctness
+anchor while the lattice decides strictly more. PM review caught a **soundness
+regression** (the bare `lower_type_expr` collapses unresolved local
+user-types to `any()`, fabricating narrow/wide verdicts); fixed by adding
+`rizer_spec_lower::lower_type_expr_in_module` (keeps unresolved locals
+nominal) and lowering each side under its home module. Fresh-eyes review then
+caught a dead-code footgun (the superseded public `is_subtype`) -- deleted --
+and two deferral costumes in the scope doc -- opaque-comparison reclassified
+out-of-domain (`TypeDeclDiff` owns body changes), per-position data re-grounded
+on the real ctx-lifetime blocker. Both crates stay `ready`. The substrate
+API gap this consumer surfaced (the `lower_type_expr` widening footgun) is
+logged for the diarizer lift in `~/diarizer-core-refactor.md` Section 8.3.
+
+Prior chunk (substrate tier closed; detail in git): **`rizer-types-stdlib`
+flipped to `ready`** via the empirical false-premise finding (0 of 114
+spec-less functions documented -> no `erl_bif_types` overrides needed), the
+`check-types-stdlib-coverage` completeness gate, and the ADR-0005 walk.
 
 ## Up next
 
@@ -101,10 +108,15 @@ wave is visible rather than scattered one-per-scope-doc:
 - **`rizer-spec` recursive-type detection** -- warn on ill-founded
   recursive types (`-type t() :: t().`); needs fixed-point analysis over
   the type graph. (`rizer-spec.md` Out-of-scope.)
-- **`rizer-spec-diff` precision** -- per-position `ParameterNarrowed`
-  data, and the sophisticated (Dialyzer-class) subtyping predicate that
-  shrinks the `Ambiguous` rate; both wire `rizer-types` lattice types in.
-  `rizer-hcr-safety` inherits the tighter findings. (`rizer-spec-diff.md`.)
+- **`rizer-spec-diff` per-position data** -- the Dialyzer-class subtyping
+  predicate is **done** (lattice wired, `Ambiguous` rate shrunk;
+  `rizer-hcr-safety` inherits the tighter findings). What remains deferred is
+  exposing *which* position narrowed and *to what type* in
+  `ParameterNarrowed`, blocked on a real concern: a lattice `Type` is a
+  ctx-bound arena index that cannot escape `diff_specs`'s internal ctx, so it
+  needs an escaped representation (owned `TypeExpr` echo or the `rizer-types`
+  `PrimedType`-style serializable projection that rizer-types itself defers).
+  (`rizer-spec-diff.md` Deferred.)
 - **`rizer-beam-disasm` `Type`-chunk decode** -- only *partially*
   unblocked: the lattice to decode into now exists, but decoding OTP's
   internal `beam_types` chunk remains its own crate's-worth-of-work
