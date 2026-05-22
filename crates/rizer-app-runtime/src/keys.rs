@@ -32,8 +32,9 @@ pub(crate) fn known_atom(s: &str) -> Atom {
 /// `lib/kernel/doc/references/app.md:51-52`). Variant names CamelCase
 /// the wire form regardless.
 ///
-/// Long-tail / vendor keys (`runtime_dependencies`, `api_funs`, etc.) are not
-/// exposed via `ApplicationKey` at v0.1. They land in `AppKeys::other` from
+/// Long-tail / vendor keys (`runtime_dependencies` and other non-catalogue
+/// keys) are not exposed via `ApplicationKey` at v0.1. They land in
+/// `AppKeys::other` from
 /// `get_all_key`. *Engineering reason:* their value shapes drift across OTP
 /// versions and tool ecosystems; closed-typing them is premature without a
 /// consumer profile that needs them strongly typed.
