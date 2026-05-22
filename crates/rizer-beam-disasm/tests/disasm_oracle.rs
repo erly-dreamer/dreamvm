@@ -35,21 +35,23 @@
 //! reverses (line numbers are for the `~/github/erlang/otp` checkout,
 //! `lib/compiler/src/beam_disasm.erl`, OTP 28).
 //!
-//! Two model differences are tolerated by design (decoder author's
-//! documented deferrals, NOT papered-over bugs):
+//! One model difference is tolerated by design (a documented deferral,
+//! NOT a papered-over bug):
 //!
-//!   - **Line filenames.** `beam_disasm` prepends the CInf `source` to
-//!     its filename array, so its `{location,File,Line}` filename is
-//!     the full source path; rizer's `LineTable` is fnames-only. We
-//!     compare the line *number* faithfully and the filename by
-//!     basename only (both reduce to `disasm_corpus_core.erl`), so a
-//!     filename-representation difference cannot mask a line-number
-//!     bug. See `resolve_inst({line,...})` clause ~856.
 //!   - **`z=5` typed registers.** `beam_disasm` resolves the type via
 //!     the Type chunk and emits `{tr,Reg,TypeTerm}`; rizer carries the
 //!     raw type index in `TypedReg { reg, type_index }` (documented
 //!     deferral). The adapter compares the underlying register and
 //!     tolerates the type detail. See `resolve_arg(#tr{r=Reg})` ~1426.
+//!
+//! Note on `line` instructions: `beam_disasm:file/1` on OTP 28 emits
+//! `{line, Index}` -- the bare 1-based Line-table INDEX, not a
+//! `{location,File,Line}` triple (verified empirically: every `line`
+//! in the corpus reference output is `{line, N}`). That index equals
+//! our raw `U(index)` operand, so `line` compares in the generic path
+//! with no special handling. Our resolved `SourceLocation` (the actual
+//! source file + line) is a separate product validated by the smoke
+//! test, not this oracle.
 
 use rizer_beam_disasm::{Alloc, AllocKind, Instruction, Lambda, Operand, disassemble};
 use rizer_beam_format::ParsedBeam;
@@ -445,19 +447,12 @@ fn compare_inst(
         }
         "bs_start_match3" => cmp_bs_start_match3(&ours.args, their_name, their_rest, where_),
 
-        // ---- bs_create_bin: the z=1 op-list is wrapped as {list,L} and,
-        // for {atom,string} segments, beam_disasm RESOLVES the StrT
-        // reference into {string,Bin} (resolve_bs_create_bin_list,
-        // beam_disasm.erl ~1444). Our decoder deliberately leaves that
-        // offset as a raw `u` operand: the scope doc (resolve-pass
-        // section) scopes StrT resolution to bs_put_string /
-        // bs_match_string ONLY, keeping the bs_create_bin op-list in
-        // faithful wire order. So at the string-segment value position we
-        // tolerate (ours=raw offset Int, theirs=resolved Str) and compare
-        // every other operand exactly. This is a documented model
-        // difference, NOT a loosened check -- a non-string divergence
-        // still fails.
-        "bs_create_bin" => cmp_bs_create_bin(&our, their_name, their_rest, where_),
+        // ---- bs_create_bin falls through to the generic element-wise
+        // path: our resolve pass now upgrades {atom,string} segment
+        // offsets in the op-list to the resolved bytes (Operand::String),
+        // matching beam_disasm's {string,Bin}, so every operand -- the
+        // five scalars and the {list, segments} -- compares exactly with
+        // no tolerance.
 
         // ---- bs_match: {bs_match, Fail, Ctx, {commands, Cmds}}. The z=1
         // command list is REGROUPED by resolve_bs_match_commands
@@ -970,81 +965,6 @@ fn normalise_bs_flags(c: Cmp) -> Cmp {
         Cmp::Literal(bytes) if bytes.as_slice() == [106] => Cmp::Atom(None),
         _ => c,
     }
-}
-
-/// bs_create_bin comparison. Operands (both models, wire order):
-/// [Fail, Heap, Live, Unit, Dst, List]. The List is segments of six:
-/// [Type, Seg, Unit, Flags, Val, Size]. For a `string`-typed segment
-/// beam_disasm resolves Val to `{string,Bin}`; we keep the raw StrT
-/// offset (documented scope boundary). Tolerate exactly that one
-/// position; compare all else.
-fn cmp_bs_create_bin(
-    our: &[Cmp],
-    their_name: &str,
-    their_rest: &[Term],
-    where_: &str,
-) -> Result<(), String> {
-    if their_name != "bs_create_bin" {
-        return Err(format!(
-            "{where_}: expected bs_create_bin, got {their_name}"
-        ));
-    }
-    let theirs: Vec<Cmp> = their_rest
-        .iter()
-        .map(|t| normalise_nil(ref_operand(t)))
-        .collect();
-    if our.len() != theirs.len() {
-        return Err(format!(
-            "{where_}: bs_create_bin operand-count mismatch ours={} theirs={}",
-            our.len(),
-            theirs.len()
-        ));
-    }
-    // First five operands compare exactly.
-    for (i, (o, t)) in our.iter().zip(&theirs).take(5).enumerate() {
-        if o != t {
-            return Err(format!(
-                "{where_}: bs_create_bin operand {i} ours={o:?} theirs={t:?}"
-            ));
-        }
-    }
-    // Sixth operand: the op-list.
-    let (Some(Cmp::List(our_list)), Some(Cmp::List(their_list))) = (our.get(5), theirs.get(5))
-    else {
-        return Err(format!(
-            "{where_}: bs_create_bin sixth operand is not a list"
-        ));
-    };
-    if our_list.len() != their_list.len() {
-        return Err(format!("{where_}: bs_create_bin op-list length differs"));
-    }
-    // Walk in 6-element segments.
-    let mut i = 0;
-    while i < our_list.len() {
-        let seg_type = &our_list[i];
-        let is_string = matches!(seg_type, Cmp::Atom(Some(s)) if s == "string");
-        for j in i..(i + 6).min(our_list.len()) {
-            let (o, t) = (&our_list[j], &their_list[j]);
-            // Position i+4 is Val; tolerate the string-segment resolution.
-            if is_string && j == i + 4 {
-                match (o, t) {
-                    (Cmp::Int(_), Cmp::Str(_)) => continue,
-                    _ => {
-                        return Err(format!(
-                            "{where_}: bs_create_bin string-segment Val unexpected ours={o:?} theirs={t:?}"
-                        ));
-                    }
-                }
-            }
-            if o != t {
-                return Err(format!(
-                    "{where_}: bs_create_bin op-list[{j}] ours={o:?} theirs={t:?}"
-                ));
-            }
-        }
-        i += 6;
-    }
-    Ok(())
 }
 
 /// The set of opcodes `beam_disasm` reshapes to the 4-tuple

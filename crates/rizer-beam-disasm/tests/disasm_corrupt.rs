@@ -221,6 +221,24 @@ fn literal_index_past_litt_is_typed_error() {
 }
 
 #[test]
+fn non_leading_instruction_before_first_func_info_is_typed_error() {
+    // Only module-level label/line instructions may precede the first
+    // func_info. A stray return (opcode 19, arity 0) before it is a
+    // malformed stream; the decoder fails loud rather than sweeping it
+    // into the first function's body.
+    let mut stream = vec![19u8]; // return/0, before any func_info
+    stream.extend(func_info());
+    stream.extend(label1());
+    let payload = code_with_stream(&stream);
+    assert!(matches!(
+        disasm_patched(&payload),
+        Err(DisasmError::MalformedFunctionStructure {
+            what: "non-label/line instruction before the first func_info"
+        })
+    ));
+}
+
+#[test]
 fn lambda_index_past_funt_is_typed_error() {
     // make_fun3/3 (opcode 171): [Fun(idx), Dst, EnvList]. Index 0 with
     // no FunT chunk in the fixture is out of range.

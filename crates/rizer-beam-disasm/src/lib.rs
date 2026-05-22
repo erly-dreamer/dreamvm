@@ -24,7 +24,7 @@ mod opcodes;
 mod operand;
 mod resolve;
 
-pub use decode::{Disassembly, Function, Instruction, disassemble};
+pub use decode::{Disassembly, Function, Instruction, SourceLocation, disassemble};
 pub use error::DisasmError;
 pub use opcodes::Opcode;
 pub use operand::{Alloc, AllocKind, Lambda, Operand};

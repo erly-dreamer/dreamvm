@@ -72,6 +72,23 @@ pub struct Instruction {
     /// this crate does not regroup them the way `beam_disasm` does --
     /// see "Design choices".
     pub args: Vec<Operand>,
+    /// Resolved source location, present only on `line` instructions
+    /// whose index resolves against a `Line` chunk. The raw `u` index
+    /// stays in `args`, so the faithful operand list is lossless; this
+    /// surfaces the resolved `(file, line)` the way `beam_disasm`'s
+    /// `{location, F, L}` does.
+    pub location: Option<SourceLocation>,
+}
+
+pub struct SourceLocation {
+    /// Source file. For a line in the module's own source this is the
+    /// `CInf` `source` path (rizer-beam-format's `LineFile::Source`,
+    /// which the `Line` chunk cannot name on its own); for a line in an
+    /// `-include`d / `-file` file it is the named entry from the `Line`
+    /// chunk's file list.
+    pub file: String,
+    /// 1-based line number.
+    pub line: u32,
 }
 
 /// Typed opcode name + arity, from `genop.tab`.
@@ -176,7 +193,8 @@ the OTP-29 tail).
 operands resolve uniformly (no opcode knowledge). Three resolutions
 need a bounded per-opcode table: import index -> `ExtFunc` (the
 `call_ext*` / `bif*` / `gc_bif*` family), string offset+len ->
-`String` (`bs_put_string`, `bs_match_string`), lambda index ->
+`String` (`bs_put_string`, `bs_match_string`, and the `{atom,string}`
+segments inside a `bs_create_bin` op-list), lambda index ->
 `Lambda` (`make_fun2`, `make_fun3`, `call_fun2`). `FunT` is decoded by
 this crate: `<<Count:32, [<<NameIdx:32, Arity:32, Label:32, Index:32,
 NumFree:32, OldUniq:32>>]>>` (`beam_dict.erl`).

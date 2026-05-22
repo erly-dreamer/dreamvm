@@ -293,6 +293,16 @@ fn chunk_functions(raw: Vec<RawInstruction>) -> Result<Vec<FunctionChunk>, Disas
         });
     }
 
+    // Only module-level labels/lines may precede the first func_info
+    // (they lead the first function, per get_funs). Anything else is a
+    // malformed stream -- fail loud rather than sweeping it into the
+    // first function's body.
+    if instrs[..func_info_idx[0]].iter().any(|i| !is_leading(i)) {
+        return Err(DisasmError::MalformedFunctionStructure {
+            what: "non-label/line instruction before the first func_info",
+        });
+    }
+
     // Each function starts at the leading-label run before its
     // func_info and ends where the next function's leading-label run
     // begins. The first function's leading labels start at index 0.
@@ -316,14 +326,16 @@ fn chunk_functions(raw: Vec<RawInstruction>) -> Result<Vec<FunctionChunk>, Disas
         .map(|(i, &s)| (s, starts.get(i + 1).copied().unwrap_or(total)))
         .collect();
 
-    // Move instructions out by draining ranges from the front. Collect
-    // into per-function Vecs while preserving order.
+    // Distribute instructions into per-function bodies. The bounds are
+    // contiguous and ascending (function i is starts[i]..starts[i+1],
+    // covering 0..total), so a single forward cursor assigns each
+    // instruction in one pass rather than rescanning the bounds.
     let mut bodies: Vec<Vec<RawInstruction>> = bounds.iter().map(|_| Vec::new()).collect();
+    let mut which = 0usize;
     for (idx, instr) in instrs.into_iter().enumerate() {
-        let which = bounds
-            .iter()
-            .position(|&(s, e)| idx >= s && idx < e)
-            .expect("every index falls in a function span");
+        while idx >= bounds[which].1 {
+            which += 1;
+        }
         bodies[which].push(instr);
     }
 

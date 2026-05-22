@@ -132,6 +132,13 @@ fn resolve_instruction(
         "bs_match_string" => {
             upgrade_string(&mut args, 2, 3, StringLen::Bits, table)?;
         }
+        // bs_create_bin/6: [Fail, Alloc, Live, Unit, Dst, OpList]. The
+        // OpList (operand 5, a z=1 list) is a flat sequence of 6-operand
+        // segment groups [Type, Seg, Unit, Flags, Val, Size]
+        // (resolve_bs_create_bin_list, beam_disasm.erl ~1444). For a
+        // {atom,string} segment, Val is a StrT byte offset and Size the
+        // byte length; resolve it to the bytes (matching {string,Bin}).
+        "bs_create_bin" => upgrade_bs_create_bin(&mut args, table)?,
         // make_fun2/1: [OldIndex]. resolve_inst line 833.
         // make_fun3/3: [Fun, Dst, EnvList]. line 838 (Fun is the index).
         "make_fun2" | "make_fun3" => upgrade_lambda(&mut args, 0, table)?,
@@ -217,6 +224,44 @@ fn upgrade_string(
     // count for bs_put_string, bit count for bs_match_string).
     args[off_pos] = Operand::String(bytes);
     Ok(())
+}
+
+/// Resolve `{atom,string}` segments in a `bs_create_bin` op-list.
+/// Operand 5 is the op-list (a `z=1` list); its elements are a flat
+/// sequence of 6-operand segment groups `[Type, Seg, Unit, Flags, Val,
+/// Size]`. Where `Type` is the atom `string`, `Val` is a StrT byte
+/// offset and `Size` the byte length; replace `Val` with the resolved
+/// bytes so the segment reads `[string, Seg, Unit, Flags, <bytes>,
+/// Size]` -- the same shape `beam_disasm` produces via `{string,Bin}`.
+/// Non-string segments and any malformed group shape are left untouched
+/// (no fabrication); a real divergence then surfaces in the oracle.
+fn upgrade_bs_create_bin(args: &mut [Operand], table: &FunctionTable) -> Result<(), DisasmError> {
+    let Some(Operand::List(items)) = args.get_mut(5) else {
+        return Ok(());
+    };
+    const GROUP: usize = 6;
+    let mut base = 0;
+    while base + GROUP <= items.len() {
+        let is_string = matches!(&items[base], Operand::Atom(Some(a)) if a.as_str() == "string");
+        if is_string
+            && let (Some(offset), Some(len)) =
+                (operand_u64(&items[base + 4]), operand_u64(&items[base + 5]))
+        {
+            let bytes = slice_strt(table.strt, offset, len)?;
+            items[base + 4] = Operand::String(bytes);
+        }
+        base += GROUP;
+    }
+    Ok(())
+}
+
+/// A non-negative integer carried by a `u` or `i` operand, or `None`.
+fn operand_u64(op: &Operand) -> Option<u64> {
+    match op {
+        Operand::U(n) => Some(*n),
+        Operand::Integer(n) if *n >= 0 => Some(*n as u64),
+        _ => None,
+    }
 }
 
 fn upgrade_lambda(

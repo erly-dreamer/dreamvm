@@ -353,6 +353,32 @@ lives in our code (or "N/A: documented only").
 - **Mitigation:** `crates/rizer-edoc/src/scanner.rs::parse_tag_marker`
   matches OTP behaviour.
 
+### `Line` chunk file index 0 is the module source, not a "no file" sentinel
+
+- **Audit:** decoding the `Line` chunk's item stream? Does a bare
+  leading `tag_i` (no preceding `tag_a`), or a `tag_a(0)`, decode to a
+  valid location, or get rejected as malformed?
+- **What bit us:** the wire file index is 0-based over the conceptual
+  array `[primary-source | Fnames]` (`beam_disasm`'s
+  `array:from_list([Source] ++ Fnames)`, `beam_disasm.erl`). Index 0 is
+  the module's own source -- whose name lives in `CInf`, NOT in the
+  `Line` chunk. `beam_asm.erl`'s `encode_line_items(Lines, 0)` starts
+  `PrevFnameIndex` at 0, so an ordinary single-file module emits a bare
+  leading `tag_i` (line in file 0), and a module whose lines return to
+  the source after visiting an `-include`d file emits `tag_a(0)`. It is
+  tempting (and wrong) to read `build_line_table`'s `[_|Fnames1]` strip
+  (`NumFnames0 - 1`) as "index 0 is a stripped sentinel, never
+  referenced" -- the strip only drops index 0 from the *emitted* fname
+  binary; the wire indices still address the full source-included space.
+  rizer's decoder originally rejected wire 0 outright and would have
+  failed to decode the `Line` chunk of essentially any normal module;
+  the bug hid because the existing fixtures happened to be the rarer
+  shape whose source sits in the fname dict at wire index >= 1.
+- **Mitigation:** `crates/rizer-beam-format/src/chunk.rs` models the file
+  index as `LineFile::{Source, Named(0-based into files)}`; `files`
+  excludes the source. Consumers name a `Source` entry via the `CInf`
+  `source` key (see `rizer-beam-disasm`'s `cinf_source`).
+
 ---
 
 ## Documentation attributes
@@ -431,6 +457,27 @@ lives in our code (or "N/A: documented only").
   (`crates/xtask/oracles/core-erlang/inputs/apply_refs.erl`); the
   classification rules in `docs/crates/rizer-callgraph.md` note the
   `no_copt` dependency explicitly.
+
+### `beam_disasm` reverses each function's leading label/line run (after the first)
+
+- **Audit:** differentially comparing your disassembly against
+  `beam_disasm:file/1` per function? Does the leading `label`/`line`
+  run at the top of each function body match in order?
+- **What bit us:** `beam_disasm`'s `get_fun` accumulates a function body
+  in reverse and `lists:reverse`s it, but the leading-label run it peels
+  back off (`labels_r`) to hand to the *next* function is left in the
+  reversed order it accumulated (`beam_disasm.erl` `get_fun` /
+  `labels_r` / `get_funs`). The net effect: for every function after the
+  first, the leading `{label,_},{line,_}` pair comes out flipped to
+  `{line,_},{label,_}` relative to wire order. The first function's
+  leading run is in wire order. A naive per-instruction differential
+  flags a spurious mismatch on the second+ function.
+- **Mitigation:** N/A: documented only. rizer's disassembler keeps
+  faithful wire order; the differential oracle
+  (`crates/rizer-beam-disasm/tests/disasm_oracle.rs`) compares the
+  pre-`func_info` leading run order-insensitively (multiset) and the
+  body in order. Candidate `docs/upstream-issues.md` entry (arguably a
+  cosmetic bug in `beam_disasm` itself).
 
 ---
 
