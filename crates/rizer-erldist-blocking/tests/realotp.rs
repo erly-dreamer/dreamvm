@@ -367,6 +367,25 @@ fn try_rpc_call_node(
                         expected_node_name,
                         "rpc:call(erlang, node, []) should return {expected_node_name}",
                     );
+                    // Functional differential for rizer's atom-cache ('D')
+                    // ENCODER. rizer negotiates DFLAG_DIST_HDR_ATOM_CACHE by
+                    // default, so this $gen_call was emitted as a 'D'
+                    // distribution-header frame that taught its atoms
+                    // ($gen_call, rex, call, erlang, node, ...) to the peer.
+                    // The reply arriving proves live OTP DECODED our 'D'
+                    // header -- the correct differential for the encoder.
+                    // (A byte-exact 'D' oracle is the wrong tool: atom-cache
+                    // slot assignment is encoder-private -- the decoder learns
+                    // slots from the wire -- so rizer's hash-chosen slots
+                    // legitimately differ from OTP's. See erldist Open Q10.)
+                    let stats = conn
+                        .atom_cache_stats()
+                        .expect("DFLAG_DIST_HDR_ATOM_CACHE negotiated by default");
+                    assert!(
+                        stats.outbound_entries > 0,
+                        "the $gen_call should have taught atoms to OTP via the \
+                         'D' header (outbound_entries > 0); got {stats:?}"
+                    );
                     return Ok(());
                 }
                 other => panic!("expected atom reply from erlang:node/0, got: {other:?}"),

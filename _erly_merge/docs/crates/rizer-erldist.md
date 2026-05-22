@@ -1499,16 +1499,31 @@ rather than kept for history.
     divergence was found -- the re-encoded bytes are byte-identical
     to OTP's because identities are preserved from the decode, so no
     canonicalisation is needed on this path.
-    **Deferred (engineering-bounded) for the `'D'` atom-cache path:**
-    OTP's distribution-header slot assignment is run-dependent (it
-    reflects the message-ordering OTP picked that run -- the same
-    cause as the Q8 residual variance). Byte-matching it requires
-    replicating OTP's cache-eviction policy or canonicalising the
-    header slots, which is the substantial follow-on the Q8 note
-    already scopes. The `atom_cache_*` scenarios keep their
-    decode-direction coverage. Interim discipline for new `'D'`-path
-    encoder work until it lands: a hand-asserted OTP-byte test
-    pinning the exact wire shape, not just a round-trip.
+    **For the `'D'` atom-cache path, byte-exact comparison is the
+    wrong tool -- validated functionally instead.** The atom-cache
+    slot assignment is *encoder-private*: the decoder learns each
+    atom's slot from the wire, so any encoder may place an atom at
+    any vacant slot (`atom_cache.rs` "a different encoder will place
+    the same atom at different slots, and that is fine"). `rizer`
+    chooses slots by its own prime-modulus hash; OTP chooses by
+    ERTS's hash. A byte-compare of our `'D'` header against OTP's
+    would therefore fail on the slot indices *not because of a bug*
+    but because matching OTP's slots is a non-goal -- chasing it
+    would couple `rizer` to ERTS's internal atom hash (a
+    "rizer-flavoured" anti-pattern). (The eviction-on-collision bug
+    the original gap cited is also already fixed: the current policy
+    is no-evict, encode-in-full on collision, `atom_cache.rs`.) The
+    *correct* differential for the `'D'` encoder is functional --
+    "does live OTP decode our `'D'` frames?" -- which
+    `rizer-erldist-blocking`'s realotp `connect_and_rpc_call_returns_node_name`
+    now asserts explicitly: rizer negotiates `DFLAG_DIST_HDR_ATOM_CACHE`
+    by default, so its `$gen_call` goes out as a `'D'` frame
+    (`stats.outbound_entries > 0` -- 7 atoms taught), and the
+    `erlang:node/0` reply arriving proves the live OTP node decoded
+    that `'D'` header. Combined with the round-trip property tests and
+    the decode-direction oracle over OTP's own `'D'` frames, the
+    atom-cache encoder is covered. This is a terminal answer, not a
+    deferral pending effort.
 
 11. **`AltactSigSend` (op 37) committed-fixture oracle scenario:
     deferred with engineering reason.** Op-37 is validated in

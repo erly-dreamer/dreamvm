@@ -3,7 +3,9 @@ use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rizer_erldist::{Adapter, Connection, DFlags, DistEvent, DistMessage, PeerInfo};
+use rizer_erldist::{
+    Adapter, AtomCacheStats, Connection, DFlags, DistEvent, DistMessage, PeerInfo,
+};
 use rizer_symbols::NodeName;
 
 use crate::driver::{self, BlockingDistState, DriverError};
@@ -60,6 +62,16 @@ impl DistConnection {
     /// The capability flags negotiated during the handshake.
     pub fn negotiated_flags(&self) -> DFlags {
         self.state.negotiated_flags()
+    }
+
+    /// Atom-cache statistics for this connection, or `None` when
+    /// `DFLAG_DIST_HDR_ATOM_CACHE` was not negotiated (no `'D'` header path).
+    ///
+    /// `outbound_entries` / `outbound_misses` reflect atoms taught to the
+    /// peer via the distribution header on outbound `'D'` frames; the inbound
+    /// counters reflect atoms the peer taught us.
+    pub fn atom_cache_stats(&self) -> Option<AtomCacheStats> {
+        self.state.atom_cache_stats()
     }
 
     /// This node's name as established by the handshake.

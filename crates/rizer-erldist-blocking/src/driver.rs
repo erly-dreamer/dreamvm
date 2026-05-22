@@ -14,7 +14,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use rizer_erldist::{
-    Connection, DFlags, DistEvent, DistMessage, NodeDownReason, PeerInfo, TrafficObserver,
+    AtomCacheStats, Connection, DFlags, DistEvent, DistMessage, NodeDownReason, PeerInfo,
+    TrafficObserver,
 };
 use rizer_symbols::NodeName;
 
@@ -266,6 +267,13 @@ impl BlockingDistState {
     /// The capability flags negotiated during the dist handshake.
     pub fn negotiated_flags(&self) -> DFlags {
         self.negotiated_flags
+    }
+
+    /// Atom-cache statistics for the live connection, or `None` when
+    /// `DFLAG_DIST_HDR_ATOM_CACHE` was not negotiated or the connection has
+    /// already been torn down.
+    pub fn atom_cache_stats(&self) -> Option<AtomCacheStats> {
+        self.connection.as_ref().and_then(|c| c.atom_cache_stats())
     }
 
     /// This node's name as established by the handshake. For a dynamic-name
