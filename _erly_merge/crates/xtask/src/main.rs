@@ -416,6 +416,7 @@ fn main() {
         Some("gen-rpc-oracle") => exit_on_err(oracle::gen_rpc_oracle()),
         Some("gen-spec-oracle") => exit_on_err(oracle::gen_spec_oracle()),
         Some("gen-types-stdlib") => exit_on_err(oracle::gen_types_stdlib()),
+        Some("check-types-stdlib") => exit_on_err(oracle::check_types_stdlib()),
         Some("gen-elixir-spec-oracle") => exit_on_err(oracle::gen_elixir_spec_oracle()),
         Some("gen-erl-term-oracle") => exit_on_err(oracle::gen_erl_term_oracle()),
         Some("gen-appup-fixtures") => exit_on_err(oracle::gen_appup_fixtures()),

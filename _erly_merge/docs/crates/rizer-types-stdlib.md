@@ -161,14 +161,31 @@ no benchmark gate at v0.1.
 
 ## Test strategy
 
-- **Generation round-trip:** regenerate against the pinned toolchain and
-  diff against the committed corpus (the regression gate).
-- **Lookup tests:** a sample of well-known signatures (`lists:map/2`,
-  `maps:get/2,3`, `erlang:'+'/2`, ...) resolve to the expected lattice
-  shapes.
-- **Override provenance:** every override has a citing comment; a test
-  or lint asserts overrides are not silently diverging from the
-  generated set without a documented reason.
+- **Generation round-trip (regression gate):** `cargo xtask
+  check-types-stdlib` re-renders every covered module from the pinned
+  OTP and byte-compares against the committed `src/generated/<module>.rs`
+  (the generator is deterministic and rustfmt-normalised). It points at
+  `cargo xtask gen-types-stdlib` when they drift -- the corpus's
+  equivalent of `check-companion-beams`. Regenerate with
+  `cargo xtask gen-types-stdlib`.
+- **Lookup tests** (`tests/lookup.rs`): a sample of well-known
+  signatures resolve and build into the expected lattice shapes,
+  asserted by subtyping against shapes verified from the OTP source
+  (`lib/stdlib/src/{lists,maps}.erl`):
+  - monomorphic returns checked directly -- `lists:all/2 ->
+    boolean()`, `lists:flatlength/1 -> non_neg_integer()`,
+    `lists:concat/1 -> string()`, `maps:foreach/2 -> ok`,
+    `maps:find/2 -> {ok, V} | error`;
+  - polymorphic specs (a `when`-constrained variable lowers to a
+    `ParamId` residue, not the substituted body) checked via
+    `substitute_params` -- e.g. `lists:reverse/1`'s arg becomes
+    `[integer()]` after substituting the param;
+  - resolution edges -- out-of-coverage module, unknown name, wrong
+    arity all return `None`.
+- **Override provenance:** N/A for the pilot (no overrides yet); when
+  fan-out adds them, every override carries a citing comment and a test
+  / lint asserts overrides are not silently diverging from the generated
+  set without a documented reason.
 
 ## Open questions
 

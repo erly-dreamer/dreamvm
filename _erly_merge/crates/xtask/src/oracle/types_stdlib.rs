@@ -44,27 +44,53 @@ const MODULES: &[&str] = &["lists", "maps"];
 /// Generate the stdlib corpus: for each module in [`MODULES`], read its
 /// `.beam`, lower its specs, and write `src/generated/<module>.rs`.
 pub fn gen_types_stdlib() -> Result<(), String> {
-    let ebin = stdlib_ebin_dir()?;
     let out_dir = corpus_generated_dir();
-    let otp = otp_provenance()?;
-
     for module in MODULES {
-        let beam_path = ebin.join(format!("{module}.beam"));
-        let bytes =
-            fs::read(&beam_path).map_err(|e| format!("reading {}: {e}", beam_path.display()))?;
-        let module_src = generate_module(module, &bytes, &otp)?;
-        // Run the emitted source through rustfmt so the committed corpus
-        // is fmt-clean (the workspace `fmt --check` gate covers generated
-        // files too) and the regenerate-and-diff round-trip is stable
-        // against rustfmt's canonical layout.
-        let formatted = rustfmt(&module_src)?;
+        let formatted = render_one(module)?;
         let out_path = out_dir.join(format!("{module}.rs"));
         fs::write(&out_path, formatted)
             .map_err(|e| format!("writing {}: {e}", out_path.display()))?;
         eprintln!("gen-types-stdlib: {module} -> {}", out_path.display());
     }
-
     Ok(())
+}
+
+/// Regression gate: re-render every module and byte-compare against the
+/// committed corpus. Fails if any differs, pointing at
+/// `gen-types-stdlib`. This is the corpus's equivalent of
+/// `check-companion-beams` -- the generator is deterministic, so a drift
+/// between committed source and the pinned OTP surfaces here.
+pub fn check_types_stdlib() -> Result<(), String> {
+    let out_dir = corpus_generated_dir();
+    for module in MODULES {
+        let fresh = render_one(module)?;
+        let committed_path = out_dir.join(format!("{module}.rs"));
+        let committed = fs::read_to_string(&committed_path)
+            .map_err(|e| format!("reading committed {}: {e}", committed_path.display()))?;
+        if fresh != committed {
+            return Err(format!(
+                "check-types-stdlib: {module} corpus differs from freshly \
+                 generated output -- run `cargo xtask gen-types-stdlib` and \
+                 commit the updated src/generated/{module}.rs"
+            ));
+        }
+        eprintln!("check-types-stdlib: {module} ok");
+    }
+    Ok(())
+}
+
+/// Render one module's corpus source: read its `.beam`, drive the
+/// pipeline, and run the result through rustfmt so it is fmt-clean and
+/// stable across runs. Shared by `gen` (writes it) and `check`
+/// (compares it).
+fn render_one(module: &str) -> Result<String, String> {
+    let ebin = stdlib_ebin_dir()?;
+    let otp = otp_provenance()?;
+    let beam_path = ebin.join(format!("{module}.beam"));
+    let bytes =
+        fs::read(&beam_path).map_err(|e| format!("reading {}: {e}", beam_path.display()))?;
+    let module_src = generate_module(module, &bytes, &otp)?;
+    rustfmt(&module_src)
 }
 
 /// Resolve the pinned OTP `stdlib`'s `ebin` directory by asking the
