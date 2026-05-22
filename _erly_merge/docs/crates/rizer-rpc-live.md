@@ -48,9 +48,18 @@ each typed query method.
   the adapter + `Rpc` themselves and hand them here.
 - `LiveClient::run_rpc(env: RpcEnvelope) -> Result<Term, E>` -- drives
   one request/reply round-trip: encode the call, send through the
-  adapter, block (up to the per-call timeout) for the correlated
+  adapter, block (up to the client's `rpc_timeout`) for the correlated
   reply via `rizer_rpc_blocking::drive`. Maps drive failures through
   `E::from_rpc_timeout` / `from_node_down` / `from_adapter`.
+- `LiveClient::run_rpc_with_timeout(env, timeout)` -- the same, with an
+  explicit per-call deadline overriding the client default (for calls
+  whose round-trip time is intrinsic: a `timer:sleep` leg, a long
+  `analyze`). The wrappers' profilers use this.
+- `LiveClient::set_default_gleader(Option<Pid>)` -- forwards to
+  `Rpc::set_default_gleader`; a config passthrough (like
+  `set_rpc_timeout`) for wrappers whose calls produce IO and must route
+  it to the peer-side `user` group leader (the profilers bootstrap this
+  after connecting).
 - `LiveClient::peer()` / `rpc_timeout()` / `set_rpc_timeout()` /
   `close()` -- the lifecycle surface every wrapper re-exposes.
 - `pub const DEFAULT_RPC_TIMEOUT: Duration` (5s) -- the per-call

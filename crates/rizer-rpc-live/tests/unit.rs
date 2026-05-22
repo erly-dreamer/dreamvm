@@ -91,6 +91,27 @@ fn channel_close_before_reply_maps_to_node_down() {
 }
 
 #[test]
+fn run_rpc_with_timeout_overrides_the_client_default() {
+    // The client default is 5s, but the per-call timeout wins: a ticking
+    // (never-replying) adapter trips the short per-call deadline.
+    let (adapter, _sent) = MockAdapter::ticking();
+    let mut client: LiveClient<MockAdapter, TestError> =
+        LiveClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    assert_eq!(client.rpc_timeout(), DEFAULT_RPC_TIMEOUT);
+    let r = client.run_rpc_with_timeout(call("erlang:node"), std::time::Duration::from_millis(50));
+    assert!(matches!(r, Err(TestError::RpcTimeout("erlang:node"))));
+}
+
+#[test]
+fn set_default_gleader_is_a_callable_passthrough() {
+    // The gleader configuration must not disturb a normal round-trip.
+    let reply = Term::Atom(atom("peer@host"));
+    let mut client = build(vec![reply.clone()]);
+    client.set_default_gleader(Some(rizer_symbols::Pid::new(atom("n@h"), 1, 0, 1)));
+    assert_eq!(client.run_rpc(call("erlang:node")).ok(), Some(reply));
+}
+
+#[test]
 fn no_reply_within_deadline_maps_to_rpc_timeout() {
     // `ticking()` keeps the channel alive but never replies; with a short
     // timeout the drive loop returns Timeout.

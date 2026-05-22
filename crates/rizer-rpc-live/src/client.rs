@@ -8,7 +8,7 @@ use rizer_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use rizer_etf::Term;
 use rizer_rpc::{LocalCaller, Rpc, RpcEnvelope};
 use rizer_rpc_blocking::DriveError;
-use rizer_symbols::NodeName;
+use rizer_symbols::{NodeName, Pid};
 
 use crate::LiveError;
 
@@ -90,9 +90,22 @@ impl<A: Adapter, E: LiveError> LiveClient<A, E> {
         self.rpc_timeout
     }
 
-    /// Set the per-call RPC timeout. Applies to every subsequent query.
+    /// Set the per-call RPC timeout. Applies to every subsequent
+    /// [`run_rpc`](LiveClient::run_rpc) (but not calls that pass their own
+    /// timeout via [`run_rpc_with_timeout`](LiveClient::run_rpc_with_timeout)).
     pub fn set_rpc_timeout(&mut self, timeout: Duration) {
         self.rpc_timeout = timeout;
+    }
+
+    /// Set the default group leader the [`Rpc`] state machine attributes to
+    /// calls (forwards to [`Rpc::set_default_gleader`]).
+    ///
+    /// A wrapper whose remote calls produce IO -- the profilers
+    /// (`eprof` / `fprof`) bootstrap the peer-side `user` pid here after
+    /// connecting so profiler output is routed correctly -- sets this once
+    /// before issuing queries.
+    pub fn set_default_gleader(&mut self, gleader: Option<Pid>) {
+        self.rpc.set_default_gleader(gleader);
     }
 
     /// Explicit close. Equivalent to dropping the client; surfaced for symmetry
@@ -101,11 +114,18 @@ impl<A: Adapter, E: LiveError> LiveClient<A, E> {
         drop(self);
     }
 
-    /// Drive one RPC round-trip: encode the call, send it through the adapter,
-    /// and block (up to [`rpc_timeout`](LiveClient::rpc_timeout)) for the
-    /// correlated reply. Returns the raw reply [`Term`]; the wrapper's query
-    /// method decodes it.
+    /// Drive one RPC round-trip with the client's configured
+    /// [`rpc_timeout`](LiveClient::rpc_timeout). Returns the raw reply
+    /// [`Term`]; the wrapper's query method decodes it.
     pub fn run_rpc(&mut self, env: RpcEnvelope) -> Result<Term, E> {
+        self.run_rpc_with_timeout(env, self.rpc_timeout)
+    }
+
+    /// Drive one RPC round-trip with an explicit per-call `timeout`, overriding
+    /// the client default. For calls whose round-trip deadline is intrinsic to
+    /// the operation (a `timer:sleep` leg, a long `analyze`) rather than the
+    /// caller's general preference.
+    pub fn run_rpc_with_timeout(&mut self, env: RpcEnvelope, timeout: Duration) -> Result<Term, E> {
         let RpcEnvelope {
             module,
             function,
@@ -116,16 +136,12 @@ impl<A: Adapter, E: LiveError> LiveClient<A, E> {
         self.adapter
             .send(msg)
             .map_err(|e| E::from_adapter(Box::new(e)))?;
-        rizer_rpc_blocking::drive(
-            &mut self.adapter,
-            &mut self.rpc,
-            pending_id,
-            self.rpc_timeout,
+        rizer_rpc_blocking::drive(&mut self.adapter, &mut self.rpc, pending_id, timeout).map_err(
+            |e| match e {
+                DriveError::Timeout => E::from_rpc_timeout(label),
+                DriveError::NodeDown => E::from_node_down(label),
+                DriveError::Adapter(e) => E::from_adapter(Box::new(e)),
+            },
         )
-        .map_err(|e| match e {
-            DriveError::Timeout => E::from_rpc_timeout(label),
-            DriveError::NodeDown => E::from_node_down(label),
-            DriveError::Adapter(e) => E::from_adapter(Box::new(e)),
-        })
     }
 }
