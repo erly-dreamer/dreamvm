@@ -4710,6 +4710,96 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         }),
     );
     ctx.define_body(
+        &tr("proc_lib", "dict_or_pid", 0),
+        0,
+        ctx.union(vec![
+            ctx.pid(),
+            ctx.proper_list(ctx.any()),
+            ctx.tuple(vec![
+                ctx.int_range(IntRange {
+                    low: IntBound::NegInf,
+                    high: IntBound::PosInf,
+                }),
+                ctx.int_range(IntRange {
+                    low: IntBound::NegInf,
+                    high: IntBound::PosInf,
+                }),
+                ctx.int_range(IntRange {
+                    low: IntBound::NegInf,
+                    high: IntBound::PosInf,
+                }),
+            ]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("proc_lib", "exception", 0),
+        0,
+        ctx.union(vec![
+            ctx.tuple(vec![
+                ctx.union(vec![
+                    ctx.atom_lit(a("error")),
+                    ctx.atom_lit(a("exit")),
+                    ctx.atom_lit(a("throw")),
+                ]),
+                ctx.any(),
+                ctx.user_type(tr("erlang", "raise_stacktrace", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.union(vec![
+                    ctx.atom_lit(a("error")),
+                    ctx.atom_lit(a("exit")),
+                    ctx.atom_lit(a("throw")),
+                ]),
+                ctx.any(),
+            ]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("proc_lib", "spawn_option", 0),
+        0,
+        ctx.user_type(tr("erlang", "spawn_opt_option", 0), vec![]),
+    );
+    ctx.define_body(
+        &tr("proc_lib", "start_spawn_option", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("link")),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("fullsweep_after")),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::PosInf,
+                }),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("max_heap_size")),
+                ctx.user_type(tr("erlang", "max_heap_size", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("message_queue_data")),
+                ctx.user_type(tr("erlang", "message_queue_data", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("min_bin_vheap_size")),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::PosInf,
+                }),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("min_heap_size")),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::PosInf,
+                }),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("priority")),
+                ctx.user_type(tr("erlang", "priority_level", 0), vec![]),
+            ]),
+        ]),
+    );
+    ctx.define_body(
         &tr("proplists", "property", 0),
         0,
         ctx.union(vec![ctx.atom_any(), ctx.tuple_any()]),
@@ -5375,6 +5465,78 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
             ctx.atom_lit(a("worker")),
         ]),
     );
+    ctx.define_body(
+        &tr("sys", "dbg_fun", 0),
+        0,
+        ctx.function(
+            vec![
+                ctx.any(),
+                ctx.user_type(tr("sys", "system_event", 0), vec![]),
+                ctx.any(),
+            ],
+            ctx.any(),
+        ),
+    );
+    ctx.define_body(
+        &tr("sys", "debug_option", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("log")),
+            ctx.atom_lit(a("statistics")),
+            ctx.atom_lit(a("trace")),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("install")),
+                ctx.union(vec![
+                    ctx.tuple(vec![
+                        ctx.any(),
+                        ctx.user_type(tr("sys", "dbg_fun", 0), vec![]),
+                        ctx.any(),
+                    ]),
+                    ctx.tuple(vec![
+                        ctx.user_type(tr("sys", "dbg_fun", 0), vec![]),
+                        ctx.any(),
+                    ]),
+                ]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("log")),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(1),
+                    high: IntBound::PosInf,
+                }),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("log_to_file")),
+                ctx.user_type(tr("file", "name", 0), vec![]),
+            ]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("sys", "format_fun", 0),
+        0,
+        ctx.function(
+            vec![
+                ctx.union(vec![
+                    ctx.user_type(tr("file", "io_device", 0), vec![]),
+                    ctx.user_type(tr("io", "device", 0), vec![]),
+                ]),
+                ctx.user_type(tr("sys", "system_event", 0), vec![]),
+                ctx.any(),
+            ],
+            ctx.any(),
+        ),
+    );
+    ctx.define_body(
+        &tr("sys", "name", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_any(),
+            ctx.pid(),
+            ctx.tuple(vec![ctx.atom_lit(a("global")), ctx.any()]),
+            ctx.tuple(vec![ctx.atom_lit(a("via")), ctx.atom_any(), ctx.any()]),
+        ]),
+    );
+    ctx.define_body(&tr("sys", "system_event", 0), 0, ctx.any());
     ctx.define_body(
         &tr("timer", "time", 0),
         0,

@@ -4,7 +4,7 @@
 //! Do not edit by hand; regenerate. The regenerate-and-diff round-trip
 //! (`check-types-stdlib`) is the regression gate for the corpus.
 //!
-//! Coverage: the OTP stdlib + kernel surface (36 modules: `application`, `array`, `base64`, `binary`, `calendar`, `code`, `dict`, `erl_anno`, `erlang`, `ets`, `file`, `filename`, `gb_sets`, `gb_trees`, `gen_event`, `gen_server`, `gen_statem`, `inet`, `io`, `io_lib`, `lists`, `logger`, `maps`, `math`, `orddict`, `ordsets`, `os`, `proplists`, `queue`, `rand`, `re`, `sets`, `string`, `supervisor`, `timer`, `unicode`).
+//! Coverage: the OTP stdlib + kernel surface (38 modules: `application`, `array`, `base64`, `binary`, `calendar`, `code`, `dict`, `erl_anno`, `erlang`, `ets`, `file`, `filename`, `gb_sets`, `gb_trees`, `gen_event`, `gen_server`, `gen_statem`, `inet`, `io`, `io_lib`, `lists`, `logger`, `maps`, `math`, `orddict`, `ordsets`, `os`, `proc_lib`, `proplists`, `queue`, `rand`, `re`, `sets`, `string`, `supervisor`, `sys`, `timer`, `unicode`).
 //! Functions without a `-spec` in their `.beam` are absent from the
 //! corpus and resolve to `None`.
 
@@ -40,6 +40,7 @@ mod math;
 mod orddict;
 mod ordsets;
 mod os;
+mod proc_lib;
 mod proplists;
 mod queue;
 mod rand;
@@ -47,6 +48,7 @@ mod re;
 mod sets;
 mod string;
 mod supervisor;
+mod sys;
 mod timer;
 mod types;
 mod unicode;
@@ -93,6 +95,7 @@ pub fn signature(mfa: &Mfa) -> Option<SigBuilder> {
         "orddict" => orddict::lookup(name, arity),
         "ordsets" => ordsets::lookup(name, arity),
         "os" => os::lookup(name, arity),
+        "proc_lib" => proc_lib::lookup(name, arity),
         "proplists" => proplists::lookup(name, arity),
         "queue" => queue::lookup(name, arity),
         "rand" => rand::lookup(name, arity),
@@ -100,6 +103,7 @@ pub fn signature(mfa: &Mfa) -> Option<SigBuilder> {
         "sets" => sets::lookup(name, arity),
         "string" => string::lookup(name, arity),
         "supervisor" => supervisor::lookup(name, arity),
+        "sys" => sys::lookup(name, arity),
         "timer" => timer::lookup(name, arity),
         "unicode" => unicode::lookup(name, arity),
         _ => None,

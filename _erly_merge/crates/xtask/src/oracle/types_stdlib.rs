@@ -83,6 +83,7 @@ const MODULES: &[&str] = &[
     "orddict",     // stdlib
     "ordsets",     // stdlib
     "os",          // kernel
+    "proc_lib",    // stdlib
     "proplists",   // stdlib
     "queue",       // stdlib
     "rand",        // stdlib
@@ -90,6 +91,7 @@ const MODULES: &[&str] = &[
     "sets",        // stdlib
     "string",      // stdlib
     "supervisor",  // stdlib
+    "sys",         // stdlib
     "timer",       // stdlib
     "unicode",     // stdlib
 ];

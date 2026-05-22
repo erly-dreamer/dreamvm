@@ -2,7 +2,7 @@
 
 - **Tier:** 3 (depends on `rizer-types` + `rizer-symbols`)
 - **Phase:** 10 (analysis tier)
-- **Status:** building (36-module stdlib + kernel + erlang corpus landed;
+- **Status:** building (38-module stdlib + kernel + erlang corpus landed;
   the remaining path to `ready` is `erl_bif_types.erl`-sourced overrides
   for spec-less erlang BIFs and the release-readiness checklist walk --
   see "Coverage status" below)
@@ -169,19 +169,19 @@ form was insufficient.
 
 ## Coverage status
 
-The corpus covers a **36-module stdlib + kernel + erlang surface** generated
+The corpus covers a **38-module stdlib + kernel + erlang surface** generated
 end to end through the pipeline (`.beam` -> abstract code -> `rizer-spec`
 `SpecDb` -> `rizer-spec-lower` lattice types -> emitted builder source):
 `application`, `array`, `base64`, `binary`, `calendar`, `code`, `dict`,
 `erl_anno`, `erlang`, `ets`, `file`, `filename`, `gb_sets`, `gb_trees`,
 `gen_event`, `gen_server`, `gen_statem`, `inet`, `io`, `io_lib`, `lists`,
-`logger`, `maps`, `math`, `orddict`, `ordsets`, `os`, `proplists`,
-`queue`, `rand`, `re`, `sets`, `string`, `supervisor`, `timer`,
-`unicode` (~1.5k signature builders). The `erlang` module is preloaded
-(not in any application ebin); its `.beam` is resolved from the erts ebin
-via `code:lib_dir(erts)/ebin/erlang.beam`. Its 343 `-spec`-declared BIFs
-are included. Status stays `building`, not `ready`: see "Remaining path
-to ready" below.
+`logger`, `maps`, `math`, `orddict`, `ordsets`, `os`, `proc_lib`,
+`proplists`, `queue`, `rand`, `re`, `sets`, `string`, `supervisor`, `sys`,
+`timer`, `unicode` (~1.5k+ signature builders). The `erlang` module is
+preloaded (not in any application ebin); its `.beam` is resolved from the
+erts ebin via `code:lib_dir(erts)/ebin/erlang.beam`. Its 343
+`-spec`-declared BIFs are included. Status stays `building`, not `ready`:
+see "Remaining path to ready" below.
 
 What is established:
 
@@ -195,8 +195,9 @@ What is established:
   `mod.rs` dispatch). Adding a module to `MODULES` and rerunning is the
   fan-out mechanism; `check-types-stdlib` is the determinism gate.
 - Type references resolve per "Type-reference emission" above: opaque
-  refs nominal, transparent refs via `register_stdlib_types`, out-of-
-  corpus refs (`sys`, `proc_lib`, ...) nominal at the declared boundary.
+  refs nominal, transparent refs via `register_stdlib_types`. `sys` and
+  `proc_lib` are now in-corpus (their transparent bodies registered in
+  `types.rs`); out-of-corpus refs remain nominal at the declared boundary.
   The `erlang` module's transparent type aliases (e.g. `term/0`,
   `boolean/0`, `string/0`) are now included in the corpus body registry.
 - Two lower-tier fixes that the fan-out depended on landed first:
@@ -284,18 +285,15 @@ no benchmark gate at v0.1.
   `erl_bif_types.erl`-sourced *overrides*, which supply a more precise
   *declared* signature where the `.beam` `-spec` is absent or weaker --
   those are in-domain corpus facts (the path to `ready`).
-- **In-scope module set (resolved for v0.1).** The shipped 36-module
+- **In-scope module set (resolved for v0.1).** The shipped 38-module
   stdlib + kernel + `erlang` surface is the tool-builder-expected day-one
   set; `erl_bif_types.erl`-sourced overrides for spec-less `erlang` BIFs
   are the remaining in-domain addition before `ready`. Elixir / Gleam
   stdlib follow as the multi-language story matures (Deferred, above).
-- **Union-member emission order is shared-ctx-arena-sensitive (cosmetic).**
-  Because all modules lower into one shared `TypeCtx`, the textual order
-  of a union's members in the generated source depends on arena interning
-  order, so adding a module can reshuffle another module's union members
-  (observed: adding `erlang` reordered a few `ets` / `supervisor` unions).
-  This is semantically a no-op (a union is a set) and `check-types-stdlib`
-  stays deterministic for a fixed `MODULES`, but it makes regeneration
-  diffs noisier than necessary. A canonical content-based sort of union
-  members at emission would make diffs stable across module-set changes;
-  worth doing if the noise becomes a maintenance cost.
+- **Union/intersection/map member emission is canonically sorted.**
+  The emitter sorts union and intersection member strings, and required /
+  optional map entry strings, before joining. This makes regeneration diffs
+  stable across module-set changes: adding a module no longer reshuffles
+  other modules' union/map text (previously observed: adding `erlang`
+  reordered some `ets` / `supervisor` unions). Tuple elements, function
+  domain args, and cons head/tail are NOT sorted -- those are ordered.
