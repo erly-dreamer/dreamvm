@@ -1,0 +1,602 @@
+//! Apply operations on BDDs: union (`bdd_or`), intersection (`bdd_and`),
+//! complement (`bdd_not`).
+//!
+//! Standard Bryant-style recursive walk with hash-cons memoisation
+//! through the ctx unique-table. `mk_branch` performs two reductions:
+//!
+//! 1. Bryant reduction: when both children are the same node, return that
+//!    child directly.
+//! 2. Simplify-under-constraint: walk `if_in` and replace any inner
+//!    branch whose atom is implied true or false by the outer atom with
+//!    the appropriate child. Symmetrically walk `if_out` under the negated
+//!    outer atom. This is what makes operationally-equal types intern to
+//!    the same index.
+//!
+//! When two single-positive-atom branches of the same kind meet inside
+//! `bdd_and`, per-kind merging fuses them into a single merged atom rather
+//! than building a two-level branch, keeping the BDD shallow.
+//!
+//! The per-call `cache` is the standard Bryant apply table that avoids
+//! exponential re-visits of shared sub-DAG vertices within one recursive
+//! walk. Cross-call memoisation is the ctx computed-table, applied at the
+//! `ops` entry points.
+
+use std::cmp::Ordering;
+use std::collections::HashMap;
+
+use crate::bdd::node::BddNode;
+use crate::bdd::order::cmp_atom;
+use crate::ctx::{Type, TypeCtx};
+use crate::kind::{AtomKind, IntBound, IntRange, MapShape};
+
+type ApplyCacheBin = HashMap<(Type, Type), Type>;
+type ApplyCacheUn = HashMap<Type, Type>;
+
+/// Build (or look up) a BDD branch with reduction and simplification.
+pub fn mk_branch(ctx: &TypeCtx, atom: AtomKind, if_in: Type, if_out: Type) -> Type {
+    let mut cache_in: ApplyCacheUn = HashMap::new();
+    let simplified_in = restrict_under_atom(ctx, if_in, &atom, true, &mut cache_in);
+    let mut cache_out: ApplyCacheUn = HashMap::new();
+    let simplified_out = restrict_under_atom(ctx, if_out, &atom, false, &mut cache_out);
+    if simplified_in == simplified_out {
+        return simplified_in;
+    }
+    ctx.intern(BddNode::Branch {
+        atom,
+        if_in: simplified_in,
+        if_out: simplified_out,
+    })
+}
+
+/// Walk `t` and replace any inner branches whose atom is implied
+/// true / false by `(outer, polarity)`. `polarity == true` means the
+/// outer is asserted; `polarity == false` means its negation.
+fn restrict_under_atom(
+    ctx: &TypeCtx,
+    t: Type,
+    outer: &AtomKind,
+    polarity: bool,
+    cache: &mut ApplyCacheUn,
+) -> Type {
+    if let Some(&hit) = cache.get(&t) {
+        return hit;
+    }
+    let result = match ctx.node(t) {
+        BddNode::True => ctx.any(),
+        BddNode::False => ctx.none(),
+        BddNode::Branch {
+            atom,
+            if_in,
+            if_out,
+        } => match atom_implies(outer, polarity, &atom) {
+            Some(true) => restrict_under_atom(ctx, if_in, outer, polarity, cache),
+            Some(false) => restrict_under_atom(ctx, if_out, outer, polarity, cache),
+            None => {
+                let new_in = restrict_under_atom(ctx, if_in, outer, polarity, cache);
+                let new_out = restrict_under_atom(ctx, if_out, outer, polarity, cache);
+                if new_in == if_in && new_out == if_out {
+                    t
+                } else if new_in == new_out {
+                    new_in
+                } else {
+                    ctx.intern(BddNode::Branch {
+                        atom: atom.clone(),
+                        if_in: new_in,
+                        if_out: new_out,
+                    })
+                }
+            }
+        },
+    };
+    cache.insert(t, result);
+    result
+}
+
+/// Decide whether an outer atom (with `polarity`) implies an inner atom
+/// is true, false, or independent.
+fn atom_implies(outer: &AtomKind, polarity: bool, inner: &AtomKind) -> Option<bool> {
+    if polarity {
+        atom_implies_pos(outer, inner)
+    } else if atoms_equal(outer, inner) {
+        // Asserting `~outer`: only outer == inner gives a definitive
+        // answer (~outer asserts ~inner). Anything else is independent.
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn atom_implies_pos(outer: &AtomKind, inner: &AtomKind) -> Option<bool> {
+    use AtomKind as A;
+    if atoms_equal(outer, inner) {
+        return Some(true);
+    }
+    match (outer, inner) {
+        (A::AtomLit(_), A::AtomAny) => Some(true),
+        (A::AtomAny, A::AtomLit(_)) => None,
+        (A::AtomLit(x), A::AtomLit(y)) => Some(x == y),
+
+        (A::IntRange(x), A::IntRange(y)) => {
+            if int_range_contains(*y, *x) {
+                Some(true)
+            } else if int_range_disjoint(*x, *y) {
+                Some(false)
+            } else {
+                None
+            }
+        }
+
+        (A::FloatLit(_), A::Float) => Some(true),
+        (A::Float, A::FloatLit(_)) => None,
+
+        (A::Tuple(_), A::TupleAny) => Some(true),
+        (A::TupleAny, A::Tuple(_)) => None,
+        (A::Tuple(xs), A::Tuple(ys)) => {
+            if xs.len() != ys.len() {
+                Some(false)
+            } else {
+                None
+            }
+        }
+
+        (A::Function(_, _), A::FunctionAny) => Some(true),
+        (A::FunctionAny, A::Function(_, _)) => None,
+        (A::Function(d1, _), A::Function(d2, _)) => {
+            if d1.len() != d2.len() {
+                Some(false)
+            } else {
+                None
+            }
+        }
+
+        (A::EmptyList, A::ProperList(_)) => Some(true),
+        (A::ProperList(_), A::EmptyList) => None,
+        (A::EmptyList, A::Cons(_, _)) | (A::Cons(_, _), A::EmptyList) => Some(false),
+
+        (A::UserType(r1, args1), A::UserType(r2, args2)) => {
+            if r1 != r2 || args1.len() != args2.len() {
+                Some(false)
+            } else {
+                None
+            }
+        }
+
+        // Opaque and UserType bodies resolve to arbitrary kinds via the
+        // body table, so eagerly collapsing `Opaque & Integer` (or
+        // `UserType & Integer`) to `none` at construction time would
+        // foreclose the D-OPAQUE-VIEW transparency rule and the body-table
+        // substitution that the leaf machinery performs. Treat them as
+        // independent here; the leaf decides cross-kind disjointness once
+        // bodies are resolved.
+        (A::Opaque(r1, _), A::Opaque(r2, _)) => {
+            if r1 != r2 {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        (A::Opaque(_, _), _) | (_, A::Opaque(_, _)) => None,
+        (A::UserType(_, _), _) | (_, A::UserType(_, _)) => None,
+
+        // Cross-kind atoms with non-overlapping value domains.
+        _ => {
+            if cross_kind_disjoint(outer, inner) {
+                Some(false)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn atoms_equal(a: &AtomKind, b: &AtomKind) -> bool {
+    cmp_atom(a, b) == Ordering::Equal
+}
+
+fn cross_kind_disjoint(a: &AtomKind, b: &AtomKind) -> bool {
+    let ka = atom_top_kind(a);
+    let kb = atom_top_kind(b);
+    matches!((ka, kb), (Some(k1), Some(k2)) if k1 != k2)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AtomTopKind {
+    Atom,
+    Int,
+    Float,
+    Bitstring,
+    Tuple,
+    /// Unified list kind (`EmptyList`, `Cons`, `ProperList`).
+    List,
+    Map,
+    Function,
+    Pid,
+    Port,
+    Reference,
+    Param,
+    User,
+    Opaque,
+}
+
+fn atom_top_kind(a: &AtomKind) -> Option<AtomTopKind> {
+    use AtomKind as A;
+    Some(match a {
+        A::AtomLit(_) | A::AtomAny => AtomTopKind::Atom,
+        A::IntRange(_) => AtomTopKind::Int,
+        A::Float | A::FloatLit(_) => AtomTopKind::Float,
+        A::Bitstring { .. } => AtomTopKind::Bitstring,
+        A::Tuple(_) | A::TupleAny => AtomTopKind::Tuple,
+        A::EmptyList | A::Cons(_, _) | A::ProperList(_) => AtomTopKind::List,
+        A::Map(_) => AtomTopKind::Map,
+        A::Function(_, _) | A::FunctionAny => AtomTopKind::Function,
+        A::Pid => AtomTopKind::Pid,
+        A::Port => AtomTopKind::Port,
+        A::Reference => AtomTopKind::Reference,
+        A::Param(_) => AtomTopKind::Param,
+        A::UserType(_, _) => AtomTopKind::User,
+        A::Opaque(_, _) => AtomTopKind::Opaque,
+    })
+}
+
+fn int_range_contains(outer: IntRange, inner: IntRange) -> bool {
+    bound_le(outer.low, inner.low) && bound_le(inner.high, outer.high)
+}
+
+fn int_range_disjoint(a: IntRange, b: IntRange) -> bool {
+    bound_lt(a.high, b.low) || bound_lt(b.high, a.low)
+}
+
+fn bound_le(a: IntBound, b: IntBound) -> bool {
+    use IntBound::*;
+    match (a, b) {
+        (NegInf, _) => true,
+        (_, PosInf) => true,
+        (PosInf, _) | (_, NegInf) => false,
+        (Value(x), Value(y)) => x <= y,
+    }
+}
+
+fn bound_lt(a: IntBound, b: IntBound) -> bool {
+    use IntBound::*;
+    match (a, b) {
+        (NegInf, NegInf) => false,
+        (NegInf, _) => true,
+        (PosInf, _) | (_, NegInf) => false,
+        (_, PosInf) => true,
+        (Value(x), Value(y)) => x < y,
+    }
+}
+
+// ---------------------------------------------------------------------
+// Bryant Apply
+// ---------------------------------------------------------------------
+
+/// Union of two BDDs. The bounded `expand_limit` over-approximation to
+/// `any()` is applied by the caller in `ops::sup`.
+pub fn bdd_or(ctx: &TypeCtx, a: Type, b: Type) -> Type {
+    let mut cache: ApplyCacheBin = HashMap::new();
+    bdd_or_inner(ctx, a, b, &mut cache)
+}
+
+fn bdd_or_inner(ctx: &TypeCtx, a: Type, b: Type, cache: &mut ApplyCacheBin) -> Type {
+    if a == b {
+        return a;
+    }
+    let key = order_pair(a, b);
+    if let Some(&hit) = cache.get(&key) {
+        return hit;
+    }
+    crate::widening::bump_node_count(ctx);
+    let na = ctx.node(a);
+    let nb = ctx.node(b);
+    let result = match (na, nb) {
+        (BddNode::True, _) | (_, BddNode::True) => ctx.any(),
+        (BddNode::False, _) => b,
+        (_, BddNode::False) => a,
+        (
+            BddNode::Branch {
+                atom: atom_a,
+                if_in: in_a,
+                if_out: out_a,
+            },
+            BddNode::Branch {
+                atom: atom_b,
+                if_in: in_b,
+                if_out: out_b,
+            },
+        ) => match cmp_atom(&atom_a, &atom_b) {
+            Ordering::Less => {
+                let new_in = bdd_or_inner(ctx, in_a, b, cache);
+                let new_out = bdd_or_inner(ctx, out_a, b, cache);
+                mk_branch(ctx, atom_a, new_in, new_out)
+            }
+            Ordering::Greater => {
+                let new_in = bdd_or_inner(ctx, a, in_b, cache);
+                let new_out = bdd_or_inner(ctx, a, out_b, cache);
+                mk_branch(ctx, atom_b, new_in, new_out)
+            }
+            Ordering::Equal => {
+                let new_in = bdd_or_inner(ctx, in_a, in_b, cache);
+                let new_out = bdd_or_inner(ctx, out_a, out_b, cache);
+                mk_branch(ctx, atom_a, new_in, new_out)
+            }
+        },
+    };
+    cache.insert(key, result);
+    result
+}
+
+/// Intersection of two BDDs.
+pub fn bdd_and(ctx: &TypeCtx, a: Type, b: Type) -> Type {
+    let mut cache: ApplyCacheBin = HashMap::new();
+    bdd_and_inner(ctx, a, b, &mut cache)
+}
+
+fn bdd_and_inner(ctx: &TypeCtx, a: Type, b: Type, cache: &mut ApplyCacheBin) -> Type {
+    if a == b {
+        return a;
+    }
+    let key = order_pair(a, b);
+    if let Some(&hit) = cache.get(&key) {
+        return hit;
+    }
+    crate::widening::bump_node_count(ctx);
+    let na = ctx.node(a);
+    let nb = ctx.node(b);
+    let result = match (na, nb) {
+        (BddNode::False, _) | (_, BddNode::False) => ctx.none(),
+        (BddNode::True, _) => b,
+        (_, BddNode::True) => a,
+        (
+            BddNode::Branch {
+                atom: atom_a,
+                if_in: in_a,
+                if_out: out_a,
+            },
+            BddNode::Branch {
+                atom: atom_b,
+                if_in: in_b,
+                if_out: out_b,
+            },
+        ) => {
+            // Per-kind merge: when both sides are bare positive
+            // single-atom branches of the same top-level kind, fuse them
+            // into a single merged atom, keeping the BDD shallow.
+            if ctx.is_true(in_a)
+                && ctx.is_false(out_a)
+                && ctx.is_true(in_b)
+                && ctx.is_false(out_b)
+                && let Some(merged) = merge_same_kind_atoms(ctx, &atom_a, &atom_b)
+            {
+                cache.insert(key, merged);
+                return merged;
+            }
+            match cmp_atom(&atom_a, &atom_b) {
+                Ordering::Less => {
+                    let new_in = bdd_and_inner(ctx, in_a, b, cache);
+                    let new_out = bdd_and_inner(ctx, out_a, b, cache);
+                    mk_branch(ctx, atom_a, new_in, new_out)
+                }
+                Ordering::Greater => {
+                    let new_in = bdd_and_inner(ctx, a, in_b, cache);
+                    let new_out = bdd_and_inner(ctx, a, out_b, cache);
+                    mk_branch(ctx, atom_b, new_in, new_out)
+                }
+                Ordering::Equal => {
+                    let new_in = bdd_and_inner(ctx, in_a, in_b, cache);
+                    let new_out = bdd_and_inner(ctx, out_a, out_b, cache);
+                    mk_branch(ctx, atom_a, new_in, new_out)
+                }
+            }
+        }
+    };
+    cache.insert(key, result);
+    result
+}
+
+/// Complement of a BDD.
+pub fn bdd_not(ctx: &TypeCtx, a: Type) -> Type {
+    let mut cache: ApplyCacheUn = HashMap::new();
+    bdd_not_inner(ctx, a, &mut cache)
+}
+
+fn bdd_not_inner(ctx: &TypeCtx, a: Type, cache: &mut ApplyCacheUn) -> Type {
+    if let Some(&hit) = cache.get(&a) {
+        return hit;
+    }
+    let result = match ctx.node(a) {
+        BddNode::True => ctx.none(),
+        BddNode::False => ctx.any(),
+        BddNode::Branch {
+            atom,
+            if_in,
+            if_out,
+        } => {
+            let new_in = bdd_not_inner(ctx, if_in, cache);
+            let new_out = bdd_not_inner(ctx, if_out, cache);
+            mk_branch(ctx, atom, new_in, new_out)
+        }
+    };
+    cache.insert(a, result);
+    result
+}
+
+/// Stable ordering for an unordered pair of [`Type`]. `bdd_and` and
+/// `bdd_or` are commutative, so `(a, b)` and `(b, a)` hit the same cache
+/// slot when ordered consistently. Arena indices are stable within a ctx
+/// and total, so they make a fine sort key.
+fn order_pair(a: Type, b: Type) -> (Type, Type) {
+    if a <= b { (a, b) } else { (b, a) }
+}
+
+/// Per-kind merge for two same-kind positive single-atom branches.
+fn merge_same_kind_atoms(ctx: &TypeCtx, a: &AtomKind, b: &AtomKind) -> Option<Type> {
+    use AtomKind as A;
+    match (a, b) {
+        (x, y) if atoms_equal(x, y) => Some(ctx.positive_atom(x.clone())),
+
+        (A::AtomLit(x), A::AtomLit(y)) => {
+            if x == y {
+                Some(ctx.positive_atom(a.clone()))
+            } else {
+                Some(ctx.none())
+            }
+        }
+        (A::AtomAny, A::AtomLit(_)) => Some(ctx.positive_atom(b.clone())),
+        (A::AtomLit(_), A::AtomAny) => Some(ctx.positive_atom(a.clone())),
+
+        (A::IntRange(x), A::IntRange(y)) => {
+            if int_range_disjoint(*x, *y) {
+                Some(ctx.none())
+            } else {
+                let lo = max_bound(x.low, y.low);
+                let hi = min_bound(x.high, y.high);
+                if bound_le(lo, hi) {
+                    Some(ctx.int_range(IntRange { low: lo, high: hi }))
+                } else {
+                    Some(ctx.none())
+                }
+            }
+        }
+
+        (A::Float, A::Float) => Some(ctx.float()),
+        (A::FloatLit(x), A::FloatLit(y)) => {
+            if x == y {
+                Some(ctx.positive_atom(a.clone()))
+            } else {
+                Some(ctx.none())
+            }
+        }
+        (A::Float, A::FloatLit(_)) => Some(ctx.positive_atom(b.clone())),
+        (A::FloatLit(_), A::Float) => Some(ctx.positive_atom(a.clone())),
+
+        (A::Tuple(xs), A::Tuple(ys)) => {
+            if xs.len() != ys.len() {
+                Some(ctx.none())
+            } else {
+                let mut merged: Vec<Type> = Vec::with_capacity(xs.len());
+                for (x, y) in xs.iter().zip(ys.iter()) {
+                    let m = bdd_and(ctx, *x, *y);
+                    if ctx.is_false(m) {
+                        return Some(ctx.none());
+                    }
+                    merged.push(m);
+                }
+                Some(ctx.tuple(merged))
+            }
+        }
+        (A::TupleAny, A::Tuple(_)) => Some(ctx.positive_atom(b.clone())),
+        (A::Tuple(_), A::TupleAny) => Some(ctx.positive_atom(a.clone())),
+        (A::TupleAny, A::TupleAny) => Some(ctx.tuple_any()),
+
+        (A::EmptyList, A::EmptyList) => Some(ctx.empty_list()),
+
+        (A::Cons(h1, t1), A::Cons(h2, t2)) => {
+            let h = bdd_and(ctx, *h1, *h2);
+            let t = bdd_and(ctx, *t1, *t2);
+            if ctx.is_false(h) || ctx.is_false(t) {
+                Some(ctx.none())
+            } else {
+                Some(ctx.cons(h, t))
+            }
+        }
+
+        (A::ProperList(e1), A::ProperList(e2)) => {
+            let merged = bdd_and(ctx, *e1, *e2);
+            Some(ctx.proper_list(merged))
+        }
+
+        // EmptyList ∩ ProperList(_) = EmptyList (the empty list is a
+        // vacuous member of every proper-list type).
+        (A::EmptyList, A::ProperList(_)) | (A::ProperList(_), A::EmptyList) => {
+            Some(ctx.empty_list())
+        }
+
+        // EmptyList ∩ Cons(_, _) = none() (mutually exclusive shapes).
+        (A::EmptyList, A::Cons(_, _)) | (A::Cons(_, _), A::EmptyList) => Some(ctx.none()),
+
+        // Cons(H, T) ∩ ProperList(E) = Cons(H ∩ E, T ∩ ProperList(E)).
+        (A::Cons(h, t), A::ProperList(e)) | (A::ProperList(e), A::Cons(h, t)) => {
+            let new_h = bdd_and(ctx, *h, *e);
+            let pl_e = ctx.proper_list(*e);
+            let new_t = bdd_and(ctx, *t, pl_e);
+            if ctx.is_false(new_h) || ctx.is_false(new_t) {
+                Some(ctx.none())
+            } else {
+                Some(ctx.cons(new_h, new_t))
+            }
+        }
+
+        (A::Pid, A::Pid) => Some(ctx.pid()),
+        (A::Port, A::Port) => Some(ctx.port()),
+        (A::Reference, A::Reference) => Some(ctx.reference()),
+
+        (A::Param(p1), A::Param(p2)) if p1 == p2 => Some(ctx.positive_atom(a.clone())),
+        (A::Param(_), A::Param(_)) => None,
+
+        (A::Map(m1), A::Map(m2)) => merge_maps(ctx, m1, m2),
+
+        (A::Function(d1, _), A::Function(d2, _)) => {
+            // Distinct arities are disjoint; equal arities are left as a
+            // two-level branch so the Frisch tally rule sees the original
+            // arrows in the line.
+            if d1.len() != d2.len() {
+                Some(ctx.none())
+            } else {
+                None
+            }
+        }
+        (A::FunctionAny, A::FunctionAny) => Some(ctx.function_any()),
+        (A::FunctionAny, A::Function(_, _)) => Some(ctx.positive_atom(b.clone())),
+        (A::Function(_, _), A::FunctionAny) => Some(ctx.positive_atom(a.clone())),
+
+        (A::Bitstring { .. }, A::Bitstring { .. }) => None,
+
+        (A::UserType(r1, args1), A::UserType(r2, args2)) => {
+            if r1 != r2 || args1.len() != args2.len() {
+                Some(ctx.none())
+            } else {
+                None
+            }
+        }
+
+        (A::Opaque(r1, args1), A::Opaque(r2, args2)) => {
+            if r1 != r2 || args1.len() != args2.len() {
+                Some(ctx.none())
+            } else {
+                None
+            }
+        }
+
+        _ => None,
+    }
+}
+
+fn merge_maps(ctx: &TypeCtx, a: &MapShape, b: &MapShape) -> Option<Type> {
+    // Conservative merge: only collapse when both shapes are
+    // structurally identical. Anything more complex falls back to the
+    // recursive BDD intersection, which preserves correctness.
+    if a == b {
+        Some(ctx.positive_atom(AtomKind::Map(a.clone())))
+    } else {
+        None
+    }
+}
+
+fn max_bound(a: IntBound, b: IntBound) -> IntBound {
+    use IntBound::*;
+    match (a, b) {
+        (PosInf, _) | (_, PosInf) => PosInf,
+        (NegInf, x) | (x, NegInf) => x,
+        (Value(x), Value(y)) => Value(x.max(y)),
+    }
+}
+
+fn min_bound(a: IntBound, b: IntBound) -> IntBound {
+    use IntBound::*;
+    match (a, b) {
+        (NegInf, _) | (_, NegInf) => NegInf,
+        (PosInf, x) | (x, PosInf) => x,
+        (Value(x), Value(y)) => Value(x.min(y)),
+    }
+}

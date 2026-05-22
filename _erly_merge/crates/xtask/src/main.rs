@@ -954,6 +954,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-etf", 2),
         ("rizer-gleam-cache", 2),
         ("rizer-source", 2),
+        ("rizer-types", 2),
         // Layer 3: project introspection, EPMD client, spec view,
         // structural BEAM-module diff, appup view, release walker,
         // AST rewriter.

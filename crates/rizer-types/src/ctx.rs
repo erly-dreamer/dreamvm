@@ -1,0 +1,473 @@
+//! The arena BDD manager: [`TypeCtx`] and the [`Type`] index.
+//!
+//! [`Type`] is a `Copy` newtype over a `u32` index into the ctx arena.
+//! Equality is index comparison; structural sharing is the unique-table's
+//! job. [`TypeCtx`] owns every mutable table behind interior mutability
+//! ([`RefCell`] / [`Cell`]), so the recursive algebra threads `&TypeCtx`
+//! rather than `&mut`.
+//!
+//! The two constants `False` (index 0) and `True` (index 1) are seeded at
+//! construction so [`TypeCtx::none`] and [`TypeCtx::any`] are allocation-
+//! free.
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+
+use rizer_symbols::{Atom, TypeRef};
+
+use crate::bdd::body::TypeBodyTable;
+use crate::bdd::node::BddNode;
+use crate::kind::{AtomKind, IntBound, IntRange, MapShape, ParamId, TypeKind};
+use crate::widening::WideningParams;
+
+/// A hash-consed type in the lattice: an index into a [`TypeCtx`] arena.
+///
+/// `Type` is `Copy` and equality is index comparison. Two `Type` values
+/// are equal iff they denote the same value-set, because the ctx's
+/// unique-table guarantees identical BDD nodes intern to the same index.
+///
+/// A `Type` is only meaningful against the [`TypeCtx`] that minted it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Type(pub(crate) u32);
+
+/// Index of the `False` (`none()`) node, seeded at ctx construction.
+pub(crate) const FALSE: Type = Type(0);
+/// Index of the `True` (`any()`) node, seeded at ctx construction.
+pub(crate) const TRUE: Type = Type(1);
+
+/// The binary operation a computed-table entry memoises.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum BinOp {
+    Or,
+    And,
+}
+
+/// The arena BDD manager. Owns the unique-table (hash-cons), the
+/// computed-table (memoised apply results), the user-type / opaque body
+/// table, and the bounded expand-limit state. Pass it by shared
+/// reference; interior mutability handles the rest.
+pub struct TypeCtx {
+    /// The node arena. `nodes[i]` is the `BddNode` for `Type(i)`.
+    nodes: RefCell<Vec<BddNode>>,
+    /// Hash-cons table: `BddNode -> Type`.
+    unique: RefCell<HashMap<BddNode, Type>>,
+    /// Cross-call apply memoisation for `sup` / `inf`.
+    computed_bin: RefCell<HashMap<(BinOp, Type, Type), Type>>,
+    /// Cross-call apply memoisation for `negate`.
+    computed_not: RefCell<HashMap<Type, Type>>,
+    /// User-type / opaque body resolution table (D-OPAQUE-VIEW).
+    body: RefCell<TypeBodyTable>,
+    /// Convergence + expand-limit configuration the ctx was built with.
+    widening: WideningParams,
+    /// Current `expand_depth` recursion counter (user-type body
+    /// unfolding). See [`crate::widening`].
+    pub(crate) expand_depth: Cell<u32>,
+    /// Current `expand_limit` BDD-node-count counter for the in-flight
+    /// top-level lattice op.
+    pub(crate) bdd_node_count: Cell<u32>,
+    /// `true` while a top-level `sup` / `inf` invocation is in flight.
+    pub(crate) bdd_op_toplevel: Cell<bool>,
+}
+
+impl Default for TypeCtx {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TypeCtx {
+    /// Build an empty ctx with default widening parameters.
+    pub fn new() -> Self {
+        Self::with_widening(WideningParams::default())
+    }
+
+    /// Build an empty ctx with explicit widening parameters.
+    pub fn with_widening(widening: WideningParams) -> Self {
+        let mut nodes = Vec::with_capacity(64);
+        nodes.push(BddNode::False);
+        nodes.push(BddNode::True);
+        let mut unique = HashMap::with_capacity(64);
+        unique.insert(BddNode::False, FALSE);
+        unique.insert(BddNode::True, TRUE);
+        TypeCtx {
+            nodes: RefCell::new(nodes),
+            unique: RefCell::new(unique),
+            computed_bin: RefCell::new(HashMap::new()),
+            computed_not: RefCell::new(HashMap::new()),
+            body: RefCell::new(TypeBodyTable::new()),
+            widening,
+            expand_depth: Cell::new(0),
+            bdd_node_count: Cell::new(0),
+            bdd_op_toplevel: Cell::new(false),
+        }
+    }
+
+    /// The widening parameters this ctx was built with.
+    pub fn widening(&self) -> WideningParams {
+        self.widening
+    }
+
+    // -----------------------------------------------------------------
+    // Arena primitives
+    // -----------------------------------------------------------------
+
+    /// Hash-cons a node into a [`Type`]: return the existing index if the
+    /// node was already interned, otherwise push it onto the arena.
+    pub(crate) fn intern(&self, node: BddNode) -> Type {
+        if let Some(&t) = self.unique.borrow().get(&node) {
+            return t;
+        }
+        let mut nodes = self.nodes.borrow_mut();
+        let idx = nodes.len() as u32;
+        let t = Type(idx);
+        nodes.push(node.clone());
+        self.unique.borrow_mut().insert(node, t);
+        t
+    }
+
+    /// The `BddNode` backing a [`Type`]. Clones the node out of the arena
+    /// so the borrow does not outlive the call; nodes are small.
+    pub(crate) fn node(&self, t: Type) -> BddNode {
+        self.nodes.borrow()[t.0 as usize].clone()
+    }
+
+    /// `true` if `t` is the `True` (`any()`) constant.
+    pub(crate) fn is_true(&self, t: Type) -> bool {
+        t == TRUE
+    }
+
+    /// `true` if `t` is the `False` (`none()`) constant.
+    pub(crate) fn is_false(&self, t: Type) -> bool {
+        t == FALSE
+    }
+
+    // -----------------------------------------------------------------
+    // Computed-table accessors
+    // -----------------------------------------------------------------
+
+    pub(crate) fn computed_bin_get(&self, op: BinOp, a: Type, b: Type) -> Option<Type> {
+        self.computed_bin.borrow().get(&(op, a, b)).copied()
+    }
+
+    pub(crate) fn computed_bin_put(&self, op: BinOp, a: Type, b: Type, result: Type) {
+        self.computed_bin.borrow_mut().insert((op, a, b), result);
+    }
+
+    pub(crate) fn computed_not_get(&self, a: Type) -> Option<Type> {
+        self.computed_not.borrow().get(&a).copied()
+    }
+
+    pub(crate) fn computed_not_put(&self, a: Type, result: Type) {
+        self.computed_not.borrow_mut().insert(a, result);
+    }
+
+    // -----------------------------------------------------------------
+    // Body table accessors
+    // -----------------------------------------------------------------
+
+    /// Register the resolved body of a `-type` declaration for `r` at the
+    /// given arity. Replaces any prior body under the same key.
+    pub fn define_body(&self, r: &TypeRef, arity: usize, body: Type) {
+        self.body
+            .borrow_mut()
+            .insert(crate::bdd::body::TypeBodyKey::from_type_ref(r, arity), body);
+    }
+
+    /// Register the underlying body of an `-opaque` declaration for `r` at
+    /// the given arity. The D-OPAQUE-VIEW transparency rule uses this body
+    /// inside the defining module.
+    pub fn define_opaque_body(&self, r: &TypeRef, arity: usize, body: Type) {
+        self.body
+            .borrow_mut()
+            .insert_opaque_body(crate::bdd::body::TypeBodyKey::from_type_ref(r, arity), body);
+    }
+
+    pub(crate) fn resolve_user_type(&self, r: &TypeRef, arity: usize) -> Option<Type> {
+        self.body
+            .borrow()
+            .get(&crate::bdd::body::TypeBodyKey::from_type_ref(r, arity))
+    }
+
+    pub(crate) fn resolve_opaque(&self, r: &TypeRef, arity: usize) -> Option<Type> {
+        self.body
+            .borrow()
+            .get_opaque(&crate::bdd::body::TypeBodyKey::from_type_ref(r, arity))
+    }
+
+    pub(crate) fn no_active_body(&self) -> bool {
+        self.body.borrow().is_empty()
+    }
+
+    // -----------------------------------------------------------------
+    // Constructors
+    // -----------------------------------------------------------------
+
+    /// `any()` -- top of the lattice.
+    pub fn any(&self) -> Type {
+        TRUE
+    }
+
+    /// `none()` -- bottom of the lattice.
+    pub fn none(&self) -> Type {
+        FALSE
+    }
+
+    /// The canonical "single positive atom" node `Branch { atom, any,
+    /// none }`.
+    pub(crate) fn positive_atom(&self, atom: AtomKind) -> Type {
+        self.intern(BddNode::Branch {
+            atom,
+            if_in: TRUE,
+            if_out: FALSE,
+        })
+    }
+
+    /// A specific atom literal.
+    pub fn atom_lit(&self, name: Atom) -> Type {
+        self.positive_atom(AtomKind::AtomLit(name))
+    }
+
+    /// All atoms (`atom()`).
+    pub fn atom_any(&self) -> Type {
+        self.positive_atom(AtomKind::AtomAny)
+    }
+
+    /// `boolean()` = `true | false`.
+    pub fn boolean(&self) -> Type {
+        let t = self.atom_lit(Atom::from_utf8(b"true").expect("static atom"));
+        let f = self.atom_lit(Atom::from_utf8(b"false").expect("static atom"));
+        self.union(vec![t, f])
+    }
+
+    /// A specific integer range.
+    pub fn int_range(&self, range: IntRange) -> Type {
+        self.positive_atom(AtomKind::IntRange(range))
+    }
+
+    /// All integers (`integer()`).
+    pub fn integer(&self) -> Type {
+        self.int_range(IntRange::all())
+    }
+
+    /// All non-negative integers (`non_neg_integer()`).
+    pub fn non_neg_integer(&self) -> Type {
+        self.int_range(IntRange::non_neg())
+    }
+
+    /// Positive integers (`pos_integer()`): the range `1..+inf`.
+    pub fn pos_integer(&self) -> Type {
+        self.int_range(IntRange {
+            low: IntBound::Value(1),
+            high: IntBound::PosInf,
+        })
+    }
+
+    /// All floats (`float()`).
+    pub fn float(&self) -> Type {
+        self.positive_atom(AtomKind::Float)
+    }
+
+    /// All numbers (`number()`).
+    pub fn number(&self) -> Type {
+        let i = self.integer();
+        let f = self.float();
+        self.union(vec![i, f])
+    }
+
+    /// `binary()`.
+    pub fn binary(&self) -> Type {
+        self.bitstring(8, 0)
+    }
+
+    /// `bitstring()`.
+    pub fn bitstring_any(&self) -> Type {
+        self.bitstring(1, 0)
+    }
+
+    /// A bitstring with the given unit and base (both in bits).
+    pub fn bitstring(&self, unit: u32, base: u32) -> Type {
+        self.positive_atom(AtomKind::Bitstring { unit, base })
+    }
+
+    /// A non-empty binary (`nonempty_binary()`): `binary() AND NOT <<>>`.
+    pub fn nonempty_binary(&self) -> Type {
+        let bin = self.binary();
+        let empty = self.bitstring(0, 0);
+        let not_empty = self.negation(empty);
+        self.intersection(vec![bin, not_empty])
+    }
+
+    /// A non-empty bitstring (`nonempty_bitstring()`): `bitstring() AND
+    /// NOT <<>>`.
+    pub fn nonempty_bitstring(&self) -> Type {
+        let bs = self.bitstring_any();
+        let empty = self.bitstring(0, 0);
+        let not_empty = self.negation(empty);
+        self.intersection(vec![bs, not_empty])
+    }
+
+    /// A tuple of the given element types.
+    pub fn tuple(&self, elements: Vec<Type>) -> Type {
+        self.positive_atom(AtomKind::Tuple(elements))
+    }
+
+    /// All tuples (`tuple()`).
+    pub fn tuple_any(&self) -> Type {
+        self.positive_atom(AtomKind::TupleAny)
+    }
+
+    /// The empty list `[]` (`nil`).
+    pub fn empty_list(&self) -> Type {
+        self.positive_atom(AtomKind::EmptyList)
+    }
+
+    /// `nil` is `[]` in Erlang / Elixir.
+    pub fn nil(&self) -> Type {
+        self.empty_list()
+    }
+
+    /// A list cell `[head | tail]`.
+    pub fn cons(&self, head: Type, tail: Type) -> Type {
+        self.positive_atom(AtomKind::Cons(head, tail))
+    }
+
+    /// A proper list of `element` (`[element]`).
+    pub fn proper_list(&self, element: Type) -> Type {
+        self.positive_atom(AtomKind::ProperList(element))
+    }
+
+    /// A non-empty proper list of `element` (`[element, ...]`):
+    /// `ProperList(element) AND NOT []`.
+    pub fn nonempty_list(&self, element: Type) -> Type {
+        let pl = self.proper_list(element);
+        let empty = self.empty_list();
+        let not_empty = self.negation(empty);
+        self.intersection(vec![pl, not_empty])
+    }
+
+    /// A map with an explicit shape.
+    pub fn map_with_shape(&self, shape: MapShape) -> Type {
+        self.positive_atom(AtomKind::Map(shape))
+    }
+
+    /// An open map admitting any key/value pair (`map()`).
+    pub fn map_any(&self) -> Type {
+        let any = self.any();
+        self.map_with_shape(MapShape {
+            required: Vec::new(),
+            optional: Vec::new(),
+            rest: Some((any, any)),
+        })
+    }
+
+    /// A function with the given domain and range.
+    pub fn function(&self, domain: Vec<Type>, range: Type) -> Type {
+        self.positive_atom(AtomKind::Function(domain, range))
+    }
+
+    /// All functions (`fun()`).
+    pub fn function_any(&self) -> Type {
+        self.positive_atom(AtomKind::FunctionAny)
+    }
+
+    /// `pid()`.
+    pub fn pid(&self) -> Type {
+        self.positive_atom(AtomKind::Pid)
+    }
+
+    /// `port()`.
+    pub fn port(&self) -> Type {
+        self.positive_atom(AtomKind::Port)
+    }
+
+    /// `reference()`.
+    pub fn reference(&self) -> Type {
+        self.positive_atom(AtomKind::Reference)
+    }
+
+    /// A locally-bound type parameter `Param(idx)`. Rewritten via
+    /// [`crate::bdd::substitute::substitute_params_at_indices`] once
+    /// concrete arguments are known.
+    pub fn param(&self, idx: u32) -> Type {
+        self.positive_atom(AtomKind::Param(ParamId(idx)))
+    }
+
+    /// A reference to a user-defined named type with type arguments.
+    pub fn user_type(&self, r: TypeRef, args: Vec<Type>) -> Type {
+        self.positive_atom(AtomKind::UserType(r, args))
+    }
+
+    /// A reference to an opaque user-defined type with type arguments.
+    pub fn opaque(&self, r: TypeRef, args: Vec<Type>) -> Type {
+        self.positive_atom(AtomKind::Opaque(r, args))
+    }
+
+    // -----------------------------------------------------------------
+    // Lattice operations (thin methods over the free ops in `ops`)
+    // -----------------------------------------------------------------
+
+    /// Union of types. `ctx.union(vec![])` is `none()`.
+    ///
+    /// Reduces by pairing rather than a left-fold; `sup` is associative
+    /// and commutative, so the balanced reduction keeps the BDD shallow
+    /// (O(log N) recursion for a union of N values). Pre-reduces under the
+    /// ctx's [`WideningParams`] when convergence knobs are non-zero.
+    pub fn union(&self, types: Vec<Type>) -> Type {
+        let widened = crate::widening::widen_union_inputs(self, types);
+        let none = self.none();
+        balanced_reduce(widened, none, |a, b| crate::ops::sup(self, a, b))
+    }
+
+    /// Intersection of types. Empty intersection is `any()`.
+    pub fn intersection(&self, types: Vec<Type>) -> Type {
+        let any = self.any();
+        balanced_reduce(types, any, |a, b| crate::ops::inf(self, a, b))
+    }
+
+    /// Negation of a type.
+    pub fn negation(&self, ty: Type) -> Type {
+        crate::ops::negate(self, ty)
+    }
+
+    /// Derive a [`TypeKind`] structural view of `t`.
+    pub fn kind(&self, t: Type) -> TypeKind {
+        crate::bdd::view::to_kind(self, t)
+    }
+
+    /// Build a type from a [`TypeKind`] view.
+    pub fn from_kind(&self, kind: TypeKind) -> Type {
+        match kind {
+            TypeKind::Any => self.any(),
+            TypeKind::None => self.none(),
+            TypeKind::Atom(atom) => self.positive_atom(atom),
+            TypeKind::Union(parts) => self.union(parts),
+            TypeKind::Intersection(parts) => self.intersection(parts),
+            TypeKind::Negation(inner) => self.negation(inner),
+        }
+    }
+}
+
+/// Balanced pair-up reduction over an associative + commutative
+/// combinator. Empty input returns `identity`; single-element input
+/// returns that element unchanged. Recursion depth of the resulting BDD
+/// is O(log N) instead of O(N) for a left-fold over N values.
+fn balanced_reduce<F>(mut types: Vec<Type>, identity: Type, mut combine: F) -> Type
+where
+    F: FnMut(Type, Type) -> Type,
+{
+    if types.is_empty() {
+        return identity;
+    }
+    while types.len() > 1 {
+        let mut next: Vec<Type> = Vec::with_capacity(types.len().div_ceil(2));
+        let mut iter = types.into_iter();
+        while let Some(a) = iter.next() {
+            match iter.next() {
+                Some(b) => next.push(combine(a, b)),
+                None => next.push(a),
+            }
+        }
+        types = next;
+    }
+    types.into_iter().next().unwrap()
+}
