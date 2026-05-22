@@ -49,15 +49,42 @@ pub struct LoweredClause {
 }
 
 /// The result of lowering a whole [`SpecDb`]: per-`FunctionRef` lowered
-/// specs and callbacks. Type / opaque bodies are registered into the
-/// caller's [`TypeCtx`] as a side effect of [`lower_spec_db`]; they are
-/// not surfaced here (the ctx body table owns them).
+/// specs and callbacks, plus the lowered local `-type` / `-opaque`
+/// bodies. The bodies are registered into the caller's [`TypeCtx`] as a
+/// side effect of [`lower_spec_db`] (the ctx body table owns them for
+/// resolution); they are *also* surfaced in [`LoweredSpecs::type_bodies`]
+/// for a consumer that re-emits the lowered types into a *different* ctx.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoweredSpecs {
     /// Lowered `-spec` declarations, keyed by the function they specify.
     pub specs: BTreeMap<FunctionRef, LoweredSpec>,
     /// Lowered `-callback` declarations, keyed by the callback function.
     pub callbacks: BTreeMap<FunctionRef, LoweredSpec>,
+    /// Lowered local `-type` / `-opaque` bodies, in declaration order.
+    ///
+    /// A consumer that lowers and uses types in the *same* ctx ignores
+    /// this -- the lattice resolves references through the ctx body table
+    /// `lower_spec_db` populates. It exists for the stdlib corpus
+    /// generator, which lowers in one ctx and emits builder source that
+    /// reconstructs the types in the consumer's ctx: it re-emits each
+    /// transparent body as a `define_body` registration, and skips opaque
+    /// bodies (D-OPAQUE-VIEW makes them nominal outside their module).
+    pub type_bodies: Vec<LoweredTypeBody>,
+}
+
+/// A single lowered local type body: its `TypeRef`, type-parameter
+/// `arity`, the lowered body `Type`, and whether it was declared
+/// `-opaque` (so a re-emitting consumer can honour D-OPAQUE-VIEW).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoweredTypeBody {
+    /// The declared type's identity (`module:name/arity`).
+    pub type_ref: TypeRef,
+    /// Type-parameter arity (the number of `Param`s the body is over).
+    pub arity: usize,
+    /// The lowered body, parameterised by `Param(0..arity)`.
+    pub body: Type,
+    /// `true` if declared `-opaque` (nominal outside its module).
+    pub opaque: bool,
 }
 
 /// Lower a whole module's spec database.
@@ -84,6 +111,7 @@ pub fn lower_spec_db(ctx: &TypeCtx, specs: &SpecDb) -> LoweredSpecs {
     // Pass 1: register every -type / -opaque body. The body table is
     // keyed by TypeRef + arity, so forward and recursive references
     // declared anywhere in the module resolve once all bodies are in.
+    let mut type_bodies = Vec::with_capacity(specs.types.len());
     for (type_ref, decl) in &specs.types {
         let mut scope = TypeParamScope::new();
         for param in &decl.params {
@@ -91,7 +119,7 @@ pub fn lower_spec_db(ctx: &TypeCtx, specs: &SpecDb) -> LoweredSpecs {
         }
         let body = lower_type_expr_in(ctx, &decl.body, &scope, &local);
         let arity = decl.params.len();
-        match decl.kind {
+        let opaque = match decl.kind {
             // `-nominal` (OTP 28+) shares `-type`'s transparency for
             // lowering: it resolves to its body. The nominal name-
             // equality nuance is not yet modelled in the lattice;
@@ -99,11 +127,19 @@ pub fn lower_spec_db(ctx: &TypeCtx, specs: &SpecDb) -> LoweredSpecs {
             // lowering until the lattice grows nominal identity.
             TypeDeclKind::Type | TypeDeclKind::Nominal => {
                 ctx.define_body(type_ref, arity, body);
+                false
             }
             TypeDeclKind::Opaque => {
                 ctx.define_opaque_body(type_ref, arity, body);
+                true
             }
-        }
+        };
+        type_bodies.push(LoweredTypeBody {
+            type_ref: type_ref.clone(),
+            arity,
+            body,
+            opaque,
+        });
     }
 
     // Pass 2: lower each -spec / -callback.
@@ -119,6 +155,7 @@ pub fn lower_spec_db(ctx: &TypeCtx, specs: &SpecDb) -> LoweredSpecs {
     LoweredSpecs {
         specs: specs_out,
         callbacks: callbacks_out,
+        type_bodies,
     }
 }
 
@@ -649,6 +686,39 @@ mod tests {
         let expected = ctx.tuple(vec![ctx.atom_lit(atom("boxed")), ctx.integer()]);
         assert!(is_subtype(&ctx, expected, ret));
         assert!(is_subtype(&ctx, ret, expected));
+    }
+
+    #[test]
+    fn type_bodies_surfaces_local_decls_with_opaque_flag() {
+        let ctx = TypeCtx::new();
+        // -type alias() :: integer().   (transparent)
+        // -opaque handle() :: integer(). (opaque)
+        let db = build(vec![
+            type_form(AstTypeKind::Type, "alias", &[], builtin("integer")),
+            type_form(AstTypeKind::Opaque, "handle", &[], builtin("integer")),
+        ]);
+        let lowered = lower_spec_db(&ctx, &db);
+        assert_eq!(lowered.type_bodies.len(), 2, "both local decls surfaced");
+
+        let alias = lowered
+            .type_bodies
+            .iter()
+            .find(|b| b.type_ref.name().as_str() == "alias")
+            .expect("alias body present");
+        assert!(!alias.opaque, "-type is transparent");
+        assert_eq!(alias.arity, 0);
+
+        let handle = lowered
+            .type_bodies
+            .iter()
+            .find(|b| b.type_ref.name().as_str() == "handle")
+            .expect("handle body present");
+        assert!(handle.opaque, "-opaque is flagged opaque");
+
+        // The surfaced body is the lowered Type a re-emitting consumer
+        // reconstructs: both resolve to integer() here.
+        assert!(is_subtype(&ctx, alias.body, ctx.integer()));
+        assert!(is_subtype(&ctx, ctx.integer(), alias.body));
     }
 
     #[test]

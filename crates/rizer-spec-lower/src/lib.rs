@@ -37,7 +37,7 @@ mod spec_db;
 
 pub use lower::lower_type_expr;
 pub use scope::TypeParamScope;
-pub use spec_db::{LoweredClause, LoweredSpec, LoweredSpecs, lower_spec_db};
+pub use spec_db::{LoweredClause, LoweredSpec, LoweredSpecs, LoweredTypeBody, lower_spec_db};
 
 // Re-export the lattice types that appear on this crate's public surface
 // so consumers naming a `Type` returned here do not need a separate
