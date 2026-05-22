@@ -36,6 +36,29 @@ distinct from the algebra.)
 - Built-in *type aliases* (e.g. `string()`, `iodata()`, `timeout()`)
   resolved into lattice types.
 
+### Corpus representation (resolved)
+
+A signature is a set of `rizer-types` `Type`s, which are **arena indices
+into a `TypeCtx`** -- not serializable constants, and only meaningful
+against the ctx that minted them. So the corpus cannot store `Type`
+values directly. The resolved design: the corpus stores **generated
+builder functions**. The `gen-types-stdlib` generator lowers each OTP
+spec to a `Type` (via `rizer-spec-lower`), then walks that `Type`
+recursively through `TypeCtx::kind` and emits the equivalent `TypeCtx`
+constructor calls as Rust source -- one `fn build(ctx: &TypeCtx) ->
+LoweredSpec` per `(module, name, arity)`. At runtime, `signature(mfa)`
+returns the matching builder, which the caller runs against its own
+`TypeCtx`.
+
+This keeps `rizer-types` untouched and the corpus self-contained (the
+generator owns the `Type -> Rust source` emitter; the corpus depends only
+on `rizer-types` + `rizer-symbols`). A serializable `TypeDescr` projection
+of a lattice type (the deferred item in `rizer-types`'s scope doc) is
+*deliberately not* introduced here: emitting builder code needs no such
+projection, and `TypeDescr`'s only other prospective consumer (a
+primed-signature cache) is speculative. Add it when that consumer is real
+(per `rizer-types.md`'s deferral), not for the stdlib corpus.
+
 ### Generation (no fabrication)
 
 The corpus is **generated, never transcribed from memory**. A new
