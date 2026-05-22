@@ -10,7 +10,14 @@
 //! The two entry points:
 //!
 //! - [`lower_type_expr`] walks a single [`TypeExpr`] into a lattice
-//!   [`Type`], resolving type variables through a [`TypeParamScope`].
+//!   [`Type`], resolving type variables through a [`TypeParamScope`]. It
+//!   has no enclosing-module context, so an unresolved local user-type
+//!   reference widens to [`TypeCtx::any`].
+//! - [`lower_type_expr_in_module`] is the same single-expr walk but keyed
+//!   to an enclosing module: an unresolved local user-type reference stays
+//!   *nominal* (a `user_type` ref over its `TypeRef`) rather than widening
+//!   to `any()`, so distinct user-types stay distinct. Use this when
+//!   comparing types nominally (e.g. signature diffing).
 //! - [`lower_spec_db`] lowers a whole module's [`SpecDb`]: it registers
 //!   every `-type` / `-opaque` body into the ctx body table (so
 //!   `user_type` / `opaque` references resolve), then lowers each `-spec`
@@ -51,7 +58,7 @@ mod lower;
 mod scope;
 mod spec_db;
 
-pub use lower::lower_type_expr;
+pub use lower::{lower_type_expr, lower_type_expr_in_module};
 pub use scope::TypeParamScope;
 pub use spec_db::{LoweredClause, LoweredSpec, LoweredSpecs, LoweredTypeBody, lower_spec_db};
 

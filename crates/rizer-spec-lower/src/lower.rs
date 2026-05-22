@@ -65,6 +65,36 @@ pub fn lower_type_expr(ctx: &TypeCtx, expr: &TypeExpr, scope: &TypeParamScope) -
     lower(ctx, expr, scope, None)
 }
 
+/// Lower a single type form against an enclosing module, keeping
+/// unresolved local user-type references *nominal* rather than widening
+/// them to `any()`.
+///
+/// This contrasts with the bare [`lower_type_expr`]: that entry point has
+/// no module identity, so an unrecognised local type call (a reference to
+/// a user `-type` alias) widens to [`TypeCtx::any`] -- which is wrong for
+/// any consumer that compares types nominally, because an opaque unknown
+/// is *not* the top type (`my_type()` is not a supertype of `integer()`).
+/// This entry mints a `ctx.user_type(TypeRef::new(module, name, arity),
+/// args)` for the unresolved call, so two distinct user-type names stay
+/// distinct (incomparable) and the same name stays reflexively equal.
+///
+/// No type bodies are registered, so the minted `user_type` reference
+/// stays opaque (its body is never unfolded); a consumer that wants alias
+/// resolution registers bodies in the `ctx` before lowering.
+pub fn lower_type_expr_in_module(
+    ctx: &TypeCtx,
+    expr: &TypeExpr,
+    scope: &TypeParamScope,
+    module: &ModuleRef,
+) -> Type {
+    // Empty local/opaque sets: no declaration shadows a builtin and none is
+    // opaque. An unrecognised local call falls through to the final
+    // `lower_local_call` branch, which mints a nominal `user_type` ref into
+    // `module` rather than widening to `any()`.
+    let local = LocalScope::new(module.clone(), BTreeSet::new(), BTreeSet::new());
+    lower(ctx, expr, scope, Some(&local))
+}
+
 /// Module-aware lowering used by [`crate::lower_spec_db`]. An
 /// unrecognised local type call resolves to a `user_type` / `opaque`
 /// reference into `local`'s module instead of `any()`.
@@ -1076,6 +1106,57 @@ mod tests {
         let expected = ctx.user_type(r, vec![ctx.integer()]);
         // Unresolved (no body registered), so it is its own reference node.
         assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn in_module_keeps_unresolved_local_user_type_nominal() {
+        use crate::lower_type_expr_in_module;
+        use rizer_types::{AtomKind, TypeKind, is_subtype};
+
+        let ctx = TypeCtx::new();
+        let m = ModuleRef::Erlang(atom("m"));
+
+        // An unresolved local call lowers to a nominal user_type ref into
+        // the enclosing module -- NOT any() (the bug this fixes).
+        let got =
+            lower_type_expr_in_module(&ctx, &call(None, "my_type", Vec::new()), &empty_scope(), &m);
+        let expected_ref = TypeRef::new(m.clone(), atom("my_type"), 0);
+        let expected = ctx.user_type(expected_ref, Vec::new());
+        assert_eq!(got, expected, "unresolved local type must stay nominal");
+
+        // Confirm via the structural view it is a UserType atom, not any().
+        match ctx.kind(got) {
+            TypeKind::Atom(AtomKind::UserType(r, args)) => {
+                assert_eq!(r, TypeRef::new(m.clone(), atom("my_type"), 0));
+                assert!(args.is_empty());
+            }
+            other => panic!("expected UserType atom, got {other:?}"),
+        }
+        // An opaque unknown is NOT the top type.
+        assert!(
+            !same(&ctx, got, ctx.any()),
+            "user_type must not equal any()"
+        );
+
+        // Two distinct user-type names are mutually non-subtype-related
+        // (incomparable), so a signature diff cannot fabricate narrow/wide.
+        let other = lower_type_expr_in_module(
+            &ctx,
+            &call(None, "other_type", Vec::new()),
+            &empty_scope(),
+            &m,
+        );
+        assert_ne!(
+            got, other,
+            "distinct user-types must lower to distinct refs"
+        );
+        assert!(!is_subtype(&ctx, got, other));
+        assert!(!is_subtype(&ctx, other, got));
+
+        // A user-type and a builtin are mutually incomparable too.
+        let int = ctx.integer();
+        assert!(!is_subtype(&ctx, got, int));
+        assert!(!is_subtype(&ctx, int, got));
     }
 
     // ---- Fallback ---------------------------------------------------

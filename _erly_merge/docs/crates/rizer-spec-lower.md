@@ -55,7 +55,24 @@ pub struct LoweredClause {
 /// Lower a single type form into a lattice type, resolving type
 /// variables through `scope` (LHS `-type` params and `when`-constraint
 /// vars bind to `ParamId`s; unbound vars fall back to `any()`).
+///
+/// This bare entry has no enclosing-module context, so an unresolved
+/// local user-type reference widens to `any()`.
 pub fn lower_type_expr(ctx: &TypeCtx, expr: &TypeExpr, scope: &TypeParamScope) -> Type;
+
+/// Lower a single type form against an enclosing module, keeping an
+/// unresolved local user-type reference *nominal* (a `user_type` ref over
+/// its `TypeRef`) rather than widening to `any()`. Use this when comparing
+/// types nominally (e.g. `rizer-spec-diff`'s signature diffing, where an
+/// opaque unknown must not be treated as the top type). No bodies are
+/// registered, so the reference stays opaque. Distinct user-type names
+/// stay distinct (incomparable); the same name stays reflexively equal.
+pub fn lower_type_expr_in_module(
+    ctx: &TypeCtx,
+    expr: &TypeExpr,
+    scope: &TypeParamScope,
+    module: &ModuleRef,
+) -> Type;
 
 /// Lower a whole module's spec database: register every `-type` /
 /// `-opaque` body into the ctx body table (so `user_type` / `opaque`
