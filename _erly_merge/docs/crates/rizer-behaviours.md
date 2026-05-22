@@ -248,11 +248,16 @@ compile time and never reaches Dbgi. Trust the form list.
   rather provide the per-OTP fixtures via the
   `multi-otp-fixtures` infrastructure than hardcode).
 - **Callback-arity drift detection across OTP versions.**
-  A diff API that compares two `CallbackSurface` values
-  (e.g. the gen_server surface from OTP 27 vs OTP 28)
-  would help release-validation tooling. *Engineering
-  reason:* the diff shape is well-defined but no consumer
-  has surfaced. Lands when one does.
+  A diff helper comparing two `CallbackSurface` values
+  (e.g. the gen_server surface from OTP 27 vs OTP 28).
+  *Speculative ergonomics, not an in-domain gap:*
+  `CallbackSurface`'s fields (`behaviour`, `callbacks`,
+  `optional`) are all public and complete, so a
+  release-validation consumer diffs two extracted surfaces
+  directly in a few lines. A built-in diff is convenience
+  sugar over an already-complete surface, which the
+  scope-and-completeness discipline allows to wait for a
+  consumer -- the surface itself is not missing anything.
 - **Per-callback-clause expectation matching.** The current
   validator checks (name, arity) only; it does not check
   that the impl's clauses match the declared

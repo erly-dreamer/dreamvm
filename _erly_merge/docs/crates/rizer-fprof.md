@@ -445,6 +445,16 @@ Decoded via `rizer_trace_events::Timestamp::NowStyle`.
 - **Format-handler callback.** fprof's analyser allows a
   custom callback for emit-time formatting. Reading the
   recorded events does not need it.
+- **Typed variants for non-profiling trace tags.**
+  `register`, `link`, `send` etc. appear in an fprof trace
+  but are not part of fprof's *profiling* surface (its
+  analyser does not consume them); this crate preserves them
+  as `FprofEvent::Unknown` rather than dropping them. Giving
+  them dedicated typed variants is general trace-forensics
+  work -- `rizer-trace`'s domain, not the fprof profiling
+  reader's. A consumer wanting every BEAM trace tag typed
+  reaches for the trace crate; here `Unknown` is the
+  faithful, lossless representation.
 - **Salsa, async.** ADR 0002 / 0003.
 - **Logging.** Foundation crates return data; they do not
   log.
@@ -482,12 +492,6 @@ Decoded via `rizer_trace_events::Timestamp::NowStyle`.
   `rizer-disk-log`'s `.idx` reader and per-segment
   threading. Lands when a consumer with a multi-segment
   fprof recording surfaces.
-- **Typed variants for non-profiling trace tags.** `register`,
-  `link`, `send` etc. surface as `FprofEvent::Unknown`. They
-  are not consumed by fprof's analyser; modelling them
-  without a consumer is costume. Lands when a consumer
-  surfaces wanting them typed (likely the same consumer who
-  asks for the streaming iterator).
 - **Criterion benchmarks.** Per the deferred-benchmark
   pattern.
 - **Trace metadata sidecar (FPROF-009, deferred, not declined).**
