@@ -1343,16 +1343,34 @@ fn pending_must_build_bullets(content: &str, raw_status: &str) -> Vec<String> {
     {
         return Vec::new();
     }
+    // A must-build section is introduced either by the `### Must build before
+    // ready` H3 heading OR by a labeled bold subsection whose label carries the
+    // marker phrase ("must build before ready" / "must land before ready",
+    // e.g. "**In-domain, not yet implemented (must land before ready):**").
+    // Keying on the H3 heading alone let rizer-erldist evade this gate by
+    // parking pending items under a bold subsection -- see
+    // docs/process/periodic-audit.md and the enforcement-gate blind-spot note.
+    let is_section_header = |t: &str| -> bool {
+        let lower = t.to_ascii_lowercase();
+        if t.starts_with("### ") && lower.contains("must build before ready") {
+            return true;
+        }
+        t.starts_with("**")
+            && t.trim_end().ends_with(":**")
+            && (lower.contains("must build before ready")
+                || lower.contains("must land before ready"))
+    };
     let mut in_section = false;
     let mut bullets: Vec<String> = Vec::new();
     let mut has_none_sentinel = false;
     for line in content.lines() {
         let t = line.trim_start();
-        if t.starts_with("### Must build before ready") {
+        if is_section_header(t) {
             in_section = true;
             continue;
         }
-        if in_section && (t.starts_with("## ") || t.starts_with("### ")) {
+        // A section ends at the next heading or the next bold subsection label.
+        if in_section && (t.starts_with("## ") || t.starts_with("### ") || t.starts_with("**")) {
             break;
         }
         if in_section {
@@ -1404,5 +1422,59 @@ fn normalise_scope_status(status: &str, release: Option<&str>, is_pair: bool) ->
             format!("ready ({}, ADR 0017 pair)", ver)
         }
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pending_must_build_bullets;
+
+    #[test]
+    fn detects_h3_must_build_section() {
+        let doc = "Status: ready\n\n### Must build before ready\n\n- item one\n- item two\n";
+        let pending = pending_must_build_bullets(doc, "ready (v0.1)");
+        assert_eq!(pending.len(), 2);
+    }
+
+    #[test]
+    fn detects_bold_marker_subsection() {
+        // The form rizer-erldist used to evade the H3-keyed gate: a labeled
+        // bold subsection carrying the marker phrase.
+        let doc = "Status: ready\n\n\
+                   **In-domain, not yet implemented (must land before ready):**\n\n\
+                   - dynamic node names\n- the ALTACT_SIG_SEND op\n\n\
+                   ## Scope\n";
+        let pending = pending_must_build_bullets(doc, "ready (v0.1)");
+        assert_eq!(
+            pending.len(),
+            2,
+            "the bold marker-phrase subsection must be caught, got {pending:?}"
+        );
+    }
+
+    #[test]
+    fn none_outstanding_sentinel_suppresses() {
+        let doc = "Status: ready\n\n### Must build before ready\n\n(None outstanding.)\n";
+        assert!(pending_must_build_bullets(doc, "ready").is_empty());
+    }
+
+    #[test]
+    fn non_ready_status_is_exempt() {
+        let doc = "**Must build before ready:**\n\n- not done yet\n";
+        assert!(pending_must_build_bullets(doc, "in progress").is_empty());
+    }
+
+    #[test]
+    fn bold_section_ends_at_next_subsection() {
+        // Bullets after the section (under a different bold label) are not counted.
+        let doc = "Status: ready\n\n\
+                   **In-domain (must land before ready):**\n\n- real item\n\n\
+                   **Deferred (with reason):**\n\n- deferred item\n- another deferred\n";
+        let pending = pending_must_build_bullets(doc, "ready");
+        assert_eq!(
+            pending.len(),
+            1,
+            "only the must-build bullet counts, got {pending:?}"
+        );
     }
 }

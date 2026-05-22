@@ -4,7 +4,7 @@ use std::fmt;
 
 use rizer_symbols::NodeName;
 
-use crate::DFlag;
+use crate::{DFlag, DFlags};
 
 /// Errors returned by the distribution handshake and connection state
 /// machines.
@@ -141,11 +141,13 @@ pub enum DistError {
         got: String,
     },
 
-    /// The peer's capability flag set lacked a flag that v0.1 requires
-    /// for the negotiated protocol.
-    RequiredFlagMissing {
-        /// The missing flag.
-        flag: DFlag,
+    /// The peer's capability flag set lacked one or more flags in OTP's
+    /// mandatory set (`DFLAG_DIST_MANDATORY` = `DFLAG_DIST_MANDATORY_25` |
+    /// `DFLAG_DIST_MANDATORY_26`, `dist.h:96`), checked after
+    /// `expand_mandatory_25_flag`.
+    MandatoryFlagsMissing {
+        /// The full set of missing mandatory flags (named and legacy bits).
+        missing: DFlags,
     },
 
     /// The encoded message body exceeds the 4-byte length-prefix capacity
@@ -315,8 +317,12 @@ impl fmt::Display for DistError {
                     "peer node name mismatch: expected {expected}, got {got:?}"
                 )
             }
-            Self::RequiredFlagMissing { flag } => {
-                write!(f, "peer is missing required capability flag {flag:?}")
+            Self::MandatoryFlagsMissing { missing } => {
+                write!(
+                    f,
+                    "peer is missing mandatory capability flags (missing bits {:#x})",
+                    missing.bits()
+                )
             }
             Self::IdentityKindMismatch { expected } => {
                 write!(

@@ -1062,8 +1062,13 @@ fn initiator_missing_mandatory_flag_handshake23() {
     );
     hs.feed_bytes(&build_status(b"ok"));
 
-    // Peer flags without Handshake23 (0x1000000)
-    let bad_flags = DFlags::default().clear(DFlag::Handshake23).bits();
+    // Peer flags without Handshake23 (0x1000000). The MANDATORY_25_DIGEST
+    // shorthand also asserts Handshake23 via expansion, so it must be cleared
+    // too for the peer to genuinely lack the flag.
+    let bad_flags = DFlags::default()
+        .clear(DFlag::Handshake23)
+        .clear(DFlag::Mandatory25Digest)
+        .bits();
     let challenge_frame = build_send_challenge(bad_flags, 99, 7, "peer@host");
     let events = hs.feed_bytes(&challenge_frame);
 
@@ -1627,8 +1632,12 @@ fn initiator_flag_negotiation_failed() {
     );
     hs.feed_bytes(&build_status(b"ok"));
 
-    // Peer flags without Handshake23.
-    let bad_flags = DFlags::default().clear(DFlag::Handshake23).bits();
+    // Peer flags without Handshake23 (clear the digest too -- it would
+    // otherwise re-assert Handshake23 via expansion).
+    let bad_flags = DFlags::default()
+        .clear(DFlag::Handshake23)
+        .clear(DFlag::Mandatory25Digest)
+        .bits();
     let challenge_frame = build_send_challenge(bad_flags, 1, 1, "peer@host");
     let events = hs.feed_bytes(&challenge_frame);
 

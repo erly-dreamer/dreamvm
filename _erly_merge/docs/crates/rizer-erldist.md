@@ -67,6 +67,46 @@ today.
   paths.
 - Differential oracle for handshake plus baseline control
   messages.
+- **Initiator-side dynamic node names** (`DFLAG_NAME_ME`).
+  `Handshake::initiate` advertises NAME_ME instead of PUBLISHED
+  and sends only the host in `send_name` with creation 0
+  (`dist_util.erl:148` publish-flag path, `dist_util.erl:696`
+  creation). On the `'named:'` status response it adopts the
+  acceptor-assigned name and creation and validates the host
+  matches (`dist_util.erl:1041-1051`). The previously-latent bug
+  (acceptor-assigned identity parsed but never adopted into
+  `self.local`) is fixed. Threads through `connect()` with no
+  new API surface: set `DFlag::NameMe` on an `undefined@host`
+  identity. Validated by a real-OTP-acceptor test in
+  `rizer-erldist-blocking`.
+- **`ALTACT_SIG_SEND`** (op 37, OTP 28+). Typed
+  `DistMessage::AltactSigSend { from, to: AltactTarget, is_exit,
+  prio, payload, trace_token }` with full decode and encode.
+  `AltactTarget` is `Pid | Alias | Name` per `dist.h:182,188-192`;
+  decode follows `dist.c:2579`, encode follows `dist.c:1646`.
+  `DFlag::AltactSig` is now in `DFlags::default()` (part of OTP's
+  `DFLAG_DIST_HOPEFULLY` / `DFLAG_DIST_DEFAULT`), so an OTP-28+
+  peer delivers alias replies (every `rpc:call` reply) as op 37;
+  `rizer-rpc`, `rizer-node`, and `rizer-erldist-blocking` reply
+  matchers handle it. Op 37 no longer surfaces as `UnsupportedOp`.
+- **Inflight traffic-capture hook.** `TrafficObserver` trait
+  (`Send + Sync`): `on_inbound(bytes, &DistEvent)` /
+  `on_outbound(bytes, &DistMessage)`; registered via
+  `Connection::set_traffic_observer` / `clear_traffic_observer`,
+  exposed also on the blocking and TLS-blocking `DistConnection`s.
+  Frame-aligned full wire bytes; consumer owns buffering; zero-cost
+  when unset.
+- **Full mandatory-flag-set enforcement.** The handshake enforces
+  OTP's full `DFLAG_DIST_MANDATORY` (=
+  `DFLAG_DIST_MANDATORY_25 | DFLAG_DIST_MANDATORY_26`,
+  `dist.h:80-98`) against the peer's flags after
+  `expand_mandatory_25_flag` (honoring the OTP-25 digest
+  shorthand -- this also fixed a latent bug where the prior
+  raw-bit check ignored the digest). Missing flags
+  (`Handshake23`, `UnlinkId`, `V4Nc`, `BigCreation`,
+  `NewFunTags`) surface as `MissingMandatoryFlag` events; the
+  terminal error is `DistError::MandatoryFlagsMissing { missing:
+  DFlags }` (replaced the old single-flag `RequiredFlagMissing`).
 
 **Deferred (with engineering reason):**
 
@@ -75,63 +115,6 @@ today.
   SPAWN_REPLY frames in response to OTP's SPAWN_REQUEST.
   Request-side scenarios shipped in Wave 1; reply-side adds
   when a consumer demands typed reply-decode coverage.
-
-**In-domain, not yet implemented (must land before ready):**
-
-- **Dynamic node names from the initiator side** (`DFLAG_NAME_ME`,
-  initiating a `'named:'` handshake). The acceptor-side reception
-  path exists (`DynamicNameAssigned` event emitted) but is
-  incomplete: it does not update `self.local` identity after the
-  name is granted, which is a latent bug. The full feature means:
-  offer `DFLAG_NAME_ME` when configured, send the name-me request,
-  decode the `'named:'` status response (`dist_util.erl:443` for
-  the publish-flag path, `dist_util.erl:1041` for the
-  `'snamed:'`-status decode), and update `self.local` identity.
-  Fixture capture against a real OTP acceptor is undone work, not
-  a concrete blocker. Tool-builder case: ephemeral analyser nodes
-  that do not need a fixed identity (e.g. a one-shot probe in a CI
-  pipeline).
-
-- **`ALTACT_SIG_SEND`** (op 37, OTP 28+). In scope: OTP 28+ is
-  within the supported peer range (OTP 26-29). The decoder
-  currently surfaces it as `DistEvent::UnsupportedOp`; the encoder
-  provides no variant. The work is: decode the full opcode into a
-  typed `DistMessage` variant, add the encoder variant, and add
-  oracle coverage. "API shape not yet done" and "fixture not
-  captured yet" are undone work, not concrete blockers. Note: if
-  the deprecation of `ALIAS_SEND` creates a genuine design coupling
-  (e.g. a shared flags field that forces joint API design), that
-  dependency should be named precisely in the implementation work
-  item -- but the stated reasons as written do not name one.
-
-- **Inflight protocol traffic capture hook.** A `Send + Sync`
-  callback the consumer registers to observe every decoded
-  `DistMessage` / `DistEvent` plus the underlying bytes, intended
-  for diagnostic agents recording connection conversations.
-  Pre-1.0, the obvious shape ships now and refines on contact: a
-  `Send + Sync` callback the consumer controls; the consumer owns
-  buffering on a saturated connection (unbounded buffering is the
-  consumer's choice, not the crate's problem). "A concrete consumer
-  needed to anchor the design tradeoff" is a shape-uncertainty
-  costume (stewardship/scope-and-completeness.md), not a blocker.
-  The `DistConnection::into_inner` escape hatch is not a
-  substitute: it hands off the stream entirely and stops the typed
-  observer surface from existing at all.
-
-- **Full mandatory flag set enforcement** (`DFLAG_DIST_MANDATORY_25`
-  expansion plus `DFLAG_V4_NC`). v0.1 enforces
-  `DFLAG_HANDSHAKE_23` and `DFLAG_UNLINK_ID` as mandatory on the
-  main state-machine path; the broader `DFLAG_DIST_MANDATORY_25`
-  bundle (`BIG_CREATION`, `NEW_FUN_TAGS`, `MANDATORY_25_DIGEST`,
-  etc.) and `DFLAG_V4_NC` are checked but not yet enforced at the
-  mandatory-negotiation layer. Completing the enforcement is
-  in-domain protocol fidelity. The two stated reasons are both
-  non-blockers: "no consumer-driven fixtures captured yet" is
-  undone work, and "lock the expansion shape to an OTP source" is
-  undone reading, not genuine ambiguity -- the
-  `DFLAG_DIST_MANDATORY_25` -> `MANDATORY_DFLAGS_25` expansion is
-  plainly enumerated in `dist_util.erl`'s
-  `expand_mandatory_25_flag` and in `dist.h`.
 
 ## Scope
 
@@ -316,11 +299,12 @@ enum HandshakeState {
 - `DynamicNameAssigned { name: NodeName, creation: u32 }`
   -- the acceptor accepted a `DFLAG_NAME_ME` request and
   assigned the local node a name (per the `'named:'` status
-  branch at `dist_util.erl`). v0.1 supports the initiator
-  side of dynamic-name reception only; we do not ourselves
-  *initiate* `DFLAG_NAME_ME`. Full initiator-side support is
-  in-domain and must land before ready; see Currently
-  implemented / Pending implementation.
+  branch at `dist_util.erl`). Both acceptor-side reception
+  (emitting the `DynamicNameAssigned` event) and initiator-side
+  initiation are implemented: `Handshake::initiate` advertises
+  NAME_ME, sends creation 0, and on the `'named:'` response
+  adopts the acceptor-assigned name+creation into `self.local`
+  (`dist_util.erl:1041-1051`). See Currently implemented.
 - `AuthFailed { stage: AuthStage }` -- a digest mismatch in
   either `recv_challenge_reply` or `recv_challenge_ack`. The
   state transitions to `Failed`; the adapter closes the socket.
@@ -330,10 +314,14 @@ enum HandshakeState {
   `'n'` is from OTP 22 or earlier and is out of scope per
   the roadmap).
 - `MissingMandatoryFlag { flag: DFlag }` -- the peer did not
-  set a flag we require. The mandatory set comes from
-  `dist.h`'s `DFLAG_DIST_MANDATORY_25` plus `DFLAG_V4_NC`
-  and `DFLAG_UNLINK_ID` from `DFLAG_DIST_MANDATORY_26`. One
-  event per missing flag; the state transitions to `Failed`.
+  set a flag we require. The mandatory set is OTP's full
+  `DFLAG_DIST_MANDATORY` (= `DFLAG_DIST_MANDATORY_25 |
+  DFLAG_DIST_MANDATORY_26`, `dist.h:80-98`), checked after
+  `expand_mandatory_25_flag` so the OTP-25 digest shorthand
+  is honored. One event per missing flag; when any flag is
+  missing the terminal error is
+  `DistError::MandatoryFlagsMissing { missing: DFlags }` and
+  the state transitions to `Failed`.
 - (No `BadCapabilities` event.) Rejectable flags per
   `dist.h`'s `DFLAG_DIST_REJECTABLE` are masked out via the
   `peer & local` negotiation, never raised as a fault. With
@@ -563,10 +551,9 @@ Per-opcode mapping (all in scope for v0.1):
 `trace_token` field. `DOP_ALTACT_SIG_SEND` (37) carries its
 sequential-trace token via the
 `ERTS_DOP_ALTACT_SIG_FLG_TOKEN` flag bit (`dist.h:189`)
-rather than a separate opcode; `ALTACT_SIG_SEND` is not yet
-implemented (in-domain, must land before ready; see
-Currently implemented / Pending implementation) and so
-this flag is not yet exposed.
+rather than a separate opcode; `DistMessage::AltactSigSend`
+exposes this as the `trace_token` field on the variant (present
+when the flag bit is set, absent otherwise).
 
 The trace token is **pass-through only**: the codec
 preserves what arrived (decode) and emits what the caller
@@ -590,21 +577,21 @@ The following control-message variants are deliberately
 **out of scope** for v0.1 (see Out of scope):
 
 - `Unlink` (op 4, obsolete since OTP 26),
-- `NodeLink` (op 5, ancient),
-- `AltactSigSend` (op 37, OTP 28+; the eventual successor to
-  `AliasSend` once OTP itself migrates).
+- `NodeLink` (op 5, ancient).
 
 The full `_TT` trace-token opcode set (ops 12, 13, 16, 18,
 23, 25, 27, 30, 32, 34) is in scope for v0.1, handled as
 pass-through `trace_token: Option<Term>` fields on the
 matching `DistMessage::*` variants per the trace-token
-subsection above.
+subsection above. `AltactSigSend` (op 37) is also in scope
+and implemented; its trace token is carried as a flag bit on
+the opcode rather than a separate `_TT` variant.
 
 The reject list is precise: an unsupported op decodes to
 `DistEvent::UnsupportedOp { op: u8 }` rather than failing the
-connection, so a peer that sends an `ALTACT_SIG_SEND` to us
-gets the message ignored rather than a closed channel. We do
-not *emit* unsupported ops.
+connection (e.g. op 4, `DOP_UNLINK`, obsolete since OTP 26),
+so a peer emitting an unrecognised op gets the message ignored
+rather than a closed channel. We do not *emit* unsupported ops.
 
 ### Atom cache support (`DFLAG_DIST_HDR_ATOM_CACHE`)
 
@@ -752,20 +739,21 @@ see in peer's set fires `MissingMandatoryFlag` /
   that the peer asserts the OTP-25 mandatory set; does not
   change the MD5 digest algorithm (see "Notes on design
   choices"). Asserted in our outgoing set.
+- `DFLAG_ALTACT_SIG` (`(0x20 << 32)`) -- asserted in our
+  outgoing set (part of OTP's `DFLAG_DIST_HOPEFULLY` /
+  `DFLAG_DIST_DEFAULT`). Enables `AltactSigSend` (op 37)
+  delivery from OTP-28+ peers; every `rpc:call` reply on
+  OTP 28+ arrives as op 37 when this flag is negotiated.
+- `DFLAG_NAME_ME` (`(0x2 << 32)`) -- conditional; set by the
+  initiator only when requesting a dynamic name (i.e. when
+  `DFlag::NameMe` is present in the local flag set). Not set
+  on ordinary outgoing connections.
 
 **Cleared from our outgoing set** (deferred or out of
 domain, see Out of scope):
 
 - `DFLAG_FRAGMENTS` (`0x800000`) -- deferred (large-message
   fragmentation; reassembler not yet built).
-- `DFLAG_NAME_ME` (`(0x2 << 32)`) -- not yet cleared on our
-  outgoing side; initiator-side support is in-domain and must
-  land before ready (see Currently implemented / Pending
-  implementation above).
-- `DFLAG_ALTACT_SIG` (`(0x20 << 32)`) -- not yet set; the
-  OTP-28+ alternate-signal-send family (`ALTACT_SIG_SEND`, op 37)
-  is in-domain and must land before ready (see Currently
-  implemented / Pending implementation above).
 - `DFLAG_NATIVE_RECORDS` (`(0x40 << 32)`) -- out of domain;
   OTP-internal forward-compat for unstable `RECORD_EXT`
   semantics.
@@ -957,9 +945,10 @@ bytes; no `unwrap` outside tests.
 - `NameMismatch { expected: NodeName, got: String }` -- the
   peer's `recv_challenge` named a node different from the
   one we initiated against.
-- `RequiredFlagMissing { flag: DFlag }` -- the peer's
-  flag set lacked a flag we require for the negotiated
-  protocol.
+- `MandatoryFlagsMissing { missing: DFlags }` -- the peer's
+  flag set lacked one or more flags from the full
+  `DFLAG_DIST_MANDATORY` set. Replaces the former single-flag
+  `RequiredFlagMissing { flag: DFlag }` variant.
 - `FrameTooLarge { len: usize }` -- the encoded message body
   exceeded the 4-byte length-prefix capacity (`u32::MAX` bytes).
   In practice unreachable with well-formed Erlang terms; kept as
@@ -1329,7 +1318,7 @@ the work that makes it honest to ship without it now.
     coverage for each variant.
   - A keepalive tick frame.
   - A peer-emitted unsupported op (a hand-crafted
-    `ALTACT_SIG_SEND` op 37) -> `UnsupportedOp` event,
+    `DOP_UNLINK` op 4, obsolete since OTP 26) -> `UnsupportedOp` event,
     channel stays open.
   - A peer-emitted fragmented header -> `BadFrame` event +
     close (we declined `DFLAG_FRAGMENTS`; if the peer
@@ -1508,6 +1497,19 @@ rather than kept for history.
     discipline until it lands: every new or changed encoder path
     ships a hand-asserted OTP-byte test pinning the exact wire
     shape, not just a round-trip.
+
+11. **`AltactSigSend` (op 37) encode-direction oracle scenarios**
+    (deferred; gates the encode-direction oracle work in Q10).
+    `AltactSigSend` decode is real-OTP-validated via
+    `rizer-node`'s realotp suite -- every `rpc:call` reply from
+    an OTP-28+ peer arrives as op 37. The encode-direction
+    oracle scenario requires the probe to drive OTP to *emit*
+    op 37 by initiating a `$gen_call` with an alias `From`
+    (so OTP routes the reply via `ALTACT_SIG_SEND` rather than
+    `ALIAS_SEND`), which in turn needs Pid/Ref canonicalisation
+    on the encode side -- the same infrastructure Q10 builds.
+    These scenarios land alongside the encode-direction oracle
+    work; they are not blocked on a named consumer.
 
 ## Notes on design choices
 

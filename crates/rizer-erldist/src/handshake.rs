@@ -48,11 +48,40 @@ const TAG_CHALLENGE_REPLY: u8 = b'r';
 const TAG_CHALLENGE_ACK: u8 = b'a';
 const TAG_LEGACY_SEND_NAME: u8 = b'n';
 
-// Mandatory flags we require the peer to set (v0.1 subset).
-// DFLAG_HANDSHAKE_23 and DFLAG_UNLINK_ID are the two we enforce in v0.1;
-// full DFLAG_DIST_MANDATORY_25 enforcement is deferred (see scope doc
-// Deferred section: "Full mandatory flag set enforcement").
-const MANDATORY_FLAGS: &[DFlag] = &[DFlag::Handshake23, DFlag::UnlinkId];
+// The named mandatory flags rizer models, reported per-flag as
+// `MissingMandatoryFlag` for consumer-actionable diagnostics. This is the
+// subset of `DFLAG_DIST_MANDATORY` that has a `DFlag` variant; the full set
+// (including the legacy always-on bits below) is enforced via
+// `DFLAG_DIST_MANDATORY`.
+const NAMED_MANDATORY_FLAGS: &[DFlag] = &[
+    DFlag::Handshake23,
+    DFlag::UnlinkId,
+    DFlag::V4Nc,
+    DFlag::BigCreation,
+    DFlag::NewFunTags,
+];
+
+// OTP's full mandatory flag set: `DFLAG_DIST_MANDATORY` =
+// `DFLAG_DIST_MANDATORY_25 | DFLAG_DIST_MANDATORY_26` (`dist.h:80-98`). Values
+// verbatim from `erts/emulator/beam/dist.h`. Enforced against the peer's flags
+// after `expand_mandatory_25_flag` (a peer may assert the OTP-25 set via the
+// `DFLAG_MANDATORY_25_DIGEST` shorthand rather than the individual bits).
+const DFLAG_DIST_MANDATORY: u64 =
+    // DFLAG_DIST_MANDATORY_25
+    0x04          // DFLAG_EXTENDED_REFERENCES
+    | 0x10        // DFLAG_FUN_TAGS
+    | 0x100       // DFLAG_EXTENDED_PIDS_PORTS
+    | 0x1_0000    // DFLAG_UTF8_ATOMS
+    | 0x80        // DFLAG_NEW_FUN_TAGS
+    | 0x4_0000    // DFLAG_BIG_CREATION
+    | 0x800       // DFLAG_NEW_FLOATS
+    | 0x2_0000    // DFLAG_MAP_TAG
+    | 0x200       // DFLAG_EXPORT_PTR_TAG
+    | 0x400       // DFLAG_BIT_BINARIES
+    | 0x0100_0000 // DFLAG_HANDSHAKE_23
+    // DFLAG_DIST_MANDATORY_26
+    | 0x4_0000_0000 // DFLAG_V4_NC
+    | 0x0200_0000; // DFLAG_UNLINK_ID
 
 // Per `dist.h` `DFLAG_DIST_REJECTABLE`, atom-cache and fragment flags are
 // negotiated as `peer & local`. We do not include them in our outgoing
@@ -607,14 +636,16 @@ impl Handshake {
         // both: clear PUBLISHED so the wire flags and the negotiated flags
         // agree, and send `host` rather than `name@host`. The assigned identity
         // is adopted when the `'named:'` status arrives (see `handle_status`).
-        let name_str = if local.dflags.contains(DFlag::NameMe) {
+        let (name_str, send_creation) = if local.dflags.contains(DFlag::NameMe) {
             local.dflags = local.dflags.clear(DFlag::Published);
-            local.node_name.host().to_owned()
+            // OTP sends Creation = 0 for a dynamic node; the acceptor assigns
+            // the real creation in the `named:` status (`dist_util.erl:696`,
+            // `dynamic -> 0`). Send 0 regardless of what the caller set.
+            (local.node_name.host().to_owned(), 0)
         } else {
-            local.node_name.to_string()
+            (local.node_name.to_string(), local.creation())
         };
-        let send_name_body =
-            encode_send_name_body(local.dflags.bits(), local.creation(), &name_str);
+        let send_name_body = encode_send_name_body(local.dflags.bits(), send_creation, &name_str);
         let send_name_bytes = framing.frame(&send_name_body);
 
         let hs = Handshake {
@@ -939,27 +970,12 @@ impl Handshake {
         let name_bytes = &body[18..18 + name_len];
         let peer_flags = DFlags::from_bits(flags);
 
-        // Validate mandatory flags (peer MUST set these; missing is fatal).
+        // Validate mandatory flags (peer MUST set the full DFLAG_DIST_MANDATORY
+        // set; missing is fatal). Checked after expansion of the OTP-25 digest.
         let mut events = Vec::new();
-        let mut first_missing: Option<DFlag> = None;
-
-        for &flag in MANDATORY_FLAGS {
-            if !peer_flags.contains(flag) {
-                events.push(HandshakeEvent::MissingMandatoryFlag { flag });
-                if first_missing.is_none() {
-                    first_missing = Some(flag);
-                }
-            }
-        }
-
-        if let Some(missing) = first_missing {
-            // Emit FlagNegotiationFailed once as a finer-grained companion to
-            // the per-flag MissingMandatoryFlag events above.
-            events.push(HandshakeEvent::FlagNegotiationFailed {
-                missing,
-                peer_offered: peer_flags,
-            });
-            self.state = HandshakeState::Failed(DistError::RequiredFlagMissing { flag: missing });
+        if let Some(missing) = missing_mandatory_flags(peer_flags) {
+            events.extend(mandatory_failure_events(missing, peer_flags));
+            self.state = HandshakeState::Failed(DistError::MandatoryFlagsMissing { missing });
             return events;
         }
 
@@ -1172,17 +1188,10 @@ impl Handshake {
         let name_bytes = &body[14..14 + name_len];
         let peer_flags = DFlags::from_bits(flags);
 
-        // Validate mandatory flags (peer MUST set these; missing is fatal).
+        // Validate mandatory flags (peer MUST set the full DFLAG_DIST_MANDATORY
+        // set; missing is fatal). Checked after expansion of the OTP-25 digest.
         let mut events = Vec::new();
-        let mut first_missing: Option<DFlag> = None;
-
-        for &flag in MANDATORY_FLAGS {
-            if !peer_flags.contains(flag) && first_missing.is_none() {
-                first_missing = Some(flag);
-            }
-        }
-
-        if let Some(missing) = first_missing {
+        if let Some(missing) = missing_mandatory_flags(peer_flags) {
             // OTP dist_util.erl ~282-294: when the initiator started the
             // connection (OtherStarted=true, which is always true on the
             // acceptor path) and mandatory flags are missing, the acceptor
@@ -1190,20 +1199,9 @@ impl Handshake {
             // initiator a clean typed rejection instead of an unexpected EOF.
             let not_allowed_bytes = self.framed(&encode_send_status_body(b"not_allowed"));
             events.push(HandshakeEvent::WriteBytes(not_allowed_bytes));
-            // Emit per-flag events after the WriteBytes so the wire message
-            // precedes the diagnostic events in the output sequence.
-            for &flag in MANDATORY_FLAGS {
-                if !peer_flags.contains(flag) {
-                    events.push(HandshakeEvent::MissingMandatoryFlag { flag });
-                }
-            }
-            // Emit FlagNegotiationFailed once as a finer-grained companion to
-            // the per-flag MissingMandatoryFlag events above.
-            events.push(HandshakeEvent::FlagNegotiationFailed {
-                missing,
-                peer_offered: peer_flags,
-            });
-            self.state = HandshakeState::Failed(DistError::RequiredFlagMissing { flag: missing });
+            // The diagnostic events follow the wire message in the sequence.
+            events.extend(mandatory_failure_events(missing, peer_flags));
+            self.state = HandshakeState::Failed(DistError::MandatoryFlagsMissing { missing });
             return events;
         }
 
@@ -1468,6 +1466,50 @@ pub(crate) fn gen_digest(cookie: &str, challenge: u32) -> Result<[u8; 16], DistE
     }
     hasher.update(challenge.to_string().as_bytes());
     Ok(hasher.finalize().into())
+}
+
+/// Check the peer's advertised flags against OTP's full mandatory set
+/// ([`DFLAG_DIST_MANDATORY`]) after expanding the OTP-25 digest shorthand.
+///
+/// Returns `Some(missing)` -- the set of absent mandatory bits, named and
+/// legacy -- if the peer is missing any; `None` if all are present. A peer
+/// that sets `DFLAG_MANDATORY_25_DIGEST` is treated as asserting the whole
+/// OTP-25 mandatory set even if the individual bits are absent
+/// (`expand_mandatory_25_flag`), matching OTP's negotiation.
+fn missing_mandatory_flags(peer_flags: DFlags) -> Option<DFlags> {
+    let expanded = expand_mandatory_25_flag(peer_flags.bits());
+    let missing = DFLAG_DIST_MANDATORY & !expanded;
+    (missing != 0).then(|| DFlags::from_bits(missing))
+}
+
+/// Build the events for a mandatory-flag rejection: a per-flag
+/// [`HandshakeEvent::MissingMandatoryFlag`] for each *named* missing flag, then
+/// either a [`HandshakeEvent::FlagNegotiationFailed`] (when a named flag is
+/// among the missing) or a terminal [`HandshakeEvent::Closed`] (when only
+/// legacy unnamed bits are missing, so the adapter still sees a terminal event).
+fn mandatory_failure_events(missing: DFlags, peer_offered: DFlags) -> Vec<HandshakeEvent> {
+    let mut events = Vec::new();
+    let mut first_named = None;
+    for &flag in NAMED_MANDATORY_FLAGS {
+        if missing.contains(flag) {
+            events.push(HandshakeEvent::MissingMandatoryFlag { flag });
+            if first_named.is_none() {
+                first_named = Some(flag);
+            }
+        }
+    }
+    match first_named {
+        Some(flag) => events.push(HandshakeEvent::FlagNegotiationFailed {
+            missing: flag,
+            peer_offered,
+        }),
+        None => events.push(HandshakeEvent::Closed {
+            reason: CloseReason::ProtocolError(Box::new(DistError::MandatoryFlagsMissing {
+                missing,
+            })),
+        }),
+    }
+    events
 }
 
 /// Expand `DFLAG_MANDATORY_25_DIGEST` shorthand into the full set of flags
