@@ -100,9 +100,9 @@ stdlib surface (~22 modules, ~800 spec clauses) settles the design:
 
 - **References to types outside the corpus stay nominal (bounded).** A
   transparent reference to a module the corpus does not cover (e.g.
-  `qlc:query_handle/0`, `erl_parse:error_info/0`, or `erlang`'s preloaded
-  types, which are not in the `stdlib` ebin) has no body to register, so
-  it remains an unresolved `user_type` node -- nominal to the consumer.
+  `qlc:query_handle/0`, `erl_parse:error_info/0`, `sys:system_event/0`)
+  has no body to register, so it remains an unresolved `user_type` node --
+  nominal to the consumer.
   This is the declared module-set boundary, not a costume: covering it
   means pulling those modules into the corpus, which is the fan-out lever
   itself. The bound shrinks as the corpus grows.
@@ -284,8 +284,18 @@ no benchmark gate at v0.1.
   `erl_bif_types.erl`-sourced *overrides*, which supply a more precise
   *declared* signature where the `.beam` `-spec` is absent or weaker --
   those are in-domain corpus facts (the path to `ready`).
-- **In-scope module set (resolved for v0.1).** The shipped 35-module
-  stdlib + kernel surface is the tool-builder-expected day-one set;
-  `erlang` (BIF types via `erl_bif_types.erl`) is the remaining
-  in-domain addition before `ready`. Elixir / Gleam stdlib follow as the
-  multi-language story matures (Deferred, above).
+- **In-scope module set (resolved for v0.1).** The shipped 36-module
+  stdlib + kernel + `erlang` surface is the tool-builder-expected day-one
+  set; `erl_bif_types.erl`-sourced overrides for spec-less `erlang` BIFs
+  are the remaining in-domain addition before `ready`. Elixir / Gleam
+  stdlib follow as the multi-language story matures (Deferred, above).
+- **Union-member emission order is shared-ctx-arena-sensitive (cosmetic).**
+  Because all modules lower into one shared `TypeCtx`, the textual order
+  of a union's members in the generated source depends on arena interning
+  order, so adding a module can reshuffle another module's union members
+  (observed: adding `erlang` reordered a few `ets` / `supervisor` unions).
+  This is semantically a no-op (a union is a set) and `check-types-stdlib`
+  stays deterministic for a fixed `MODULES`, but it makes regeneration
+  diffs noisier than necessary. A canonical content-based sort of union
+  members at emission would make diffs stable across module-set changes;
+  worth doing if the noise becomes a maintenance cost.
