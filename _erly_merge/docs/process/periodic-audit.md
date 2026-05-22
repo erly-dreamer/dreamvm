@@ -127,6 +127,32 @@ template-propagated classes surface; prune ones that stop recurring.
    oracle" -- that pattern only applies to view-over-format crates,
    not text scanners.
 
+7. **Citations resolve (fabrication).** Every OTP-source citation in a
+   scope doc or source comment must point at a file/function that
+   actually exists -- the `no fabrication` discipline. The tell that
+   surfaced this axis: `rizer-app-resource`'s `api_funs` cited
+   `xref_parser.erl`, a file that does not exist in OTP-29, and the
+   typed `ApiSurface` modelled a property with no provenance anywhere
+   (it rode all the way to `ready`). High-signal mechanical check:
+   extract the distinct OTP-source basenames (`.erl/.hrl/.c/.h`) cited
+   across `docs/` and `crates/*/src/`, and confirm each exists in
+   `~/github/erlang/otp` (or rebar3/relx/elixir for those few). A cited
+   *file that exists nowhere* is the strong fabrication signal; line
+   numbers within real files rot harmlessly and are low-signal.
+   Triage: most not-found basenames are rizer's own fixtures (in
+   `crates/*/tests/fixtures/`, `oracles/`), regex artifacts (e.g. `b.c`
+   from `<a.b.c>` pid notation), or notes about *removed* fixtures --
+   those are fine. Only a cited file that exists in neither OTP nor the
+   rizer tree, presented as a real reference, is a finding.
+
+   **Swept clean (174 cited OTP basenames):** `api_funs`/`xref_parser.erl`
+   was the only OTP-citation fabrication and is already removed; the
+   sweep found no siblings. One stale *internal* reference was fixed
+   (`experiment_final.erl` in `live-family-shape.md`, which named a
+   trace-live oracle fixture that does not exist; the real fixtures are
+   `dbg-lifecycle-{process,ip-port}-tracer.erl`). Re-sweep when a batch
+   of new OTP-cited crates lands.
+
 ## Routing findings
 
 Findings go through the same routing as `loop.md` step 6: bugs /

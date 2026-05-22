@@ -191,9 +191,10 @@ guarantee class:
   what the static-side parser would have produced. The
   experiment shape from
   `~/projects/rizer/docs/crates/rizer-trace-live.md`
-  *Notes on design choices* (and the
-  `experiment_final.erl` reference in the trace-live oracle
-  directory) is the canonical pattern.
+  *Notes on design choices* (exemplified by the
+  `dbg-lifecycle-process-tracer.erl` /
+  `dbg-lifecycle-ip-port-tracer.erl` fixtures in the
+  trace-live oracle directory) is the canonical pattern.
 - No new oracle file. Per ADR 0016: live crates compose
   oracle-backed parts (the static parser + the wire
   format); the lifecycle layer is exercised by the
