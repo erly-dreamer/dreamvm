@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use rizer_epmd_blocking::PortResponse;
 use rizer_erldist::{DFlag, DFlags, HandshakeIdentity, HandshakeRole};
-use rizer_erldist_blocking::{AddressFamily, ConnectOptions, connect};
+use rizer_erldist_blocking::{AddressFamily, ConnectOptions, DistConnection, connect};
 use rizer_rpc::{LocalCaller, Rpc, Status};
 use rizer_symbols::NodeName;
 
@@ -280,6 +280,27 @@ fn connect_and_rpc_call_returns_node_name() {
     }
     assert!(rpc_ok, "rpc:call phase did not succeed");
 
+    // Phase 1b: WARM atom-cache validation. Two rpc:calls on ONE connection;
+    // the second reuses the atoms the first taught the peer, so it goes out
+    // as a 'D' frame carrying ATOM_CACHE_REFs (outbound_hits > 0). Both
+    // replies arriving proves live OTP decodes rizer's WARM-cache 'D' frames
+    // (slot references to previously-taught atoms), not just the cold
+    // all-new-entries path phase 1 exercises. Retry guards the rex race.
+    let mut warm_ok = false;
+    for attempt in 1..=5 {
+        match try_warm_atom_cache_reuse(&local, &peer, cookie, &opts, &local_node, node_name) {
+            Ok(()) => {
+                warm_ok = true;
+                break;
+            }
+            Err(reason) if attempt == 5 => {
+                panic!("5 attempts at warm atom-cache reuse failed; last failure: {reason}");
+            }
+            Err(_) => thread::sleep(Duration::from_millis(100)),
+        }
+    }
+    assert!(warm_ok, "warm atom-cache phase did not succeed");
+
     // Phase 2: `health_check` round trip against the same live node. This is
     // the direct real-OTP validation of the probe's reply matching -- the
     // probe must recognise rex's `erlang:node/0` reply as its own (matched on
@@ -397,6 +418,109 @@ fn try_rpc_call_node(
                 // connection and let the caller retry.
                 return Err("connection closed before rpc reply (rex race)".to_owned());
             }
+        }
+    }
+}
+
+/// Two `rpc:call(erlang, node, [])`s on ONE connection, validating the WARM
+/// atom-cache `'D'` encode path against live OTP. The first call is cold (all
+/// atoms new -> taught to the peer, `outbound_hits == 0`); the second reuses
+/// those atoms, emitting `ATOM_CACHE_REF`s in its `'D'` header
+/// (`outbound_hits > 0`). Both replies arriving proves OTP decodes rizer's
+/// slot references to previously-taught atoms. Returns `Err` on the
+/// transient rex-startup race so the caller can retry.
+fn try_warm_atom_cache_reuse(
+    local: &HandshakeIdentity,
+    peer: &NodeName,
+    cookie: &str,
+    opts: &ConnectOptions,
+    local_node: &NodeName,
+    expected_node_name: &str,
+) -> Result<(), String> {
+    let mut conn = connect(local, peer, cookie, opts).map_err(|e| format!("connect: {e}"))?;
+    let local_caller = LocalCaller::try_from_raw(local_node.clone(), 1).expect("nonzero literal");
+    let mut rpc = Rpc::new(local_caller, false);
+
+    let erlang_atom = "erlang".parse::<rizer_symbols::Atom>().expect("atom");
+    let node_atom = "node".parse::<rizer_symbols::Atom>().expect("atom");
+
+    // First call: cold cache -- every atom is a new entry taught to OTP.
+    drive_one_node_call(
+        &mut conn,
+        &mut rpc,
+        &erlang_atom,
+        &node_atom,
+        expected_node_name,
+    )?;
+    let after_first = conn
+        .atom_cache_stats()
+        .expect("DFLAG_DIST_HDR_ATOM_CACHE negotiated by default");
+    if after_first.outbound_hits != 0 {
+        return Err(format!(
+            "first (cold) call should teach atoms with no outbound hits; got {after_first:?}"
+        ));
+    }
+
+    // Second call: identical atoms -> reused from the outbound cache and
+    // emitted as ATOM_CACHE_REFs. If OTP could not decode those slot
+    // references, this call's reply would never arrive (the drive times out).
+    drive_one_node_call(
+        &mut conn,
+        &mut rpc,
+        &erlang_atom,
+        &node_atom,
+        expected_node_name,
+    )?;
+    let after_second = conn
+        .atom_cache_stats()
+        .expect("DFLAG_DIST_HDR_ATOM_CACHE negotiated by default");
+    if after_second.outbound_hits == 0 {
+        return Err(format!(
+            "second call should reuse cached atoms (outbound_hits > 0); got {after_second:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// Send one `rpc:call(Module, Function, [])` and drive `conn` until the reply
+/// arrives, asserting it equals `expected`. Returns `Err` on the rex-startup
+/// race (`Status::Unknown`) or timeout so the caller can retry; panics on a
+/// wrong reply shape.
+fn drive_one_node_call(
+    conn: &mut DistConnection,
+    rpc: &mut Rpc,
+    module: &rizer_symbols::Atom,
+    function: &rizer_symbols::Atom,
+    expected: &str,
+) -> Result<(), String> {
+    let (pending_id, msg) = rpc.call(module.clone(), function.clone(), rizer_etf::Term::Nil);
+    conn.send(msg).map_err(|e| format!("send: {e}"))?;
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let timeout = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(100));
+        if timeout.is_zero() {
+            return Err(format!(
+                "timeout; pending status = {:?}",
+                rpc.poll(pending_id)
+            ));
+        }
+        let events = conn.poll(timeout).map_err(|e| format!("poll: {e}"))?;
+        for event in &events {
+            rpc.on_event(event);
+        }
+        match rpc.poll(pending_id) {
+            Status::Ready(reply) => match &reply {
+                rizer_etf::Term::Atom(a) => {
+                    assert_eq!(a.as_str(), expected, "rpc:call reply mismatch");
+                    return Ok(());
+                }
+                other => panic!("expected atom reply, got: {other:?}"),
+            },
+            Status::Pending => {}
+            Status::Unknown => return Err("connection closed before reply (rex race)".to_owned()),
         }
     }
 }
