@@ -19,6 +19,22 @@
 //! Unknown or forward-compatible shapes lower to [`TypeCtx::any`] rather
 //! than panicking, so a newer OTP's absform addition degrades gracefully.
 //!
+//! # Parametric polymorphism in the output
+//!
+//! A lowered [`LoweredSpec`] can contain free [`rizer_types::ParamId`]s in
+//! its `args` *and* `ret`: a `when` constraint variable bound to the top
+//! type (`A :: term()`) is a genuine type variable, so it stays a `Param`
+//! rather than flattening to `any()`. `lists:map/2` lowers to
+//! `(fun((A) -> B), [A]) -> [B]` with `A`, `B` linking the positions.
+//! **Consumers must instantiate these `Param`s at the call site** -- an
+//! uninstantiated `param(N)` is an opaque placeholder, not a wildcard, so
+//! `integer()` is *not* a subtype of a bare `param(N)`. A param that
+//! appears in several positions (e.g. an element type linking two args)
+//! must be *unified* across them, not satisfied by a single one-position
+//! substitution. (A bare spec variable with no `when` constraint at all --
+//! `-spec id(X) -> X.` -- still lowers to `any()`; binding those is a
+//! deferred follow-up.)
+//!
 //! The lowering algorithm is borrowed from the sister analyzer's Erlang
 //! spec lifter (per CLAUDE.md) but adapted to consume rizer's
 //! already-parsed `rizer-erl-ast::TypeExpr` rather than raw ETF terms,

@@ -183,6 +183,53 @@ fn lists_reverse_is_parametrically_polymorphic() {
     );
 }
 
+#[test]
+fn lists_reverse_2_tail_is_an_input_only_param() {
+    // -spec reverse(List1, Tail) -> List2
+    //     when List1 :: [T], Tail :: term(), List2 :: [T], T :: term().
+    // List1/List2 link through T (element param); Tail is a SEPARATE
+    // top-bound var that appears only in the args, not the return. This is
+    // the case a consumer must instantiate carefully: a bare `param(N)` is
+    // an opaque placeholder, NOT a wildcard, so an uninstantiated check
+    // `is_subtype(integer(), Tail)` is FALSE -- the consumer substitutes
+    // the actual argument type first.
+    use rizer_types::{AtomKind, ParamId, TypeKind, substitute_params};
+
+    let ctx = TypeCtx::new();
+    let clause = only_clause(&ctx, &mfa("lists", "reverse", 2));
+    assert_eq!(clause.args.len(), 2);
+    let tail = clause.args[1];
+
+    // Tail is a bare Param.
+    let TypeKind::Atom(AtomKind::Param(ParamId(tail_pid))) = ctx.kind(tail) else {
+        panic!("reverse/2 Tail should be a bare polymorphic Param");
+    };
+    // It is input-only: the return (a proper list over the element param)
+    // does not contain Tail's param, so substituting Tail does not touch
+    // the return.
+    let sub_tail = std::collections::HashMap::from([(ParamId(tail_pid), ctx.atom_lit(atom("z")))]);
+    assert!(
+        same(
+            &ctx,
+            substitute_params(&ctx, clause.ret, &sub_tail),
+            clause.ret
+        ),
+        "substituting Tail must not change the return (Tail is input-only)"
+    );
+    // The naive-consumer gotcha: a concrete type is NOT a subtype of the
+    // bare param; only after instantiation does it match.
+    assert!(
+        !is_subtype(&ctx, ctx.integer(), tail),
+        "integer() is not a subtype of a bare param(N) -- instantiate first"
+    );
+    // Instantiating Tail := term() recovers the `Tail :: term()` semantic.
+    let sub_any = std::collections::HashMap::from([(ParamId(tail_pid), ctx.any())]);
+    assert!(
+        same(&ctx, substitute_params(&ctx, tail, &sub_any), ctx.any()),
+        "instantiating Tail := any() yields term()"
+    );
+}
+
 // ---- Cross-module spot-checks (stdlib + kernel fan-out) ---------------
 
 #[test]

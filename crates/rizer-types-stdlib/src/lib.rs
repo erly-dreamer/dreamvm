@@ -60,7 +60,18 @@
 //! them with the actual argument types via
 //! [`rizer_types::substitute_params`]); an uninstantiated `Param` is an
 //! opaque "some type" placeholder, not a wildcard, so `integer()` is *not*
-//! a subtype of a bare `param(N)`.
+//! a subtype of a bare `param(N)`. A param that appears in several
+//! positions (e.g. `lists:member/2`'s element type, linking the first arg
+//! and the list element) must be *unified* across those positions, not
+//! satisfied by a single one-position substitution.
+//!
+//! Linkage is exactly what OTP's spec declares -- no more. `lists:foldl/3`
+//! lowers to `(fun((T, AccIn) -> AccOut), Acc0, [T]) -> Acc1` with `T`
+//! linking the element positions but the four accumulator vars
+//! (`Acc0`/`Acc1`/`AccIn`/`AccOut`) *independent*, because OTP declares
+//! them as separate `:: term()` vars. Threading a single accumulator type
+//! is a property of real usage (and of inferred success typings), not of
+//! the declared contract, so the corpus does not assert it.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
