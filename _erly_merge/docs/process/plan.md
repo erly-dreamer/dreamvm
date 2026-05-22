@@ -52,29 +52,29 @@ modules, ~800 clauses) resolved the design and surfaced two foundation
 bugs. Sequenced work (single stream; design detail in the scope doc's
 "Type-reference emission (resolved)" section):
 
-1. **Bug A -- `rizer-spec` `_` wildcard.** `from_forms` rejects the
-   anonymous type variable `_` (`UnboundTypeVar { name: "_" }`), blocking
-   ~10 stdlib modules (sets, ets, dict, orddict, queue, gb_trees, gb_sets,
-   re, supervisor, beam_lib). `_` is the Erlang anonymous wildcard (each
-   occurrence independent, `≈ any()`), never unbound; fix is local to
-   `first_unbound_var` (lowering already maps `_ -> any()`). Failing test
-   first.
-2. **Bug B -- `rizer-erl-ast` binary integer ops in type positions.**
-   `rand` hits `UnknownTypeTag { tag: "-" }` from `1 bsl N`-style range
-   bounds. This is the *documented* out-of-scope case (only unary-minus is
-   folded). Disposition: implement a small const-folder for binary integer
-   ops in type positions, or formally classify `rand` deferred-with-reason
-   and exclude. Confirm `rand`'s form, then decide.
-3. **`rizer-spec-lower` body exposure.** Add `type_bodies:
-   Vec<LoweredTypeBody>` to `LoweredSpecs` (additive) so the generator can
-   re-emit transparent local `-type` bodies into the consumer's ctx.
-4. **Emitter type-reference support + fan-out.** Opaque refs emit nominal
-   (`ctx.opaque`, no body -- D-OPAQUE-VIEW; unblocks `maps`, whose
-   `iterator/2` is a local opaque); transparent refs emit `ctx.user_type`
+1. **Bug A -- `rizer-spec` `_` wildcard. DONE.** `first_unbound_var` now
+   accepts `_` (Erlang's anonymous wildcard); unblocks ~10 stdlib modules.
+2. **`rizer-spec-lower` body exposure. DONE.** `LoweredSpecs.type_bodies:
+   Vec<LoweredTypeBody>` surfaces lowered local `-type` bodies for the
+   re-emitting generator.
+3. **Emitter type-reference support. DONE (reviewed).** Opaque refs emit
+   nominal (`ctx.opaque`, no body); transparent refs emit `ctx.user_type`
    plus a generated whole-corpus `register_stdlib_types(ctx)` body
-   registry (single shared `TypeCtx` lowering pass). Then extend `MODULES`
-   to the full surface and add hand-written argument-dependent overrides
-   (citing `erl_bif_types.erl`). Flip to `ready`.
+   registry (single shared `TypeCtx` pass). Generator now owns the whole
+   `src/generated/` tree (per-module + `types.rs` + `mod.rs`). Validated
+   on `maps` (`iterator/2` local opaque -> nominal; transparent
+   `iterator_order` resolves through `register_stdlib_types`).
+4. **Bug B -- `rizer-erl-ast` binary integer ops in type positions.**
+   `rand` hits `UnknownTypeTag { tag: "-" }` from `1 bsl N`-style range
+   bounds (the *documented* out-of-scope case; only unary-minus folds).
+   Disposition decided during fan-out: const-folder vs defer `rand`.
+5. **Module-set fan-out + overrides + ready flip (Now).** Extend `MODULES`
+   to the full in-scope stdlib/kernel surface; resolve the overrides-scope
+   question (argument-dependent *refinement* is the inference layer's job
+   = out of corpus domain; `erl_bif_types.erl`-sourced overrides apply
+   only where a `.beam` `-spec` is absent/weaker than what OTP's own type
+   table declares). Then flip to `ready` against the release-readiness
+   checklist.
 
 After stdlib, the tier above is **shaped-now, built-at-wiring** (roadmap +
 design doc 04): a faithful unified IR (`rizer-ir`), an IR-callgraph
@@ -107,27 +107,27 @@ Excluded by the maintainer: the OTP-29 adoption pass.
 
 ## Last completed
 
-**Analysis-substrate build session: `rizer-types` + `rizer-spec-lower`
-shipped ready, `rizer-types-stdlib` lists-pilot landed.** Three crates of
-the substrate tier (ADR 0027 / design doc 04). `rizer-spec-lower` (tier 4,
-ready): the `TypeExpr`/`SpecDb` -> lattice `Type` lowering bridge, 41
-tests incl. a real-`.beam` integration test; built as its own crate
-(reusable: stdlib gen now, inference later). A fresh-eyes review +
-the stdlib consumer surfaced two fixes: local types now shadow builtins
-(OTP-26+), and -- the substantive one -- **`when`-constraint bounds are
-now substituted into spec signatures** (they were being dropped, so
-`reverse/1` lowered to `(Param0)->Param1` losing the `[T]` structure and
-arg/ret linkage; now lowers to linked proper-lists). `rizer-types-stdlib`
-(tier 3, building): the `gen-types-stdlib` xtask generator emits
-per-signature builder code (walks each lowered `Type` via `TypeCtx::kind`,
-emits constructor calls as Rust) + a `lists` corpus (91 builders) + a
-`check-types-stdlib` drift gate + 6 lookup tests. `maps` deferred from the
-pilot pending emitter type-reference support (see Now). Full detail of the
-prior `rizer-types` keystone is in git; the substrate keystone shipped
-ready earlier this session (arena BDD-manager, salsa-free, 94 tests, one
-review BLOCKER fixed -- tuple-arity rank collision).
+**stdlib emitter type-reference support + shared-ctx generation
+(reviewed).** The `Type -> Rust` emitter now handles `Opaque` / `UserType`
+references, and the generator lowers the whole corpus into one shared
+`TypeCtx` and owns the entire `src/generated/` tree. Opaque refs emit
+`ctx.opaque(tr, args)` nominally (no body); transparent refs emit
+`ctx.user_type(tr, args)` plus a generated public `register_stdlib_types(
+ctx)` that `define_body`-registers every transparent local `-type` body
+across the corpus (TypeRef-keyed, sorted, deterministic). Consumer calls
+it once per ctx; not auto-called per lookup. Prerequisites landed first:
+**Bug A** (`rizer-spec` now accepts the `_` anonymous wildcard type var,
+unblocking ~10 modules) and **`rizer-spec-lower` body exposure**
+(`LoweredSpecs.type_bodies`). Validated by adding `maps`: `iterator/2`
+(local opaque) -> nominal and excluded from the registry; transparent
+`iterator_order` resolves through `register_stdlib_types`. Fresh-eyes
+review fixed two tautological "not bottom" assertions (`any` is top, so
+they could not fail) and doc drift. 11 corpus tests; `check-types-stdlib`
+covers all four generated files; gates green. The handle-based API that
+would make the once-call precondition unforgeable is noted as future
+ergonomics (no consumer yet to anchor it).
 
-<details><summary>rizer-types keystone (shipped ready this session)</summary>
+<details><summary>rizer-types keystone (shipped ready earlier)</summary>
 
 **rizer-types -- the set-theoretic type lattice (ready v0.1).** The
 keystone of the analysis substrate (ADR 0027). A self-contained arena
