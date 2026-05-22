@@ -17,13 +17,14 @@
 %% the bundled .beams agree.
 -module(rizer_companion).
 
--vsn(3).
+-vsn(4).
 
 -export([version/0,
          install_anchor/2,
          update_anchor/2,
          ping_anchor/1,
          cleanup_anchor/1,
+         dismiss_anchor/1,
          ets_first_keys/2,
          cover_instrument/3,
          cover_read/2,
@@ -33,7 +34,7 @@
 %% `rizer_companion_beams::COMPANION_PROTOCOL_VSN` on the Rust
 %% side; `check-companion-beams` asserts the bundled .beams all
 %% carry the same value.
--define(PROTOCOL_VSN, 3).
+-define(PROTOCOL_VSN, 4).
 
 %% Per-action cap, applied inside the anchor process when
 %% running the cleanup list. An action that hangs longer is
@@ -96,6 +97,16 @@ ping_anchor(_) ->
 cleanup_anchor(AnchorPid) when is_pid(AnchorPid) ->
     request_reply(AnchorPid, {cleanup, self()});
 cleanup_anchor(_) ->
+    {error, badarg}.
+
+%% Terminate the anchor process WITHOUT running its actions.
+%% The synchronous reply lands once the anchor has acknowledged
+%% the dismiss message. This is the graceful-completion path for
+%% asymmetric destructive verbs -- the consumer calls dismiss
+%% when the operation succeeds and the revert should NOT fire.
+dismiss_anchor(AnchorPid) when is_pid(AnchorPid) ->
+    request_reply(AnchorPid, {dismiss, self()});
+dismiss_anchor(_) ->
     {error, badarg}.
 
 %% Collect up to Max keys from an ETS table in traversal order.
@@ -266,6 +277,8 @@ anchor_loop(LocalNodeName, Actions) ->
             anchor_loop(LocalNodeName, NewActions);
         {cleanup, From} ->
             run_actions(Actions),
+            From ! {anchor_reply, ok};
+        {dismiss, From} ->
             From ! {anchor_reply, ok};
         _Other ->
             %% Mailbox hygiene: a process that sits in `receive` for
