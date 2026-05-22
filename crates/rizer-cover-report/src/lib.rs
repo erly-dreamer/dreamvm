@@ -1,9 +1,11 @@
 //! Coverage report renderer for the rizer toolbox.
 //!
 //! Consumes typed coverage data from [`rizer_cover`] (on-disk
-//! `.coverdata`) or [`rizer_cover_live`] (live `CoverageSnapshot`) and
-//! renders the standard report formats a tool builder expects to hand to
-//! CI, a coverage service, or a human.
+//! `.coverdata`) or [`rizer_cover_types`] (the live `CoverageSnapshot`
+//! model, produced by `rizer-cover-live`) and renders the standard report
+//! formats a tool builder expects to hand to CI, a coverage service, or a
+//! human. Note it depends on the snapshot *model*, not the live client, so
+//! a coverdata-only consumer does not pull in the dist / RPC stack.
 //!
 //! ## Entry points
 //!

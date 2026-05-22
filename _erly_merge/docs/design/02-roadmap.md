@@ -464,7 +464,8 @@ when the crate actually lands. Scope docs at
 | `rizer-cluster-fanout`         | 7    | 5     | ready (v0.1) |
 | `rizer-node`                   | 7    | 5     | ready (v0.1) |
 | `rizer-cover-live`             | 7    | 5     | ready (v0.1) |
-| `rizer-cover-report`           | 8    | 9     | ready (v0.1) |
+| `rizer-cover-types`            | 4    | 9     | ready (v0.1) |
+| `rizer-cover-report`           | 5    | 9     | ready (v0.1) |
 | `rizer-erl-rewrite`            | 3    | 6     | ready (v0.1) |
 | `rizer-explorer`               | 9    | 5     | ready (v0.1) |
 | `rizer-spec`                   | 3    | 6     | ready (v0.1) |

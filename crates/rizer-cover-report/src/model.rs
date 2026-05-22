@@ -2,13 +2,13 @@
 //!
 //! [`CoverageReport`] is the single seam between inputs and renderers:
 //! renderers never see [`rizer_cover::CoverData`] or
-//! [`rizer_cover_live::CoverageSnapshot`] directly.
+//! [`rizer_cover_types::CoverageSnapshot`] directly.
 
 use std::collections::{BTreeMap, HashMap};
 use std::str::FromStr;
 
 use rizer_cover::CoverData;
-use rizer_cover_live::{BranchLabel, CoverageSnapshot};
+use rizer_cover_types::{BranchLabel, CoverageSnapshot};
 use rizer_symbols::Atom;
 
 // ---------------------------------------------------------------------------

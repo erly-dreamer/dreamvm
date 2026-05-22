@@ -982,6 +982,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-cprof", 3),
         ("rizer-ets-snapshot", 3),
         ("rizer-cover", 3),
+        ("rizer-cover-types", 4),
         ("rizer-msacc", 3),
         ("rizer-instrument", 3),
         // Layer 4: distribution state machine and application-protocol crates.
@@ -1059,7 +1060,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-cluster-fanout", 7),
         ("rizer-cluster-live", 7),
         ("rizer-cover-live", 7),
-        ("rizer-cover-report", 8),
+        ("rizer-cover-report", 5),
         ("rizer-hcr-safety", 7),
         ("rizer-node", 7),
         // Layer 9: applications (HCR safety, observer, ...).

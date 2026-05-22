@@ -1,0 +1,134 @@
+//! The shared coverage data model.
+//!
+//! `CoverageSnapshot` and its sub-types are the typed output of a live
+//! coverage capture (`rizer-cover-live`). They live here, at a low tier, so
+//! that renderers (`rizer-cover-report`) and analyzers (`rizer-cover-analyze`)
+//! can consume the model without depending on the live client and its dist /
+//! RPC / anchor stack. `rizer-cover-live` re-exports every type defined here,
+//! so its public surface is unchanged.
+//!
+//! This crate is layer 4 per ADR 0001 (over `rizer-erl-rewrite`, layer 3,
+//! which owns the `BranchLabel` / `BranchKind` identity for branch sites).
+//! Sans-io per ADR 0002 (pure data; no async, no salsa).
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+use rizer_symbols::Atom;
+
+pub use rizer_erl_rewrite::{BranchKind, BranchLabel};
+
+/// Which instrumentation path produced a snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoverPath {
+    /// OTP 27+ JIT-level instrumentation via `code:set_coverage_mode/1` etc.
+    /// Cheap; no recompilation.
+    Native,
+    /// Rewriter + recompile + hot-load via `rizer-erl-rewrite`. Universal
+    /// across OTP versions; supports branches and Elixir line coverage.
+    FormPatch,
+    /// Prefer `Native` when the peer supports it for the requested mode;
+    /// fall back to `FormPatch` otherwise. See *Path selection logic* in
+    /// `docs/crates/rizer-cover-live.md`.
+    Auto,
+}
+
+/// Coverage granularity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoverageMode {
+    /// Count function-level entries (native: `function` mode).
+    Function,
+    /// Count function-level entries with a counter (native: `function_counters`).
+    FunctionCounters,
+    /// Count line-level hits (native or form-patch).
+    Line,
+    /// Count line-level hits with a counter (native or form-patch).
+    LineCounters,
+    /// Count branch coverage (form-patch only; no native branch hook).
+    Branch,
+}
+
+/// A point-in-time coverage snapshot from one peer.
+#[derive(Debug)]
+pub struct CoverageSnapshot {
+    /// Per-module coverage data, one entry per instrumented module.
+    pub modules: Vec<ModuleCoverage>,
+    /// The coverage mode in effect when the snapshot was taken.
+    pub mode: CoverageMode,
+    /// The instrumentation path actually used for this session.
+    pub path_used: CoverPath,
+    /// Wall-clock instant when the snapshot was assembled on the Rust side.
+    pub at: std::time::Instant,
+}
+
+/// Coverage data for one module.
+#[derive(Debug)]
+pub struct ModuleCoverage {
+    /// Module atom.
+    pub module: Atom,
+    /// Per-function coverage, one entry per exported / local function.
+    pub functions: Vec<FunctionCoverage>,
+}
+
+/// Coverage data for one function.
+///
+/// `Clone` is not derived because `branch_coverage: Vec<BranchCoverage>` and
+/// [`BranchCoverage`] cannot be cloned (its `label` field uses a non-Clone type).
+#[derive(Debug)]
+pub struct FunctionCoverage {
+    /// Function name atom.
+    pub function: Atom,
+    /// Function arity.
+    pub arity: u32,
+    /// Per-clause coverage; one entry per function clause.
+    pub clauses: Vec<ClauseCoverage>,
+    /// Line-level coverage. Populated when mode is `Line`, `LineCounters`,
+    /// or `Branch`.
+    pub line_coverage: Vec<LineCoverage>,
+    /// Branch coverage. Populated when mode is `Branch` (form-patch only).
+    pub branch_coverage: Vec<BranchCoverage>,
+}
+
+/// Coverage data for one function clause.
+#[derive(Debug, Clone)]
+pub struct ClauseCoverage {
+    /// Zero-based clause index within the function.
+    pub clause_index: u32,
+    /// Whether this clause was hit at least once.
+    pub hit: bool,
+    /// Execution count; `Some` when mode is `FunctionCounters` or
+    /// `LineCounters`.
+    pub call_count: Option<u64>,
+}
+
+/// Coverage data for one source line.
+#[derive(Debug, Clone)]
+pub struct LineCoverage {
+    /// Source line number (1-based).
+    pub line: u32,
+    /// Whether the line was hit at least once.
+    pub hit: bool,
+    /// Execution count; `Some` when mode is `LineCounters`.
+    pub call_count: Option<u64>,
+}
+
+/// Coverage data for one branch site (form-patch only).
+///
+/// `Clone` is not derived because [`BranchLabel`] (from `rizer-erl-rewrite`)
+/// does not implement `Clone`. Consumers that need to clone a `BranchCoverage`
+/// can construct one from its fields.
+#[derive(Debug)]
+pub struct BranchCoverage {
+    /// Source line of the branch node (the `case`/`if`/`receive`/`try` keyword).
+    pub node_line: u32,
+    /// Which arm of the branch node, and how many arms total.
+    pub label: BranchLabel,
+    /// What kind of branch node this arm belongs to.
+    pub branch_kind: BranchKind,
+    /// Compiler-synthesized arm (e.g. an Elixir `if`/`cond` else-arm).
+    pub generated: bool,
+    /// Whether the branch was taken at least once.
+    pub hit: bool,
+    /// Execution count; `Some` when the form-patch counter mode is active.
+    pub call_count: Option<u64>,
+}

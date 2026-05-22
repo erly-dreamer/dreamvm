@@ -1,11 +1,14 @@
 # rizer-cover-report
 
-- **Tier:** 8
+- **Tier:** 5
 - **Phase:** 9 (coverage story completion)
 - **Status:** ready (v0.1)
 - **Depends on:** `rizer-cover` (tier 3, on-disk `CoverData`),
-  `rizer-cover-live` (tier 7, `CoverageSnapshot`), `rizer-symbols`
-  (tier 1). `serde` + `serde_json` for the coveralls renderer.
+  `rizer-cover-types` (tier 4, the `CoverageSnapshot` model), `rizer-symbols`
+  (tier 1). `serde` + `serde_json` for the coveralls renderer. Notably it does
+  **not** depend on `rizer-cover-live`: the snapshot *model* lives in the
+  low-tier `rizer-cover-types` crate, so a coverdata-only consumer renders
+  reports without pulling in the live client's dist / RPC / anchor stack.
 
 ## What this crate is
 
@@ -237,17 +240,14 @@ logging.
 
 ## Open questions
 
-- **Snapshot-type tier (the `rizer-cover-live` dep).** Depending on
-  `rizer-cover-live` (tier 7) for the `CoverageSnapshot` type drags the
-  whole live stack into a consumer that only renders on-disk
-  `.coverdata`. Relocating the snapshot model to a shared low tier (a
-  `rizer-cover-types` crate, or into `rizer-cover`) would drop this
-  crate to tier 4 and decouple the renderer from the live client.
-  Deliberately *not* done at v0.1 (refactoring without a forcing
-  function is a non-goal): the snapshot type lives where it is
-  produced, and a coverage tool that has a snapshot already has
-  `rizer-cover-live`. **Trigger:** a real coverdata-only rendering
-  consumer that must not pull in the live stack.
+- ~~**Snapshot-type tier (the `rizer-cover-live` dep).**~~ **Resolved.**
+  The snapshot model (`CoverageSnapshot` and sub-types) was relocated to a
+  new low-tier crate `rizer-cover-types` (tier 4); `rizer-cover-live`
+  re-exports it (its public surface is unchanged) and this crate depends on
+  the types crate instead of the live client. That dropped this crate from
+  tier 8 to tier 5 and removed the live stack (dist / RPC / anchor) from a
+  coverdata-only consumer's dependency closure. The maintainer's decision to
+  decouple was the forcing function.
 - **Coveralls `source_digest`.** Emitted only when source text is
   available (it is optional in the API). Wires up with the same source
   resolver the annotated-source HTML deferral needs.

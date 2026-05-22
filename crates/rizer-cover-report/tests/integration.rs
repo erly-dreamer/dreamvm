@@ -13,11 +13,11 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::str::FromStr;
 
-use rizer_cover_live::{
+use rizer_cover_report::{CoverageReport, to_cobertura, to_coveralls, to_html, to_lcov};
+use rizer_cover_types::{
     BranchCoverage, BranchKind, BranchLabel, ClauseCoverage, CoverPath, CoverageMode,
     CoverageSnapshot, FunctionCoverage, LineCoverage, ModuleCoverage,
 };
-use rizer_cover_report::{CoverageReport, to_cobertura, to_coveralls, to_html, to_lcov};
 use rizer_symbols::Atom;
 
 // ---------------------------------------------------------------------------

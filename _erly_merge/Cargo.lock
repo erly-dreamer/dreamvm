@@ -1485,6 +1485,7 @@ dependencies = [
  "rizer-cluster",
  "rizer-cluster-fanout",
  "rizer-companion-beams",
+ "rizer-cover-types",
  "rizer-dist-pool",
  "rizer-erl-ast",
  "rizer-erl-rewrite",
@@ -1503,10 +1504,18 @@ name = "rizer-cover-report"
 version = "0.0.0"
 dependencies = [
  "rizer-cover",
- "rizer-cover-live",
+ "rizer-cover-types",
  "rizer-symbols",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "rizer-cover-types"
+version = "0.0.0"
+dependencies = [
+ "rizer-erl-rewrite",
+ "rizer-symbols",
 ]
 
 [[package]]
