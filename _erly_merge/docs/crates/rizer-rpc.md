@@ -1057,26 +1057,62 @@ and the connection's lifecycle.
    surface is reworked anyway. ADR-tier API change; touches
    every `Rpc::call` consumer's match arms.
 
-5. **Oracle pins the rpc envelope encoder structurally, not
-   byte-for-byte against OTP.** `our_rpc_envelope_matches_otp_wire_shape`
-   (`tests/rpc_oracle.rs`) asserts the `$gen_call` / `$gen_cast`
-   *shape* (label, 3-tuple, MFA, arg-list) but does not
-   byte-compare `rizer`'s encoded envelope against the OTP
-   capture -- the encoder is structurally pinned, not
-   differentially pinned. Synthesised Pid/Ref identity fields
-   (creation / serial / id differ from OTP's) make naive byte-
-   equality impossible without canonicalisation. This is the
-   same ADR-0008 encode-direction gap recorded for `rizer-erldist`
-   (its Open Q10): a decode-only-plus-structural oracle leaves
-   the encoder differentially untested -- which is how the
-   `rizer-erldist` `am_Empty` / atom-cache encoder bugs survived
-   round-trip + the oracle. The faithful close is encode-direction
-   byte-compare with identity-field canonicalisation; that
-   machinery is shared with `rizer-erldist` (see plan.md encode-
-   oracle work-unit). Interim discipline: the structural assertion
-   must inspect every field the scope doc's wire-shape block names
-   (`test-discipline.md`), and new envelope shapes ship a hand-
-   asserted byte test.
+5. **Encode-direction byte-differential oracle: resolved.**
+   `our_rpc_envelope_matches_otp_wire_bytes` (`tests/rpc_oracle.rs`)
+   now byte-compares `rizer`'s encoded `Rpc::call` / `cast` /
+   `server_call` / `erpc_call` envelopes against OTP's captures.
+   Synthesised Pid/Ref identity fields make naive byte-equality
+   impossible, so the test canonicalises every Pid/Ref to a
+   type-preserving sentinel (`IdentityCanon`) -- masking the
+   identity values + shapes that legitimately differ -- and
+   byte-compares the rest through the same pass-through
+   `Connection` encoder. This transitively pins the builder's
+   output to OTP's real wire bytes: `rizer-erldist`'s
+   `erldist_encoder_matches_otp_wire_bytes` proved
+   `encode(decode(otp)) == otp` for the `'p'` path, so equality of
+   `encode(canon(rpc_call_msg))` with `encode(canon(otp_decoded))`
+   means the builder's output, identity-normalised, is byte-
+   indistinguishable from OTP's. The byte-compare also caught a
+   test-input bug the structural assertion masked (server_call must
+   send `{hello, 1}`, the probe's payload, not a bare atom). The
+   structural assertion (`our_rpc_envelope_matches_otp_wire_shape`)
+   is kept for its field-naming failure messages. See Open Q6 for
+   the one identity-shape divergence this surfaced and deferred.
+
+6. **Alias reference is a 3-word ordinary ref, not OTP's 5-word
+   pid-reference (deferred fidelity gap).** OTP's `gen_server:call`
+   reply-alias is a 5-word *pid-reference*: `gen.erl:252` creates
+   it via `erlang:monitor(process, Process, [{alias,demonitor}])`,
+   and `erts_make_pid_ref` (`erl_bif_unique.c:149`) builds it as
+   the 3 ordinary ref numbers with a marker bit set in word[1]
+   (`ERTS_REF1_PID_MARKER_BIT__`) plus the originating pid embedded
+   in 2 extra wire words (`ERTS_PID_REF_NUMBERS = ERTS_REF_NUMBERS
+   + 2 = 5`). `rizer-rpc`'s `fresh_ref` emits a 3-word ordinary
+   ref. This is **functionally correct** -- the alias is `rizer`'s
+   own correlation token, the remote echoes it back opaquely
+   (it does not validate the word-count), and `rizer` matches its
+   own ref on the reply -- but it is **not wire-faithful**: a tool
+   builder diffing `rizer`'s RPC traffic against OTP's would see a
+   3-word vs 5-word reference. The 5-word layout is documented in
+   `docs/upstream-footguns.md` ("Wire-format ref encoding"): the 3
+   ordinary numbers with a pid marker bit in word[1], then the
+   alias-owner pid embedded as a 64-bit value (`refn[3] |
+   refn[4]<<32`). Why functionally correct here: `rizer-rpc` is the
+   *caller*, so the alias is `rizer`'s; OTP routes the remote alias
+   reply back to `rizer`'s node without classifying the ref locally
+   (`erts_pid_ref_lookup` only runs for *local* aliases -- the
+   footgun's timeout was the opposite direction, `rizer-node` as
+   server having to *preserve* OTP's 5-word ref). The realotp rpc
+   suite passing confirms the 3-word caller alias round-trips.
+   Faithful fix (deferred, unforced): emit a 5-word pid-ref
+   embedding `self_pid` with the marker bit set -- bounded but
+   requires pinning the exact `ERTS_REF1_PID_MARKER_BIT__` value
+   and owner-pid encoding against ERTS, and we will not guess them
+   (no-fabrication discipline). Pinned by
+   `rpc_alias_ref_shape_divergence_is_pinned` so a change on either
+   side surfaces. Trigger to close: a consumer needs `rizer`'s
+   outbound alias refs byte-identical to OTP's (e.g. a
+   capture-diffing tool).
 
 ## Notes on design choices
 
