@@ -85,6 +85,25 @@ template-propagated classes surface; prune ones that stop recurring.
    only round-tripped against our own model. Sweep for byte-writers
    whose oracle is decode-direction-only. (`test-discipline.md`.)
 
+   **Swept clean (post-#18):** the protocol/format codecs that own wire
+   encoding all byte-verify their encoders against OTP captures --
+   `rizer-etf` (`etf_oracle_roundtrip`: `reencode(decode(otp)) == otp`),
+   `rizer-epmd` (encoder output vs captured `req_hex`), and now
+   `rizer-erldist` + `rizer-rpc` (the `'p'`-path / identity-canon
+   byte-compare oracles added in #18 -- erldist Open Q10, rpc Open Q5).
+   The remaining oracle-bearing crates are decoders/parsers with no wire
+   encoder (`beam-format`, `cookie`, `elixir-dbgi`, `elixir-spec`,
+   `erl-ast`, `symbols`) -- decode-only is correct for them. The
+   phase-9.5 BIF-codec crates (`rizer-supervisor`, `rizer-sys`,
+   `rizer-code`, ...) do not own a protocol oracle: they build
+   application-level call terms encoded by the now-verified
+   etf/rpc/erldist layer, and their call correctness is a *functional*
+   differential (the realotp suite proves a live OTP server accepts the
+   call) plus structural unit tests -- a per-BIF byte oracle would be
+   redundant. The one residual is erldist's `'D'` atom-cache encode path
+   (Open Q10), deferred for run-dependent slot assignment (Q8). Re-sweep
+   if a new protocol-owning encoder crate lands.
+
 4. **Deferral-discipline costumes.** Sweep every scope doc's *Deferred*
    / *Out of scope* sections for "no consumer yet", "shape uncertain",
    "we'll get to it later" reasoning on in-domain functionality. Each
