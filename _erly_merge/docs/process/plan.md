@@ -34,41 +34,45 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Active campaign (this session): erldist honesty -> rizer-rpc-live -> the
-parked wishlist (childspec, encode oracle, anchor-verb wrapper, start_child/2),
-excluding the OTP-29 pass.** erldist honesty and rizer-rpc-live are both DONE
-(see *Last completed*).
+**Active campaign (this session): erldist honesty -> rizer-rpc-live ->
+rizer-childspec -> the rest of the parked wishlist (encode oracle, anchor-verb
+wrapper, start_child/2), excluding the OTP-29 pass.** erldist honesty,
+rizer-rpc-live, and rizer-childspec are all DONE (see *Last completed*).
 
-**Active item: `rizer-childspec`** (roadmap phase-10 candidate) -- the
-supervisor child-spec source extractor. Unblocks `rizer-hcr-safety`'s deferred
-child-spec-module finding (slice 2). Design pass first: the data lives in
-*source* (the supervisor's `init/1` return), not in `.beam` / `.app`, so it is a
-source-text extractor -- NOT a view crate, so it does NOT inherit ADR-0010's
-no-oracle carve-out and needs its own test-strategy justification
-([[feedback_adr_0010_is_view_crate_only]]). Then build + scope doc + wire
-hcr-safety slice 2.
+**Active item: encode-direction differential oracle (rizer-erldist +
+rizer-rpc)** (#18). The ADR-0008 audit found these are the only live-encoder
+crates whose oracle is decode-direction-only. Build the shared encode-side
+identity canonicalisation (creation/challenge/atom-cache for erldist; Pid/Ref
+for rpc), then an encode-direction oracle that re-encodes the term OTP emitted
+and byte-compares. This ALSO closes the deferred op-37 (`ALTACT_SIG_SEND`)
+oracle scenario (drive an alias `gen_call` reply -> op 37). See *Other active
+threads* for the full description.
 
-Then the rest of the wishlist (see *Other active threads*): encode-direction
-oracle (erldist + rpc, #18 -- also closes the op-37 oracle scenario), anchor-
-backed destructive-verb wrapper, `supervisor:start_child/2` (reassess now that
-typed child-spec work exists via rizer-childspec).
+Then the remaining wishlist: anchor-backed destructive-verb wrapper (#19),
+`supervisor:start_child/2` (#20, reassess now that typed child-spec extraction
+exists via rizer-childspec). Follow-on (no longer blocked): wire the hcr-safety
+child-spec-module finding to consume rizer-childspec (#21 -- its own hcr-safety
+buildout: hcr-safety must ingest supervisor cerl, a project-wide input it does
+not currently take).
 
 ## Last completed
 
-**rizer-rpc-live: shared `-live` client base + 17-crate migration.** Extracted
-the byte-identical client core the 17 uniform `-live` wrappers each carried into
-one place: `LiveClient<A: Adapter, E: LiveError>` (connect / with_adapter / peer
-/ close / rpc_timeout / set_rpc_timeout / run_rpc) + the `LiveError` trait each
-wrapper error implements. The first migration wave surfaced two earned
-affordances added to the base: `run_rpc_with_timeout(env, timeout)` (per-call
-deadline; cprof/eprof/fprof/msacc) and `set_default_gleader` (the eprof/fprof
-`whereis(user)` bootstrap, replacing a bespoke direct-drive). All 17 wrappers
-(process-info pilot, then waves) are now thin newtypes delegating to the base,
-each dropping its direct `rizer-rpc-blocking` dep; supervisor-live's destructive
-verbs preserved verbatim. `cover-live` (borrow-based) + the trace/cover
-lifecycle sessions stay standalone. New crate at layer 5 with scope doc +
-roadmap reconciled (was a candidate, now built). Full `just preflight` green
-(6002 tests, 0 failures) incl. every realotp suite.
+**rizer-childspec: static supervisor child-spec extractor over Core Erlang.**
+New crate (layer 5) that extracts a supervisor's child specs from its `init/1`
+by analysing the `rizer-core-erlang` cerl Module -- `extract_child_specs(&Module)
+-> Option<SupervisorChildSpecs>` surfacing each child's `{id, start MFA, restart,
+shutdown, type, modules}` as typed `Resolved<T>` (Known/Unknown). View over the
+ADR-0010-oracle-validated cerl (like rizer-callgraph), so it inherits that oracle
+-- no new differential oracle; macros/records are pre-expanded. Both child-spec
+forms (map + legacy 6-tuple); OTP field defaults; cons-spine extraction keeps
+literal siblings when one spec is dynamic; a non-list inner return disambiguates
+gen_server from supervisor. Fresh-eyes review found 2 blockers (gen_server
+2-tuple false-positive; untested supervisor shutdown default) + a sibling-loss
+correctness gap -- all fixed. 22 tests; full `just preflight` green. The
+forcing-function consumer (hcr-safety's child-spec-module finding) is now
+unblocked but is its own buildout (#21). rizer-rpc-live (base + 17-crate
+migration) and the rizer-erldist honesty chunk are the prior two completions
+(git log).
 
 ## Up next
 
