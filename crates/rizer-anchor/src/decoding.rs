@@ -484,6 +484,25 @@ mod tests {
         ));
     }
 
+    // --- dismiss_anchor ---
+
+    #[test]
+    fn decode_dismiss_ok() {
+        let result: Result<(), AnchorError<std::io::Error>> =
+            decode_dismiss_anchor(atom_term("ok"));
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn decode_dismiss_peer_error() {
+        let reply = error_tuple(atom_term("noproc"));
+        let result: Result<(), AnchorError<std::io::Error>> = decode_dismiss_anchor(reply);
+        assert!(matches!(
+            result.unwrap_err(),
+            AnchorError::Companion(CompanionError::PeerError { .. })
+        ));
+    }
+
     // --- charlist_to_string ---
 
     #[test]

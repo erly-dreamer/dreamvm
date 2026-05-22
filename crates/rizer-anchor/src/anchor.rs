@@ -193,7 +193,7 @@ impl<'a, A: Adapter> Anchor<'a, A> {
     /// Terminate the peer-side anchor WITHOUT running its actions.
     ///
     /// Consumes `self`; the synchronous reply confirms the anchor has
-    /// exited cleanly without executing the registered cleanup actions.
+    /// exited without executing the registered cleanup actions.
     ///
     /// This is the graceful-completion counterpart to
     /// [`cleanup_now`](Self::cleanup_now) (which runs them). Use `dismiss`
