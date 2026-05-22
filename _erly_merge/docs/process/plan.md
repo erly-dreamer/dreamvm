@@ -87,74 +87,30 @@ Stop and fix any bug / design issue surfaced along the way. The parked
 wishlist (OTP-29 adoption excluded) is deferred behind this campaign;
 threads retained below.
 
----
-
-**The prior campaign is complete.** It shipped, in
-order: the rizer-erldist honesty chunk, rizer-rpc-live (base + 17-crate
-migration), rizer-childspec, `supervisor:start_child/2`, the encode-direction
-differential oracle (#18), the anchor-backed safe-destructive-verb primitive
-(#19 -- `Anchor::dismiss`), and the hcr-safety supervisor-child-spec-module
-finding (#21). Plus two cleanups: the handshake `fail_closed` dedup and the
-removal of the unverifiable `api_funs`/`ApiSurface` from rizer-app-resource (no
-provenance in OTP-29 / rebar3 / relx / ecosystem; the cited `xref_parser.erl`
-does not exist -- dropped per no-fabrication, routes via `other` if it ever
-appears).
-
-**Next:** pull from the roadmap or the re-verified parked threads below. The
-parked items are all deferred-with-trigger (none triggered this session) -- see
-their entries for the unblock condition.
-
-Excluded by the maintainer: the OTP-29 adoption pass.
-
 ## Last completed
 
-**`rizer-types-stdlib` precision + buttoning-up pass (reviewed).** Three
-small cleanups landed: a single `BUILTIN_TYPES` source of truth (de-dup of
-`is_builtin_type` / `lower_builtin`), canonical-sorted union/intersection/
-map members at emission (stable regen diffs), and `sys` + `proc_lib` added
-(38 modules; resolves the common `gen_*` out-of-corpus refs). Then the
-crown jewel: **`rizer-spec-lower` now preserves declared parametric
-polymorphism.** A `when` var bound to the top type (`A :: term()`) stays a
-free `Param` instead of flattening to `any()`, so `lists:map/2` is
-`(fun((A) -> B), [A]) -> [B]` and `reverse/1` is `([T]) -> [T]` (linked) --
-faithful to OTP's spec, recovering the precision the corpus exists for. (This
-*corrects* the earlier "all-`any()` is faithful, precision is inference's
-job" framing: the polymorphism is declared IN the spec, so preserving it is
-the lowering's job; inference is for *undeclared* success typings.)
-Consumer contract: instantiate free `Param`s per call site
-(`substitute_params`). The earlier erlang chunk (predefined-builtin
-self-ref markers -> lattice builtins; `element/2` => `(pos_integer(),
-tuple()) -> term()`) and the fan-out fixes (`_` wildcard, BigInt int-op
-folding) are in git. All fresh-eyes reviewed; `check-types-stdlib`
-(determinism gate) green across all 38 generated files.
+**Loose-ends + deferral-costume resolution pass (reviewed).** After the
+substrate corpus landed (below), two cross-cutting doc sweeps and the
+audit-driven builds they justified. Built two in-domain features that were
+parked as "deferral costumes" (in-domain work mislabeled deferred):
+`rizer-cluster-strategy::CombinedStrategy` (additive-union combinator over
+inner strategies -- anti-flap retention on single-inner failure, errors
+only when all fail; the crate was falsely `ready` without it) and
+`rizer-eprof-live::analyze_procs` (procs-mode per-process attribution;
+realotp-validated against a live node). Reclassified two genuine
+non-costumes (`rizer-behaviours` drift = convenience sugar over public
+data; `rizer-fprof` non-profiling tags = out-of-domain). Reconciled
+scope-doc staleness workspace-wide (ADR index 0027, trigger-met deferrals
+now that rizer-types is ready, `IntegerOverflow` doc, ...) and surfaced the
+rizer-types-unblocked wave + the diarizer-adoption arc onto plan/roadmap.
 
-<details><summary>rizer-types keystone (shipped ready earlier)</summary>
-
-**rizer-types -- the set-theoretic type lattice (ready v0.1).** The
-keystone of the analysis substrate (ADR 0027). A self-contained arena
-BDD-manager: `Type` is a `Copy` u32 index into a `TypeCtx` owning the
-unique-table + computed-table + opaque-body table + expand-limit state
-behind interior mutability; `&TypeCtx` threads the recursive algebra,
-never `&mut`. Salsa-free (the algorithm borrowed from the sister analyzer
-but the salsa interner replaced by the arena, for ADR 0003 + hot-path
-performance). All kinds (atoms, gcd integer ranges, floats, bitstrings,
-tuples, lists/cons/proper, maps required/optional/rest, functions via
-Frisch arrow tally, pid/port/ref, params, user-types/opaques with
-D-OPAQUE-VIEW); `sup`/`inf`/`negate`/`is_empty`/`is_subtype`(`_in`) +
-the `union`/`intersection` convenience collapse + arithmetic promotion +
-`pretty::render`. Identity from `rizer-symbols`. 94 tests (lattice-law
-proptests incl. associativity/idempotence, widening, opaque-view) +
-`benches/bdd.rs`. Fresh-eyes reviewed: borrow discipline clean (the
-`ctx.node()`-clones-out pattern defuses RefCell re-entrancy); one BLOCKER
-fixed (BDD node rank folded tuple arity -> a 256-elem tuple collided with
-`TupleAny`'s rank and hit `unreachable!` on legal input; ranks are now
-fixed kind ordinals); two coverage gaps closed (widening, associativity/
-idempotence laws); the expand-limit guard now bounds the subtype/emptiness
-paths too. Stdlib signatures deliberately split into `rizer-types-stdlib`
-(next). No ADR-0008 oracle (a lattice is not an OTP format; correctness
-via lattice-law proptests).
-
-</details>
+The substrate corpus (prior chunk, detail in git): `rizer-types` (ready) +
+`rizer-spec-lower` (ready -- now preserves declared parametric polymorphism,
+`lists:map/2` => `(fun((A) -> B), [A]) -> [B]`, not lossy all-`any()`) +
+`rizer-types-stdlib` (38-module stdlib + kernel + erlang corpus, building),
+plus the foundation fixes (`_` wildcard, BigInt int-op folding,
+predefined-builtin self-ref markers). All fresh-eyes reviewed;
+`check-types-stdlib` (determinism gate) green.
 
 ## Up next
 
@@ -185,24 +141,15 @@ scoped, and ready to pull when prioritized.
 
 ### Other active threads (parked behind the buildout)
 
-- **Deferral-discipline scrub -- DONE; periodic cross-cutting audit --
-  ESTABLISHED.** The scrub sharpened `scope-and-completeness.md` /
-  `simplicity.md` / `AGENTS.md` (shape-uncertainty is an explicit
-  non-blocker) and reclassified every in-domain costume; the standing
-  follow-up is `docs/process/periodic-audit.md` (maintainer-triggered,
-  not wired into the loop; axis 1's ready/must-build half is now
-  CI-enforced by `check-roadmap-status`). Honest deferrals kept with
+- **Periodic cross-cutting audit -- standing follow-up.** The
+  deferral-discipline scrub is done (sharpened `scope-and-completeness` /
+  `simplicity` / `AGENTS`; axis-1 ready/must-build now CI-enforced by
+  `check-roadmap-status`); `docs/process/periodic-audit.md` is the
+  maintainer-triggered standing audit. Honest deferrals still parked with
   real blockers: `-live` async loop (`rizer-erldist-tokio`), tls-blocking
   native-certs (CI-matrix), epmd-blocking auto-reconnect (creation drift).
-  (Encode-direction oracle #18, the rizer-erldist honesty chunk, and the
-  rizer-rpc-live base are all resolved/done. The erldist FRAGMENTS deferral +
-  the typed-TraceToken out-of-domain note live in the erldist scope-doc Open
-  questions; the encode oracle's `'p'`-byte-exact + `'D'`-functional
-  coverage in erldist Open Q10 (byte-exact `'D'` is the wrong tool --
-  encoder-private slots -- so a live-OTP-decodes-our-`'D'` realotp assertion
-  covers it), the op-37 fixture deferral in Q11, and the rpc alias-ref
-  fidelity gap in rpc Open Q6 (researched: byte-faithful pid-ref alias is
-  unachievable for a non-VM peer; the 3-word ref is the terminal answer).)
+  Per-finding detail (erldist FRAGMENTS, encode-oracle coverage, rpc
+  alias-ref) lives in the relevant scope-doc Open questions.
 - **OTP-`inet_tls` inbound differential test (rizer-node).** Deferred:
   the TLS-accept path is proven by a real rizer-TLS-client loopback test
   and the TLS/dist protocol is OTP-validated in `rizer-erldist-tls-blocking`,
