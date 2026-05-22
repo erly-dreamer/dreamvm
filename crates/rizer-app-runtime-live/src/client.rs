@@ -3,21 +3,20 @@
 use std::time::Duration;
 
 use rizer_app_runtime::{
-    AppKeys, ApplicationEntry, ApplicationKey, ApplicationKeyValue, PidOrModule, RpcEnvelope,
+    AppKeys, ApplicationEntry, ApplicationKey, ApplicationKeyValue, PidOrModule,
     encode_get_all_env_call, encode_get_all_key_call, encode_get_application_call,
     encode_get_key_call, encode_which_applications_call, parse_get_all_env_reply,
     parse_get_all_key_reply, parse_get_application_reply, parse_get_key_reply,
     parse_which_applications_reply,
 };
-use rizer_erldist::{DistMessage, HandshakeIdentity, PeerInfo};
+use rizer_erldist::{HandshakeIdentity, PeerInfo};
 use rizer_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use rizer_etf::Term;
-use rizer_rpc::{LocalCaller, PendingId, Rpc};
+use rizer_rpc::Rpc;
+use rizer_rpc_live::LiveClient;
 use rizer_symbols::{Atom, NodeName};
 
 use crate::error::AppRuntimeLiveError;
-
-pub(crate) const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A live connection to a remote BEAM node for querying application information.
 ///
@@ -25,40 +24,26 @@ pub(crate) const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 /// `application:get_all_key/1`, `application:get_application/1`, and
 /// `application:get_key/2` via the BEAM distribution protocol.
 ///
-/// Generic over the control-plane adapter so tests can substitute a
-/// recording mock; production code uses the default [`DistConnection`]
-/// adapter via [`AppRuntimeLive::connect`].
-pub struct AppRuntimeLive<A: Adapter = DistConnection> {
-    adapter: A,
-    rpc: Rpc,
-    peer_info: PeerInfo,
-    rpc_timeout: Duration,
-}
+/// A thin newtype over the shared [`LiveClient`] (which owns the adapter, the
+/// RPC correlation state machine, and the per-call timeout); this type adds the
+/// typed application-query surface. Generic over the control-plane adapter so
+/// tests can substitute a recording mock; production code uses the default
+/// [`DistConnection`] adapter via [`AppRuntimeLive::connect`].
+pub struct AppRuntimeLive<A: Adapter = DistConnection>(LiveClient<A, AppRuntimeLiveError>);
 
 impl AppRuntimeLive<DistConnection> {
     /// Connect to a remote BEAM node and prepare for application queries.
     ///
     /// Performs the full EPMD lookup + dist handshake via
     /// [`rizer_erldist_blocking::connect`], then synthesises the local
-    /// caller identity for the [`Rpc`] state machine.
+    /// caller identity for the RPC state machine.
     pub fn connect(
         local: &HandshakeIdentity,
         peer: &NodeName,
         cookie: &str,
         options: &ConnectOptions,
     ) -> Result<Self, AppRuntimeLiveError> {
-        let conn = rizer_erldist_blocking::connect(local, peer, cookie, options)
-            .map_err(AppRuntimeLiveError::Connect)?;
-        let peer_info = conn.peer().clone();
-        let lc = LocalCaller::try_from(local)
-            .expect("caller-supplied HandshakeIdentity must carry non-zero creation for distribution-tier RPC");
-        let rpc = Rpc::new(lc, false);
-        Ok(Self {
-            adapter: conn,
-            rpc,
-            peer_info,
-            rpc_timeout: DEFAULT_RPC_TIMEOUT,
-        })
+        LiveClient::connect(local, peer, cookie, options).map(Self)
     }
 }
 
@@ -70,34 +55,29 @@ impl<A: Adapter> AppRuntimeLive<A> {
     /// [`AppRuntimeLive::connect`].
     #[doc(hidden)]
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
-        Self {
-            adapter,
-            rpc,
-            peer_info,
-            rpc_timeout: DEFAULT_RPC_TIMEOUT,
-        }
+        Self(LiveClient::with_adapter(adapter, rpc, peer_info))
     }
 
     /// Override the per-call RPC timeout.
     ///
-    /// Only for testing: production code uses `DEFAULT_RPC_TIMEOUT` (5 s).
-    /// Setting a short deadline lets the `RpcTimeout` error path be exercised
-    /// without waiting for the full 5-second wall-clock budget.
+    /// Only for testing: production code uses the 5s default. Setting a short
+    /// deadline lets the `RpcTimeout` error path be exercised without waiting
+    /// for the full 5-second wall-clock budget.
     #[doc(hidden)]
     pub fn with_rpc_timeout(mut self, timeout: Duration) -> Self {
-        self.rpc_timeout = timeout;
+        self.0.set_rpc_timeout(timeout);
         self
     }
 
     /// The validated identity of the remote peer.
     pub fn peer(&self) -> &PeerInfo {
-        &self.peer_info
+        self.0.peer()
     }
 
     /// Explicit close. Equivalent to letting `AppRuntimeLive` drop;
     /// surfaced for symmetry with `rizer-erldist-blocking::DistConnection`.
     pub fn close(self) {
-        drop(self);
+        self.0.close();
     }
 
     // ----- which_applications -----
@@ -110,8 +90,7 @@ impl<A: Adapter> AppRuntimeLive<A> {
     /// Reference: `lib/kernel/src/application.erl::which_applications/0` spec,
     /// lines 710-716.
     pub fn which_applications(&mut self) -> Result<Vec<ApplicationEntry>, AppRuntimeLiveError> {
-        let env = encode_which_applications_call();
-        let reply = self.run_rpc(env)?;
+        let reply = self.0.run_rpc(encode_which_applications_call())?;
         parse_which_applications_reply(reply, "application:which_applications").map_err(Into::into)
     }
 
@@ -126,8 +105,7 @@ impl<A: Adapter> AppRuntimeLive<A> {
     /// Reference: `lib/kernel/src/application.erl::get_all_env/1` spec,
     /// lines 948-953.
     pub fn get_all_env(&mut self, app: Atom) -> Result<Vec<(Atom, Term)>, AppRuntimeLiveError> {
-        let env = encode_get_all_env_call(app);
-        let reply = self.run_rpc(env)?;
+        let reply = self.0.run_rpc(encode_get_all_env_call(app))?;
         parse_get_all_env_reply(reply, "application:get_all_env").map_err(Into::into)
     }
 
@@ -142,8 +120,7 @@ impl<A: Adapter> AppRuntimeLive<A> {
     /// Reference: `lib/kernel/src/application.erl::get_all_key/1` spec,
     /// lines 996-1002.
     pub fn get_all_key(&mut self, app: Atom) -> Result<Option<AppKeys>, AppRuntimeLiveError> {
-        let env = encode_get_all_key_call(app);
-        let reply = self.run_rpc(env)?;
+        let reply = self.0.run_rpc(encode_get_all_key_call(app))?;
         parse_get_all_key_reply(reply, "application:get_all_key").map_err(Into::into)
     }
 
@@ -165,8 +142,7 @@ impl<A: Adapter> AppRuntimeLive<A> {
         &mut self,
         arg: PidOrModule,
     ) -> Result<Option<Atom>, AppRuntimeLiveError> {
-        let env = encode_get_application_call(arg);
-        let reply = self.run_rpc(env)?;
+        let reply = self.0.run_rpc(encode_get_application_call(arg))?;
         parse_get_application_reply(reply, "application:get_application").map_err(Into::into)
     }
 
@@ -185,53 +161,7 @@ impl<A: Adapter> AppRuntimeLive<A> {
         app: Atom,
         key: ApplicationKey,
     ) -> Result<Option<ApplicationKeyValue>, AppRuntimeLiveError> {
-        let env = encode_get_key_call(app, key);
-        let reply = self.run_rpc(env)?;
+        let reply = self.0.run_rpc(encode_get_key_call(app, key))?;
         parse_get_key_reply(reply, key, "application:get_key").map_err(Into::into)
     }
-
-    // ----- internal -----
-
-    /// Drive one RPC round-trip through the adapter.
-    fn run_rpc(&mut self, env: RpcEnvelope) -> Result<Term, AppRuntimeLiveError> {
-        let RpcEnvelope {
-            module,
-            function,
-            args,
-            label,
-        } = env;
-        let (pending_id, msg) = self.rpc.call(module, function, args);
-        send_msg(&mut self.adapter, msg)?;
-        drive_pending(
-            &mut self.adapter,
-            &mut self.rpc,
-            pending_id,
-            label,
-            self.rpc_timeout,
-        )
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Internal helpers
-// ---------------------------------------------------------------------------
-
-fn send_msg<A: Adapter>(adapter: &mut A, msg: DistMessage) -> Result<(), AppRuntimeLiveError> {
-    adapter
-        .send(msg)
-        .map_err(|e| AppRuntimeLiveError::Adapter(Box::new(e)))
-}
-
-fn drive_pending<A: Adapter>(
-    adapter: &mut A,
-    rpc: &mut Rpc,
-    pending_id: PendingId,
-    label: &'static str,
-    timeout: Duration,
-) -> Result<Term, AppRuntimeLiveError> {
-    rizer_rpc_blocking::drive(adapter, rpc, pending_id, timeout).map_err(|e| match e {
-        rizer_rpc_blocking::DriveError::Timeout => AppRuntimeLiveError::RpcTimeout { call: label },
-        rizer_rpc_blocking::DriveError::NodeDown => AppRuntimeLiveError::NodeDown { call: label },
-        rizer_rpc_blocking::DriveError::Adapter(e) => AppRuntimeLiveError::Adapter(Box::new(e)),
-    })
 }
