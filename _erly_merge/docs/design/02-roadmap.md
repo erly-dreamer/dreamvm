@@ -551,8 +551,8 @@ when the crate actually lands. Scope docs at
 | `rizer-childspec`              | 5    | 10    | ready (v0.1) |
 | `rizer-xref`                   | 5    | 10    | ready (v0.1, modules-mode) |
 | `rizer-types`                  | 2    | 10    | ready (v0.1) |
-| `rizer-spec-lower`             | 4    | 10    | building (v0.1) |
-| `rizer-types-stdlib`           | 3    | 10    | anticipated |
+| `rizer-spec-lower`             | 4    | 10    | ready (v0.1) |
+| `rizer-types-stdlib`           | 3    | 10    | building (lists pilot) |
 | `rizer-ir`                     | 4    | 10    | anticipated |
 | `rizer-typesig` ...            | 5+   | 10    | anticipated |
 | `rizer-cluster-mutate`         | 6    | --    | anticipated |
