@@ -166,8 +166,9 @@ design contract.
 - **The analysis substrate** (`docs/design/04-analysis-substrate.md`).
   The reusable, generic type-analysis machinery rizer hosts, in
   dependency order: `rizer-types` (the set-theoretic BDD lattice,
-  **building now** -- ADR 0027), `rizer-types-stdlib` (OTP-faithful
-  signature corpus, built after the lattice is stable), then -- shaped
+  **ready (v0.1)** -- ADR 0027), `rizer-types-stdlib` (OTP-faithful
+  signature corpus, **next** -- built now that the lattice is stable),
+  then -- shaped
   now, built when a concrete consumer is in view -- a faithful unified
   IR (`rizer-ir`), a call graph over that IR (generalizing the current
   Core-Erlang `rizer-callgraph`), and signature inference. The line is
@@ -549,7 +550,7 @@ when the crate actually lands. Scope docs at
 | `rizer-callgraph`              | 5    | 10    | ready (v0.1) |
 | `rizer-childspec`              | 5    | 10    | ready (v0.1) |
 | `rizer-xref`                   | 5    | 10    | ready (v0.1, modules-mode) |
-| `rizer-types`                  | 2    | 10    | building (v0.1) |
+| `rizer-types`                  | 2    | 10    | ready (v0.1) |
 | `rizer-types-stdlib`           | 3    | 10    | anticipated |
 | `rizer-ir`                     | 4    | 10    | anticipated |
 | `rizer-typesig` ...            | 5+   | 10    | anticipated |
