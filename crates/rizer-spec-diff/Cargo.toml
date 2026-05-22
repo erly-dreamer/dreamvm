@@ -16,6 +16,10 @@ description = "Signature-level diff over two rizer-spec SpecDb values: per-funct
 rizer-symbols = { path = "../rizer-symbols" }
 rizer-erl-ast = { path = "../rizer-erl-ast" }
 rizer-spec = { path = "../rizer-spec" }
+rizer-types = { path = "../rizer-types" }
+rizer-spec-lower = { path = "../rizer-spec-lower" }
 
 [dev-dependencies]
 proptest = "1"
+rizer-spec-lower = { path = "../rizer-spec-lower" }
+rizer-types = { path = "../rizer-types" }

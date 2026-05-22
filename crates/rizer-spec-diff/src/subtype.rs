@@ -332,9 +332,10 @@ fn is_call(t: &TypeExpr, module: Option<&str>, name: &str, arity: usize) -> bool
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use rizer_erl_ast::{Anno, FunctionTypeShape, ListKind};
+    use rizer_erl_ast::{Anno, FunctionTypeShape, ListKind, TypeExpr};
+    use rizer_spec_lower::{TypeCtx, TypeParamScope, lower_type_expr};
     use rizer_symbols::Atom;
+    use rizer_types::is_subtype as lattice_is_subtype;
 
     fn atom(s: &str) -> Atom {
         s.parse().unwrap()
@@ -420,9 +421,21 @@ mod tests {
         }
     }
 
-    /// Curated table of subtyping pairs. Each row exercises one
-    /// rule from the scope doc. The table grows by adding rows as
-    /// real upgrade scenarios surface.
+    /// Lower `left <: right` via the real lattice (empty shared scope --
+    /// no type variables in any of the subtype_table cases).
+    fn lattice_subtype(left: &TypeExpr, right: &TypeExpr) -> bool {
+        let ctx = TypeCtx::new();
+        let scope = TypeParamScope::new();
+        let l = lower_type_expr(&ctx, left, &scope);
+        let r = lower_type_expr(&ctx, right, &scope);
+        lattice_is_subtype(&ctx, l, r)
+    }
+
+    /// Curated table of subtyping pairs verified against the set-theoretic
+    /// lattice. Each row exercises one rule; the table grows as real upgrade
+    /// scenarios surface. Every `true` row is a genuine subtype fact; every
+    /// `false` row is a genuine non-subtype fact. If any row flips, the
+    /// wiring is broken -- stop and investigate; do NOT change the expectation.
     #[test]
     fn subtype_table() {
         let cases: Vec<(TypeExpr, TypeExpr, bool, &str)> = vec![
@@ -579,11 +592,11 @@ mod tests {
             ),
         ];
 
-        for (left, right, expected, label) in cases {
-            let got = is_subtype(&left, &right);
+        for (left, right, expected, label) in &cases {
+            let got = lattice_subtype(left, right);
             assert_eq!(
-                got, expected,
-                "subtype_table case `{label}`: expected {expected}, got {got}"
+                got, *expected,
+                "subtype_table case `{label}`: lattice expected {expected}, got {got}"
             );
         }
     }
@@ -591,7 +604,7 @@ mod tests {
     #[test]
     fn reflexivity_holds_with_different_anno() {
         // The same shape with different anno values must still be a
-        // subtype of itself in both directions.
+        // subtype of itself in both directions via the lattice.
         let l = TypeExpr::Integer {
             value: 1,
             anno: Anno::default(),
@@ -600,7 +613,7 @@ mod tests {
             value: 1,
             anno: Anno::new(42),
         };
-        assert!(is_subtype(&l, &r));
-        assert!(is_subtype(&r, &l));
+        assert!(lattice_subtype(&l, &r));
+        assert!(lattice_subtype(&r, &l));
     }
 }

@@ -1,4 +1,4 @@
-//! Property-test invariants on `diff_specs` and `is_subtype`.
+//! Property-test invariants on `diff_specs` and the lattice subtype predicate.
 //!
 //! Per scope doc Test strategy: reflexivity (diff against self is
 //! `Unchanged` / empty deltas), inversion (a narrower verdict on
@@ -16,8 +16,10 @@ use proptest::prelude::*;
 
 use rizer_erl_ast::{Anno, FunctionType, ListKind, TypeExpr};
 use rizer_spec::{Spec, SpecDb};
-use rizer_spec_diff::{FunctionSpecDiff, diff_specs, is_subtype};
+use rizer_spec_diff::{FunctionSpecDiff, diff_specs};
+use rizer_spec_lower::{TypeCtx, TypeParamScope, lower_type_expr};
 use rizer_symbols::{Atom, FunctionRef, ModuleRef};
+use rizer_types::is_subtype as lattice_is_subtype;
 
 fn small_atom_strategy() -> impl Strategy<Value = Atom> {
     prop_oneof![
@@ -166,10 +168,13 @@ proptest! {
     }
 
     /// Subtyping reflexivity: any constructible TypeExpr is a subtype
-    /// of itself.
+    /// of itself under the lattice predicate.
     #[test]
     fn subtype_reflexivity(t in type_expr_strategy()) {
-        prop_assert!(is_subtype(&t, &t));
+        let ctx = TypeCtx::new();
+        let scope = TypeParamScope::new();
+        let lt = lower_type_expr(&ctx, &t, &scope);
+        prop_assert!(lattice_is_subtype(&ctx, lt, lt));
     }
 
     /// Inversion on the narrow / widen axis. If `diff_specs(a, b)`

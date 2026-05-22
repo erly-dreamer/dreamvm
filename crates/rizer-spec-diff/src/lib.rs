@@ -28,15 +28,27 @@
 //! compare every field except `anno`). The walk avoids the allocation
 //! that an "anno-normalised clone" approach would require, and is
 //! clearer about intent at every callsite. Every comparison inside
-//! the diff and inside [`is_subtype`] flows through this helper (or
-//! through the related per-shape helpers in the [`subtype`] module).
+//! the diff flows through this helper (or through the per-shape
+//! helpers in the [`equality`] module).
+//!
+//! # Subtyping predicate
+//!
+//! The narrow / widen / ambiguous classification rests on the
+//! set-theoretic lattice from `rizer-types`, lowered from
+//! `TypeExpr` via `rizer-spec-lower`. One `TypeCtx` is created per
+//! `diff_specs` call and reused across all comparisons. A shared
+//! `TypeParamScope` is built per clause-pair so that a type variable
+//! `A` on the left lowers to the same `Param(id)` as `A` on the right
+//! (reflexive specs compare as `Same`). Constraints (`when` bounds)
+//! are not applied in this pass; constraint-aware lowering is a future
+//! refinement (see the scope doc's open questions).
 //!
 //! See `docs/crates/rizer-spec-diff.md` for scope, performance budget,
 //! test strategy, trust model, and the open questions whose
 //! resolution will affect the type bodies below.
 //!
 //! Layer 4 per ADR 0001 (depends on `rizer-symbols`, `rizer-erl-ast`,
-//! `rizer-spec`). Sans-io per ADR 0002.
+//! `rizer-spec`, `rizer-types`, `rizer-spec-lower`). Sans-io per ADR 0002.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

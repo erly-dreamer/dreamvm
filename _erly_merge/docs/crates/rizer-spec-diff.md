@@ -3,7 +3,8 @@
 Status: ready
 Release: v0.1
 Layer: 4 (see xtask layer map; depends on `rizer-symbols`,
-`rizer-erl-ast`, and `rizer-spec`)
+`rizer-erl-ast`, `rizer-spec`, `rizer-types`, and
+`rizer-spec-lower`)
 
 ## What this crate is
 
@@ -121,49 +122,55 @@ pub struct ExportedTypesDiff {
 
 `BTreeMap` / `BTreeSet` for deterministic iteration.
 
-### Subtyping predicate (v0.1)
+### Subtyping predicate
 
-The narrow / widen / ambiguous classification rests on a
-*simple* subtyping predicate. v0.1 ships with the following
-rules (each a yes / no answer for "is left a subtype of right?"):
+The narrow / widen / ambiguous classification rests on the
+set-theoretic lattice from `rizer-types`, lowered via
+`rizer-spec-lower`. One `TypeCtx` is created per `diff_specs`
+call and reused across all clause comparisons (append-only;
+all `Type` indices remain valid). For each clause-pair a shared
+`TypeParamScope` is built by collecting all type-variable names
+from both sides' args and result; this ensures a variable `A` on
+the left lowers to the same `Param(id)` as `A` on the right, so
+reflexive specs compare as `Same`.
 
-- **Reflexivity.** Structurally equal `TypeExpr`s: yes.
-- **Built-in widening.** A handful of well-known supertype /
-  subtype pairs hard-coded:
-  - `non_neg_integer() <: integer()`
-  - `pos_integer() <: non_neg_integer() <: integer()`
-  - `binary() <: bitstring()`
-  - `[T] <: list()`, `[] <: [T]`
-  - `nil() <: list(T)`
-  - `none() <: T` for any T (bottom)
-  - `T <: any()` for any T (top)
-- **Union widening.** `A | B <: C | D` if `A <: (C | D)` and
-  `B <: (C | D)`. `A <: (B | C)` if `A <: B` or `A <: C`.
-- **Tuple element-wise.** `{A1, ..., An} <: {B1, ..., Bn}` if
-  every `Ai <: Bi` (same arity).
-- **List element.** `[A] <: [B]` if `A <: B`.
-- **Function contravariance.** `(A1, ...) -> R1 <: (B1, ...) -> R2`
-  if every `Bi <: Ai` (contravariant) and `R1 <: R2` (covariant).
-- **Atom-literal vs `atom()`.** `'ok' <: atom()`.
-- **Integer-range narrowing.** `1..10 <: 0..20` if the inner
-  range fits.
+The lattice handles, without any hard-coded rules:
 
-Anything outside these rules returns `Ambiguous` rather than a
-guess. This is deliberate: the simple predicate is meant to
-catch the obvious 80% of upgrade signature changes (return
-broadened from `integer()` to `integer() | undefined`, parameter
-narrowed from `term()` to `non_neg_integer()`); harder cases
-(opaque-type unwrapping, recursive-type comparison, type-alias
-resolution) are out of v0.1 scope and lift to `Ambiguous` until
-a real consumer surfaces a need.
+- Reflexivity, top (`any()`), bottom (`none()`).
+- The full numeric tower (`pos_integer() <: non_neg_integer() <:
+  integer()`, precise integer ranges, integer literals).
+- Binary / bitstring hierarchy (`binary() <: bitstring()`).
+- Atom literals vs `atom()`.
+- List covariance (proper / nonempty, element-wise).
+- Tuple element-wise subtyping (same arity).
+- Function contravariance (fixed-arity funs; fixed fun `<:`
+  `function_any()`).
+- Arbitrary unions and intersections (BDD-canonicalised,
+  order-independent).
+- Map required / optional / rest structure.
+- User-type and opaque references compared nominally (without
+  alias body registration -- see below).
 
-The predicate does **not** unfold type aliases. Two specs
-referencing `my_type/0` compare structurally as
-`{call, my_type, []}` on both sides; if `my_type` was redefined
-to a different body, that surfaces in `TypeDeclDiff`, not in
-`FunctionSpecDiff`. A consumer that wants alias-unfolding
-diffing combines this crate's output with the type-decl diff
-itself.
+`Ambiguous` is now reserved for genuinely undecidable cases:
+incomparable types with no set-theoretic ordering, uninstantiated
+type variables (a `Param(id)` and a concrete type are incomparable
+without a call-site substitution), and recursive user-types
+(nominal comparison only).
+
+The predicate does **not** register alias bodies. Two specs
+referencing `my_type/0` compare nominally as `user_type(TypeRef)`
+on both sides -- same `TypeRef` gives reflexive subtyping; different
+`TypeRef` gives incomparable. If `my_type` was redefined to a
+different body, that surfaces in `TypeDeclDiff`, not in
+`FunctionSpecDiff`. A consumer that wants alias-unfolding diffing
+combines this crate's output with the type-decl diff itself.
+
+Constraints (`when` bounds) are not applied in the lowering pass.
+Type variables lower via the shared scope only (name-consistent
+params). This matches the former simple predicate's
+constraint-ignoring behavior -- no regression -- while deciding
+strictly more pairs than the simple predicate could. Constraint-
+aware lowering is a future refinement (see Open questions).
 
 ### `FunctionSpecDiff` classification rules
 
@@ -222,7 +229,8 @@ for both paths; see the Deferred section.
 
 - **Type satisfaction at runtime.** "Does this `Term` satisfy
   this `TypeExpr`?" is not a diff question. `rizer-types`
-  (anticipated) would do that work.
+  handles the lattice; runtime value checking is a separate
+  concern.
 - **Spec inference.** Given a function body, infer its spec.
   Different research problem; entire crates' worth of work.
 - **Cross-module subtyping with alias resolution.** Following
@@ -233,7 +241,11 @@ for both paths; see the Deferred section.
   accepts the `Ambiguous` verdict.
 - **Recursive-type subtyping.** `-type tree() :: leaf | {tree(),
   tree()}.` -- comparing two recursive types requires fixed-
-  point analysis; out of v0.1 scope, surfaces as `Ambiguous`.
+  point analysis. The lattice compares the nominal `user_type`
+  references without unfolding bodies; two recursive types
+  with different names are incomparable (Ambiguous), two with
+  the same name are reflexively equal (Same). Full structural
+  comparison of recursive types is out of domain.
 - **Bidirectional / refinement / dependent types.** Not in OTP's
   type system; not a diff question.
 - **Salsa, async runtimes, logging.** Sans-io per ADR 0002.
@@ -244,23 +256,16 @@ for both paths; see the Deferred section.
 
 ### Deferred (with engineering reason)
 
-- **Sophisticated subtyping (Dialyzer-class).** Tool-builder
-  test: an HCR consumer wants the full Dialyzer subtyping
-  predicate for fewer `Ambiguous` verdicts. Engineering reason:
-  porting Dialyzer's lattice is substantial work; v0.1 ships
-  the simple predicate and the `Ambiguous` escape hatch is the
-  honest answer. `rizer-types` is now ready (the set-theoretic
-  lattice exists), so the trigger is met; wiring it in to tighten
-  the predicate is engineering-bounded and deferred (see
-  `02-roadmap.md` for that crate's
-  emergence).
 - **Opaque-type semantic comparison.** Tool-builder test:
   `-opaque token() :: integer().` on left, `-opaque token() ::
   binary().` on right -- both opaque, so the body change is
   invisible to consumers but the diff should still surface it.
-  Engineering reason: opaque-type policy is intertwined with
-  the subtyping predicate; lifts with the Dialyzer-class
-  upgrade.
+  Engineering reason: opaque-type policy requires registering
+  opaque bodies and deciding structural subtyping across the
+  opacity boundary; the lattice infrastructure is in place
+  (`rizer-types` carries opaque atoms), but the policy for
+  when to pierce opacity needs a real consumer to anchor it.
+  Deferred pending that consumer.
 - **`exported_types`-only mode.** Tool-builder test: a consumer
   cares only about externally-visible API surface (not internal
   specs). Engineering reason: a 3-line filter on the input,
@@ -275,11 +280,12 @@ for both paths; see the Deferred section.
   wants to know *which* parameter narrowed, not just that some
   parameter narrowed. Engineering reason: the internal
   classification already compares per-position; exposing the
-  per-position vector in the variant requires a `rizer-types`
-  typed-lattice representation to carry the position/type pair
-  meaningfully. `rizer-types` is now **ready (v0.1)**, so the
-  trigger is met; wiring its lattice types into the per-position
-  data is engineering-bounded and deferred pending prioritization.
+  per-position vector in the variant requires carrying the
+  `Type` value from the lattice through to the public enum
+  variant, which ties the public surface to `rizer-types`.
+  That coupling is reasonable but the public-API shape and
+  versioning story needs a real consumer to anchor it.
+  Deferred pending prioritisation.
   The rizer-hcr-safety `SpecParameterNarrowed` finding documents
   this boundary explicitly.
 
@@ -290,17 +296,22 @@ for both paths; see the Deferred section.
 - Each `FunctionSpecDiff` / `TypeDeclDiff` / `CallbackDiff`
   variant has a unit test that triggers it on a constructed
   input.
-- Subtyping predicate covered by a curated unit-test table:
-  every built-in widening rule, every aggregation rule in the
-  classification matrix, the `Ambiguous` escape hatch.
+- Lattice-backed subtyping predicate covered by a curated
+  unit-test table (`subtype_table`): every previously
+  hard-coded widening rule, plus lattice-precision cases that
+  the former simple predicate returned Ambiguous for (union of
+  ranges vs wider range, fixed fun vs function_any, atom-union
+  reordering, nested tuple/list covariance, binary vs
+  bitstring, type-variable reflexivity, Param vs concrete type).
+  No rows flipped; lattice agrees with every expected value.
 - Property tests:
   - **Reflexivity.** `diff_specs(db, db)` is `Unchanged` /
     empty for any `SpecDb`.
   - **Inversion.** `diff_specs(a, b).functions[f] == Narrower`
     iff `diff_specs(b, a).functions[f] == Wider`. (And the
     analogous flip for parameter / return / both axes.)
-  - **Subtyping reflexivity.** `is_subtype(t, t)` for every
-    constructible `TypeExpr t`.
+  - **Subtyping reflexivity.** Lattice `is_subtype(t, t)` for
+    every constructible `TypeExpr t`.
 - Real-fixture corpus: deferred. Diff classification is over
   `SpecDb` shapes, not over BEAM bytes; hand-constructed
   `SpecDb` values in unit tests + property-test invariants
@@ -359,54 +370,61 @@ panics on user input.
 
 Sans-io per ADR 0002. Pure data + classification predicate.
 `Send + Sync + 'static` at the public surface. Std-only plus
-`rizer-symbols`, `rizer-erl-ast`, `rizer-spec`. No `unsafe`,
-no panics.
+`rizer-symbols`, `rizer-erl-ast`, `rizer-spec`, `rizer-types`,
+and `rizer-spec-lower`. No `unsafe`, no panics.
 
 ## Open questions
 
-1. **Subtyping predicate scope.** v0.1 ships the simple rules
-   above. The list earns extensions when curated test cases
-   surface gaps the consumer notices. Track which rule was the
-   last to land; revisit when a consumer reports an
-   unhelpfully-`Ambiguous` verdict.
-2. **Type-alias unfolding.** v0.1 does not unfold aliases
-   before comparing function specs. If a consumer wants
-   "compare with alias resolution," that's a one-pass pre-
-   processing step (resolve `my_type/0` to its body in both
-   sides). Lifts when forced.
-3. **Multi-clause spec policy.** v0.1 requires same clause
-   count in same order for a non-`Changed` verdict. A more
-   sophisticated approach (clause-set unification) earns its
-   place when a real upgrade pattern surfaces it.
+1. **Constraint-aware (`when`-bound) lowering.** The current
+   pass lowers free type variables via a shared scope of name-
+   consistent `Param`s. `when` constraint bounds (e.g. `A ::
+   integer()`) are available in the `FunctionType` but not
+   applied. A future refinement could substitute constraint
+   bounds before calling the lattice, enabling verdict
+   improvement on specs whose precision comes from constraints
+   rather than from the declared argument types. This is the
+   only remaining way to convert some `Ambiguous` verdicts to
+   `Same` / `Narrower` / `Wider` without alias body
+   registration.
+2. **Type-alias unfolding.** The predicate does not unfold
+   aliases before comparing function specs (nominal user-type
+   comparison only). If a consumer wants "compare with alias
+   resolution," that's a one-pass pre-processing step (register
+   both sides' type-decl bodies in the `TypeCtx` before
+   lowering). Lifts when forced.
+3. **Multi-clause spec policy.** Requires same clause count in
+   same order for a non-`Changed` verdict. A more sophisticated
+   approach (clause-set unification) earns its place when a
+   real upgrade pattern surfaces it.
 4. **Public-API-only mode (export-filtered).** Filter the
    input `specs` map by membership in some external "exports"
-   set. v0.1 diffs every spec; the filtering helper is a
+   set. The crate diffs every spec; the filtering helper is a
    one-line wrapper but unconvincing without a consumer.
 5. **Variance in clause-set comparison.** When clauses overlap
    non-trivially (e.g. left has clauses `[A; B]` and right has
    `[A; B; C]`), is the right side a widening (additional
    clause covers more) or ambiguous? Lifts when the simple
    "same clause count" rule proves too strict.
-6. **Anno comparison.** v0.1 ignores `Anno` for diff purposes
-   (a consumer cares about meaning, not source position).
-   Verify by construction: every comparison goes through
-   structural equality on `TypeExpr` body fields, which exclude
-   anno through derive boundaries -- if rizer-erl-ast's
-   `TypeExpr` derives include `Anno` in `PartialEq`, this
-   crate has to walk and compare bodies manually. Resolve at
-   skeleton time.
+6. **Anno comparison.** Ignores `Anno` for diff purposes (a
+   consumer cares about meaning, not source position). The
+   `type_expr_eq` helper walks both sides excluding `anno`;
+   the lattice lowering ignores anno entirely.
 
 ## Notes on design choices
 
 Three load-bearing decisions:
 
-- **`Ambiguous` escape hatch over false positives.** The simple
-  predicate is meant to be honest about its limits. Returning
+- **`Ambiguous` escape hatch over false positives.** The lattice
+  predicate is honest about its limits: returning
   `ParameterNarrowed` when we can't actually verify
-  narrowing-vs-widening would be worse than `Ambiguous` --
-  consumers can route ambiguous verdicts to a manual review
-  pipeline. This is the predicate's contract: "yes / no /
-  don't know," not "yes / no / guessed-yes."
+  narrowing-vs-widening would be worse than `Ambiguous`.
+  Consumers route ambiguous verdicts to a manual review pipeline.
+  The predicate's contract is "yes / no / don't know" -- not
+  "yes / no / guessed-yes." `Ambiguous` now appears less often
+  (the lattice decides many cases the simple predicate could not),
+  but it is still the correct answer for genuinely incomparable
+  types (uninstantiated `Param` vs concrete type, different
+  `user_type` references without bodies, recursive types).
 - **Per-position aggregation drives the verdict, not whole-shape
   comparison.** The internal classification compares each
   parameter position independently and aggregates the results
@@ -414,16 +432,16 @@ Three load-bearing decisions:
   verdict is per-function, not per-position: `ParameterNarrowed`
   tells the consumer that some parameter narrowed but does not
   expose which position. Per-position consumer-facing data is
-  deferred -- `rizer-types` now provides the typed-lattice support
-  (trigger met), so this is engineering-bounded pending
-  prioritization (see Deferred section). Whole-shape "left <: right" verdicts
-  would collapse even the aggregated signal; the per-position
-  internal classification preserves it up to the per-function
-  boundary.
-- **No alias resolution.** v0.1 keeps types structural at the
+  deferred (see Deferred section). Whole-shape "left <: right"
+  verdicts would collapse even the aggregated signal; the per-
+  position internal classification preserves it up to the per-
+  function boundary.
+- **No alias resolution.** Types compare nominally at the
   surface level (one `Call { module, name, args }` node per
-  reference). This means consumers can clearly attribute a
+  reference; lowered to a `user_type(TypeRef)` atom in the
+  lattice). This means consumers can clearly attribute a
   signature change to either "the spec body changed" or "the
   type alias `my_type/0` was redefined" by combining
   `FunctionSpecDiff` with `TypeDeclDiff`. Resolution is a
-  composable wrapper, not a built-in.
+  composable wrapper (register alias bodies in the `TypeCtx`
+  before lowering), not a built-in.

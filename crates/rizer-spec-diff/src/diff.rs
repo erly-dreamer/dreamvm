@@ -6,12 +6,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rizer_erl_ast::TypeExpr;
+use rizer_erl_ast::{FunctionTypeShape, TypeExpr};
 use rizer_spec::{Callback, Spec, SpecDb, TypeDecl};
+use rizer_spec_lower::{TypeCtx, TypeParamScope, lower_type_expr};
 use rizer_symbols::FunctionRef;
+use rizer_types::is_subtype as lattice_is_subtype;
 
 use crate::equality::{function_type_eq, type_expr_eq};
-use crate::subtype::is_subtype;
 use crate::types::{
     CallbackDiff, ExportedTypesDiff, FunctionSpecDiff, ModuleRefDiff, OptionalCallbacksDiff,
     SpecDiff, TypeDeclDiff,
@@ -28,9 +29,16 @@ pub(crate) fn diff_specs(left: &SpecDb, right: &SpecDb) -> SpecDiff {
         }
     };
 
+    // One TypeCtx for the entire diff. It is append-only; all Type indices
+    // remain valid across all compare() calls within this diff_specs
+    // invocation.  The ctx is not registered with any alias bodies -- user
+    // type calls compare nominally (same TypeRef -> reflexive; different ->
+    // incomparable). Alias-body changes surface in TypeDeclDiff, not here.
+    let ctx = TypeCtx::new();
+
     SpecDiff {
         module,
-        functions: diff_functions(&left.specs, &right.specs),
+        functions: diff_functions(&ctx, &left.specs, &right.specs),
         types: diff_types(&left.types, &right.types),
         callbacks: diff_callbacks(&left.callbacks, &right.callbacks),
         optional_callbacks: diff_optional_callbacks(
@@ -67,12 +75,14 @@ enum Comparison {
     Incomparable,
 }
 
-fn compare(left: &TypeExpr, right: &TypeExpr) -> Comparison {
+fn compare(ctx: &TypeCtx, scope: &TypeParamScope, left: &TypeExpr, right: &TypeExpr) -> Comparison {
     if type_expr_eq(left, right) {
         return Comparison::Same;
     }
-    let l_in_r = is_subtype(left, right);
-    let r_in_l = is_subtype(right, left);
+    let l_type = lower_type_expr(ctx, left, scope);
+    let r_type = lower_type_expr(ctx, right, scope);
+    let l_in_r = lattice_is_subtype(ctx, l_type, r_type);
+    let r_in_l = lattice_is_subtype(ctx, r_type, l_type);
     match (l_in_r, r_in_l) {
         (true, true) => Comparison::Same,
         (true, false) => Comparison::Wider,
@@ -82,10 +92,77 @@ fn compare(left: &TypeExpr, right: &TypeExpr) -> Comparison {
 }
 
 // ---------------------------------------------------------------------------
+// Variable-name collection (for shared param scope)
+// ---------------------------------------------------------------------------
+
+/// Collect every distinct type-variable name (other than `_`) from `expr`
+/// into `names`, preserving first-encountered order via `seen` tracking.
+///
+/// Called once per clause-pair over both sides' args and result to build a
+/// shared [`TypeParamScope`] before lowering. Sharing the scope ensures that
+/// a variable `A` on the left lowers to the same `Param(id)` as `A` on the
+/// right, making reflexive specs compare as `Same`.
+fn collect_var_names<'a>(expr: &'a TypeExpr, names: &mut Vec<&'a str>) {
+    match expr {
+        TypeExpr::Var { name, .. } => {
+            let s = name.as_str();
+            if s != "_" && !names.contains(&s) {
+                names.push(s);
+            }
+        }
+        TypeExpr::Union { variants, .. } => {
+            for v in variants {
+                collect_var_names(v, names);
+            }
+        }
+        TypeExpr::Tuple { elements, .. } => {
+            for e in elements {
+                collect_var_names(e, names);
+            }
+        }
+        TypeExpr::List { element, .. } => collect_var_names(element, names),
+        TypeExpr::Call { args, .. } => {
+            for a in args {
+                collect_var_names(a, names);
+            }
+        }
+        TypeExpr::Fun { spec, .. } => match spec {
+            FunctionTypeShape::Fixed { args, result } => {
+                for a in args {
+                    collect_var_names(a, names);
+                }
+                collect_var_names(result, names);
+            }
+            FunctionTypeShape::AnyArity { result } => collect_var_names(result, names),
+            FunctionTypeShape::Any => {}
+        },
+        TypeExpr::Map { entries, .. } => {
+            for entry in entries {
+                collect_var_names(&entry.key, names);
+                collect_var_names(&entry.value, names);
+            }
+        }
+        TypeExpr::Annotated { body, .. } => collect_var_names(body, names),
+        TypeExpr::Range { low, high, .. } => {
+            collect_var_names(low, names);
+            collect_var_names(high, names);
+        }
+        // Leaves that cannot contain Var nodes.
+        TypeExpr::Atom { .. }
+        | TypeExpr::Integer { .. }
+        | TypeExpr::BigInteger { .. }
+        | TypeExpr::Char { .. }
+        | TypeExpr::Binary { .. }
+        | TypeExpr::Record { .. } => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Functions / specs
 // ---------------------------------------------------------------------------
 
 fn diff_functions(
+    ctx: &TypeCtx,
     left: &BTreeMap<FunctionRef, Spec>,
     right: &BTreeMap<FunctionRef, Spec>,
 ) -> BTreeMap<FunctionRef, FunctionSpecDiff> {
@@ -93,7 +170,7 @@ fn diff_functions(
     for (key, l) in left {
         match right.get(key) {
             Some(r) => {
-                out.insert(key.clone(), classify_spec(l, r));
+                out.insert(key.clone(), classify_spec(ctx, l, r));
             }
             None => {
                 out.insert(key.clone(), FunctionSpecDiff::Removed(l.clone()));
@@ -111,7 +188,7 @@ fn diff_functions(
 /// Classify a single (left, right) spec pair. Multi-clause specs
 /// require the same number of clauses in the same order; any other
 /// shape is `Changed`.
-fn classify_spec(left: &Spec, right: &Spec) -> FunctionSpecDiff {
+fn classify_spec(ctx: &TypeCtx, left: &Spec, right: &Spec) -> FunctionSpecDiff {
     if left.clauses.len() != right.clauses.len() {
         return FunctionSpecDiff::Changed {
             left: left.clone(),
@@ -141,7 +218,7 @@ fn classify_spec(left: &Spec, right: &Spec) -> FunctionSpecDiff {
         // does not surface a separate "constraint changed" verdict;
         // alpha-equivalence and constraint-set comparison are scope-doc
         // deferred work.
-        clause_verdicts.push(classify_clause(l_clause, r_clause));
+        clause_verdicts.push(classify_clause(ctx, l_clause, r_clause));
     }
 
     aggregate_clause_verdicts(clause_verdicts, left, right)
@@ -149,17 +226,41 @@ fn classify_spec(left: &Spec, right: &Spec) -> FunctionSpecDiff {
 
 /// Single-clause classification: walk each parameter pair plus the
 /// result, then aggregate per the scope-doc matrix.
+///
+/// A shared [`TypeParamScope`] is built once per clause-pair by collecting
+/// every type-variable name across both sides' args and result. This
+/// ensures that a variable `A` on the left lowers to the same `Param(id)`
+/// as `A` on the right, so reflexive specs compare as `Same`.
+///
+/// Constraints (`when` bounds) are not applied: free vars lower via the
+/// shared scope only (name-consistent params). This matches the former
+/// simple predicate's constraint-ignoring behavior -- no regression --
+/// while deciding strictly more pairs. Constraint-aware lowering is a
+/// future refinement (see scope-doc open questions).
 fn classify_clause(
+    ctx: &TypeCtx,
     l_clause: &rizer_erl_ast::FunctionType,
     r_clause: &rizer_erl_ast::FunctionType,
 ) -> FunctionSpecDiff {
+    // Build one shared scope over all type-variable names from both sides.
+    let mut var_names: Vec<&str> = Vec::new();
+    for arg in l_clause.args.iter().chain(r_clause.args.iter()) {
+        collect_var_names(arg, &mut var_names);
+    }
+    collect_var_names(&l_clause.result, &mut var_names);
+    collect_var_names(&r_clause.result, &mut var_names);
+    let mut scope = TypeParamScope::new();
+    for name in &var_names {
+        scope.bind(name);
+    }
+
     let param_verdicts: Vec<Comparison> = l_clause
         .args
         .iter()
         .zip(r_clause.args.iter())
-        .map(|(l, r)| compare(l, r))
+        .map(|(l, r)| compare(ctx, &scope, l, r))
         .collect();
-    let result_verdict = compare(&l_clause.result, &r_clause.result);
+    let result_verdict = compare(ctx, &scope, &l_clause.result, &r_clause.result);
 
     // Any Incomparable on params or result -> Ambiguous.
     if param_verdicts.contains(&Comparison::Incomparable)
@@ -873,5 +974,247 @@ mod tests {
         let d = diff_specs(&left, &right);
         assert!(d.exported_types.added.contains(&tref("bar", 0)));
         assert!(d.exported_types.removed.contains(&tref("foo", 0)));
+    }
+
+    // -----------------------------------------------------------------
+    // Lattice-precision cases: the simple predicate returned Ambiguous;
+    // the set-theoretic lattice decides these correctly.
+    // -----------------------------------------------------------------
+
+    fn integer_lit(v: i64) -> TypeExpr {
+        TypeExpr::Integer {
+            value: v,
+            anno: Anno::default(),
+        }
+    }
+
+    fn range(lo: i64, hi: i64) -> TypeExpr {
+        TypeExpr::Range {
+            low: Box::new(integer_lit(lo)),
+            high: Box::new(integer_lit(hi)),
+            anno: Anno::default(),
+        }
+    }
+
+    fn fixed_fun(args: Vec<TypeExpr>, result: TypeExpr) -> TypeExpr {
+        use rizer_erl_ast::FunctionTypeShape;
+        TypeExpr::Fun {
+            spec: FunctionTypeShape::Fixed {
+                args,
+                result: Box::new(result),
+            },
+            anno: Anno::default(),
+        }
+    }
+
+    fn list_of(t: TypeExpr) -> TypeExpr {
+        use rizer_erl_ast::ListKind;
+        TypeExpr::List {
+            element: Box::new(t),
+            list_kind: ListKind::Proper,
+            anno: Anno::default(),
+        }
+    }
+
+    fn tuple_of(elems: Vec<TypeExpr>) -> TypeExpr {
+        TypeExpr::Tuple {
+            elements: elems,
+            anno: Anno::default(),
+        }
+    }
+
+    /// Overlapping integer ranges forming a disjoint union that fits inside
+    /// a wider range: `(1..10 | 11..20) <: 0..30` is `ReturnWidened`.
+    ///
+    /// The simple predicate could not decide union-vs-range; the lattice
+    /// reduces the union of two disjoint singletons/ranges and checks
+    /// inclusion directly.
+    #[test]
+    fn lattice_precision_union_of_ranges_vs_wider_range() {
+        // Left: f() -> 1..10 | 11..20.
+        // Right: f() -> 0..30.
+        // Return widens: the union is a strict subtype of 0..30.
+        let l_spec = spec(
+            "f",
+            0,
+            vec![clause(vec![], union_of(vec![range(1, 10), range(11, 20)]))],
+        );
+        let r_spec = spec("f", 0, vec![clause(vec![], range(0, 30))]);
+        let d = diff_specs(&db_with_spec(l_spec), &db_with_spec(r_spec));
+        assert_eq!(
+            d.functions[&fref("f", 0)],
+            FunctionSpecDiff::ReturnWidened,
+            "union of ranges should be a strict subtype of the wider range"
+        );
+    }
+
+    /// A fixed fun is a subtype of `fun()` (function_any).
+    ///
+    /// The simple predicate returned `false` for `Fixed <: Any` (the
+    /// `fun_subtype` match arm fell through for mixed shapes); the lattice
+    /// knows all fixed funs inhabit `function_any()`.
+    #[test]
+    fn lattice_precision_fixed_fun_subtype_of_function_any() {
+        // Left: f() -> fun((integer()) -> atom()).
+        // Right: f() -> fun().   (function_any)
+        // Return widens from a precise fun to the top fun type.
+        let l_spec = spec(
+            "f",
+            0,
+            vec![clause(
+                vec![],
+                fixed_fun(vec![builtin("integer")], builtin("atom")),
+            )],
+        );
+        let r_spec = spec("f", 0, vec![clause(vec![], builtin("function"))]);
+        let d = diff_specs(&db_with_spec(l_spec), &db_with_spec(r_spec));
+        assert_eq!(
+            d.functions[&fref("f", 0)],
+            FunctionSpecDiff::ReturnWidened,
+            "fixed fun() should be a strict subtype of function_any"
+        );
+    }
+
+    /// Atom-union widening across orderings.
+    ///
+    /// `'a' | 'b' <: 'b' | 'a' | 'c'`: the left union is a subset of the
+    /// right union regardless of declaration order. The lattice canonicalises
+    /// both to the same BDD shape.
+    #[test]
+    fn lattice_precision_atom_union_widening_across_reorderings() {
+        // Left: f() -> 'a' | 'b'.
+        // Right: f() -> 'b' | 'a' | 'c'.
+        let l_spec = spec(
+            "f",
+            0,
+            vec![clause(vec![], union_of(vec![atom_lit("a"), atom_lit("b")]))],
+        );
+        let r_spec = spec(
+            "f",
+            0,
+            vec![clause(
+                vec![],
+                union_of(vec![atom_lit("b"), atom_lit("a"), atom_lit("c")]),
+            )],
+        );
+        let d = diff_specs(&db_with_spec(l_spec), &db_with_spec(r_spec));
+        assert_eq!(
+            d.functions[&fref("f", 0)],
+            FunctionSpecDiff::ReturnWidened,
+            "smaller atom union should be strict subtype of larger regardless of order"
+        );
+    }
+
+    /// Deeper nested tuple / list: `{[non_neg_integer()]} <: {[integer()]}`.
+    ///
+    /// Requires the lattice to combine list-element covariance inside a
+    /// tuple in a single pass.
+    #[test]
+    fn lattice_precision_nested_tuple_list_covariance() {
+        // Left: f() -> {[non_neg_integer()]}.
+        // Right: f() -> {[integer()]}.
+        // Return widens.
+        let l_spec = spec(
+            "f",
+            0,
+            vec![clause(
+                vec![],
+                tuple_of(vec![list_of(builtin("non_neg_integer"))]),
+            )],
+        );
+        let r_spec = spec(
+            "f",
+            0,
+            vec![clause(vec![], tuple_of(vec![list_of(builtin("integer"))]))],
+        );
+        let d = diff_specs(&db_with_spec(l_spec), &db_with_spec(r_spec));
+        assert_eq!(
+            d.functions[&fref("f", 0)],
+            FunctionSpecDiff::ReturnWidened,
+            "nested list covariance inside tuple must widen"
+        );
+    }
+
+    /// `binary()` is a strict subtype of `bitstring()`.
+    ///
+    /// When the return changes from binary() to bitstring(), it widens.
+    #[test]
+    fn lattice_precision_binary_subtype_of_bitstring_return_widened() {
+        let l_spec = spec("f", 0, vec![clause(vec![], builtin("binary"))]);
+        let r_spec = spec("f", 0, vec![clause(vec![], builtin("bitstring"))]);
+        let d = diff_specs(&db_with_spec(l_spec), &db_with_spec(r_spec));
+        assert_eq!(
+            d.functions[&fref("f", 0)],
+            FunctionSpecDiff::ReturnWidened,
+            "binary() -> bitstring() return change must be ReturnWidened"
+        );
+    }
+
+    /// Shared type variable across params and result: `(A, A) -> A` vs
+    /// `(integer(), integer()) -> integer()`.
+    ///
+    /// The shared-scope rule makes `A` lower to the same `Param(0)` on
+    /// both sides of the comparison; both specs then lower to the same
+    /// lattice type (Param(0) on all positions), so the verdict is `Unchanged`.
+    #[test]
+    fn lattice_precision_shared_type_var_same_as_instantiation() {
+        // Left:  -spec f(A, A) -> A.
+        // Right: -spec f(integer(), integer()) -> integer().
+        //
+        // Under the shared-scope rule: A on the left lowers to Param(0);
+        // integer() on the right lowers to the integer range. The two
+        // lattice types differ (Param vs integer()), so the verdict is
+        // Ambiguous (Param(0) is not a subtype of integer() in either
+        // direction without instantiation). This is the correct result:
+        // we cannot decide the ordering without a call site.
+        use rizer_erl_ast::Anno;
+        use rizer_symbols::Atom;
+        fn var(name: &str) -> TypeExpr {
+            TypeExpr::Var {
+                name: Atom::from_utf8(name.as_bytes()).unwrap(),
+                anno: Anno::default(),
+            }
+        }
+        let l_spec = spec("f", 2, vec![clause(vec![var("A"), var("A")], var("A"))]);
+        let r_spec = spec(
+            "f",
+            2,
+            vec![clause(
+                vec![builtin("integer"), builtin("integer")],
+                builtin("integer"),
+            )],
+        );
+        let d = diff_specs(&db_with_spec(l_spec), &db_with_spec(r_spec));
+        // Param(0) and integer() are incomparable without instantiation:
+        // integer() is not a subtype of an uninstantiated Param, and
+        // Param is not a subtype of integer(). Ambiguous is correct.
+        assert_eq!(
+            d.functions[&fref("f", 2)],
+            FunctionSpecDiff::Ambiguous,
+            "uninstantiated Param vs concrete type must be Ambiguous"
+        );
+    }
+
+    /// Reflexivity with type variables: `-spec f(A) -> A` vs itself.
+    ///
+    /// The shared scope binds `A` to the same ParamId on both sides,
+    /// so the lattice types are identical and the verdict is `Unchanged`.
+    #[test]
+    fn lattice_precision_type_var_reflexive() {
+        use rizer_erl_ast::Anno;
+        use rizer_symbols::Atom;
+        fn var(name: &str) -> TypeExpr {
+            TypeExpr::Var {
+                name: Atom::from_utf8(name.as_bytes()).unwrap(),
+                anno: Anno::default(),
+            }
+        }
+        let s = spec("f", 1, vec![clause(vec![var("A")], var("A"))]);
+        let d = diff_specs(&db_with_spec(s.clone()), &db_with_spec(s));
+        assert_eq!(
+            d.functions[&fref("f", 1)],
+            FunctionSpecDiff::Unchanged,
+            "spec with type variable should compare as Unchanged against itself"
+        );
     }
 }

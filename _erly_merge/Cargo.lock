@@ -2333,7 +2333,9 @@ dependencies = [
  "proptest",
  "rizer-erl-ast",
  "rizer-spec",
+ "rizer-spec-lower",
  "rizer-symbols",
+ "rizer-types",
 ]
 
 [[package]]
