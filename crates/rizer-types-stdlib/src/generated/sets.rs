@@ -273,7 +273,7 @@ fn build_is_equal_2(ctx: &TypeCtx) -> Signature {
 fn build_is_set_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.any()],
+            args: vec![ctx.param(0)],
             ret: ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
         }],
     }

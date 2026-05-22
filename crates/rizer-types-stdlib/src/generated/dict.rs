@@ -233,14 +233,14 @@ fn build_take_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![
-                ctx.any(),
-                ctx.opaque(tr("dict", "dict", 2), vec![ctx.any(), ctx.any()]),
+                ctx.param(2),
+                ctx.opaque(tr("dict", "dict", 2), vec![ctx.param(2), ctx.param(3)]),
             ],
             ret: ctx.union(vec![
                 ctx.atom_lit(a("error")),
                 ctx.tuple(vec![
-                    ctx.any(),
-                    ctx.opaque(tr("dict", "dict", 2), vec![ctx.any(), ctx.any()]),
+                    ctx.param(3),
+                    ctx.opaque(tr("dict", "dict", 2), vec![ctx.param(2), ctx.param(3)]),
                 ]),
             ]),
         }],

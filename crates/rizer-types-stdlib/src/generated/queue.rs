@@ -81,10 +81,10 @@ fn build_delete_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![
-                ctx.any(),
-                ctx.opaque(tr("queue", "queue", 1), vec![ctx.any()]),
+                ctx.param(3),
+                ctx.opaque(tr("queue", "queue", 1), vec![ctx.param(3)]),
             ],
-            ret: ctx.opaque(tr("queue", "queue", 1), vec![ctx.any()]),
+            ret: ctx.opaque(tr("queue", "queue", 1), vec![ctx.param(3)]),
         }],
     }
 }
@@ -94,10 +94,10 @@ fn build_delete_r_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![
-                ctx.any(),
-                ctx.opaque(tr("queue", "queue", 1), vec![ctx.any()]),
+                ctx.param(3),
+                ctx.opaque(tr("queue", "queue", 1), vec![ctx.param(3)]),
             ],
-            ret: ctx.opaque(tr("queue", "queue", 1), vec![ctx.any()]),
+            ret: ctx.opaque(tr("queue", "queue", 1), vec![ctx.param(3)]),
         }],
     }
 }
@@ -108,12 +108,12 @@ fn build_delete_with_2(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![
                 ctx.function(
-                    vec![ctx.any()],
+                    vec![ctx.param(3)],
                     ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
                 ),
-                ctx.opaque(tr("queue", "queue", 1), vec![ctx.any()]),
+                ctx.opaque(tr("queue", "queue", 1), vec![ctx.param(3)]),
             ],
-            ret: ctx.opaque(tr("queue", "queue", 1), vec![ctx.any()]),
+            ret: ctx.opaque(tr("queue", "queue", 1), vec![ctx.param(3)]),
         }],
     }
 }
@@ -124,12 +124,12 @@ fn build_delete_with_r_2(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![
                 ctx.function(
-                    vec![ctx.any()],
+                    vec![ctx.param(3)],
                     ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
                 ),
-                ctx.opaque(tr("queue", "queue", 1), vec![ctx.any()]),
+                ctx.opaque(tr("queue", "queue", 1), vec![ctx.param(3)]),
             ],
-            ret: ctx.opaque(tr("queue", "queue", 1), vec![ctx.any()]),
+            ret: ctx.opaque(tr("queue", "queue", 1), vec![ctx.param(3)]),
         }],
     }
 }
@@ -180,16 +180,19 @@ fn build_filtermap_2(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![
                 ctx.function(
-                    vec![ctx.any()],
+                    vec![ctx.param(3)],
                     ctx.union(vec![
                         ctx.atom_lit(a("false")),
                         ctx.atom_lit(a("true")),
-                        ctx.tuple(vec![ctx.atom_lit(a("true")), ctx.any()]),
+                        ctx.tuple(vec![ctx.atom_lit(a("true")), ctx.param(4)]),
                     ]),
                 ),
-                ctx.opaque(tr("queue", "queue", 1), vec![ctx.any()]),
+                ctx.opaque(tr("queue", "queue", 1), vec![ctx.param(3)]),
             ],
-            ret: ctx.opaque(tr("queue", "queue", 1), vec![ctx.any()]),
+            ret: ctx.opaque(
+                tr("queue", "queue", 1),
+                vec![ctx.union(vec![ctx.param(3), ctx.param(4)])],
+            ),
         }],
     }
 }
@@ -199,11 +202,11 @@ fn build_fold_3(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![
-                ctx.function(vec![ctx.param(5), ctx.any()], ctx.any()),
-                ctx.any(),
+                ctx.function(vec![ctx.param(5), ctx.param(3)], ctx.param(4)),
+                ctx.param(1),
                 ctx.opaque(tr("queue", "queue", 1), vec![ctx.param(5)]),
             ],
-            ret: ctx.any(),
+            ret: ctx.param(2),
         }],
     }
 }

@@ -124,7 +124,7 @@ fn build_bwrite_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![
-                ctx.any(),
+                ctx.param(0),
                 ctx.proper_list(ctx.union(vec![
                     ctx.tuple(vec![
                         ctx.atom_lit(a("chars_limit")),
@@ -183,7 +183,7 @@ fn build_bwrite_string_3(ctx: &TypeCtx) -> Signature {
 fn build_char_list_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.any()],
+            args: vec![ctx.param(0)],
             ret: ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
         }],
     }
@@ -206,7 +206,7 @@ fn build_chars_length_1(ctx: &TypeCtx) -> Signature {
 fn build_deep_char_list_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.any()],
+            args: vec![ctx.param(0)],
             ret: ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
         }],
     }
@@ -216,7 +216,7 @@ fn build_deep_char_list_1(ctx: &TypeCtx) -> Signature {
 fn build_deep_latin1_char_list_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.any()],
+            args: vec![ctx.param(0)],
             ret: ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
         }],
     }
@@ -427,7 +427,7 @@ fn build_indentation_2(ctx: &TypeCtx) -> Signature {
 fn build_latin1_char_list_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.any()],
+            args: vec![ctx.param(0)],
             ret: ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
         }],
     }
@@ -460,7 +460,7 @@ fn build_nl_0(ctx: &TypeCtx) -> Signature {
 fn build_print_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.any()],
+            args: vec![ctx.param(0)],
             ret: ctx.user_type(tr("io_lib", "chars", 0), vec![]),
         }],
     }
@@ -471,7 +471,7 @@ fn build_print_4(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![
-                ctx.any(),
+                ctx.param(0),
                 ctx.int_range(IntRange {
                     low: IntBound::Value(0),
                     high: IntBound::PosInf,
@@ -491,7 +491,7 @@ fn build_print_4(ctx: &TypeCtx) -> Signature {
 fn build_printable_latin1_list_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.any()],
+            args: vec![ctx.param(0)],
             ret: ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
         }],
     }
@@ -501,7 +501,7 @@ fn build_printable_latin1_list_1(ctx: &TypeCtx) -> Signature {
 fn build_printable_list_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.any()],
+            args: vec![ctx.param(0)],
             ret: ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
         }],
     }
@@ -511,7 +511,7 @@ fn build_printable_list_1(ctx: &TypeCtx) -> Signature {
 fn build_printable_unicode_list_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.any()],
+            args: vec![ctx.param(0)],
             ret: ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
         }],
     }
@@ -572,7 +572,7 @@ fn build_unscan_format_1(ctx: &TypeCtx) -> Signature {
 fn build_write_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.any()],
+            args: vec![ctx.param(0)],
             ret: ctx.user_type(tr("io_lib", "chars", 0), vec![]),
         }],
     }
@@ -583,12 +583,15 @@ fn build_write_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![
             SigClause {
-                args: vec![ctx.any(), ctx.user_type(tr("io_lib", "depth", 0), vec![])],
+                args: vec![
+                    ctx.param(0),
+                    ctx.user_type(tr("io_lib", "depth", 0), vec![]),
+                ],
                 ret: ctx.user_type(tr("io_lib", "chars", 0), vec![]),
             },
             SigClause {
                 args: vec![
-                    ctx.any(),
+                    ctx.param(0),
                     ctx.proper_list(ctx.union(vec![
                         ctx.tuple(vec![
                             ctx.atom_lit(a("chars_limit")),
@@ -657,7 +660,7 @@ fn build_write_bin_5(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![
-                ctx.any(),
+                ctx.param(0),
                 ctx.user_type(tr("io_lib", "depth", 0), vec![]),
                 ctx.union(vec![
                     ctx.atom_lit(a("latin1")),

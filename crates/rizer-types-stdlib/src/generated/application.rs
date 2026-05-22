@@ -27,7 +27,7 @@ fn build_ensure_all_started_1(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![ctx.union(vec![ctx.atom_any(), ctx.proper_list(ctx.atom_any())])],
             ret: ctx.union(vec![
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.param(2)]),
                 ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.proper_list(ctx.atom_any())]),
             ]),
         }],
@@ -83,7 +83,7 @@ fn build_ensure_started_1(ctx: &TypeCtx) -> Signature {
             args: vec![ctx.atom_any()],
             ret: ctx.union(vec![
                 ctx.atom_lit(a("ok")),
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.param(1)]),
             ]),
         }],
     }
@@ -99,7 +99,7 @@ fn build_ensure_started_2(ctx: &TypeCtx) -> Signature {
             ],
             ret: ctx.union(vec![
                 ctx.atom_lit(a("ok")),
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.param(2)]),
             ]),
         }],
     }
@@ -196,7 +196,7 @@ fn build_get_env_1(ctx: &TypeCtx) -> Signature {
             args: vec![ctx.atom_any()],
             ret: ctx.union(vec![
                 ctx.atom_lit(a("undefined")),
-                ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.any()]),
+                ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.param(1)]),
             ]),
         }],
     }
@@ -209,7 +209,7 @@ fn build_get_env_2(ctx: &TypeCtx) -> Signature {
             args: vec![ctx.atom_any(), ctx.atom_any()],
             ret: ctx.union(vec![
                 ctx.atom_lit(a("undefined")),
-                ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.any()]),
+                ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.param(2)]),
             ]),
         }],
     }
@@ -219,8 +219,8 @@ fn build_get_env_2(ctx: &TypeCtx) -> Signature {
 fn build_get_env_3(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.atom_any(), ctx.atom_any(), ctx.any()],
-            ret: ctx.any(),
+            args: vec![ctx.atom_any(), ctx.atom_any(), ctx.param(2)],
+            ret: ctx.param(3),
         }],
     }
 }
@@ -232,7 +232,7 @@ fn build_get_key_1(ctx: &TypeCtx) -> Signature {
             args: vec![ctx.atom_any()],
             ret: ctx.union(vec![
                 ctx.atom_lit(a("undefined")),
-                ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.any()]),
+                ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.param(1)]),
             ]),
         }],
     }
@@ -245,7 +245,7 @@ fn build_get_key_2(ctx: &TypeCtx) -> Signature {
             args: vec![ctx.atom_any(), ctx.atom_any()],
             ret: ctx.union(vec![
                 ctx.atom_lit(a("undefined")),
-                ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.any()]),
+                ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.param(2)]),
             ]),
         }],
     }
@@ -284,7 +284,7 @@ fn build_load_1(ctx: &TypeCtx) -> Signature {
             ])],
             ret: ctx.union(vec![
                 ctx.atom_lit(a("ok")),
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.param(2)]),
             ]),
         }],
     }
@@ -323,7 +323,7 @@ fn build_load_2(ctx: &TypeCtx) -> Signature {
             ],
             ret: ctx.union(vec![
                 ctx.atom_lit(a("ok")),
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.param(5)]),
             ]),
         }],
     }
@@ -359,7 +359,7 @@ fn build_permit_2(ctx: &TypeCtx) -> Signature {
             ],
             ret: ctx.union(vec![
                 ctx.atom_lit(a("ok")),
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.param(2)]),
             ]),
         }],
     }
@@ -413,7 +413,7 @@ fn build_set_env_2(ctx: &TypeCtx) -> Signature {
 fn build_set_env_3(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.atom_any(), ctx.atom_any(), ctx.any()],
+            args: vec![ctx.atom_any(), ctx.atom_any(), ctx.param(2)],
             ret: ctx.atom_lit(a("ok")),
         }],
     }
@@ -426,7 +426,7 @@ fn build_set_env_4(ctx: &TypeCtx) -> Signature {
             args: vec![
                 ctx.atom_any(),
                 ctx.atom_any(),
-                ctx.any(),
+                ctx.param(2),
                 ctx.proper_list(ctx.union(vec![
                     ctx.tuple(vec![
                         ctx.atom_lit(a("persistent")),
@@ -456,7 +456,7 @@ fn build_start_1(ctx: &TypeCtx) -> Signature {
             args: vec![ctx.atom_any()],
             ret: ctx.union(vec![
                 ctx.atom_lit(a("ok")),
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.param(1)]),
             ]),
         }],
     }
@@ -472,7 +472,7 @@ fn build_start_2(ctx: &TypeCtx) -> Signature {
             ],
             ret: ctx.union(vec![
                 ctx.atom_lit(a("ok")),
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.param(2)]),
             ]),
         }],
     }
@@ -528,7 +528,7 @@ fn build_stop_1(ctx: &TypeCtx) -> Signature {
             args: vec![ctx.atom_any()],
             ret: ctx.union(vec![
                 ctx.atom_lit(a("ok")),
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.param(1)]),
             ]),
         }],
     }
@@ -544,7 +544,7 @@ fn build_takeover_2(ctx: &TypeCtx) -> Signature {
             ],
             ret: ctx.union(vec![
                 ctx.atom_lit(a("ok")),
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.param(2)]),
             ]),
         }],
     }
@@ -557,7 +557,7 @@ fn build_unload_1(ctx: &TypeCtx) -> Signature {
             args: vec![ctx.atom_any()],
             ret: ctx.union(vec![
                 ctx.atom_lit(a("ok")),
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.param(1)]),
             ]),
         }],
     }

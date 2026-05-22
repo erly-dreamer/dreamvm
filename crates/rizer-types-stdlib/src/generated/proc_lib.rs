@@ -125,7 +125,7 @@ fn build_hibernate_3(ctx: &TypeCtx) -> Signature {
 fn build_init_ack_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.any()],
+            args: vec![ctx.param(0)],
             ret: ctx.atom_lit(a("ok")),
         }],
     }
@@ -135,7 +135,7 @@ fn build_init_ack_1(ctx: &TypeCtx) -> Signature {
 fn build_init_ack_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.pid(), ctx.any()],
+            args: vec![ctx.pid(), ctx.param(1)],
             ret: ctx.atom_lit(a("ok")),
         }],
     }
@@ -248,7 +248,7 @@ fn build_report_cb_2(ctx: &TypeCtx) -> Signature {
 fn build_set_label_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.any()],
+            args: vec![ctx.param(0)],
             ret: ctx.atom_lit(a("ok")),
         }],
     }
@@ -407,7 +407,7 @@ fn build_start_3(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![ctx.atom_any(), ctx.atom_any(), ctx.proper_list(ctx.any())],
-            ret: ctx.any(),
+            ret: ctx.param(3),
         }],
     }
 }
@@ -428,7 +428,7 @@ fn build_start_4(ctx: &TypeCtx) -> Signature {
                     }),
                 ]),
             ],
-            ret: ctx.any(),
+            ret: ctx.param(4),
         }],
     }
 }
@@ -450,7 +450,7 @@ fn build_start_5(ctx: &TypeCtx) -> Signature {
                 ]),
                 ctx.proper_list(ctx.user_type(tr("proc_lib", "start_spawn_option", 0), vec![])),
             ],
-            ret: ctx.any(),
+            ret: ctx.param(5),
         }],
     }
 }
@@ -460,7 +460,7 @@ fn build_start_link_3(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![ctx.atom_any(), ctx.atom_any(), ctx.proper_list(ctx.any())],
-            ret: ctx.any(),
+            ret: ctx.param(3),
         }],
     }
 }
@@ -481,7 +481,7 @@ fn build_start_link_4(ctx: &TypeCtx) -> Signature {
                     }),
                 ]),
             ],
-            ret: ctx.any(),
+            ret: ctx.param(4),
         }],
     }
 }
@@ -503,7 +503,7 @@ fn build_start_link_5(ctx: &TypeCtx) -> Signature {
                 ]),
                 ctx.proper_list(ctx.user_type(tr("proc_lib", "start_spawn_option", 0), vec![])),
             ],
-            ret: ctx.any(),
+            ret: ctx.param(5),
         }],
     }
 }
@@ -513,7 +513,7 @@ fn build_start_monitor_3(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![ctx.atom_any(), ctx.atom_any(), ctx.proper_list(ctx.any())],
-            ret: ctx.tuple(vec![ctx.any(), ctx.reference()]),
+            ret: ctx.tuple(vec![ctx.param(4), ctx.reference()]),
         }],
     }
 }
@@ -534,7 +534,7 @@ fn build_start_monitor_4(ctx: &TypeCtx) -> Signature {
                     }),
                 ]),
             ],
-            ret: ctx.tuple(vec![ctx.any(), ctx.reference()]),
+            ret: ctx.tuple(vec![ctx.param(5), ctx.reference()]),
         }],
     }
 }
@@ -556,7 +556,7 @@ fn build_start_monitor_5(ctx: &TypeCtx) -> Signature {
                 ]),
                 ctx.proper_list(ctx.user_type(tr("proc_lib", "start_spawn_option", 0), vec![])),
             ],
-            ret: ctx.tuple(vec![ctx.any(), ctx.reference()]),
+            ret: ctx.tuple(vec![ctx.param(6), ctx.reference()]),
         }],
     }
 }
@@ -585,7 +585,7 @@ fn build_stop_3(ctx: &TypeCtx) -> Signature {
                     ctx.pid(),
                     ctx.tuple(vec![ctx.atom_any(), ctx.atom_any()]),
                 ]),
-                ctx.any(),
+                ctx.param(2),
                 ctx.union(vec![
                     ctx.atom_lit(a("infinity")),
                     ctx.int_range(IntRange {

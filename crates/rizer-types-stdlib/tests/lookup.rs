@@ -7,17 +7,15 @@
 //! `erts/preloaded/src/erlang.erl`.
 //!
 //! A note on type variables: lowering substitutes each `when` constraint's
-//! *bound* into the signature. OTP's published stdlib specs constrain
-//! their type variables to `term()` -- e.g. `reverse(List1) -> List2 when
-//! List1 :: [T], List2 :: [T], T :: term()` -- so `reverse/1` lowers to
-//! `proper_list(any())` for both arg and return: faithful to the declared
-//! spec, which is deliberately loose (the polymorphic precision Dialyzer
-//! shows for `reverse` / `map` / `foldl` comes from inferred success
-//! typings, not these specs -- that is the inference layer's job, not the
-//! corpus's). A free element variable that appears only inside a bound and
-//! carries no constraint of its own *does* stay a polymorphic `Param`
-//! (the lattice exposes `substitute_params` to monomorphise it); OTP's
-//! stdlib rarely leaves one unconstrained.
+//! *bound* into the signature, EXCEPT a var bound to the top type
+//! (`X :: term()` / `any()`), which is a genuine universally-quantified
+//! type variable and stays a polymorphic `Param`. So `reverse(List1) ->
+//! List2 when List1 :: [T], List2 :: [T], T :: term()` lowers to
+//! `([T]) -> [T]` with the SAME element param linking arg and return --
+//! real parametric polymorphism, not the lossy `([any()]) -> [any()]`.
+//! `lists:map/2` likewise lowers to `(fun((A) -> B), [A]) -> [B]`. A
+//! consumer instantiates these `Param`s at the call site (the lattice's
+//! `substitute_params`); see `lists_reverse_is_parametrically_polymorphic`.
 
 use rizer_symbols::{Atom, Mfa, ModuleRef, TypeRef};
 use rizer_types::{IntBound, IntRange, Type, TypeCtx, is_subtype};
@@ -136,32 +134,52 @@ fn lists_concat_returns_string() {
 // ---- Type-variable (polymorphic) shapes -------------------------------
 
 #[test]
-fn lists_reverse_carries_substituted_list_bound() {
+fn lists_reverse_is_parametrically_polymorphic() {
     // -spec reverse(List1) -> List2
     //     when List1 :: [T], List2 :: [T], T :: term().
-    // The constraint bounds are substituted in: arg and return both lower
-    // to a proper list directly (no manual substitute_params step). The
-    // element variable T is itself constrained to term() (== any()), so
-    // each is exactly proper_list(any()) -- list(). The shared T links arg
-    // and return: they are the SAME type.
+    // `T :: term()` is a genuine type variable, so it stays a polymorphic
+    // `Param` rather than flattening to any(). reverse/1 lowers to
+    // `([T]) -> [T]` with the SAME element param linking arg and return --
+    // the precision the corpus exists to carry (NOT the lossy
+    // `([any()]) -> [any()]`).
+    use rizer_types::{AtomKind, ParamId, TypeKind, substitute_params};
+
     let ctx = TypeCtx::new();
     let clause = only_clause(&ctx, &mfa("lists", "reverse", 1));
     assert_eq!(clause.args.len(), 1);
-
     let arg = clause.args[0];
-    let list_any = ctx.proper_list(ctx.any());
-    assert!(
-        same(&ctx, arg, list_any),
-        "reverse/1 arg is list() (the substituted [T], T :: term() bound)"
-    );
-    assert!(
-        same(&ctx, clause.ret, list_any),
-        "reverse/1 return is list() (the substituted [T] bound)"
-    );
-    // The shared element variable T links arg and return.
+
+    // Arg and return are the SAME type (linked through the shared T).
     assert!(
         same(&ctx, arg, clause.ret),
-        "arg and return share the element variable T -- same type"
+        "reverse/1: arg and return share T"
+    );
+    // It is genuinely polymorphic, not flattened: NOT proper_list(any()).
+    let list_any = ctx.proper_list(ctx.any());
+    assert!(
+        !same(&ctx, arg, list_any),
+        "reverse/1 must stay polymorphic ([T]), not collapse to [any()]"
+    );
+
+    // The element is a Param; instantiate it and the linkage propagates to
+    // both sides: reverse([integer()]) :: ([integer()]) -> [integer()].
+    let TypeKind::Atom(AtomKind::ProperList(elem)) = ctx.kind(arg) else {
+        panic!("reverse/1 arg should be a proper list");
+    };
+    let TypeKind::Atom(AtomKind::Param(ParamId(pid))) = ctx.kind(elem) else {
+        panic!("reverse/1 list element should be a polymorphic Param");
+    };
+    let subst = std::collections::HashMap::from([(ParamId(pid), ctx.integer())]);
+    let arg_int = substitute_params(&ctx, arg, &subst);
+    let ret_int = substitute_params(&ctx, clause.ret, &subst);
+    let list_int = ctx.proper_list(ctx.integer());
+    assert!(
+        same(&ctx, arg_int, list_int),
+        "instantiating T:=integer() -> arg [integer()]"
+    );
+    assert!(
+        same(&ctx, ret_int, list_int),
+        "instantiating T:=integer() -> return [integer()]"
     );
 }
 

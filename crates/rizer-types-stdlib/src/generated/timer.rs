@@ -30,7 +30,7 @@ fn build_apply_after_2(ctx: &TypeCtx) -> Signature {
                 ctx.function(vec![], ctx.any()),
             ],
             ret: ctx.union(vec![
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.param(3)]),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.opaque(tr("timer", "tref", 0), vec![]),
@@ -50,7 +50,7 @@ fn build_apply_after_3(ctx: &TypeCtx) -> Signature {
                 ctx.proper_list(ctx.any()),
             ],
             ret: ctx.union(vec![
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.param(4)]),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.opaque(tr("timer", "tref", 0), vec![]),
@@ -71,7 +71,7 @@ fn build_apply_after_4(ctx: &TypeCtx) -> Signature {
                 ctx.proper_list(ctx.any()),
             ],
             ret: ctx.union(vec![
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.param(5)]),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.opaque(tr("timer", "tref", 0), vec![]),
@@ -90,7 +90,7 @@ fn build_apply_interval_2(ctx: &TypeCtx) -> Signature {
                 ctx.function(vec![], ctx.any()),
             ],
             ret: ctx.union(vec![
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.param(3)]),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.opaque(tr("timer", "tref", 0), vec![]),
@@ -110,7 +110,7 @@ fn build_apply_interval_3(ctx: &TypeCtx) -> Signature {
                 ctx.proper_list(ctx.any()),
             ],
             ret: ctx.union(vec![
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.param(4)]),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.opaque(tr("timer", "tref", 0), vec![]),
@@ -131,7 +131,7 @@ fn build_apply_interval_4(ctx: &TypeCtx) -> Signature {
                 ctx.proper_list(ctx.any()),
             ],
             ret: ctx.union(vec![
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.param(5)]),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.opaque(tr("timer", "tref", 0), vec![]),
@@ -150,7 +150,7 @@ fn build_apply_repeatedly_2(ctx: &TypeCtx) -> Signature {
                 ctx.function(vec![], ctx.any()),
             ],
             ret: ctx.union(vec![
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.param(3)]),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.opaque(tr("timer", "tref", 0), vec![]),
@@ -170,7 +170,7 @@ fn build_apply_repeatedly_3(ctx: &TypeCtx) -> Signature {
                 ctx.proper_list(ctx.any()),
             ],
             ret: ctx.union(vec![
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.param(4)]),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.opaque(tr("timer", "tref", 0), vec![]),
@@ -191,7 +191,7 @@ fn build_apply_repeatedly_4(ctx: &TypeCtx) -> Signature {
                 ctx.proper_list(ctx.any()),
             ],
             ret: ctx.union(vec![
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.param(5)]),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.opaque(tr("timer", "tref", 0), vec![]),
@@ -207,7 +207,7 @@ fn build_cancel_1(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![ctx.opaque(tr("timer", "tref", 0), vec![])],
             ret: ctx.union(vec![
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.param(1)]),
                 ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.atom_lit(a("cancel"))]),
             ]),
         }],
@@ -228,9 +228,9 @@ fn build_code_change_3(ctx: &TypeCtx) -> Signature {
 fn build_exit_after_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.user_type(tr("timer", "time", 0), vec![]), ctx.any()],
+            args: vec![ctx.user_type(tr("timer", "time", 0), vec![]), ctx.param(2)],
             ret: ctx.union(vec![
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.param(3)]),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.opaque(tr("timer", "tref", 0), vec![]),
@@ -247,10 +247,10 @@ fn build_exit_after_3(ctx: &TypeCtx) -> Signature {
             args: vec![
                 ctx.user_type(tr("timer", "time", 0), vec![]),
                 ctx.union(vec![ctx.atom_any(), ctx.pid()]),
-                ctx.any(),
+                ctx.param(3),
             ],
             ret: ctx.union(vec![
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.param(4)]),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.opaque(tr("timer", "tref", 0), vec![]),
@@ -365,7 +365,7 @@ fn build_kill_after_1(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![ctx.user_type(tr("timer", "time", 0), vec![])],
             ret: ctx.union(vec![
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.param(2)]),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.opaque(tr("timer", "tref", 0), vec![]),
@@ -384,7 +384,7 @@ fn build_kill_after_2(ctx: &TypeCtx) -> Signature {
                 ctx.union(vec![ctx.atom_any(), ctx.pid()]),
             ],
             ret: ctx.union(vec![
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.param(3)]),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.opaque(tr("timer", "tref", 0), vec![]),
@@ -440,9 +440,9 @@ fn build_seconds_1(ctx: &TypeCtx) -> Signature {
 fn build_send_after_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.user_type(tr("timer", "time", 0), vec![]), ctx.any()],
+            args: vec![ctx.user_type(tr("timer", "time", 0), vec![]), ctx.param(1)],
             ret: ctx.union(vec![
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.param(3)]),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.opaque(tr("timer", "tref", 0), vec![]),
@@ -463,10 +463,10 @@ fn build_send_after_3(ctx: &TypeCtx) -> Signature {
                     ctx.pid(),
                     ctx.tuple(vec![ctx.atom_any(), ctx.atom_any()]),
                 ]),
-                ctx.any(),
+                ctx.param(2),
             ],
             ret: ctx.union(vec![
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.param(4)]),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.opaque(tr("timer", "tref", 0), vec![]),
@@ -480,9 +480,9 @@ fn build_send_after_3(ctx: &TypeCtx) -> Signature {
 fn build_send_interval_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.user_type(tr("timer", "time", 0), vec![]), ctx.any()],
+            args: vec![ctx.user_type(tr("timer", "time", 0), vec![]), ctx.param(1)],
             ret: ctx.union(vec![
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.param(3)]),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.opaque(tr("timer", "tref", 0), vec![]),
@@ -503,10 +503,10 @@ fn build_send_interval_3(ctx: &TypeCtx) -> Signature {
                     ctx.pid(),
                     ctx.tuple(vec![ctx.atom_any(), ctx.atom_any()]),
                 ]),
-                ctx.any(),
+                ctx.param(2),
             ],
             ret: ctx.union(vec![
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.param(4)]),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.opaque(tr("timer", "tref", 0), vec![]),
@@ -562,7 +562,7 @@ fn build_tc_1(ctx: &TypeCtx) -> Signature {
                     low: IntBound::NegInf,
                     high: IntBound::PosInf,
                 }),
-                ctx.any(),
+                ctx.param(2),
             ]),
         }],
     }
@@ -579,7 +579,7 @@ fn build_tc_2(ctx: &TypeCtx) -> Signature {
                         low: IntBound::NegInf,
                         high: IntBound::PosInf,
                     }),
-                    ctx.any(),
+                    ctx.param(3),
                 ]),
             },
             SigClause {
@@ -592,7 +592,7 @@ fn build_tc_2(ctx: &TypeCtx) -> Signature {
                         low: IntBound::NegInf,
                         high: IntBound::PosInf,
                     }),
-                    ctx.any(),
+                    ctx.param(3),
                 ]),
             },
         ],
@@ -610,7 +610,7 @@ fn build_tc_3(ctx: &TypeCtx) -> Signature {
                         low: IntBound::NegInf,
                         high: IntBound::PosInf,
                     }),
-                    ctx.any(),
+                    ctx.param(4),
                 ]),
             },
             SigClause {
@@ -624,7 +624,7 @@ fn build_tc_3(ctx: &TypeCtx) -> Signature {
                         low: IntBound::NegInf,
                         high: IntBound::PosInf,
                     }),
-                    ctx.any(),
+                    ctx.param(4),
                 ]),
             },
         ],
@@ -646,7 +646,7 @@ fn build_tc_4(ctx: &TypeCtx) -> Signature {
                     low: IntBound::NegInf,
                     high: IntBound::PosInf,
                 }),
-                ctx.any(),
+                ctx.param(5),
             ]),
         }],
     }

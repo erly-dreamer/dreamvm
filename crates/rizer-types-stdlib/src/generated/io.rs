@@ -282,7 +282,7 @@ fn build_getopts_0(ctx: &TypeCtx) -> Signature {
             args: vec![],
             ret: ctx.union(vec![
                 ctx.proper_list(ctx.user_type(tr("io", "getopt", 0), vec![])),
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.param(0)]),
             ]),
         }],
     }
@@ -295,7 +295,7 @@ fn build_getopts_1(ctx: &TypeCtx) -> Signature {
             args: vec![ctx.user_type(tr("io", "device", 0), vec![])],
             ret: ctx.union(vec![
                 ctx.proper_list(ctx.user_type(tr("io", "getopt", 0), vec![])),
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.param(1)]),
             ]),
         }],
     }
@@ -741,7 +741,7 @@ fn build_setopts_1(ctx: &TypeCtx) -> Signature {
             args: vec![ctx.proper_list(ctx.user_type(tr("io", "setopt", 0), vec![]))],
             ret: ctx.union(vec![
                 ctx.atom_lit(a("ok")),
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.param(1)]),
             ]),
         }],
     }
@@ -757,7 +757,7 @@ fn build_setopts_2(ctx: &TypeCtx) -> Signature {
             ],
             ret: ctx.union(vec![
                 ctx.atom_lit(a("ok")),
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.param(2)]),
             ]),
         }],
     }
@@ -767,7 +767,7 @@ fn build_setopts_2(ctx: &TypeCtx) -> Signature {
 fn build_write_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.any()],
+            args: vec![ctx.param(0)],
             ret: ctx.atom_lit(a("ok")),
         }],
     }
@@ -777,7 +777,7 @@ fn build_write_1(ctx: &TypeCtx) -> Signature {
 fn build_write_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.user_type(tr("io", "device", 0), vec![]), ctx.any()],
+            args: vec![ctx.user_type(tr("io", "device", 0), vec![]), ctx.param(1)],
             ret: ctx.atom_lit(a("ok")),
         }],
     }

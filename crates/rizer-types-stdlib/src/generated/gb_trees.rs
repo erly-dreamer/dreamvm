@@ -323,12 +323,12 @@ fn build_take_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![
-                ctx.any(),
-                ctx.opaque(tr("gb_trees", "tree", 2), vec![ctx.any(), ctx.any()]),
+                ctx.param(2),
+                ctx.opaque(tr("gb_trees", "tree", 2), vec![ctx.param(2), ctx.any()]),
             ],
             ret: ctx.tuple(vec![
-                ctx.any(),
-                ctx.opaque(tr("gb_trees", "tree", 2), vec![ctx.any(), ctx.any()]),
+                ctx.param(3),
+                ctx.opaque(tr("gb_trees", "tree", 2), vec![ctx.param(2), ctx.any()]),
             ]),
         }],
     }
@@ -339,14 +339,14 @@ fn build_take_any_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![
-                ctx.any(),
-                ctx.opaque(tr("gb_trees", "tree", 2), vec![ctx.any(), ctx.any()]),
+                ctx.param(2),
+                ctx.opaque(tr("gb_trees", "tree", 2), vec![ctx.param(2), ctx.any()]),
             ],
             ret: ctx.union(vec![
                 ctx.atom_lit(a("error")),
                 ctx.tuple(vec![
-                    ctx.any(),
-                    ctx.opaque(tr("gb_trees", "tree", 2), vec![ctx.any(), ctx.any()]),
+                    ctx.param(3),
+                    ctx.opaque(tr("gb_trees", "tree", 2), vec![ctx.param(2), ctx.any()]),
                 ]),
             ]),
         }],

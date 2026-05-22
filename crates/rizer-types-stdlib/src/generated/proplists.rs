@@ -25,7 +25,7 @@ fn tr(module: &str, name: &str, arity: u8) -> rizer_symbols::TypeRef {
 fn build_append_values_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.any(), ctx.proper_list(ctx.any())],
+            args: vec![ctx.param(0), ctx.proper_list(ctx.any())],
             ret: ctx.proper_list(ctx.any()),
         }],
     }
@@ -45,7 +45,7 @@ fn build_compact_1(ctx: &TypeCtx) -> Signature {
 fn build_delete_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.any(), ctx.proper_list(ctx.any())],
+            args: vec![ctx.param(0), ctx.proper_list(ctx.any())],
             ret: ctx.proper_list(ctx.any()),
         }],
     }
@@ -73,10 +73,10 @@ fn build_from_map_1(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![ctx.map_with_shape(MapShape {
                 required: vec![],
-                optional: vec![(ctx.any(), ctx.any())],
+                optional: vec![(ctx.param(2), ctx.param(3))],
                 rest: None,
             })],
-            ret: ctx.proper_list(ctx.tuple(vec![ctx.any(), ctx.any()])),
+            ret: ctx.proper_list(ctx.tuple(vec![ctx.param(2), ctx.param(3)])),
         }],
     }
 }
@@ -85,7 +85,7 @@ fn build_from_map_1(ctx: &TypeCtx) -> Signature {
 fn build_get_all_values_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.any(), ctx.proper_list(ctx.any())],
+            args: vec![ctx.param(0), ctx.proper_list(ctx.any())],
             ret: ctx.proper_list(ctx.any()),
         }],
     }
@@ -95,7 +95,7 @@ fn build_get_all_values_2(ctx: &TypeCtx) -> Signature {
 fn build_get_bool_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.any(), ctx.proper_list(ctx.any())],
+            args: vec![ctx.param(0), ctx.proper_list(ctx.any())],
             ret: ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
         }],
     }
@@ -115,7 +115,7 @@ fn build_get_keys_1(ctx: &TypeCtx) -> Signature {
 fn build_get_value_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.any(), ctx.proper_list(ctx.any())],
+            args: vec![ctx.param(0), ctx.proper_list(ctx.any())],
             ret: ctx.any(),
         }],
     }
@@ -125,7 +125,7 @@ fn build_get_value_2(ctx: &TypeCtx) -> Signature {
 fn build_get_value_3(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.any(), ctx.proper_list(ctx.any()), ctx.any()],
+            args: vec![ctx.param(0), ctx.proper_list(ctx.any()), ctx.param(2)],
             ret: ctx.any(),
         }],
     }
@@ -135,7 +135,7 @@ fn build_get_value_3(ctx: &TypeCtx) -> Signature {
 fn build_is_defined_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.any(), ctx.proper_list(ctx.any())],
+            args: vec![ctx.param(0), ctx.proper_list(ctx.any())],
             ret: ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
         }],
     }
@@ -145,7 +145,7 @@ fn build_is_defined_2(ctx: &TypeCtx) -> Signature {
 fn build_lookup_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.any(), ctx.proper_list(ctx.any())],
+            args: vec![ctx.param(0), ctx.proper_list(ctx.any())],
             ret: ctx.union(vec![ctx.atom_lit(a("none")), ctx.tuple_any()]),
         }],
     }
@@ -155,7 +155,7 @@ fn build_lookup_2(ctx: &TypeCtx) -> Signature {
 fn build_lookup_all_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.any(), ctx.proper_list(ctx.any())],
+            args: vec![ctx.param(0), ctx.proper_list(ctx.any())],
             ret: ctx.proper_list(ctx.tuple_any()),
         }],
     }
@@ -204,7 +204,7 @@ fn build_property_1(ctx: &TypeCtx) -> Signature {
 fn build_property_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.any(), ctx.any()],
+            args: vec![ctx.param(0), ctx.param(1)],
             ret: ctx.union(vec![ctx.atom_any(), ctx.tuple(vec![ctx.any(), ctx.any()])]),
         }],
     }
@@ -228,7 +228,7 @@ fn build_substitute_aliases_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![
-                ctx.proper_list(ctx.tuple(vec![ctx.any(), ctx.any()])),
+                ctx.proper_list(ctx.tuple(vec![ctx.param(1), ctx.param(1)])),
                 ctx.proper_list(ctx.any()),
             ],
             ret: ctx.proper_list(ctx.any()),
@@ -241,7 +241,7 @@ fn build_substitute_negations_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![
-                ctx.proper_list(ctx.tuple(vec![ctx.any(), ctx.any()])),
+                ctx.proper_list(ctx.tuple(vec![ctx.param(1), ctx.param(2)])),
                 ctx.proper_list(ctx.any()),
             ],
             ret: ctx.proper_list(ctx.any()),
@@ -257,8 +257,8 @@ fn build_to_map_1(ctx: &TypeCtx) -> Signature {
             ret: ctx.map_with_shape(MapShape {
                 required: vec![],
                 optional: vec![
-                    (ctx.any(), ctx.any()),
                     (ctx.atom_any(), ctx.atom_lit(a("true"))),
+                    (ctx.param(3), ctx.param(4)),
                 ],
                 rest: None,
             }),

@@ -928,7 +928,7 @@ fn build_path_script_2(ctx: &TypeCtx) -> Signature {
                 ]),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
-                    ctx.any(),
+                    ctx.param(2),
                     ctx.user_type(tr("file", "filename_all", 0), vec![]),
                 ]),
             ]),
@@ -965,7 +965,7 @@ fn build_path_script_3(ctx: &TypeCtx) -> Signature {
                 ]),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
-                    ctx.any(),
+                    ctx.param(3),
                     ctx.user_type(tr("file", "filename_all", 0), vec![]),
                 ]),
             ]),
@@ -1451,7 +1451,7 @@ fn build_script_1(ctx: &TypeCtx) -> Signature {
                         ctx.user_type(tr("file", "posix", 0), vec![]),
                     ]),
                 ]),
-                ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.any()]),
+                ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.param(1)]),
             ]),
         }],
     }
@@ -1483,7 +1483,7 @@ fn build_script_2(ctx: &TypeCtx) -> Signature {
                         ctx.user_type(tr("file", "posix", 0), vec![]),
                     ]),
                 ]),
-                ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.any()]),
+                ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.param(2)]),
             ]),
         }],
     }

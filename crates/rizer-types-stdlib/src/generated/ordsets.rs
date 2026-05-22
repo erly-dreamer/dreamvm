@@ -42,7 +42,7 @@ fn build_del_element_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![
-                ctx.any(),
+                ctx.param(0),
                 ctx.user_type(tr("ordsets", "ordset", 1), vec![ctx.param(3)]),
             ],
             ret: ctx.user_type(tr("ordsets", "ordset", 1), vec![ctx.param(3)]),
@@ -94,10 +94,10 @@ fn build_fold_3(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![
                 ctx.function(vec![ctx.param(4), ctx.any()], ctx.any()),
-                ctx.any(),
+                ctx.param(2),
                 ctx.user_type(tr("ordsets", "ordset", 1), vec![ctx.param(4)]),
             ],
-            ret: ctx.any(),
+            ret: ctx.param(3),
         }],
     }
 }
@@ -156,7 +156,7 @@ fn build_is_element_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![
-                ctx.any(),
+                ctx.param(0),
                 ctx.user_type(tr("ordsets", "ordset", 1), vec![ctx.any()]),
             ],
             ret: ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
@@ -191,7 +191,7 @@ fn build_is_equal_2(ctx: &TypeCtx) -> Signature {
 fn build_is_set_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.any()],
+            args: vec![ctx.param(0)],
             ret: ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
         }],
     }

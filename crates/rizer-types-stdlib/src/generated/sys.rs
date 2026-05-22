@@ -28,12 +28,12 @@ fn build_change_code_4(ctx: &TypeCtx) -> Signature {
             args: vec![
                 ctx.user_type(tr("sys", "name", 0), vec![]),
                 ctx.atom_any(),
-                ctx.any(),
-                ctx.any(),
+                ctx.param(2),
+                ctx.param(3),
             ],
             ret: ctx.union(vec![
                 ctx.atom_lit(a("ok")),
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.param(4)]),
             ]),
         }],
     }
@@ -46,8 +46,8 @@ fn build_change_code_5(ctx: &TypeCtx) -> Signature {
             args: vec![
                 ctx.user_type(tr("sys", "name", 0), vec![]),
                 ctx.atom_any(),
-                ctx.any(),
-                ctx.any(),
+                ctx.param(2),
+                ctx.param(3),
                 ctx.union(vec![
                     ctx.atom_lit(a("infinity")),
                     ctx.int_range(IntRange {
@@ -58,7 +58,7 @@ fn build_change_code_5(ctx: &TypeCtx) -> Signature {
             ],
             ret: ctx.union(vec![
                 ctx.atom_lit(a("ok")),
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.param(5)]),
             ]),
         }],
     }
@@ -81,7 +81,7 @@ fn build_get_debug_3(ctx: &TypeCtx) -> Signature {
             args: vec![
                 ctx.union(vec![ctx.atom_lit(a("log")), ctx.atom_lit(a("statistics"))]),
                 ctx.proper_list(ctx.opaque(tr("sys", "dbg_opt", 0), vec![])),
-                ctx.any(),
+                ctx.param(2),
             ],
             ret: ctx.any(),
         }],
@@ -103,7 +103,7 @@ fn build_get_state_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![ctx.user_type(tr("sys", "name", 0), vec![])],
-            ret: ctx.any(),
+            ret: ctx.param(1),
         }],
     }
 }
@@ -122,7 +122,7 @@ fn build_get_state_2(ctx: &TypeCtx) -> Signature {
                     }),
                 ]),
             ],
-            ret: ctx.any(),
+            ret: ctx.param(2),
         }],
     }
 }
@@ -136,7 +136,7 @@ fn build_get_status_1(ctx: &TypeCtx) -> Signature {
                 ctx.atom_lit(a("status")),
                 ctx.pid(),
                 ctx.tuple(vec![ctx.atom_lit(a("module")), ctx.atom_any()]),
-                ctx.proper_list(ctx.any()),
+                ctx.proper_list(ctx.param(2)),
             ]),
         }],
     }
@@ -160,7 +160,7 @@ fn build_get_status_2(ctx: &TypeCtx) -> Signature {
                 ctx.atom_lit(a("status")),
                 ctx.pid(),
                 ctx.tuple(vec![ctx.atom_lit(a("module")), ctx.atom_any()]),
-                ctx.proper_list(ctx.any()),
+                ctx.proper_list(ctx.param(3)),
             ]),
         }],
     }
@@ -173,7 +173,7 @@ fn build_handle_debug_4(ctx: &TypeCtx) -> Signature {
             args: vec![
                 ctx.proper_list(ctx.opaque(tr("sys", "dbg_opt", 0), vec![])),
                 ctx.user_type(tr("sys", "format_fun", 0), vec![]),
-                ctx.any(),
+                ctx.param(2),
                 ctx.user_type(tr("sys", "system_event", 0), vec![]),
             ],
             ret: ctx.proper_list(ctx.opaque(tr("sys", "dbg_opt", 0), vec![])),
@@ -186,12 +186,12 @@ fn build_handle_system_msg_6(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![
-                ctx.any(),
+                ctx.param(0),
                 ctx.tuple(vec![ctx.pid(), ctx.any()]),
                 ctx.pid(),
                 ctx.atom_any(),
                 ctx.proper_list(ctx.opaque(tr("sys", "dbg_opt", 0), vec![])),
-                ctx.any(),
+                ctx.param(5),
             ],
             ret: ctx.none(),
         }],
@@ -206,13 +206,13 @@ fn build_install_2(ctx: &TypeCtx) -> Signature {
                 ctx.user_type(tr("sys", "name", 0), vec![]),
                 ctx.union(vec![
                     ctx.tuple(vec![
-                        ctx.any(),
+                        ctx.param(2),
                         ctx.user_type(tr("sys", "dbg_fun", 0), vec![]),
-                        ctx.any(),
+                        ctx.param(4),
                     ]),
                     ctx.tuple(vec![
                         ctx.user_type(tr("sys", "dbg_fun", 0), vec![]),
-                        ctx.any(),
+                        ctx.param(4),
                     ]),
                 ]),
             ],
@@ -229,13 +229,13 @@ fn build_install_3(ctx: &TypeCtx) -> Signature {
                 ctx.user_type(tr("sys", "name", 0), vec![]),
                 ctx.union(vec![
                     ctx.tuple(vec![
-                        ctx.any(),
+                        ctx.param(2),
                         ctx.user_type(tr("sys", "dbg_fun", 0), vec![]),
-                        ctx.any(),
+                        ctx.param(4),
                     ]),
                     ctx.tuple(vec![
                         ctx.user_type(tr("sys", "dbg_fun", 0), vec![]),
-                        ctx.any(),
+                        ctx.param(4),
                     ]),
                 ]),
                 ctx.union(vec![
@@ -414,7 +414,13 @@ fn build_print_log_1(ctx: &TypeCtx) -> Signature {
 fn build_remove_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.user_type(tr("sys", "name", 0), vec![]), ctx.any()],
+            args: vec![
+                ctx.user_type(tr("sys", "name", 0), vec![]),
+                ctx.union(vec![
+                    ctx.param(2),
+                    ctx.user_type(tr("sys", "dbg_fun", 0), vec![]),
+                ]),
+            ],
             ret: ctx.atom_lit(a("ok")),
         }],
     }
@@ -426,7 +432,10 @@ fn build_remove_3(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![
                 ctx.user_type(tr("sys", "name", 0), vec![]),
-                ctx.any(),
+                ctx.union(vec![
+                    ctx.param(2),
+                    ctx.user_type(tr("sys", "dbg_fun", 0), vec![]),
+                ]),
                 ctx.union(vec![
                     ctx.atom_lit(a("infinity")),
                     ctx.int_range(IntRange {
@@ -448,7 +457,7 @@ fn build_replace_state_2(ctx: &TypeCtx) -> Signature {
                 ctx.user_type(tr("sys", "name", 0), vec![]),
                 ctx.function(vec![ctx.any()], ctx.any()),
             ],
-            ret: ctx.any(),
+            ret: ctx.param(2),
         }],
     }
 }
@@ -468,7 +477,7 @@ fn build_replace_state_3(ctx: &TypeCtx) -> Signature {
                     }),
                 ]),
             ],
-            ret: ctx.any(),
+            ret: ctx.param(3),
         }],
     }
 }
@@ -654,7 +663,7 @@ fn build_suspend_2(ctx: &TypeCtx) -> Signature {
 fn build_terminate_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.user_type(tr("sys", "name", 0), vec![]), ctx.any()],
+            args: vec![ctx.user_type(tr("sys", "name", 0), vec![]), ctx.param(1)],
             ret: ctx.atom_lit(a("ok")),
         }],
     }
@@ -666,7 +675,7 @@ fn build_terminate_3(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![
                 ctx.user_type(tr("sys", "name", 0), vec![]),
-                ctx.any(),
+                ctx.param(1),
                 ctx.union(vec![
                     ctx.atom_lit(a("infinity")),
                     ctx.int_range(IntRange {

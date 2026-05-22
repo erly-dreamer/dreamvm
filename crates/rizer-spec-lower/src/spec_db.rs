@@ -11,8 +11,11 @@
 //!    lowered argument types and return type. A `when V :: Bound`
 //!    constraint declares the type of `V`; the bound is lowered and
 //!    substituted into the args / return so the constrained structure
-//!    survives. Free element variables inside a bound (e.g. `T` in
-//!    `A :: [T]`) stay `Param`s -- real parametric polymorphism.
+//!    survives. Variables that are genuinely polymorphic -- a free element
+//!    variable inside a bound (`T` in `A :: [T]`) or a constraint variable
+//!    bound to the top type (`A :: term()`) -- stay `Param`s, so declared
+//!    parametric polymorphism (`lists:map` => `(fun((A)->B), [A]) -> [B]`)
+//!    is preserved rather than flattened to `any()`.
 //!
 //! Local type references inside a body / spec resolve against the
 //! enclosing module: an unrecognised local `Call` lowers to a
@@ -258,20 +261,24 @@ fn lower_clauses(ctx: &TypeCtx, clauses: &[FunctionType], local: &LocalScope) ->
 ///    bound like `[T]` lowers `T` to a fresh `Param` rather than `any()`,
 ///    and so a bound can reference a variable another constraint binds).
 /// 2. Lower each constraint bound `B` against that scope, recording
-///    `map[ParamId(V)] = lowered(B)`.
+///    `map[ParamId(V)] = lowered(B)` -- UNLESS `B` is the top type
+///    (`term()` / `any()`), in which case `V` is a genuine
+///    universally-quantified type variable, not an alias for a concrete
+///    type, so it is left out of `map` and stays a `Param`.
 /// 3. Lower the clause's args / return against the same scope (constrained
 ///    variables resolve to their `Param`s).
 /// 4. Substitute the constraint bounds into the args / return, applied to
 ///    a fixpoint so constraint chains (`A :: [B], B :: integer()`) fully
 ///    resolve.
 ///
-/// A free type variable inside a constraint bound (e.g. `T` in
-/// `A :: [T], B :: [T]`) is bound to its own `Param` and has no entry in
-/// `map`, so the substitution leaves it intact -- real parametric
-/// polymorphism. (A bare variable named in the args / return with no
-/// `when` constraint at all is unbound and lowers to `any()`, the
-/// lowerer's pre-existing treatment of a stray spec variable; the bug fix
-/// does not change that.)
+/// This preserves declared parametric polymorphism. Both a free variable
+/// inside a bound (`T` in `A :: [T], B :: [T]`) and a top-bound constraint
+/// variable (`A`/`B` in `lists:map`'s `A :: term(), B :: term()`) stay
+/// `Param`s, so `lists:map/2` lowers to `(fun((A) -> B), [A]) -> [B]` and
+/// `reverse/1` to `([T]) -> [T]` (linked), not the lossy all-`any()` form.
+/// (A bare variable in the args / return with no `when` constraint at all
+/// is still unbound and lowers to `any()` -- preserving polymorphism for
+/// the constraint-free spec style is a separate, not-yet-done step.)
 fn lower_clause(ctx: &TypeCtx, clause: &FunctionType, local: &LocalScope) -> LoweredClause {
     // Pass 1a: bind each constrained variable name to a ParamId.
     let mut scope = TypeParamScope::new();
@@ -298,7 +305,20 @@ fn lower_clause(ctx: &TypeCtx, clause: &FunctionType, local: &LocalScope) -> Low
         ) && let Some(id) = scope.lookup(name)
         {
             let bound_ty = lower_type_expr_in(ctx, bound, &scope, local);
-            map.insert(id, bound_ty);
+            // A constraint var bound to the top type (`X :: term()` /
+            // `X :: any()`) is a genuine universally-quantified type
+            // variable, not an alias for a concrete type. Keep it as its
+            // `Param` -- do not substitute it away -- so declared parametric
+            // polymorphism survives: `lists:map(Fun, List1) -> List2 when
+            // Fun :: fun((A) -> B), List1 :: [A], List2 :: [B], A :: term(),
+            // B :: term()` lowers to `(fun((A) -> B), [A]) -> [B]` with `A`,
+            // `B` linking domain/element/result, not the lossy
+            // `(fun((any()) -> any()), [any()]) -> [any()]`. Substituting a
+            // non-top bound (`X :: integer()`) still happens: there the var
+            // *is* an alias for that concrete type.
+            if bound_ty != ctx.any() {
+                map.insert(id, bound_ty);
+            }
         }
     }
 
@@ -628,6 +648,40 @@ mod tests {
         assert!(is_subtype(&ctx, ctx.integer(), clause.args[0]));
         assert!(is_subtype(&ctx, clause.ret, ctx.integer()));
         assert!(is_subtype(&ctx, ctx.integer(), clause.ret));
+    }
+
+    #[test]
+    fn top_bound_constraint_var_stays_polymorphic_and_linked() {
+        let ctx = TypeCtx::new();
+        // -spec f(X) -> Y when X :: list(T), Y :: list(T), T :: term().
+        // `T :: term()` is the top type, so T is a genuine type variable:
+        // it stays a Param rather than flattening to any(), and the shared
+        // T links arg and return. The result is `([T]) -> [T]`, NOT the
+        // lossy `([any()]) -> [any()]`.
+        let db = build(vec![spec_form_when(
+            "f",
+            vec![var("X")],
+            var("Y"),
+            vec![
+                constraint("X", local_call("list", vec![var("T")])),
+                constraint("Y", local_call("list", vec![var("T")])),
+                constraint("T", builtin("term")),
+            ],
+        )]);
+        let lowered = lower_spec_db(&ctx, &db);
+        let clause = &only_spec(&lowered, "f", 1).clauses[0];
+
+        // Arg and return are the SAME type (linked through T).
+        let arg = clause.args[0];
+        assert!(is_subtype(&ctx, arg, clause.ret) && is_subtype(&ctx, clause.ret, arg));
+        // Polymorphic, not flattened: the element is a Param, so the list
+        // is NOT equal to proper_list(any()).
+        let list_any = ctx.proper_list(ctx.any());
+        let same = is_subtype(&ctx, arg, list_any) && is_subtype(&ctx, list_any, arg);
+        assert!(
+            !same,
+            "T must stay a Param, not collapse the list to [any()]"
+        );
     }
 
     #[test]

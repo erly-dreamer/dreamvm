@@ -92,7 +92,7 @@ fn build_check_response_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![
-                ctx.any(),
+                ctx.param(0),
                 ctx.opaque(tr("gen_statem", "request_id", 0), vec![]),
             ],
             ret: ctx.union(vec![
@@ -115,7 +115,7 @@ fn build_check_response_3(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![
-                ctx.any(),
+                ctx.param(0),
                 ctx.opaque(tr("gen_statem", "request_id_collection", 0), vec![]),
                 ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
             ],

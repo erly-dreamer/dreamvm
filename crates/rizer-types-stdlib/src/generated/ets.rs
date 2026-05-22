@@ -45,7 +45,7 @@ fn build_delete_1(ctx: &TypeCtx) -> Signature {
 fn build_delete_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.user_type(tr("ets", "table", 0), vec![]), ctx.any()],
+            args: vec![ctx.user_type(tr("ets", "table", 0), vec![]), ctx.param(1)],
             ret: ctx.atom_lit(a("true")),
         }],
     }
@@ -80,7 +80,7 @@ fn build_file2tab_1(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![ctx.user_type(tr("file", "name", 0), vec![])],
             ret: ctx.union(vec![
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.param(2)]),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.user_type(tr("ets", "table", 0), vec![]),
@@ -102,7 +102,7 @@ fn build_file2tab_2(ctx: &TypeCtx) -> Signature {
                 ])),
             ],
             ret: ctx.union(vec![
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.param(4)]),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.user_type(tr("ets", "table", 0), vec![]),
@@ -117,7 +117,7 @@ fn build_first_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![ctx.user_type(tr("ets", "table", 0), vec![])],
-            ret: ctx.any(),
+            ret: ctx.union(vec![ctx.atom_lit(a("$end_of_table")), ctx.param(1)]),
         }],
     }
 }
@@ -129,7 +129,7 @@ fn build_first_lookup_1(ctx: &TypeCtx) -> Signature {
             args: vec![ctx.user_type(tr("ets", "table", 0), vec![])],
             ret: ctx.union(vec![
                 ctx.atom_lit(a("$end_of_table")),
-                ctx.tuple(vec![ctx.any(), ctx.proper_list(ctx.tuple_any())]),
+                ctx.tuple(vec![ctx.param(1), ctx.proper_list(ctx.tuple_any())]),
             ]),
         }],
     }
@@ -140,11 +140,11 @@ fn build_foldl_3(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![
-                ctx.function(vec![ctx.any(), ctx.any()], ctx.any()),
-                ctx.any(),
+                ctx.function(vec![ctx.any(), ctx.param(4)], ctx.param(5)),
+                ctx.param(2),
                 ctx.user_type(tr("ets", "table", 0), vec![]),
             ],
-            ret: ctx.any(),
+            ret: ctx.param(3),
         }],
     }
 }
@@ -154,11 +154,11 @@ fn build_foldr_3(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![
-                ctx.function(vec![ctx.any(), ctx.any()], ctx.any()),
-                ctx.any(),
+                ctx.function(vec![ctx.any(), ctx.param(4)], ctx.param(5)),
+                ctx.param(2),
                 ctx.user_type(tr("ets", "table", 0), vec![]),
             ],
-            ret: ctx.any(),
+            ret: ctx.param(3),
         }],
     }
 }
@@ -193,7 +193,7 @@ fn build_give_away_3(ctx: &TypeCtx) -> Signature {
             args: vec![
                 ctx.user_type(tr("ets", "table", 0), vec![]),
                 ctx.pid(),
-                ctx.any(),
+                ctx.param(2),
             ],
             ret: ctx.atom_lit(a("true")),
         }],
@@ -363,7 +363,7 @@ fn build_info_2(ctx: &TypeCtx) -> Signature {
                     ctx.atom_lit(a("write_concurrency")),
                 ]),
             ],
-            ret: ctx.any(),
+            ret: ctx.union(vec![ctx.atom_lit(a("undefined")), ctx.param(2)]),
         }],
     }
 }
@@ -376,7 +376,7 @@ fn build_init_table_2(ctx: &TypeCtx) -> Signature {
                 ctx.user_type(tr("ets", "table", 0), vec![]),
                 ctx.function(
                     vec![ctx.union(vec![ctx.atom_lit(a("close")), ctx.atom_lit(a("read"))])],
-                    ctx.any(),
+                    ctx.param(3),
                 ),
             ],
             ret: ctx.atom_lit(a("true")),
@@ -456,7 +456,7 @@ fn build_internal_select_delete_2(ctx: &TypeCtx) -> Signature {
 fn build_is_compiled_ms_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.any()],
+            args: vec![ctx.param(0)],
             ret: ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
         }],
     }
@@ -467,7 +467,7 @@ fn build_last_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![ctx.user_type(tr("ets", "table", 0), vec![])],
-            ret: ctx.any(),
+            ret: ctx.union(vec![ctx.atom_lit(a("$end_of_table")), ctx.param(1)]),
         }],
     }
 }
@@ -479,7 +479,7 @@ fn build_last_lookup_1(ctx: &TypeCtx) -> Signature {
             args: vec![ctx.user_type(tr("ets", "table", 0), vec![])],
             ret: ctx.union(vec![
                 ctx.atom_lit(a("$end_of_table")),
-                ctx.tuple(vec![ctx.any(), ctx.proper_list(ctx.tuple_any())]),
+                ctx.tuple(vec![ctx.param(1), ctx.proper_list(ctx.tuple_any())]),
             ]),
         }],
     }
@@ -489,7 +489,7 @@ fn build_last_lookup_1(ctx: &TypeCtx) -> Signature {
 fn build_lookup_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.user_type(tr("ets", "table", 0), vec![]), ctx.any()],
+            args: vec![ctx.user_type(tr("ets", "table", 0), vec![]), ctx.param(1)],
             ret: ctx.proper_list(ctx.tuple_any()),
         }],
     }
@@ -501,13 +501,13 @@ fn build_lookup_element_3(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![
                 ctx.user_type(tr("ets", "table", 0), vec![]),
-                ctx.any(),
+                ctx.param(1),
                 ctx.int_range(IntRange {
                     low: IntBound::Value(1),
                     high: IntBound::PosInf,
                 }),
             ],
-            ret: ctx.any(),
+            ret: ctx.param(3),
         }],
     }
 }
@@ -518,14 +518,14 @@ fn build_lookup_element_4(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![
                 ctx.user_type(tr("ets", "table", 0), vec![]),
-                ctx.any(),
+                ctx.param(1),
                 ctx.int_range(IntRange {
                     low: IntBound::Value(1),
                     high: IntBound::PosInf,
                 }),
-                ctx.any(),
+                ctx.param(3),
             ],
-            ret: ctx.any(),
+            ret: ctx.union(vec![ctx.param(3), ctx.param(4)]),
         }],
     }
 }
@@ -688,7 +688,7 @@ fn build_match_spec_run_r_3(ctx: &TypeCtx) -> Signature {
 fn build_member_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.user_type(tr("ets", "table", 0), vec![]), ctx.any()],
+            args: vec![ctx.user_type(tr("ets", "table", 0), vec![]), ctx.param(1)],
             ret: ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
         }],
     }
@@ -708,7 +708,7 @@ fn build_new_2(ctx: &TypeCtx) -> Signature {
                         ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
                     ]),
                     ctx.tuple(vec![ctx.atom_lit(a("heir")), ctx.atom_lit(a("none"))]),
-                    ctx.tuple(vec![ctx.atom_lit(a("heir")), ctx.pid(), ctx.any()]),
+                    ctx.tuple(vec![ctx.atom_lit(a("heir")), ctx.pid(), ctx.param(9)]),
                     ctx.tuple(vec![ctx.atom_lit(a("heir")), ctx.pid()]),
                     ctx.tuple(vec![
                         ctx.atom_lit(a("keypos")),
@@ -742,8 +742,8 @@ fn build_new_2(ctx: &TypeCtx) -> Signature {
 fn build_next_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.user_type(tr("ets", "table", 0), vec![]), ctx.any()],
-            ret: ctx.any(),
+            args: vec![ctx.user_type(tr("ets", "table", 0), vec![]), ctx.param(1)],
+            ret: ctx.union(vec![ctx.atom_lit(a("$end_of_table")), ctx.param(2)]),
         }],
     }
 }
@@ -752,10 +752,10 @@ fn build_next_2(ctx: &TypeCtx) -> Signature {
 fn build_next_lookup_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.user_type(tr("ets", "table", 0), vec![]), ctx.any()],
+            args: vec![ctx.user_type(tr("ets", "table", 0), vec![]), ctx.param(1)],
             ret: ctx.union(vec![
                 ctx.atom_lit(a("$end_of_table")),
-                ctx.tuple(vec![ctx.any(), ctx.proper_list(ctx.tuple_any())]),
+                ctx.tuple(vec![ctx.param(2), ctx.proper_list(ctx.tuple_any())]),
             ]),
         }],
     }
@@ -765,8 +765,8 @@ fn build_next_lookup_2(ctx: &TypeCtx) -> Signature {
 fn build_prev_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.user_type(tr("ets", "table", 0), vec![]), ctx.any()],
-            ret: ctx.any(),
+            args: vec![ctx.user_type(tr("ets", "table", 0), vec![]), ctx.param(1)],
+            ret: ctx.union(vec![ctx.atom_lit(a("$end_of_table")), ctx.param(2)]),
         }],
     }
 }
@@ -775,10 +775,10 @@ fn build_prev_2(ctx: &TypeCtx) -> Signature {
 fn build_prev_lookup_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.user_type(tr("ets", "table", 0), vec![]), ctx.any()],
+            args: vec![ctx.user_type(tr("ets", "table", 0), vec![]), ctx.param(1)],
             ret: ctx.union(vec![
                 ctx.atom_lit(a("$end_of_table")),
-                ctx.tuple(vec![ctx.any(), ctx.proper_list(ctx.tuple_any())]),
+                ctx.tuple(vec![ctx.param(2), ctx.proper_list(ctx.tuple_any())]),
             ]),
         }],
     }
@@ -828,7 +828,7 @@ fn build_select_1(ctx: &TypeCtx) -> Signature {
             ret: ctx.union(vec![
                 ctx.atom_lit(a("$end_of_table")),
                 ctx.tuple(vec![
-                    ctx.proper_list(ctx.any()),
+                    ctx.proper_list(ctx.param(0)),
                     ctx.user_type(tr("ets", "continuation", 0), vec![]),
                 ]),
             ]),
@@ -844,7 +844,7 @@ fn build_select_2(ctx: &TypeCtx) -> Signature {
                 ctx.user_type(tr("ets", "table", 0), vec![]),
                 ctx.user_type(tr("ets", "match_spec", 0), vec![]),
             ],
-            ret: ctx.proper_list(ctx.any()),
+            ret: ctx.proper_list(ctx.param(2)),
         }],
     }
 }
@@ -864,7 +864,7 @@ fn build_select_3(ctx: &TypeCtx) -> Signature {
             ret: ctx.union(vec![
                 ctx.atom_lit(a("$end_of_table")),
                 ctx.tuple(vec![
-                    ctx.proper_list(ctx.any()),
+                    ctx.proper_list(ctx.param(3)),
                     ctx.user_type(tr("ets", "continuation", 0), vec![]),
                 ]),
             ]),
@@ -928,7 +928,7 @@ fn build_select_reverse_1(ctx: &TypeCtx) -> Signature {
             ret: ctx.union(vec![
                 ctx.atom_lit(a("$end_of_table")),
                 ctx.tuple(vec![
-                    ctx.proper_list(ctx.any()),
+                    ctx.proper_list(ctx.param(1)),
                     ctx.user_type(tr("ets", "continuation", 0), vec![]),
                 ]),
             ]),
@@ -944,7 +944,7 @@ fn build_select_reverse_2(ctx: &TypeCtx) -> Signature {
                 ctx.user_type(tr("ets", "table", 0), vec![]),
                 ctx.user_type(tr("ets", "match_spec", 0), vec![]),
             ],
-            ret: ctx.proper_list(ctx.any()),
+            ret: ctx.proper_list(ctx.param(2)),
         }],
     }
 }
@@ -964,7 +964,7 @@ fn build_select_reverse_3(ctx: &TypeCtx) -> Signature {
             ret: ctx.union(vec![
                 ctx.atom_lit(a("$end_of_table")),
                 ctx.tuple(vec![
-                    ctx.proper_list(ctx.any()),
+                    ctx.proper_list(ctx.param(3)),
                     ctx.user_type(tr("ets", "continuation", 0), vec![]),
                 ]),
             ]),
@@ -981,11 +981,11 @@ fn build_setopts_2(ctx: &TypeCtx) -> Signature {
                 ctx.union(vec![
                     ctx.proper_list(ctx.union(vec![
                         ctx.tuple(vec![ctx.atom_lit(a("heir")), ctx.atom_lit(a("none"))]),
-                        ctx.tuple(vec![ctx.atom_lit(a("heir")), ctx.pid(), ctx.any()]),
+                        ctx.tuple(vec![ctx.atom_lit(a("heir")), ctx.pid(), ctx.param(4)]),
                         ctx.tuple(vec![ctx.atom_lit(a("heir")), ctx.pid()]),
                     ])),
                     ctx.tuple(vec![ctx.atom_lit(a("heir")), ctx.atom_lit(a("none"))]),
-                    ctx.tuple(vec![ctx.atom_lit(a("heir")), ctx.pid(), ctx.any()]),
+                    ctx.tuple(vec![ctx.atom_lit(a("heir")), ctx.pid(), ctx.param(4)]),
                     ctx.tuple(vec![ctx.atom_lit(a("heir")), ctx.pid()]),
                 ]),
             ],
@@ -1023,7 +1023,7 @@ fn build_tab2file_2(ctx: &TypeCtx) -> Signature {
             ],
             ret: ctx.union(vec![
                 ctx.atom_lit(a("ok")),
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.param(2)]),
             ]),
         }],
     }
@@ -1052,7 +1052,7 @@ fn build_tab2file_3(ctx: &TypeCtx) -> Signature {
             ],
             ret: ctx.union(vec![
                 ctx.atom_lit(a("ok")),
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.param(5)]),
             ]),
         }],
     }
@@ -1074,7 +1074,7 @@ fn build_tabfile_info_1(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![ctx.user_type(tr("file", "name", 0), vec![])],
             ret: ctx.union(vec![
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.param(6)]),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.proper_list(ctx.union(vec![
@@ -1215,7 +1215,7 @@ fn build_table_2(ctx: &TypeCtx) -> Signature {
 fn build_take_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.user_type(tr("ets", "table", 0), vec![]), ctx.any()],
+            args: vec![ctx.user_type(tr("ets", "table", 0), vec![]), ctx.param(1)],
             ret: ctx.proper_list(ctx.tuple_any()),
         }],
     }
@@ -1240,7 +1240,7 @@ fn build_test_ms_2(ctx: &TypeCtx) -> Signature {
                         })),
                     ])),
                 ]),
-                ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.any()]),
+                ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.param(2)]),
             ]),
         }],
     }
@@ -1265,7 +1265,7 @@ fn build_update_counter_3(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![
                 ctx.user_type(tr("ets", "table", 0), vec![]),
-                ctx.any(),
+                ctx.param(1),
                 ctx.union(vec![
                     ctx.int_range(IntRange {
                         low: IntBound::NegInf,
@@ -1351,7 +1351,7 @@ fn build_update_counter_4(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![
                 ctx.user_type(tr("ets", "table", 0), vec![]),
-                ctx.any(),
+                ctx.param(1),
                 ctx.union(vec![
                     ctx.int_range(IntRange {
                         low: IntBound::NegInf,
@@ -1438,21 +1438,21 @@ fn build_update_element_3(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![
                 ctx.user_type(tr("ets", "table", 0), vec![]),
-                ctx.any(),
+                ctx.param(1),
                 ctx.union(vec![
                     ctx.proper_list(ctx.tuple(vec![
                         ctx.int_range(IntRange {
                             low: IntBound::Value(1),
                             high: IntBound::PosInf,
                         }),
-                        ctx.any(),
+                        ctx.param(4),
                     ])),
                     ctx.tuple(vec![
                         ctx.int_range(IntRange {
                             low: IntBound::Value(1),
                             high: IntBound::PosInf,
                         }),
-                        ctx.any(),
+                        ctx.param(4),
                     ]),
                 ]),
             ],
@@ -1467,21 +1467,21 @@ fn build_update_element_4(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![
                 ctx.user_type(tr("ets", "table", 0), vec![]),
-                ctx.any(),
+                ctx.param(1),
                 ctx.union(vec![
                     ctx.proper_list(ctx.tuple(vec![
                         ctx.int_range(IntRange {
                             low: IntBound::Value(1),
                             high: IntBound::PosInf,
                         }),
-                        ctx.any(),
+                        ctx.param(4),
                     ])),
                     ctx.tuple(vec![
                         ctx.int_range(IntRange {
                             low: IntBound::Value(1),
                             high: IntBound::PosInf,
                         }),
-                        ctx.any(),
+                        ctx.param(4),
                     ]),
                 ]),
                 ctx.tuple_any(),

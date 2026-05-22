@@ -984,7 +984,7 @@ fn build_macro_log_4(ctx: &TypeCtx) -> Signature {
                     ctx.user_type(tr("logger", "location", 0), vec![]),
                     ctx.user_type(tr("logger", "level", 0), vec![]),
                     ctx.user_type(tr("logger", "msg_fun", 0), vec![]),
-                    ctx.any(),
+                    ctx.param(3),
                 ],
                 ret: ctx.atom_lit(a("ok")),
             },
@@ -1011,7 +1011,7 @@ fn build_macro_log_5(ctx: &TypeCtx) -> Signature {
                     ctx.user_type(tr("logger", "location", 0), vec![]),
                     ctx.user_type(tr("logger", "level", 0), vec![]),
                     ctx.user_type(tr("logger", "msg_fun", 0), vec![]),
-                    ctx.any(),
+                    ctx.param(3),
                     ctx.user_type(tr("logger", "metadata", 0), vec![]),
                 ],
                 ret: ctx.atom_lit(a("ok")),
@@ -1249,7 +1249,7 @@ fn build_set_handler_config_3(ctx: &TypeCtx) -> Signature {
                 args: vec![
                     ctx.user_type(tr("logger_handler", "id", 0), vec![]),
                     ctx.atom_lit(a("config")),
-                    ctx.any(),
+                    ctx.param(1),
                 ],
                 ret: ctx.union(vec![
                     ctx.atom_lit(a("ok")),
@@ -1450,7 +1450,7 @@ fn build_update_formatter_config_3(ctx: &TypeCtx) -> Signature {
             args: vec![
                 ctx.user_type(tr("logger_handler", "id", 0), vec![]),
                 ctx.atom_any(),
-                ctx.any(),
+                ctx.param(2),
             ],
             ret: ctx.union(vec![
                 ctx.atom_lit(a("ok")),
@@ -1538,7 +1538,7 @@ fn build_update_handler_config_3(ctx: &TypeCtx) -> Signature {
                 args: vec![
                     ctx.user_type(tr("logger_handler", "id", 0), vec![]),
                     ctx.atom_lit(a("config")),
-                    ctx.any(),
+                    ctx.param(1),
                 ],
                 ret: ctx.union(vec![
                     ctx.atom_lit(a("ok")),

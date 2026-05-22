@@ -893,7 +893,7 @@ fn build_info_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![ctx.user_type(tr("inet", "socket", 0), vec![])],
-            ret: ctx.any(),
+            ret: ctx.param(1),
         }],
     }
 }
@@ -938,7 +938,7 @@ fn build_ipv4_mapped_ipv6_address_1(ctx: &TypeCtx) -> Signature {
 fn build_is_ip_address_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.any()],
+            args: vec![ctx.param(0)],
             ret: ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
         }],
     }
@@ -948,7 +948,7 @@ fn build_is_ip_address_1(ctx: &TypeCtx) -> Signature {
 fn build_is_ipv4_address_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.any()],
+            args: vec![ctx.param(0)],
             ret: ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
         }],
     }
@@ -958,7 +958,7 @@ fn build_is_ipv4_address_1(ctx: &TypeCtx) -> Signature {
 fn build_is_ipv6_address_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.any()],
+            args: vec![ctx.param(0)],
             ret: ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
         }],
     }

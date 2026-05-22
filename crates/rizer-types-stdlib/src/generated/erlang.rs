@@ -2947,8 +2947,8 @@ fn build_make_tuple_3(ctx: &TypeCtx) -> Signature {
 fn build_map_get_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.any(), ctx.user_type(tr("erlang", "map", 0), vec![])],
-            ret: ctx.any(),
+            args: vec![ctx.param(1), ctx.user_type(tr("erlang", "map", 0), vec![])],
+            ret: ctx.param(2),
         }],
     }
 }
