@@ -126,13 +126,19 @@ pub struct ExportedTypesDiff {
 
 The narrow / widen / ambiguous classification rests on the
 set-theoretic lattice from `rizer-types`, lowered via
-`rizer-spec-lower`. One `TypeCtx` is created per `diff_specs`
-call and reused across all clause comparisons (append-only;
-all `Type` indices remain valid). For each clause-pair a shared
-`TypeParamScope` is built by collecting all type-variable names
-from both sides' args and result; this ensures a variable `A` on
-the left lowers to the same `Param(id)` as `A` on the right, so
-reflexive specs compare as `Same`.
+`rizer-spec-lower::lower_type_expr_in_module`. One `TypeCtx` is
+created per `diff_specs` call and reused across all clause
+comparisons (append-only; all `Type` indices remain valid). Each
+side is lowered under its own home module (`SpecDb::module`) so an
+unresolved local user-type reference stays *nominal* (a
+`user_type` ref over its `TypeRef`) instead of widening to
+`any()` -- widening an opaque unknown to the top type would
+fabricate narrow/wide verdicts (`my_type()` is not a supertype of
+`integer()`). For each clause-pair a shared `TypeParamScope` is
+built by collecting all type-variable names from both sides' args
+and result; this ensures a variable `A` on the left lowers to the
+same `Param(id)` as `A` on the right, so reflexive specs compare
+as `Same`.
 
 The lattice handles, without any hard-coded rules:
 

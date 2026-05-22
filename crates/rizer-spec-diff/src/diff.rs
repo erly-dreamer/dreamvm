@@ -8,8 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rizer_erl_ast::{FunctionTypeShape, TypeExpr};
 use rizer_spec::{Callback, Spec, SpecDb, TypeDecl};
-use rizer_spec_lower::{TypeCtx, TypeParamScope, lower_type_expr};
-use rizer_symbols::FunctionRef;
+use rizer_spec_lower::{TypeCtx, TypeParamScope, lower_type_expr_in_module};
+use rizer_symbols::{FunctionRef, ModuleRef};
 use rizer_types::is_subtype as lattice_is_subtype;
 
 use crate::equality::{function_type_eq, type_expr_eq};
@@ -38,7 +38,7 @@ pub(crate) fn diff_specs(left: &SpecDb, right: &SpecDb) -> SpecDiff {
 
     SpecDiff {
         module,
-        functions: diff_functions(&ctx, &left.specs, &right.specs),
+        functions: diff_functions(&ctx, &left.module, &right.module, &left.specs, &right.specs),
         types: diff_types(&left.types, &right.types),
         callbacks: diff_callbacks(&left.callbacks, &right.callbacks),
         optional_callbacks: diff_optional_callbacks(
@@ -75,12 +75,28 @@ enum Comparison {
     Incomparable,
 }
 
-fn compare(ctx: &TypeCtx, scope: &TypeParamScope, left: &TypeExpr, right: &TypeExpr) -> Comparison {
+fn compare(
+    ctx: &TypeCtx,
+    scope: &TypeParamScope,
+    l_module: &ModuleRef,
+    r_module: &ModuleRef,
+    left: &TypeExpr,
+    right: &TypeExpr,
+) -> Comparison {
     if type_expr_eq(left, right) {
         return Comparison::Same;
     }
-    let l_type = lower_type_expr(ctx, left, scope);
-    let r_type = lower_type_expr(ctx, right, scope);
+    // Lower each side under its own module so an unresolved local user-type
+    // reference stays *nominal* (a `user_type` ref over its `TypeRef`)
+    // rather than widening to `any()`. Widening to `any()` would fabricate
+    // narrow/wide verdicts: an opaque unknown is not the top type, and a
+    // body change is `TypeDeclDiff`'s concern. Under the single-module-per-
+    // side contract the two modules are equal, so `my_type()` on both sides
+    // shares one `TypeRef` and compares reflexively `Same`; if they ever
+    // differ it is a cross-module reference and the types are incomparable
+    // (the honest answer).
+    let l_type = lower_type_expr_in_module(ctx, left, scope, l_module);
+    let r_type = lower_type_expr_in_module(ctx, right, scope, r_module);
     let l_in_r = lattice_is_subtype(ctx, l_type, r_type);
     let r_in_l = lattice_is_subtype(ctx, r_type, l_type);
     match (l_in_r, r_in_l) {
@@ -163,6 +179,8 @@ fn collect_var_names<'a>(expr: &'a TypeExpr, names: &mut Vec<&'a str>) {
 
 fn diff_functions(
     ctx: &TypeCtx,
+    l_module: &ModuleRef,
+    r_module: &ModuleRef,
     left: &BTreeMap<FunctionRef, Spec>,
     right: &BTreeMap<FunctionRef, Spec>,
 ) -> BTreeMap<FunctionRef, FunctionSpecDiff> {
@@ -170,7 +188,7 @@ fn diff_functions(
     for (key, l) in left {
         match right.get(key) {
             Some(r) => {
-                out.insert(key.clone(), classify_spec(ctx, l, r));
+                out.insert(key.clone(), classify_spec(ctx, l_module, r_module, l, r));
             }
             None => {
                 out.insert(key.clone(), FunctionSpecDiff::Removed(l.clone()));
@@ -188,7 +206,13 @@ fn diff_functions(
 /// Classify a single (left, right) spec pair. Multi-clause specs
 /// require the same number of clauses in the same order; any other
 /// shape is `Changed`.
-fn classify_spec(ctx: &TypeCtx, left: &Spec, right: &Spec) -> FunctionSpecDiff {
+fn classify_spec(
+    ctx: &TypeCtx,
+    l_module: &ModuleRef,
+    r_module: &ModuleRef,
+    left: &Spec,
+    right: &Spec,
+) -> FunctionSpecDiff {
     if left.clauses.len() != right.clauses.len() {
         return FunctionSpecDiff::Changed {
             left: left.clone(),
@@ -218,7 +242,7 @@ fn classify_spec(ctx: &TypeCtx, left: &Spec, right: &Spec) -> FunctionSpecDiff {
         // does not surface a separate "constraint changed" verdict;
         // alpha-equivalence and constraint-set comparison are scope-doc
         // deferred work.
-        clause_verdicts.push(classify_clause(ctx, l_clause, r_clause));
+        clause_verdicts.push(classify_clause(ctx, l_module, r_module, l_clause, r_clause));
     }
 
     aggregate_clause_verdicts(clause_verdicts, left, right)
@@ -239,6 +263,8 @@ fn classify_spec(ctx: &TypeCtx, left: &Spec, right: &Spec) -> FunctionSpecDiff {
 /// future refinement (see scope-doc open questions).
 fn classify_clause(
     ctx: &TypeCtx,
+    l_module: &ModuleRef,
+    r_module: &ModuleRef,
     l_clause: &rizer_erl_ast::FunctionType,
     r_clause: &rizer_erl_ast::FunctionType,
 ) -> FunctionSpecDiff {
@@ -258,9 +284,16 @@ fn classify_clause(
         .args
         .iter()
         .zip(r_clause.args.iter())
-        .map(|(l, r)| compare(ctx, &scope, l, r))
+        .map(|(l, r)| compare(ctx, &scope, l_module, r_module, l, r))
         .collect();
-    let result_verdict = compare(ctx, &scope, &l_clause.result, &r_clause.result);
+    let result_verdict = compare(
+        ctx,
+        &scope,
+        l_module,
+        r_module,
+        &l_clause.result,
+        &r_clause.result,
+    );
 
     // Any Incomparable on params or result -> Ambiguous.
     if param_verdicts.contains(&Comparison::Incomparable)
@@ -511,6 +544,18 @@ mod tests {
     }
 
     fn builtin(name: &str) -> TypeExpr {
+        TypeExpr::Call {
+            module: None,
+            name: atom(name),
+            args: vec![],
+            anno: Anno::default(),
+        }
+    }
+
+    /// A local (module-qualified-by-context) user-type reference, e.g.
+    /// `my_type()`. Spelled as a no-module `Call`; the diff lowers it under
+    /// the home module so it stays nominal rather than widening to `any()`.
+    fn local_type(name: &str) -> TypeExpr {
         TypeExpr::Call {
             module: None,
             name: atom(name),
@@ -1215,6 +1260,101 @@ mod tests {
             d.functions[&fref("f", 1)],
             FunctionSpecDiff::Unchanged,
             "spec with type variable should compare as Unchanged against itself"
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // Unresolved user-type soundness: an opaque unknown is NOT the top
+    // type. These lock the fix for the regression where unresolved local
+    // user-types collapsed to any() (fabricating narrow/wide verdicts).
+    // -----------------------------------------------------------------
+
+    /// A function whose return spec changed from `my_type()` to
+    /// `other_type()` (two distinct, body-unknown user-types) must be
+    /// `Ambiguous` -- the body change is `TypeDeclDiff`'s concern, not a
+    /// narrow/wide verdict.
+    #[test]
+    fn distinct_unresolved_user_types_are_ambiguous() {
+        let l_spec = spec("f", 0, vec![clause(vec![], local_type("my_type"))]);
+        let r_spec = spec("f", 0, vec![clause(vec![], local_type("other_type"))]);
+        let d = diff_specs(&db_with_spec(l_spec), &db_with_spec(r_spec));
+        assert_eq!(
+            d.functions[&fref("f", 0)],
+            FunctionSpecDiff::Ambiguous,
+            "distinct unknown user-types must be Ambiguous, not Same/Narrower/Wider"
+        );
+    }
+
+    /// `my_type()` vs `integer()`: we do not know `my_type`'s body, so
+    /// claiming the return narrowed or widened would be fabrication. The
+    /// honest verdict is `Ambiguous`.
+    #[test]
+    fn unresolved_user_type_vs_builtin_is_ambiguous() {
+        let l_spec = spec("f", 0, vec![clause(vec![], local_type("my_type"))]);
+        let r_spec = spec("f", 0, vec![clause(vec![], builtin("integer"))]);
+        let d = diff_specs(&db_with_spec(l_spec), &db_with_spec(r_spec));
+        assert_eq!(
+            d.functions[&fref("f", 0)],
+            FunctionSpecDiff::Ambiguous,
+            "unknown user-type vs builtin must be Ambiguous, not Narrower/Wider"
+        );
+
+        // And the flipped direction is symmetric (builtin vs user-type).
+        let l_spec = spec("g", 0, vec![clause(vec![], builtin("integer"))]);
+        let r_spec = spec("g", 0, vec![clause(vec![], local_type("my_type"))]);
+        let d = diff_specs(&db_with_spec(l_spec), &db_with_spec(r_spec));
+        assert_eq!(
+            d.functions[&fref("g", 0)],
+            FunctionSpecDiff::Ambiguous,
+            "builtin vs unknown user-type must be Ambiguous, not Narrower/Wider"
+        );
+    }
+
+    /// The SAME unresolved user-type on both sides is reflexively `Same`
+    /// (one shared `TypeRef`), even though its body is unknown.
+    #[test]
+    fn same_unresolved_user_type_is_unchanged() {
+        let s = spec("f", 0, vec![clause(vec![], local_type("my_type"))]);
+        let d = diff_specs(&db_with_spec(s.clone()), &db_with_spec(s));
+        assert_eq!(
+            d.functions[&fref("f", 0)],
+            FunctionSpecDiff::Unchanged,
+            "identical user-type reference on both sides must be Unchanged"
+        );
+    }
+
+    /// A user-type nested in a tuple alongside a sibling that DID change:
+    /// the user-type position is Ambiguous (unknown body), so the whole
+    /// per-position aggregate is Ambiguous regardless of the sibling's
+    /// otherwise-decidable widening.
+    #[test]
+    fn unresolved_user_type_nested_with_changed_sibling_is_ambiguous() {
+        // Left:  f() -> {my_type(), integer()}.
+        // Right: f() -> {other_type(), any()}.
+        // The first element is two distinct unknown user-types (Ambiguous);
+        // the second element widens integer() -> any() (decidable). The
+        // unknown position dominates.
+        let l_spec = spec(
+            "f",
+            0,
+            vec![clause(
+                vec![],
+                tuple_of(vec![local_type("my_type"), builtin("integer")]),
+            )],
+        );
+        let r_spec = spec(
+            "f",
+            0,
+            vec![clause(
+                vec![],
+                tuple_of(vec![local_type("other_type"), builtin("any")]),
+            )],
+        );
+        let d = diff_specs(&db_with_spec(l_spec), &db_with_spec(r_spec));
+        assert_eq!(
+            d.functions[&fref("f", 0)],
+            FunctionSpecDiff::Ambiguous,
+            "an unknown user-type position must drag the aggregate to Ambiguous"
         );
     }
 }
