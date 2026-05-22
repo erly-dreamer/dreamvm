@@ -210,10 +210,16 @@ even though `Session` already wraps adapter errors via
   (per the live-tests-run-by-default discipline). Spins up `epmd` +
   an OTP node via `OtpFixture`, uses
   `OtpFixture::connect_live_with_retry` with `ClusterLive::probe` as
-  sentinel, exercises every v0.1 method against the live peer. The
-  matching test in `rizer-cluster::tests::realotp` (which manually
-  builds `Session` over a raw `(DistConnection, Rpc)`) is replaced
-  by this one for the I/O-tier coverage; the sans-io tests stay.
+  sentinel, exercises every v0.1 method against the live peer. This
+  validates the I/O-tier path at the *wrapper* entry point;
+  `rizer-cluster::tests::realotp` keeps its own realotp suite, which
+  exercises `Session` over a *raw* `(DistConnection, Rpc)` -- a distinct
+  entry point, so the two are complementary defense-in-depth rather than
+  duplicates. In particular `rizer-cluster`'s
+  `ets_first_keys_against_real_otp_with_companion` (the companion-loaded
+  happy path) stays there and this crate's realotp defers to it for that
+  case (the companion-load `code:load_binary/3` machinery lives at the
+  raw-session layer).
 - Mock-adapter unit tests covering the lifecycle (init, drive,
   close), the error-mapping `From` impls, the `probe` round trip,
   and `RpcTimeout` / `NodeDown` paths via
