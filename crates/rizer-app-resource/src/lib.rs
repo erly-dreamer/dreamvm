@@ -41,7 +41,7 @@ pub mod error;
 
 pub use error::AppResourceError;
 pub use print::render;
-pub use types::{ApiSurface, App, ModCallback, StartPhase, Vsn};
+pub use types::{App, ModCallback, StartPhase, Vsn};
 
 /// Parse a [`rizer_etf::Term`] into a typed [`App`].
 ///

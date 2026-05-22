@@ -11,7 +11,7 @@
 use rizer_etf::Term;
 use rizer_symbols::Atom;
 
-use crate::types::{ApiSurface, App, ModCallback, StartPhase, Vsn};
+use crate::types::{App, ModCallback, StartPhase, Vsn};
 
 // ---------------------------------------------------------------------------
 // Public entry point
@@ -99,13 +99,6 @@ pub fn render(app: &App) -> String {
         sep!();
         out.push_str("  {runtime_dependencies, [");
         push_string_list_inner(&mut out, &app.runtime_dependencies);
-        out.push_str("]}");
-    }
-
-    if !app.api_funs.is_empty() {
-        sep!();
-        out.push_str("  {api_funs, [");
-        push_api_funs_inner(&mut out, &app.api_funs);
         out.push_str("]}");
     }
 
@@ -207,21 +200,6 @@ fn push_string_list_inner(out: &mut String, strings: &[String]) {
     }
 }
 
-fn push_api_funs_inner(out: &mut String, surface: &ApiSurface) {
-    let mut first = true;
-    for (name, arity) in surface.iter() {
-        if !first {
-            out.push_str(", ");
-        }
-        first = false;
-        out.push('{');
-        push_atom(out, name);
-        out.push_str(", ");
-        out.push_str(&arity.to_string());
-        out.push('}');
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Atom printing
 // ---------------------------------------------------------------------------
@@ -271,7 +249,6 @@ fn is_reserved_key(name: &str) -> bool {
             | "start_phases"
             | "included_applications"
             | "runtime_dependencies"
-            | "api_funs"
     )
 }
 

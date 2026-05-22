@@ -80,7 +80,6 @@ mod tests {
             start_phases: None,
             included_applications: vec![],
             runtime_dependencies: vec![],
-            api_funs: rizer_app_resource::ApiSurface::default(),
             other: vec![],
         }
     }
@@ -98,7 +97,6 @@ mod tests {
             start_phases: None,
             included_applications: vec![],
             runtime_dependencies: vec![],
-            api_funs: rizer_app_resource::ApiSurface::default(),
             other: vec![],
         }
     }

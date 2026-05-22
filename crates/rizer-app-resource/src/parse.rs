@@ -8,7 +8,7 @@ use rizer_etf::Term;
 use rizer_symbols::Atom;
 
 use crate::error::AppResourceError;
-use crate::types::{ApiSurface, App, ModCallback, StartPhase, Vsn};
+use crate::types::{App, ModCallback, StartPhase, Vsn};
 
 // ---------------------------------------------------------------------------
 // Public entry points
@@ -75,7 +75,6 @@ fn parse_properties(name: Atom, props: Vec<&Term>) -> Result<App, AppResourceErr
     let mut start_phases: Option<Vec<StartPhase>> = None;
     let mut included_applications: Vec<Atom> = Vec::new();
     let mut runtime_dependencies: Vec<String> = Vec::new();
-    let mut api_funs_pairs: Vec<(Atom, u8)> = Vec::new();
     let mut other: Vec<(Atom, Term)> = Vec::new();
 
     for prop in props {
@@ -126,9 +125,6 @@ fn parse_properties(name: Atom, props: Vec<&Term>) -> Result<App, AppResourceErr
             "runtime_dependencies" => {
                 runtime_dependencies = parse_charlist_list(val, "runtime_dependencies")?;
             }
-            "api_funs" => {
-                api_funs_pairs = parse_api_funs(val)?;
-            }
             _ => {
                 other.push((key, val.clone()));
             }
@@ -147,7 +143,6 @@ fn parse_properties(name: Atom, props: Vec<&Term>) -> Result<App, AppResourceErr
         start_phases,
         included_applications,
         runtime_dependencies,
-        api_funs: ApiSurface::new(api_funs_pairs),
         other,
     })
 }
@@ -398,62 +393,6 @@ fn parse_charlist_list(
                     term_type_name(item)
                 ),
             })
-        })
-        .collect()
-}
-
-/// Parse `api_funs`: `[{Name, Arity}]` where Arity fits in u8.
-fn parse_api_funs(val: &Term) -> Result<Vec<(Atom, u8)>, AppResourceError> {
-    let items = as_proper_list(val).ok_or_else(|| AppResourceError::PropertyValueShape {
-        property: "api_funs",
-        detail: "expected a proper list".to_string(),
-    })?;
-
-    items
-        .into_iter()
-        .map(|item| {
-            let kv = as_tuple(item).ok_or_else(|| AppResourceError::PropertyValueShape {
-                property: "api_funs",
-                detail: "expected {{Name, Arity}} 2-tuple".to_string(),
-            })?;
-            if kv.len() != 2 {
-                return Err(AppResourceError::PropertyValueShape {
-                    property: "api_funs",
-                    detail: format!("expected 2-tuple in api_funs, got {}-tuple", kv.len()),
-                });
-            }
-            let name = match &kv[0] {
-                Term::Atom(a) => a.clone(),
-                other => {
-                    return Err(AppResourceError::PropertyValueShape {
-                        property: "api_funs",
-                        detail: format!(
-                            "Name in {{Name, Arity}} must be atom, found {}",
-                            term_type_name(other)
-                        ),
-                    });
-                }
-            };
-            let arity = match &kv[1] {
-                Term::SmallInteger(n) => *n,
-                Term::Integer(n) if (0..=255).contains(n) => *n as u8,
-                Term::Integer(n) => {
-                    return Err(AppResourceError::PropertyValueShape {
-                        property: "api_funs",
-                        detail: format!("Arity {n} does not fit in u8 (0..=255)"),
-                    });
-                }
-                other => {
-                    return Err(AppResourceError::PropertyValueShape {
-                        property: "api_funs",
-                        detail: format!(
-                            "Arity must be a non-negative integer, found {}",
-                            term_type_name(other)
-                        ),
-                    });
-                }
-            };
-            Ok((name, arity))
         })
         .collect()
 }

@@ -69,19 +69,6 @@ pub struct App {
     /// as raw `String` values without typed parsing.
     pub runtime_dependencies: Vec<String>,
 
-    /// Per-call surface declarations (`api_funs` property), if present.
-    ///
-    /// `api_funs` names the stable external-call surface that cross-application
-    /// callers are expected to use. The property is not part of the OTP-29
-    /// canonical property catalogue (it does not appear in
-    /// `lib/kernel/doc/references/app.md` or OTP kernel/tools source); the
-    /// parser recognises it as a non-OTP extension that follows the `[{Name,
-    /// Arity}]` shape. See Open question 2 in
-    /// `docs/crates/rizer-app-resource.md` for the research status.
-    ///
-    /// Yields an empty [`ApiSurface`] when the property is absent.
-    pub api_funs: ApiSurface,
-
     /// All other properties not pulled into a typed field. Keys are atoms,
     /// values are arbitrary `rizer_etf::Term` values. Order is preserved from
     /// the source. Vendor-specific keys flow here.
@@ -160,51 +147,4 @@ pub struct StartPhase {
     pub phase: Atom,
     /// Phase arguments passed to `Module:start_phase/3`. Arbitrary terms.
     pub args: Vec<Term>,
-}
-
-/// The declared external-call surface from the `api_funs` property.
-///
-/// Each entry is a `(Name, Arity)` pair naming a function that cross-
-/// application callers are expected to call through the declared stable
-/// surface.
-///
-/// Constructed from the wire shape `[{Name, Arity}]` where `Name` is
-/// an atom and `Arity` is a non-negative integer in `0..=255`. Yields
-/// the empty surface when the property is absent from the `.app` file.
-///
-/// # Note on OTP provenance
-///
-/// `api_funs` is not part of the OTP-29 canonical property catalogue
-/// (absent from `lib/kernel/doc/references/app.md` and OTP kernel/tools
-/// source). The parser models the `[{Name, Arity}]` shape faithfully;
-/// the semantic contract of the property is an open question -- see Open
-/// question 2 in `docs/crates/rizer-app-resource.md`.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct ApiSurface(Vec<(Atom, u8)>);
-
-impl ApiSurface {
-    /// Construct an `ApiSurface` from a vec of `(name, arity)` pairs.
-    pub fn new(pairs: Vec<(Atom, u8)>) -> Self {
-        Self(pairs)
-    }
-
-    /// Returns `true` if no functions are declared in this surface.
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    /// Returns the number of declared functions.
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    /// Iterate over the `(name, arity)` pairs.
-    pub fn iter(&self) -> impl Iterator<Item = (&Atom, u8)> {
-        self.0.iter().map(|(name, arity)| (name, *arity))
-    }
-
-    /// Consume `self` and return the underlying vec of `(name, arity)` pairs.
-    pub fn into_vec(self) -> Vec<(Atom, u8)> {
-        self.0
-    }
 }

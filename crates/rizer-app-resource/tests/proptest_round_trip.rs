@@ -11,9 +11,7 @@
 //! property tests are the load-bearing coverage complement.
 
 use proptest::prelude::*;
-use rizer_app_resource::{
-    ApiSurface, App, ModCallback, StartPhase, Vsn, from_source_bytes, render,
-};
+use rizer_app_resource::{App, ModCallback, StartPhase, Vsn, from_source_bytes, render};
 use rizer_etf::Term;
 use rizer_symbols::Atom;
 
@@ -87,14 +85,6 @@ fn arb_runtime_dep_string() -> impl Strategy<Value = String> {
 }
 
 // ---------------------------------------------------------------------------
-// api_funs entry strategy: (Atom, arity 0..=9)
-// ---------------------------------------------------------------------------
-
-fn arb_api_fun() -> impl Strategy<Value = (Atom, u8)> {
-    (arb_atom(), 0u8..=9u8)
-}
-
-// ---------------------------------------------------------------------------
 // other entry strategy: (Atom, simple Term).
 //
 // `other` is the open-shape passthrough for keys the parser does
@@ -114,7 +104,6 @@ const RESERVED_OTHER_KEYS: &[&str] = &[
     "start_phases",
     "included_applications",
     "runtime_dependencies",
-    "api_funs",
 ];
 
 fn arb_other_entry() -> impl Strategy<Value = (Atom, Term)> {
@@ -180,7 +169,6 @@ fn arb_app() -> impl Strategy<Value = App> {
     );
     let ext = (
         prop::collection::vec(arb_runtime_dep_string(), 0..=5),
-        prop::collection::vec(arb_api_fun(), 0..=5).prop_map(ApiSurface::new),
         prop::collection::vec(arb_other_entry(), 0..=5),
     );
     (base, ext).prop_map(
@@ -197,7 +185,7 @@ fn arb_app() -> impl Strategy<Value = App> {
                 start_phases,
                 included_applications,
             ),
-            (runtime_dependencies, api_funs, other),
+            (runtime_dependencies, other),
         )| App {
             name,
             description,
@@ -210,7 +198,6 @@ fn arb_app() -> impl Strategy<Value = App> {
             start_phases,
             included_applications,
             runtime_dependencies,
-            api_funs,
             other,
         },
     )
