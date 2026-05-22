@@ -35,17 +35,12 @@ See `loop.md` for how to update this file.
 ## Now
 
 **Buildout campaign in flight: three pullable-now crates, then the parked
-wishlist (OTP-29 adoption excluded).** Order by dependency:
-`rizer-beam-disasm` (DONE, ready) -> `rizer-cover-report` (DONE, ready) ->
-**`rizer-cluster-live` (next)**. Then work the parked threads below (each
-deferred-with-trigger; the maintainer asked to attempt them all bar OTP-29).
+wishlist (OTP-29 adoption excluded).** All three pullable-now crates shipped ready: `rizer-beam-disasm`,
+`rizer-cover-report`, `rizer-cluster-live`. **Now working the parked
+wishlist threads below** (each deferred-with-trigger; the maintainer asked to
+attempt them all bar OTP-29 adoption). For each: confirm whether its trigger
+is now reachable / the work is doable, do it or record why it stays parked.
 Stop and fix any bug / design issue surfaced along the way.
-
-**Next: `rizer-cluster-live`.** The Wave-3 live composition over
-`rizer-cluster` + the live machinery (currently `anticipated` with a scope
-doc at `docs/crates/rizer-cluster-live.md`). Read the existing scope doc,
-finalize the design against what `rizer-cluster` / `rizer-node` actually
-expose, then buildout + fresh-eyes review + status flip.
 
 ---
 
@@ -68,25 +63,24 @@ Excluded by the maintainer: the OTP-29 adoption pass.
 
 ## Last completed
 
-**rizer-cover-report -- coverage report renderer (ready v0.1).** The
-presentation half of the coverage story: consumes either an on-disk
-`CoverData` (`rizer-cover`) or a live `CoverageSnapshot` (`rizer-cover-live`)
-via two adapters into one input-agnostic `CoverageReport`, then renders lcov /
-Cobertura XML / Coveralls JSON / HTML summary. Source-path and count-vs-hit
-asymmetries between the two inputs handled in the adapters. No ADR-0008 oracle
-(non-OTP tool formats; the OTP boundary is upstream in `rizer-cover`);
-correctness via golden-file tests over real `.coverdata` fixtures +
-non-circular independent-fact cross-checks + serde round-trip. Reviewed;
-review-fix made Cobertura branch rendering per-line with `condition-coverage`,
-widened the Coveralls branches array to u64 (dropped a fabricated u32 clamp),
-removed a dead first-pass, and added multi-module goldens + a branch test.
-Tier 8; snapshot-type relocation to drop tiers recorded as a triggered open
-question (no forcing function yet).
+**rizer-cluster-live -- connection-owning live client over cluster::Session
+(ready v0.1).** The ADR-0017 `-live` half for the read-only cluster
+introspection toolkit: `ClusterLive<A = DistConnection>` owns `adapter + rpc +
+peer_info + timeout` and exposes one method per `Session` verb (25: the scope
+doc's 23 plus `ets_fixed`/`ets_fixation`) by constructing a local `Session`
+over its `&mut` borrows and delegating. Deliberately does NOT use the
+`rizer-rpc-live::LiveClient` base (its verbs delegate to the borrow-based
+`Session` aggregator, which needs raw `&mut adapter`/`&mut rpc` that
+`LiveClient` encapsulates -- same category as `rizer-cover-live`).
+`ClusterLiveError` promotes `SessionError::Adapter` to a type-erased
+`Adapter(Box<dyn Error>)` so the generic `ClusterLive<A>` works with any
+adapter (incl. `MockAdapter`). realotp exercises all 25 verbs live; reviewed
+(correct Send+Sync assertion, trimmed public surface, BadRpc mapping test).
 
 ## Up next
 
-`rizer-cluster-live` (in *Now*), then the parked wishlist threads below
-(OTP-29 adoption excluded by the maintainer).
+The parked wishlist threads below are now the active work (in *Now*).
+OTP-29 adoption excluded by the maintainer.
 
 ### Other active threads (parked behind the buildout)
 

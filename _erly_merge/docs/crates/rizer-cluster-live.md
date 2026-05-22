@@ -1,6 +1,6 @@
 # rizer-cluster-live
 
-Status: anticipated
+Status: ready (v0.1)
 Release: v0.1
 Layer: 7 (depends on `rizer-cluster`, `rizer-erldist-blocking`,
 `rizer-erldist`, `rizer-rpc`, `rizer-etf`, `rizer-symbols`, plus the
@@ -196,10 +196,11 @@ even though `Session` already wraps adapter errors via
 
 - `ClusterLive::connect`, `with_adapter`, `peer`, `close`, `probe`,
   `set_timeout` implemented per the surface above.
-- One typed method per `rizer-cluster::Session` verb (currently 23
-  methods spanning process / app / ets / system / net_kernel / global
-  domains). Each delegates by constructing a local `Session` over
-  `&mut self`'s adapter + rpc borrows.
+- One typed method per `rizer-cluster::Session` verb (25 methods: the
+  original 23 plus `ets_fixed` / `ets_fixation`, which landed on
+  `Session` after this list was first written, spanning process / app /
+  ets / system / net_kernel / global domains). Each delegates by
+  constructing a local `Session` over `&mut self`'s adapter + rpc borrows.
 - `ClusterLiveError` with `From<SessionError<DistBlockingError>>`,
   `From<DistBlockingError>` (for `Connect`), and the live-only
   `RpcTimeout` / `NodeDown` variants.
