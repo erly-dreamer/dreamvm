@@ -9,7 +9,8 @@
 //! All three are `pub(crate)`; they are re-exported from `lib.rs` via
 //! `#[doc(hidden)] pub use` so integration tests can reach them.
 
-use rizer_etf::Term;
+use num_bigint::{BigInt as NumBig, Sign as NumSign};
+use rizer_etf::{BigInt as EtfBig, Sign as EtfSign, Term};
 use rizer_symbols::Atom;
 
 use crate::anno::Anno;
@@ -203,13 +204,32 @@ fn parse_type_char(term: Term) -> Result<TypeExpr, ParseError> {
     Ok(TypeExpr::Char { value, anno })
 }
 
-/// Handle `{op, ANNO, '-', {integer, ANNO2, N}}` -- a negated integer
-/// literal in a type position (the only `op` shape v0.1 folds into a
-/// `TypeExpr`). Compile-time integer expressions richer than unary
-/// negation (e.g. `1 bsl 7` as a range bound) are out of scope for v0.1
-/// -- see the scope doc's "Out of scope" list. They surface as
-/// `ParseError::UnknownTypeTag { tag: op }` rather than `Unimplemented`
-/// because the type-expression vocabulary genuinely has no slot for them.
+/// Handle `{op, ANNO, Op, ...}` -- operator expressions in type positions.
+///
+/// Two arity shapes:
+///
+/// - **Unary** (`{op, ANNO, Op, Operand}`, arity 4): only `'-'` is
+///   supported. Folds `{op, _, '-', <integer>}` to the negated integer
+///   literal (`TypeExpr::Integer` when it fits `i64`, else
+///   `TypeExpr::BigInteger`). The operand may itself be a nested `op`
+///   expression that recursively folds.
+///
+/// - **Binary** (`{op, ANNO, Op, Left, Right}`, arity 5): folds when
+///   both operands recursively parse to integer literals (Integer or
+///   BigInteger). Supported operators: `+`, `-`, `*`, `div`, `rem`,
+///   `band`, `bor`, `bxor`, `bsl`, `bsr`. The result is
+///   `TypeExpr::Integer` when the value fits `i64`, or
+///   `TypeExpr::BigInteger` when it does not. If either operand is
+///   not an integer literal, or the operator is not in the supported
+///   set, returns `ParseError::UnknownTypeTag { tag: op }`.
+///
+/// Arithmetic semantics match Erlang exactly: `div` truncates toward
+/// zero (not floor); `rem` carries the sign of the dividend; `bsl` /
+/// `bsr` are arithmetic (sign-preserving); a negative right-hand shift
+/// count reverses direction (`A bsl -N == A bsr N`).
+///
+/// Division or remainder by zero surfaces as
+/// `ParseError::IntegerOverflow` (the fold produces malformed input).
 fn parse_type_op(term: Term) -> Result<TypeExpr, ParseError> {
     let elems = match &term {
         Term::Tuple(elems) => elems,
@@ -226,51 +246,198 @@ fn parse_type_op(term: Term) -> Result<TypeExpr, ParseError> {
         let op_atom = expect_atom(e.remove(0))?;
         let operand_term = e.remove(0);
         if op_atom.as_str() == "-" {
-            // Fold {op, _, '-', {integer, _, N}} -> TypeExpr::Integer { -N }.
-            // For any non-Integer operand we fall through to an error rather
-            // than guess a representation -- the absform shape for type
-            // positions only puts integer expressions under `op`.
-            return match operand_term {
-                Term::Tuple(_) => match parse_type_expr(operand_term)? {
-                    TypeExpr::Integer { value, .. } => {
-                        let negated = value.checked_neg().ok_or(ParseError::IntegerOverflow {
-                            context: "type_negated_integer",
-                        })?;
-                        Ok(TypeExpr::Integer {
-                            value: negated,
-                            anno,
-                        })
-                    }
-                    _ => Err(ParseError::UnknownTypeTag { tag: op_atom }),
-                },
-                other => {
-                    let value = expect_integer_i64(other, "type_negated_integer")?;
-                    let negated = value.checked_neg().ok_or(ParseError::IntegerOverflow {
-                        context: "type_negated_integer",
-                    })?;
-                    Ok(TypeExpr::Integer {
-                        value: negated,
-                        anno,
-                    })
-                }
+            // Fold {op, _, '-', <integer-expr>} -> negated integer literal.
+            // The operand may be a bare integer term or a nested `op`
+            // expression that recursively folds; either way we extract its
+            // value as a big integer, negate, and narrow back. Arbitrary
+            // precision means a negated 2^200 stays exact.
+            let operand_expr = parse_type_expr(operand_term)?;
+            return match type_expr_as_bigint(&operand_expr) {
+                Some(value) => Ok(type_expr_from_bigint(-value, anno)),
+                None => Err(ParseError::UnknownTypeTag { tag: op_atom }),
             };
         }
         return Err(ParseError::UnknownTypeTag { tag: op_atom });
     }
-    // Binary op: {op, ANNO, Op, Left, Right} -- arity 5. Out of scope for
-    // v0.1; report the op atom (not a synthetic "op_binary" string) so the
-    // diagnostic names what's missing.
+    // Binary op: {op, ANNO, Op, Left, Right} -- arity 5.
+    // Folds to an integer literal when both operands reduce to integers.
     if elems.len() == 5 {
         let mut e = untagged(term, 5, "op")?;
-        let _anno = decode_anno(e.remove(0))?;
+        let anno = decode_anno(e.remove(0))?;
         let op_atom = expect_atom(e.remove(0))?;
-        return Err(ParseError::UnknownTypeTag { tag: op_atom });
+        let left_term = e.remove(0);
+        let right_term = e.remove(0);
+
+        // Only fold the closed set of compile-time-integer operators.
+        let op_str = op_atom.as_str();
+        let is_integer_op = matches!(
+            op_str,
+            "+" | "-" | "*" | "div" | "rem" | "band" | "bor" | "bxor" | "bsl" | "bsr"
+        );
+        if !is_integer_op {
+            return Err(ParseError::UnknownTypeTag { tag: op_atom });
+        }
+
+        // Recursively parse both operands.
+        let left_expr = parse_type_expr(left_term)?;
+        let right_expr = parse_type_expr(right_term)?;
+
+        // Extract integer values as arbitrary-precision big integers; if
+        // either operand is not an integer literal, report the op as
+        // unknown (faithful: no fabrication).
+        let lv = match type_expr_as_bigint(&left_expr) {
+            Some(v) => v,
+            None => return Err(ParseError::UnknownTypeTag { tag: op_atom }),
+        };
+        let rv = match type_expr_as_bigint(&right_expr) {
+            Some(v) => v,
+            None => return Err(ParseError::UnknownTypeTag { tag: op_atom }),
+        };
+
+        let result = fold_integer_op(op_str, lv, rv)?;
+        return Ok(type_expr_from_bigint(result, anno));
     }
     Err(ParseError::WrongArity {
         expected: 4,
         got: elems.len(),
         form: "op",
     })
+}
+
+// ---------------------------------------------------------------------------
+// Compile-time integer fold helpers
+// ---------------------------------------------------------------------------
+//
+// Arithmetic runs on `num_bigint::BigInt` (aliased `NumBig`) so there is no
+// overflow ceiling: a `2^200` range bound folds to a faithful big integer
+// rather than wrapping into wrong (negative) data. The wire-carried
+// `rizer_etf::BigInt` (aliased `EtfBig`, base-256 sign-magnitude) is
+// converted to/from `NumBig` at the boundary, exactly as the `EtfBig` doc
+// comment prescribes. `num_bigint`'s `/` truncates toward zero and `%`
+// follows the dividend's sign, matching Erlang `div` / `rem`; its shifts
+// and bitwise ops use two's-complement semantics on negatives, matching the
+// BEAM. All four were verified against Erlang before adoption.
+
+/// Extract the integer value of a `TypeExpr::Integer` or
+/// `TypeExpr::BigInteger` as a [`NumBig`]. Returns `None` for any other
+/// variant (so a type variable or call operand makes the fold bail out
+/// cleanly rather than fabricate a value).
+fn type_expr_as_bigint(expr: &TypeExpr) -> Option<NumBig> {
+    match expr {
+        TypeExpr::Integer { value, .. } => Some(NumBig::from(*value)),
+        TypeExpr::BigInteger { value, .. } => Some(etf_to_num(value)),
+        _ => None,
+    }
+}
+
+/// Convert a wire-carried [`EtfBig`] (base-256 sign-magnitude) to a
+/// [`NumBig`].
+fn etf_to_num(big: &EtfBig) -> NumBig {
+    let sign = match big.sign {
+        EtfSign::Positive => NumSign::Plus,
+        EtfSign::Negative => NumSign::Minus,
+    };
+    // `from_bytes_le` normalises an all-zero / empty magnitude to zero
+    // regardless of the sign byte, so this round-trips zero correctly.
+    NumBig::from_bytes_le(sign, &big.digits)
+}
+
+/// Convert a [`NumBig`] back to a wire-carried [`EtfBig`] (base-256
+/// sign-magnitude), matching the shape `rizer-etf` decodes from the wire.
+fn num_to_etf(value: &NumBig) -> EtfBig {
+    let (num_sign, digits) = value.to_bytes_le();
+    // `to_bytes_le` returns `Sign::NoSign` for zero with a single `0` byte;
+    // normalise to the canonical empty-magnitude positive zero that the
+    // rest of the crate (e.g. the printer) expects.
+    let sign = match num_sign {
+        NumSign::Minus => EtfSign::Negative,
+        NumSign::Plus | NumSign::NoSign => EtfSign::Positive,
+    };
+    if matches!(num_sign, NumSign::NoSign) {
+        return EtfBig {
+            sign: EtfSign::Positive,
+            digits: Vec::new(),
+        };
+    }
+    EtfBig { sign, digits }
+}
+
+/// Produce a `TypeExpr` from a folded [`NumBig`]: `Integer` when the value
+/// fits `i64`, `BigInteger` (carrying the wire-shape `EtfBig`) otherwise.
+fn type_expr_from_bigint(value: NumBig, anno: Anno) -> TypeExpr {
+    match i64::try_from(&value) {
+        Ok(v) => TypeExpr::Integer { value: v, anno },
+        Err(_) => TypeExpr::BigInteger {
+            value: num_to_etf(&value),
+            anno,
+        },
+    }
+}
+
+/// Apply a compile-time integer binary operator, returning the folded
+/// [`NumBig`].
+///
+/// Semantics match Erlang exactly: `div` truncates toward zero; `rem` sign
+/// follows the dividend; `bsl` / `bsr` are arithmetic (sign-preserving);
+/// a negative shift count reverses direction (`A bsl -N == A bsr N`).
+/// Division or remainder by zero surfaces as `ParseError::IntegerOverflow`
+/// (a malformed compile-time expression). There is no value-overflow path:
+/// `NumBig` is arbitrary precision.
+fn fold_integer_op(op: &str, lv: NumBig, rv: NumBig) -> Result<NumBig, ParseError> {
+    use num_bigint::Sign;
+    match op {
+        "+" => Ok(lv + rv),
+        "-" => Ok(lv - rv),
+        "*" => Ok(lv * rv),
+        "div" => {
+            if rv.sign() == Sign::NoSign {
+                return Err(ParseError::IntegerOverflow {
+                    context: "type_op_div_by_zero",
+                });
+            }
+            // num-bigint `/` truncates toward zero -- matches Erlang `div`.
+            Ok(lv / rv)
+        }
+        "rem" => {
+            if rv.sign() == Sign::NoSign {
+                return Err(ParseError::IntegerOverflow {
+                    context: "type_op_rem_by_zero",
+                });
+            }
+            // num-bigint `%` sign follows the dividend -- matches Erlang `rem`.
+            Ok(lv % rv)
+        }
+        "band" => Ok(lv & rv),
+        "bor" => Ok(lv | rv),
+        "bxor" => Ok(lv ^ rv),
+        "bsl" => Ok(shift_left(lv, rv)),
+        "bsr" => Ok(shift_left(lv, -rv)),
+        // Unreachable: is_integer_op guards the call site.
+        _ => unreachable!("fold_integer_op called with non-integer op: {op}"),
+    }
+}
+
+/// Arithmetic left shift by an arbitrary-precision count. A negative count
+/// shifts right instead (`A bsl -N == A bsr N`, and symmetrically for the
+/// `bsr` caller, which passes `-rv`). num-bigint's `>>` is an arithmetic
+/// (sign-preserving) right shift, matching Erlang `bsr`.
+fn shift_left(value: NumBig, count: NumBig) -> NumBig {
+    use num_bigint::Sign;
+    // A shift count never legitimately exceeds u128 in real type
+    // annotations; if it somehow does, saturate the magnitude. The result
+    // for a left shift is astronomically large but still exact-by-intent,
+    // and for a right shift collapses to 0 / -1 as the arithmetic demands.
+    let magnitude: u128 = count
+        .iter_u64_digits()
+        .take(2)
+        .enumerate()
+        .fold(0u128, |acc, (i, d)| acc | (u128::from(d) << (i * 64)));
+    let shift = usize::try_from(magnitude).unwrap_or(usize::MAX);
+    match count.sign() {
+        Sign::NoSign => value,
+        Sign::Plus => value << shift,
+        Sign::Minus => value >> shift,
+    }
 }
 
 // ---------------------------------------------------------------------------

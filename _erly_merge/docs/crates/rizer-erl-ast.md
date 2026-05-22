@@ -442,33 +442,26 @@ deferred for a concrete engineering reason.
   decision (open question 1); designing both together is
   honest pre-implementation work. Lands when the AST ownership
   question is resolved.
-- **Binary compile-time integer expressions in type-range bounds.**
+- **Compile-time integer expressions in type-range bounds.**
   In-domain: the `absform.md` grammar's
   `af_singleton_integer_type` (per
   `lib/stdlib/src/erl_parse.yrl:1273-1276`) explicitly admits
   `af_unary_op(af_singleton_integer_type())` and
   `af_binary_op(af_singleton_integer_type())` in any
-  type-position integer slot, including range bounds. Unary
-  negation (`{op, _, '-', {integer, _, N}}`) is fully supported
-  and folds to `TypeExpr::Integer { -N }`. Binary ops (e.g.
-  `1 bsl 64`) are deferred: real OTP stdlib code reaches this
-  -- e.g. `lib/stdlib/src/rand.erl`'s
-  `-type uint64() :: 0..?MASK(64).` expands to
-  `0..(1 bsl 64) - 1` in Dbgi as `{op, _, '-', {op, _, 'bsl',
-  ...}, {integer, _, 1}}`. Binary ops surface as
-  `ParseError::UnknownTypeTag` (reporting the op atom) because
-  the grammar branch is not yet implemented. Engineering reason
-  for deferral: requires either a typed `TypeBinaryOp` /
-  `TypeUnaryOp` variant on `TypeExpr` mirroring the
-  expression-level `BinOp` / `UnaryOp`, or a constant-folder
-  for the closed set of pure operators the grammar admits
-  (`+`, `-`, `*`, `div`, `rem`, `band`, `bor`, `bxor`, `bsl`,
-  `bsr`, `bnot`); both are well-scoped but non-trivial grammar
-  extensions and the curated oracle source list does not yet
-  exercise this shape. The decision between "expose the AST
-  shape verbatim" and "fold to integer literals at parse time"
-  is the shape question that needs settling before the
-  feature lands.
+  type-position integer slot, including range bounds. Both
+  unary negation (`{op, _, '-', <integer>}`) and binary
+  compile-time operators (`+`, `-`, `*`, `div`, `rem`, `band`,
+  `bor`, `bxor`, `bsl`, `bsr`) are fully supported: the parser
+  folds them to `TypeExpr::Integer` (when the result fits `i64`)
+  or `TypeExpr::BigInteger` (when it does not). Operands may
+  themselves be nested `op` expressions; the fold recurses.
+  `rand.erl`'s `-type uint64() :: 0..?MASK(64).` (which expands
+  to `{op,_,'-',{op,_,'bsl',{integer,_,1},{integer,_,64}},{integer,_,1}}`
+  in Dbgi) now parses correctly. Semantics match Erlang: `div`
+  truncates toward zero; `rem` sign follows the dividend; `bsl`
+  / `bsr` are arithmetic; negative shift count reverses
+  direction. Division or remainder by zero surfaces as
+  `ParseError::IntegerOverflow`.
 
 ## Definition of done for v0.1
 

@@ -15,6 +15,10 @@ description = "Erlang abstract format AST and parser for the rizer toolbox."
 [dependencies]
 rizer-symbols = { path = "../rizer-symbols" }
 rizer-etf = { path = "../rizer-etf" }
+# Arbitrary-precision integer arithmetic for folding compile-time
+# integer expressions in type positions (e.g. `0..(1 bsl 64)-1`).
+# See the workspace-dep rationale in the root Cargo.toml.
+num-bigint = { workspace = true }
 
 [dev-dependencies]
 rizer-beam-format = { path = "../rizer-beam-format" }

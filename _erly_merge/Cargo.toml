@@ -155,6 +155,18 @@ toml = "0.8"
 # crash dump's distributed-external (`E`) term encoding -- both use
 # standard base64. RustCrypto-equivalent crate; pure Rust, std-only.
 base64 = "0.22"
+# num-bigint is the workspace arbitrary-precision integer policy.
+# rizer-etf carries multi-precision integers as wire-shape data
+# (base-256 sign-magnitude) and explicitly defers arithmetic to a
+# bignum crate "at the boundary" (see rizer_etf::term::BigInt docs).
+# rizer-erl-ast needs that arithmetic to fold compile-time integer
+# expressions in type positions (e.g. rand.erl's `0..(1 bsl 64)-1`);
+# num-bigint's div truncates toward zero and rem follows the
+# dividend's sign, matching Erlang `div` / `rem` exactly, and its
+# shifts / bitwise ops use two's-complement semantics on negatives
+# like the BEAM. Pure Rust, no overflow ceiling -- a 2^200 range
+# bound folds to a faithful big integer rather than wrapping.
+num-bigint = "0.4"
 # serde is the workspace serialization framework. Per ADR 0014,
 # crates that publish Serialize / Deserialize on their public types
 # expose an optional `serde` feature that pulls in this dep with

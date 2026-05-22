@@ -1280,3 +1280,299 @@ fn type_char_negative_rejected() {
         other => panic!("expected BadIntegerWidth for negative char, got {other:?}"),
     }
 }
+
+// ---------------------------------------------------------------------------
+// Binary compile-time integer op folding in type positions
+// ---------------------------------------------------------------------------
+
+mod binary_op_helpers {
+    use rizer_etf::{BigInt, Sign};
+
+    /// Build the BigInt for 2^64 (does not fit i64).
+    pub fn bigint_2_pow_64() -> BigInt {
+        // 2^64 = 1 followed by 8 zero bytes in little-endian base-256.
+        let mut digits = vec![0u8; 9];
+        digits[8] = 1;
+        BigInt {
+            sign: Sign::Positive,
+            digits,
+        }
+    }
+
+    /// Build the BigInt for 2^64 - 1 = 0xFFFFFFFFFFFFFFFF (does not fit i64).
+    pub fn bigint_2_pow_64_minus_1() -> BigInt {
+        BigInt {
+            sign: Sign::Positive,
+            digits: vec![0xffu8; 8],
+        }
+    }
+
+    /// Build the BigInt for 2^n (single high bit), base-256 little-endian.
+    /// `2^n` lands in byte `n / 8` at bit `n % 8`. This matches the minimal
+    /// canonical digit vector the parser's `to_bytes_le` conversion emits.
+    pub fn bigint_2_pow(n: usize) -> BigInt {
+        let byte = n / 8;
+        let bit = n % 8;
+        let mut digits = vec![0u8; byte + 1];
+        digits[byte] = 1u8 << bit;
+        BigInt {
+            sign: Sign::Positive,
+            digits,
+        }
+    }
+}
+
+/// `{op, _, 'bsl', {integer,_,1}, {integer,_,64}}` -> BigInteger(2^64).
+#[test]
+fn type_op_bsl_produces_big_integer() {
+    let left = integer_type(1, 1);
+    let right = integer_type(1, 64);
+    let term = tuple(vec![
+        term_atom("op"),
+        small_int(1),
+        term_atom("bsl"),
+        left,
+        right,
+    ]);
+    let got = parse_type_expr(term).unwrap();
+    match got {
+        TypeExpr::BigInteger { value, anno } => {
+            assert_eq!(anno, Anno::new(1));
+            assert_eq!(value, binary_op_helpers::bigint_2_pow_64());
+        }
+        other => panic!("expected BigInteger(2^64), got {other:?}"),
+    }
+}
+
+/// `{op, _, '-', {integer,_,100}, {integer,_,1}}` -> Integer(99).
+#[test]
+fn type_op_subtract_small_integers() {
+    let left = integer_type(1, 100);
+    let right = integer_type(1, 1);
+    let term = tuple(vec![
+        term_atom("op"),
+        small_int(1),
+        term_atom("-"),
+        left,
+        right,
+    ]);
+    let got = parse_type_expr(term).unwrap();
+    assert_eq!(
+        got,
+        TypeExpr::Integer {
+            value: 99,
+            anno: Anno::new(1),
+        }
+    );
+}
+
+/// Nested: `{op,_,'-',{op,_,'bsl',{integer,_,1},{integer,_,64}},{integer,_,1}}`
+/// mirrors `?MASK(64) = (1 bsl 64) - 1` -> BigInteger(2^64 - 1).
+#[test]
+fn type_op_nested_mask_64() {
+    let inner_left = integer_type(1, 1);
+    let inner_right = integer_type(1, 64);
+    let bsl_op = tuple(vec![
+        term_atom("op"),
+        small_int(1),
+        term_atom("bsl"),
+        inner_left,
+        inner_right,
+    ]);
+    let one = integer_type(1, 1);
+    let term = tuple(vec![
+        term_atom("op"),
+        small_int(1),
+        term_atom("-"),
+        bsl_op,
+        one,
+    ]);
+    let got = parse_type_expr(term).unwrap();
+    match got {
+        TypeExpr::BigInteger { value, anno } => {
+            assert_eq!(anno, Anno::new(1));
+            assert_eq!(value, binary_op_helpers::bigint_2_pow_64_minus_1());
+        }
+        other => panic!("expected BigInteger(2^64 - 1), got {other:?}"),
+    }
+}
+
+/// Erlang `div` truncates toward zero: `7 div 2 = 3`, `-7 div 2 = -3`.
+#[test]
+fn type_op_div_truncates_toward_zero_positive() {
+    let left = integer_type(1, 7);
+    let right = integer_type(1, 2);
+    let term = tuple(vec![
+        term_atom("op"),
+        small_int(1),
+        term_atom("div"),
+        left,
+        right,
+    ]);
+    let got = parse_type_expr(term).unwrap();
+    assert_eq!(
+        got,
+        TypeExpr::Integer {
+            value: 3,
+            anno: Anno::new(1),
+        }
+    );
+}
+
+/// `-7 div 2 = -3` in Erlang (truncation toward zero, not floor).
+#[test]
+fn type_op_div_truncates_toward_zero_negative_dividend() {
+    // {op, _, 'div', {op, _, '-', {integer,_,7}}, {integer,_,2}}
+    // i.e. (-7) div 2 = -3
+    let neg7_inner = integer_type(1, 7);
+    let neg7 = tuple(vec![
+        term_atom("op"),
+        small_int(1),
+        term_atom("-"),
+        neg7_inner,
+    ]);
+    let two = integer_type(1, 2);
+    let term = tuple(vec![
+        term_atom("op"),
+        small_int(1),
+        term_atom("div"),
+        neg7,
+        two,
+    ]);
+    let got = parse_type_expr(term).unwrap();
+    assert_eq!(
+        got,
+        TypeExpr::Integer {
+            value: -3,
+            anno: Anno::new(1),
+        }
+    );
+}
+
+/// `7 rem 3 = 1`; `-7 rem 3 = -1` (sign follows dividend).
+#[test]
+fn type_op_rem_sign_follows_dividend() {
+    // (-7) rem 3 = -1
+    let neg7_inner = integer_type(1, 7);
+    let neg7 = tuple(vec![
+        term_atom("op"),
+        small_int(1),
+        term_atom("-"),
+        neg7_inner,
+    ]);
+    let three = integer_type(1, 3);
+    let term = tuple(vec![
+        term_atom("op"),
+        small_int(1),
+        term_atom("rem"),
+        neg7,
+        three,
+    ]);
+    let got = parse_type_expr(term).unwrap();
+    assert_eq!(
+        got,
+        TypeExpr::Integer {
+            value: -1,
+            anno: Anno::new(1),
+        }
+    );
+}
+
+/// Non-integer operand (a type variable) still errors with UnknownTypeTag.
+#[test]
+fn type_op_binary_non_integer_operand_errors() {
+    // {op, _, '+', {var, _, 'T'}, {integer, _, 1}} -- T is not an integer literal
+    let var_t = var_type(1, "T");
+    let one = integer_type(1, 1);
+    let term = tuple(vec![
+        term_atom("op"),
+        small_int(1),
+        term_atom("+"),
+        var_t,
+        one,
+    ]);
+    let err = parse_type_expr(term).unwrap_err();
+    assert!(
+        matches!(err, ParseError::UnknownTypeTag { .. }),
+        "expected UnknownTypeTag, got {err:?}"
+    );
+}
+
+/// `{op, _, 'bsl', {integer,_,1}, {integer,_,127}}` -> BigInteger(2^127),
+/// POSITIVE. The earlier i128-based fold wrapped this into i128::MIN (a
+/// negative singleton) -- silent fabricated data on valid input. The
+/// arbitrary-precision fold keeps it exact.
+#[test]
+fn type_op_bsl_127_is_positive_big_integer() {
+    let left = integer_type(1, 1);
+    let right = integer_type(1, 127);
+    let term = tuple(vec![
+        term_atom("op"),
+        small_int(1),
+        term_atom("bsl"),
+        left,
+        right,
+    ]);
+    let got = parse_type_expr(term).unwrap();
+    match got {
+        TypeExpr::BigInteger { value, anno } => {
+            assert_eq!(anno, Anno::new(1));
+            assert_eq!(
+                value.sign,
+                rizer_etf::Sign::Positive,
+                "2^127 must be positive"
+            );
+            assert_eq!(value, binary_op_helpers::bigint_2_pow(127));
+        }
+        other => panic!("expected positive BigInteger(2^127), got {other:?}"),
+    }
+}
+
+/// `{op, _, 'bsl', {integer,_,1}, {integer,_,200}}` -> BigInteger(2^200),
+/// no error. A tool builder's `uint_huge() :: 0..(1 bsl 200)` must fold to
+/// a faithful big integer rather than overflow-error or wrap.
+#[test]
+fn type_op_bsl_200_no_overflow() {
+    let left = integer_type(1, 1);
+    let right = integer_type(1, 200);
+    let term = tuple(vec![
+        term_atom("op"),
+        small_int(1),
+        term_atom("bsl"),
+        left,
+        right,
+    ]);
+    let got = parse_type_expr(term).unwrap();
+    match got {
+        TypeExpr::BigInteger { value, anno } => {
+            assert_eq!(anno, Anno::new(1));
+            assert_eq!(value.sign, rizer_etf::Sign::Positive);
+            assert_eq!(value, binary_op_helpers::bigint_2_pow(200));
+        }
+        other => panic!("expected BigInteger(2^200), got {other:?}"),
+    }
+}
+
+/// Negative shift count reverses direction: `64 bsl -4 == 64 bsr 4 == 4`.
+/// The right operand is a unary-negated integer (`{op,_,'-',{integer,_,4}}`).
+#[test]
+fn type_op_bsl_negative_count_reverses() {
+    let left = integer_type(1, 64);
+    let four = integer_type(1, 4);
+    let neg4 = tuple(vec![term_atom("op"), small_int(1), term_atom("-"), four]);
+    let term = tuple(vec![
+        term_atom("op"),
+        small_int(1),
+        term_atom("bsl"),
+        left,
+        neg4,
+    ]);
+    let got = parse_type_expr(term).unwrap();
+    assert_eq!(
+        got,
+        TypeExpr::Integer {
+            value: 4,
+            anno: Anno::new(1),
+        }
+    );
+}
