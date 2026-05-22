@@ -15,10 +15,10 @@
 use rizer_etf::Term;
 use rizer_otp_harness::mock::{atom, atom_term, proper_list};
 use rizer_supervisor::{
-    ChildCounts, ChildModules, ChildMutationReason, ChildState, ChildType, SupervisorError,
-    parse_count_children_reply, parse_delete_child_reply, parse_get_callback_module_reply,
-    parse_get_childspec_reply, parse_restart_child_reply, parse_terminate_child_reply,
-    parse_which_children_reply,
+    ChildCounts, ChildModules, ChildMutationReason, ChildState, ChildType, StartChildResult,
+    SupervisorError, parse_count_children_reply, parse_delete_child_reply,
+    parse_get_callback_module_reply, parse_get_childspec_reply, parse_restart_child_reply,
+    parse_start_child_reply, parse_terminate_child_reply, parse_which_children_reply,
 };
 use rizer_symbols::Pid;
 
@@ -628,4 +628,95 @@ fn get_callback_module_non_atom_is_unexpected_reply() {
         }
         other => panic!("expected UnexpectedReply, got {other:?}"),
     }
+}
+
+// ===========================================================================
+// start_child
+// ===========================================================================
+
+const START_CHILD: &str = "supervisor:start_child";
+
+#[test]
+fn start_child_ok_two_tuple_pid_is_started_some() {
+    let pid = fresh_pid();
+    let reply = Term::Tuple(vec![atom_term("ok"), Term::Pid(pid.clone())]);
+    let result = parse_start_child_reply(reply, START_CHILD).expect("ok");
+    match result {
+        StartChildResult::Started { child: Some(p) } => assert_eq!(p, pid),
+        other => panic!("expected Started {{ child: Some }}, got {other:?}"),
+    }
+}
+
+#[test]
+fn start_child_ok_two_tuple_undefined_is_started_none() {
+    // {ok, undefined} -- child start function returned `ignore`.
+    let reply = Term::Tuple(vec![atom_term("ok"), atom_term("undefined")]);
+    let result = parse_start_child_reply(reply, START_CHILD).expect("ok");
+    assert!(
+        matches!(result, StartChildResult::Started { child: None }),
+        "expected Started {{ child: None }}, got {result:?}"
+    );
+}
+
+#[test]
+fn start_child_ok_three_tuple_pid_is_started_with_info() {
+    let pid = fresh_pid();
+    let info = atom_term("extra_info");
+    let reply = Term::Tuple(vec![atom_term("ok"), Term::Pid(pid.clone()), info.clone()]);
+    let result = parse_start_child_reply(reply, START_CHILD).expect("ok");
+    match result {
+        StartChildResult::StartedWithInfo {
+            child: Some(p),
+            info: got_info,
+        } => {
+            assert_eq!(p, pid);
+            assert_eq!(got_info, info);
+        }
+        other => panic!("expected StartedWithInfo {{ child: Some, info }}, got {other:?}"),
+    }
+}
+
+#[test]
+fn start_child_error_already_present() {
+    let reply = Term::Tuple(vec![atom_term("error"), atom_term("already_present")]);
+    let result = parse_start_child_reply(reply, START_CHILD).expect("ok");
+    assert!(
+        matches!(result, StartChildResult::AlreadyPresent),
+        "expected AlreadyPresent, got {result:?}"
+    );
+}
+
+#[test]
+fn start_child_error_already_started_with_pid() {
+    let pid = fresh_pid();
+    let inner = Term::Tuple(vec![atom_term("already_started"), Term::Pid(pid.clone())]);
+    let reply = Term::Tuple(vec![atom_term("error"), inner]);
+    let result = parse_start_child_reply(reply, START_CHILD).expect("ok");
+    match result {
+        StartChildResult::AlreadyStarted { child: Some(p) } => assert_eq!(p, pid),
+        other => panic!("expected AlreadyStarted {{ child: Some }}, got {other:?}"),
+    }
+}
+
+#[test]
+fn start_child_error_arbitrary_reason_is_start_error() {
+    // {error, {shutdown, whatever}} -- arbitrary start-link failure term.
+    let inner = Term::Tuple(vec![atom_term("shutdown"), atom_term("whatever")]);
+    let reply = Term::Tuple(vec![atom_term("error"), inner.clone()]);
+    let result = parse_start_child_reply(reply, START_CHILD).expect("ok");
+    match result {
+        StartChildResult::StartError { reason } => assert_eq!(reason, inner),
+        other => panic!("expected StartError, got {other:?}"),
+    }
+}
+
+#[test]
+fn start_child_unexpected_shape_is_error() {
+    // A bare atom reply (not a tuple) is not a valid start_child reply shape.
+    let reply = atom_term("badrpc");
+    let err = parse_start_child_reply(reply, START_CHILD).unwrap_err();
+    assert!(
+        matches!(err, SupervisorError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
 }

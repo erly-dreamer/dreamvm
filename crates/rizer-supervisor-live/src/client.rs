@@ -9,11 +9,12 @@ use rizer_etf::Term;
 use rizer_rpc::Rpc;
 use rizer_rpc_live::LiveClient;
 use rizer_supervisor::{
-    ChildCounts, ChildInfo, RestartChildOk, encode_count_children_call, encode_delete_child_call,
-    encode_get_callback_module_call, encode_get_childspec_call, encode_restart_child_call,
-    encode_terminate_child_call, encode_which_children_call, parse_count_children_reply,
-    parse_delete_child_reply, parse_get_callback_module_reply, parse_get_childspec_reply,
-    parse_restart_child_reply, parse_terminate_child_reply, parse_which_children_reply,
+    ChildCounts, ChildInfo, RestartChildOk, StartChildResult, encode_count_children_call,
+    encode_delete_child_call, encode_get_callback_module_call, encode_get_childspec_call,
+    encode_restart_child_call, encode_start_child_call, encode_terminate_child_call,
+    encode_which_children_call, parse_count_children_reply, parse_delete_child_reply,
+    parse_get_callback_module_reply, parse_get_childspec_reply, parse_restart_child_reply,
+    parse_start_child_reply, parse_terminate_child_reply, parse_which_children_reply,
 };
 use rizer_symbols::{Atom, NodeName, Pid};
 
@@ -207,5 +208,41 @@ impl<A: Adapter> SupervisorLive<A> {
     pub fn delete_child(&mut self, sup_ref: Term, id: Term) -> Result<(), SupervisorLiveError> {
         let reply = self.0.run_rpc(encode_delete_child_call(sup_ref, id))?;
         parse_delete_child_reply(reply, "supervisor:delete_child").map_err(Into::into)
+    }
+
+    // ----- start_child -----
+
+    /// **DESTRUCTIVE.** `supervisor:start_child(SupRef, ChildSpecOrArgs)`.
+    ///
+    /// Dynamically adds a child specification and starts the corresponding
+    /// child process. For `simple_one_for_one` supervisors, `child_spec_or_args`
+    /// is a list of extra args appended to the existing spec's start args.
+    ///
+    /// `child_spec_or_args` is an open `Term`: the caller constructs the child
+    /// spec (map form `#{id => ..., start => ...}` since OTP-18, or legacy
+    /// 6-tuple for backward compat) or extra-args list. A typed `ChildSpec`
+    /// builder is deferred; see `docs/crates/rizer-supervisor.md` *Out of scope*.
+    ///
+    /// Returns [`StartChildResult`] covering all five OTP reply shapes:
+    /// - `Started { child }` -- `{ok, Pid | undefined}` (None = ignore case).
+    /// - `StartedWithInfo { child, info }` -- `{ok, Pid | undefined, Info}`.
+    /// - `AlreadyPresent` -- `{error, already_present}` (spec exists, no process).
+    /// - `AlreadyStarted { child }` -- `{error, {already_started, Pid | undefined}}`.
+    /// - `StartError { reason }` -- `{error, term()}` (start function failed).
+    ///
+    /// Wire-shape mismatches surface as
+    /// `SupervisorLiveError::UnexpectedReply`.
+    ///
+    /// Reference: `lib/stdlib/src/supervisor.erl::start_child/2`,
+    /// lines 644-651; `startchild_ret/0` type, lines 607-608.
+    pub fn start_child(
+        &mut self,
+        sup_ref: Term,
+        child_spec_or_args: Term,
+    ) -> Result<StartChildResult, SupervisorLiveError> {
+        let reply = self
+            .0
+            .run_rpc(encode_start_child_call(sup_ref, child_spec_or_args))?;
+        parse_start_child_reply(reply, "supervisor:start_child").map_err(Into::into)
     }
 }

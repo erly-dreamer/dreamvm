@@ -31,9 +31,9 @@ layer 4); this crate owns the connection-driving wrapper:
 - One typed method per BIF -- the read-only queries `which_children`,
   `count_children`, `get_childspec`, and `get_callback_module` (the last
   takes a `pid()`, not a `sup_ref`), plus the destructive verbs
-  `restart_child`, `terminate_child`, and `delete_child`. Each encodes
-  its arguments via the sans-io sibling's encoder, drives the RPC round
-  trip, and decodes the reply via the sibling's decoder.
+  `restart_child`, `terminate_child`, `delete_child`, and `start_child`.
+  Each encodes its arguments via the sans-io sibling's encoder, drives the
+  RPC round trip, and decodes the reply via the sibling's decoder.
 - `SupervisorLiveError` -- the live error type, with eight variants
   covering both codec-side failures (re-surfaced via
   `From<SupervisorError>`) and live-only failures (`Connect`, `Adapter`,
@@ -132,9 +132,12 @@ definition.
 
 - The read-only query methods (`which_children`, `count_children`,
   `get_childspec`, `get_callback_module`) and the destructive verbs
-  (`restart_child`, `terminate_child`, `delete_child`) work end-to-end
-  against a real OTP node (realotp integration tests).
+  (`restart_child`, `terminate_child`, `delete_child`, `start_child`)
+  work end-to-end against a real OTP node (realotp integration tests).
   `get_callback_module(whereis(kernel_sup))` returns `kernel`.
+  `start_child` against an empty one_for_one supervisor returns
+  `Started { child: Some(pid) }` for a new child spec and
+  `AlreadyStarted` on a duplicate call.
 - Mock-adapter lifecycle tests confirm: reentrant in sequence, no extra
   envelopes on drop, connection remains usable after a decoder error,
   `MockAdapter::dropping_after_send` surfaces as `NodeDown` (the

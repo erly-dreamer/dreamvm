@@ -190,6 +190,25 @@ typed reasons `not_found` and `simple_one_for_one` surface via
 typed reasons `running`, `restarting`, `not_found`, and
 `simple_one_for_one` surface via `ChildMutationFailed`.
 
+**`start_child(SupRef, ChildSpecOrArgs)` returns
+`Result<StartChildResult, SupervisorError>`.** OTP's
+`startchild_ret()` covers five wire shapes:
+
+```text
+{ok, Child :: pid() | 'undefined'}      -- Started { child: Option<Pid> }
+{ok, Child, Info :: term()}             -- StartedWithInfo { child, info }
+{error, already_present}                -- AlreadyPresent
+{error, {already_started, Child}}       -- AlreadyStarted { child: Option<Pid> }
+{error, Reason :: term()}               -- StartError { reason: Term }
+```
+
+`child` is `Option<Pid>` because `undefined` (ignore case) is a valid
+return in both the 2-tuple and 3-tuple forms (`supervisor.erl:1049-1053`).
+`child_spec_or_args` is an open `Term`: for regular supervisors this is a
+child spec (map form since OTP-18, or legacy 6-tuple for backward compat);
+for `simple_one_for_one` supervisors it is a list of extra args. The typed
+`ChildSpec` builder is deferred; see *Deferred* below.
+
 `ChildMutationReason::Other(Box<Term>)` is the forward-compatible
 catch-all (and is what `restart_child`'s arbitrary start-link
 failure terms route through). Unknown atoms in the failure
@@ -198,14 +217,17 @@ position also route there rather than fabricating a typed reason
 
 Encoders: `encode_restart_child_call(sup_ref, id) -> RpcEnvelope`,
 `encode_terminate_child_call(sup_ref, id) -> RpcEnvelope`,
-`encode_delete_child_call(sup_ref, id) -> RpcEnvelope`.
+`encode_delete_child_call(sup_ref, id) -> RpcEnvelope`,
+`encode_start_child_call(sup_ref, child_spec_or_args) -> RpcEnvelope`.
 
 Decoders: `parse_restart_child_reply(term, call) ->
 Result<RestartChildOk, SupervisorError>`,
 `parse_terminate_child_reply(term, call) ->
 Result<(), SupervisorError>`,
 `parse_delete_child_reply(term, call) ->
-Result<(), SupervisorError>`.
+Result<(), SupervisorError>`,
+`parse_start_child_reply(term, call) ->
+Result<StartChildResult, SupervisorError>`.
 
 ### Error type
 
@@ -253,10 +275,8 @@ cannot fail.
   and the four live-only error variants live in
   `rizer-supervisor-live`. ADR 0017 split that surface out so the
   sans-io property is preserved by construction.
-(`supervisor:start_child/2` is in-domain but deferred -- see
-*Deferred (with engineering reason)* below. `restart_child/2`,
-`terminate_child/2`, and `delete_child/2` ship in this crate
-under *Destructive verbs* above.)
+  (`restart_child/2`, `terminate_child/2`, `delete_child/2`, and
+  `start_child/2` ship in this crate under *Destructive verbs* above.)
 - **Supervisor lifecycle.** `start_link/2,3`, `stop/1,3` are
   lifecycle operations, not queries.
 - **`check_childspecs/1,2`.** Static validation of child spec shapes
@@ -296,38 +316,18 @@ pid-not-sup_ref calling convention was correct, so the argument is typed
   multi-OTP CI lane to verify the failure mode is wrong. Earns its
   place when our peer-OTP floor moves to OTP-28 OR when the
   multi-OTP fixture CI lane graduates to mandatory for this pair.
-- **Typed ChildSpec parsing.** A typed `ChildSpec` struct
-  (id, start MFA, restart, shutdown, type, modules) would let
-  consumers pattern-match spec fields without hand-decoding `Term`.
-  *Engineering reason:* the `child_spec()` type accepts both map-form
-  (canonical, always returned by `get_childspec/2` since OTP-18) and
-  legacy tuple-form (accepted as *input* by `start_child/2` etc., kept
-  for backward compat); a typed decoder for `start_child/2` must handle
-  both shapes cleanly, which is non-trivial to test without committed
-  fixtures for the tuple input form. Earns its place when a consumer profile
-  surfaces that needs structured spec fields. Also load-bearing for
-  `start_child/2` below.
-- **`supervisor:start_child/2`.** The remaining unimplemented
-  mutating verb (`restart_child/2`, `terminate_child/2`,
-  `delete_child/2` ship). Tool-builder test passes -- deployment
-  orchestrators want this -- but the encoder takes a `ChildSpec`
-  on the way *in*, which requires the same typed-decoder
-  machinery the *Typed ChildSpec parsing* entry above defers.
-  *Engineering reason:* shipping a `Term`-shaped encoder would
-  push the spec-construction burden to every caller and lock us
-  into a `Term`-passthrough API that the typed-ChildSpec work
-  would have to rename or migrate away from later. *Trigger to
-  ship:* the typed `ChildSpec` lands (consumer profile surfaces
-  for spec pattern-matching; committed fixtures cover both
-  map-form and legacy tuple-form); at that point
-  `encode_start_child_call` takes the typed struct and produces
-  the wire shape directly. Both reply forms (`{ok, Pid}` and
-  `{ok, Pid, Info}`) are already covered by `RestartChildOk` --
-  the encoder is the load-bearing piece. Failure atoms
-  (`already_present`, `{already_started, Pid}`, term-shaped
-  start-link errors) route through `ChildMutationReason::Other`
-  initially; a future widening adds typed variants if the call
-  patterns earn them.
+- **Typed ChildSpec builder for `start_child/2`.** The v0.1 encoder
+  `encode_start_child_call(sup_ref, child_spec_or_args)` takes an open
+  `Term` -- callers construct the spec or extra-arg list themselves.
+  A typed `ChildSpec` builder (id, start MFA, restart, shutdown, type,
+  modules) would let consumers produce the wire shape without hand-assembling
+  a `Term`. *Engineering reason:* the `child_spec()` type accepts both
+  map-form (canonical since OTP-18) and legacy 6-tuple (backward compat);
+  a typed builder that produces both without committed fixtures for the
+  tuple input form is non-trivial to test correctly. Earns its place when
+  a consumer profile surfaces that needs structured spec construction --
+  at that point `encode_start_child_call` is refined to accept the typed
+  struct and the `Term`-passthrough overload is deprecated.
 ## Definition of done for v0.1
 
 - All three encoders return correctly-shaped `RpcEnvelope`s per the

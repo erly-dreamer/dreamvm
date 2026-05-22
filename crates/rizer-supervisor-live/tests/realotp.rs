@@ -34,7 +34,7 @@ use rizer_etf::Term;
 use rizer_otp_harness::{OtpFixture, OtpNodeSpec, PollStep, SentinelStep, poll_until};
 use rizer_rpc::{LocalCaller, Rpc, Status};
 use rizer_supervisor::{ChildMutationReason, sup_local};
-use rizer_supervisor_live::{ChildState, SupervisorLive, SupervisorLiveError};
+use rizer_supervisor_live::{ChildState, StartChildResult, SupervisorLive, SupervisorLiveError};
 use rizer_symbols::{Atom, Pid};
 
 fn kernel_sup_ref() -> Term {
@@ -554,6 +554,213 @@ fn supervisor_live_destructive_verbs_against_real_otp() {
         }
         other => panic!("expected ChildMutationFailed(NotFound) for nonexistent id, got {other:?}"),
     }
+
+    live.close();
+}
+
+// ---------------------------------------------------------------------------
+// start_child: supervisor with no initial children (dynamic additions).
+//
+// Named `rizer_sup_startchild_subject` to avoid EPMD / registered-name
+// collisions with the existing `rizer_sup_realotp_subject` fixture.
+// The supervisor starts with an empty child list; start_child adds a child
+// spec dynamically, which is the primary test surface.
+// ---------------------------------------------------------------------------
+
+const START_CHILD_SUPERVISOR_SOURCE: &str = "\
+-module(rizer_sup_startchild_subject).
+-behaviour(supervisor).
+-export([start_link/0, start_and_block/0, init/1, worker_start/0, worker_loop/0]).
+
+start_link() ->
+    supervisor:start_link({local, ?MODULE}, ?MODULE, []).
+
+start_and_block() ->
+    {ok, _} = supervisor:start_link({local, ?MODULE}, ?MODULE, []),
+    receive stop -> ok end.
+
+init([]) ->
+    SupFlags = #{strategy => one_for_one, intensity => 5, period => 10},
+    {ok, {SupFlags, []}}.
+
+worker_start() ->
+    Pid = proc_lib:spawn_link(fun() -> ?MODULE:worker_loop() end),
+    {ok, Pid}.
+
+worker_loop() ->
+    receive _ -> ok after infinity -> ?MODULE:worker_loop() end.
+";
+
+/// Build a child spec `Term` (map form) for `start_child` tests.
+///
+/// Mirrors the child spec in `SUPERVISOR_SOURCE` but with a caller-supplied
+/// id so each call site can pick a unique id.
+fn make_child_spec_term(module_atom: &Atom, id_atom: Atom) -> Term {
+    let start_mfa = Term::Tuple(vec![
+        Term::Atom(module_atom.clone()),
+        Term::Atom(Atom::from_utf8(b"worker_start").unwrap()),
+        Term::Nil, // empty args list
+    ]);
+    Term::Map(vec![
+        (
+            Term::Atom(Atom::from_utf8(b"id").unwrap()),
+            Term::Atom(id_atom),
+        ),
+        (Term::Atom(Atom::from_utf8(b"start").unwrap()), start_mfa),
+        (
+            Term::Atom(Atom::from_utf8(b"restart").unwrap()),
+            Term::Atom(Atom::from_utf8(b"permanent").unwrap()),
+        ),
+        (
+            Term::Atom(Atom::from_utf8(b"shutdown").unwrap()),
+            Term::SmallInteger(100),
+        ),
+        (
+            Term::Atom(Atom::from_utf8(b"type").unwrap()),
+            Term::Atom(Atom::from_utf8(b"worker").unwrap()),
+        ),
+        (
+            Term::Atom(Atom::from_utf8(b"modules").unwrap()),
+            Term::List {
+                elements: vec![Term::Atom(module_atom.clone())],
+                tail: Box::new(Term::Nil),
+            },
+        ),
+    ])
+}
+
+/// `start_child` round-trip against a real OTP supervisor.
+///
+/// Sequence:
+/// 1. Compile and load `rizer_sup_startchild_subject` (empty child list).
+/// 2. Start the supervisor via `erlang:spawn/3`; wait for registration.
+/// 3. `which_children` returns an empty list (no children yet).
+/// 4. `start_child(sup, ChildSpec)` returns `Started { child: Some(pid) }`.
+/// 5. `which_children` now shows one running child.
+/// 6. `start_child(sup, same_id_spec)` returns `AlreadyStarted`.
+///
+/// Short name `supteststart` avoids EPMD collisions with `suptest` /
+/// `suptestdestr` / `suptestcbmod`.
+#[test]
+fn supervisor_live_start_child_against_real_otp() {
+    let spec = OtpNodeSpec::new("supteststart");
+    let fixture = match OtpFixture::start(&spec) {
+        Some(f) => f,
+        None => return, // toolchain not available; skip gracefully.
+    };
+
+    let module_atom = fixture
+        .compile_and_load(START_CHILD_SUPERVISOR_SOURCE)
+        .expect("compile_and_load rizer_sup_startchild_subject");
+    eprintln!("loaded module: {}", module_atom.as_str());
+
+    let spawn_args = Term::List {
+        elements: vec![
+            Term::Atom(module_atom.clone()),
+            Term::Atom(Atom::from_utf8(b"start_and_block").unwrap()),
+            Term::Nil,
+        ],
+        tail: Box::new(Term::Nil),
+    };
+    let spawn_reply = one_shot_rpc(&fixture, "erlang", "spawn", spawn_args);
+    eprintln!("erlang:spawn reply: {spawn_reply:?}");
+    assert!(
+        matches!(spawn_reply, Term::Pid(_)),
+        "erlang:spawn should return a Pid, got {spawn_reply:?}"
+    );
+
+    let registered =
+        fixture.wait_for_registered_name(module_atom.as_str(), Duration::from_secs(10));
+    assert!(
+        registered,
+        "supervisor did not register itself as {} within 10s",
+        module_atom.as_str()
+    );
+    eprintln!("supervisor registered as {}", module_atom.as_str());
+
+    let sup_ref = sup_local(module_atom.clone());
+
+    let mut live = fixture
+        .connect_live_with_retry(
+            "supclientstart",
+            Duration::from_secs(10),
+            |local, peer, cookie, opts| SupervisorLive::connect(local, peer, cookie, opts).ok(),
+            |live| match live.which_children(sup_local(module_atom.clone())) {
+                Ok(_) => SentinelStep::Ready,
+                Err(SupervisorLiveError::NodeDown { .. })
+                | Err(SupervisorLiveError::RpcTimeout { .. })
+                | Err(SupervisorLiveError::UnexpectedReply { .. }) => SentinelStep::Transient,
+                Err(e) => SentinelStep::Fatal(format!("which_children sentinel: {e:?}")),
+            },
+        )
+        .expect("warmed SupervisorLive within 10s");
+
+    // -- which_children: empty (supervisor started with no children) --
+    let children_before = live
+        .which_children(sup_ref.clone())
+        .expect("which_children");
+    eprintln!(
+        "which_children before start_child: {} entries",
+        children_before.len()
+    );
+    assert!(
+        children_before.is_empty(),
+        "expected empty child list before start_child; got {:?}",
+        children_before
+    );
+
+    // -- start_child with a new child spec --
+    let worker2_atom = Atom::from_utf8(b"worker2").unwrap();
+    let child_spec = make_child_spec_term(&module_atom, worker2_atom.clone());
+    eprintln!("calling start_child with child spec for worker2");
+    let start_result = live
+        .start_child(sup_ref.clone(), child_spec.clone())
+        .expect("start_child worker2");
+    eprintln!("start_child(worker2): {start_result:?}");
+    match &start_result {
+        StartChildResult::Started { child: Some(_) } => {
+            eprintln!("  correctly returned Started {{ child: Some(pid) }}");
+        }
+        other => panic!("expected Started {{ child: Some }}, got {other:?}"),
+    }
+
+    // -- which_children after start_child: one running entry --
+    let children_after = poll_until(
+        || match live.which_children(sup_ref.clone()) {
+            Ok(c) if !c.is_empty() => PollStep::Found(c),
+            Ok(_) => PollStep::NotYet,
+            Err(SupervisorLiveError::UnexpectedReply { .. }) => PollStep::NotYet,
+            Err(e) => PollStep::Fatal(format!("which_children after start_child: {e:?}")),
+        },
+        Duration::from_secs(5),
+    )
+    .unwrap_or_else(|msg| panic!("which_children after start_child: {msg}"));
+
+    eprintln!(
+        "which_children after start_child: {} entries",
+        children_after.len()
+    );
+    assert_eq!(
+        children_after.len(),
+        1,
+        "expected 1 child after start_child; got {:?}",
+        children_after
+    );
+    assert!(
+        matches!(children_after[0].child, ChildState::Pid(_)),
+        "worker2 should be alive (ChildState::Pid); got {:?}",
+        children_after[0].child
+    );
+
+    // -- start_child with the same id again -> AlreadyStarted --
+    let start_again = live
+        .start_child(sup_ref.clone(), child_spec)
+        .expect("start_child duplicate");
+    eprintln!("start_child(worker2 duplicate): {start_again:?}");
+    assert!(
+        matches!(start_again, StartChildResult::AlreadyStarted { .. }),
+        "expected AlreadyStarted on duplicate start_child; got {start_again:?}"
+    );
 
     live.close();
 }

@@ -133,6 +133,57 @@ pub struct RestartChildOk {
 }
 
 // ---------------------------------------------------------------------------
+// Start-child success shapes
+// ---------------------------------------------------------------------------
+
+/// Typed result of a successful `supervisor:start_child(SupRef, ChildSpecOrArgs)`.
+///
+/// OTP's `startchild_ret()` is:
+/// ```text
+/// {ok, Child}           -- started; Child is pid() | 'undefined' (ignore case)
+/// {ok, Child, Info}     -- started with extra info term
+/// {error, already_present}            -- child id known but not running
+/// {error, {already_started, Child}}   -- child already running
+/// {error, Reason :: term()}           -- start function failed
+/// ```
+///
+/// `child` is `Option<Pid>` because `undefined` is a valid return when the
+/// child's start function returned `ignore` (`supervisor.erl:1049-1053`).
+///
+/// Reference: `supervisor.erl::startchild_ret/0`, lines 607-608.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StartChildResult {
+    /// Child started successfully (`{ok, Child}` on the wire).
+    Started {
+        /// Pid of the new process, or `None` when the start function returned
+        /// `ignore` (`undefined` atom on the wire).
+        child: Option<Pid>,
+    },
+    /// Child started successfully with an extra info term (`{ok, Child, Info}`).
+    StartedWithInfo {
+        /// Pid of the new process, or `None` when the start returned `ignore`.
+        child: Option<Pid>,
+        /// The extra info term from the 3-tuple OTP reply.
+        info: Term,
+    },
+    /// Child specification is already present in the supervisor but the
+    /// corresponding process is not running (`{error, already_present}` on the wire).
+    AlreadyPresent,
+    /// The child is already running (`{error, {already_started, Child}}`).
+    AlreadyStarted {
+        /// Pid of the existing running child, or `None` when OTP reports
+        /// `undefined` in the `already_started` tuple.
+        child: Option<Pid>,
+    },
+    /// The child's start function returned an error or failed
+    /// (`{error, Reason}` where `Reason` is not one of the typed atoms above).
+    StartError {
+        /// The arbitrary failure reason term returned by OTP.
+        reason: Term,
+    },
+}
+
+// ---------------------------------------------------------------------------
 // Child-mutation failure reasons
 // ---------------------------------------------------------------------------
 

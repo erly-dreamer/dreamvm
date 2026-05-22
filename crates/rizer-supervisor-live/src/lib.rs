@@ -54,11 +54,11 @@ pub use rizer_erldist_blocking::Adapter;
 // do not need a second dep just to name the codec types. Per ADR 0017's
 // API-stability commitment.
 pub use rizer_supervisor::{
-    ChildCounts, ChildInfo, ChildModules, ChildState, ChildType, RpcEnvelope, SupervisorError,
-    TermDescription, encode_count_children_call, encode_get_callback_module_call,
-    encode_get_childspec_call, encode_which_children_call, parse_count_children_reply,
-    parse_get_callback_module_reply, parse_get_childspec_reply, parse_which_children_reply,
-    sup_local, sup_pid,
+    ChildCounts, ChildInfo, ChildModules, ChildState, ChildType, RpcEnvelope, StartChildResult,
+    SupervisorError, TermDescription, encode_count_children_call, encode_get_callback_module_call,
+    encode_get_childspec_call, encode_start_child_call, encode_which_children_call,
+    parse_count_children_reply, parse_get_callback_module_reply, parse_get_childspec_reply,
+    parse_start_child_reply, parse_which_children_reply, sup_local, sup_pid,
 };
 
 // Re-export upstream dist / connection types consumers compose with.

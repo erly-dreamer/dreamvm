@@ -104,6 +104,35 @@ pub fn encode_get_callback_module_call(pid: Pid) -> RpcEnvelope {
     }
 }
 
+/// Encode a `supervisor:start_child(SupRef, ChildSpecOrArgs)` envelope.
+///
+/// **Destructive.** Dynamically adds a child spec and starts the corresponding
+/// child process, or (for `simple_one_for_one` supervisors) appends extra args
+/// to the existing child spec's start args and starts a new child.
+///
+/// `child_spec_or_args` is an arbitrary `Term`:
+/// - For regular supervisors: a child spec (map form `#{id => ..., start => ...}`
+///   since OTP-18, or the legacy 6-tuple form for backward compat).
+/// - For `simple_one_for_one` supervisors: a list of extra args `[term()]`.
+///
+/// The caller is responsible for constructing the spec or arg list as a `Term`.
+/// A typed `ChildSpec` builder is deferred; see *Out of scope* in the codec
+/// scope doc (`docs/crates/rizer-supervisor.md`).
+///
+/// Returns `{ok, Child} | {ok, Child, Info} | {error, already_present} |
+/// {error, {already_started, Child}} | {error, Reason :: term()}`.
+///
+/// Reference: `lib/stdlib/src/supervisor.erl::start_child/2` spec,
+/// lines 644-651.
+pub fn encode_start_child_call(sup_ref: Term, child_spec_or_args: Term) -> RpcEnvelope {
+    RpcEnvelope {
+        module: known_atom("supervisor"),
+        function: known_atom("start_child"),
+        args: list2(sup_ref, child_spec_or_args),
+        label: "supervisor:start_child",
+    }
+}
+
 /// Encode a `supervisor:restart_child(SupRef, Id)` envelope.
 ///
 /// **Destructive.** Restarts a previously-stopped (or permanent-failed)
