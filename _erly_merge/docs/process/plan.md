@@ -34,7 +34,23 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**The campaign is complete; no in-flight work.** This campaign shipped, in
+**Buildout campaign in flight: three pullable-now crates, then the parked
+wishlist (OTP-29 adoption excluded).** Order by dependency:
+`rizer-beam-disasm` (in progress -- scope doc landed) ->
+`rizer-cover-report` -> `rizer-cluster-live`. Then work the parked threads
+below (each deferred-with-trigger; the maintainer asked to attempt them all
+bar OTP-29). Stop and fix any bug / design issue surfaced along the way.
+
+`rizer-beam-disasm`: decoder for the one `Code` chunk `rizer-beam-format`
+leaves raw. Design contract in `docs/crates/rizer-beam-disasm.md`; reference
+is OTP `beam_disasm.erl` + `genop.tab`; ADR-0008 oracle vs
+`beam_disasm:file/1`. Faithful wire-order operands (rich `Operand` enum) over
+`beam_disasm`'s per-instruction tuple regrouping -- the oracle test owns the
+mapping between the two models.
+
+---
+
+**The prior campaign is complete.** It shipped, in
 order: the rizer-erldist honesty chunk, rizer-rpc-live (base + 17-crate
 migration), rizer-childspec, `supervisor:start_child/2`, the encode-direction
 differential oracle (#18), the anchor-backed safe-destructive-verb primitive
