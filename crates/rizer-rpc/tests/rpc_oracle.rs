@@ -999,11 +999,14 @@ fn our_rpc_envelope_matches_otp_wire_shape() {
 // is identity: our envelope carries our node/pids/refs/group-leader, OTP's
 // carries OTP's, so the bytes legitimately differ in exactly those fields.
 //
-// We close the gap by canonicalising the *typed identity fields* (every Pid
-// and Ref) of both `DistMessage`s to deterministic sentinels via a first-seen
-// map -- preserving distinctness (caller pid stays distinct from group leader)
-// while collapsing the values that should differ -- then encoding both via the
-// same pass-through `Connection` and byte-comparing.
+// We close the gap by canonicalising the *typed identity fields* of both
+// `DistMessage`s -- collapsing every Pid to one sentinel Pid and every Ref to
+// one sentinel Ref (preserving the Pid-vs-Ref type distinction and each
+// occurrence's position, but erasing Pid-vs-Pid value distinctness) -- then
+// encoding both via the same pass-through `Connection` and byte-comparing.
+// Collapsing rather than first-seen-mapping is deliberate: it normalises the
+// by-design `Gleader`-defaults-to-`self_pid` divergence (where rizer reuses
+// the caller pid that OTP keeps distinct) without a special case.
 //
 // This transitively pins `Rpc::call`'s envelope to OTP's real wire bytes:
 // `erldist_oracle.rs::erldist_encoder_matches_otp_wire_bytes` already proved
