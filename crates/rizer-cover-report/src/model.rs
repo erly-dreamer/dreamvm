@@ -243,13 +243,6 @@ fn from_snapshot_impl(
         // BTreeMap ensures ascending-line ordering without a sort pass.
         let mut line_map: BTreeMap<u32, u64> = BTreeMap::new();
 
-        // Branch accumulation: per (node_line) -> running block counter.
-        // We assign block numbers sequentially per (module, node_line) so
-        // that multiple branch nodes on the same source line get distinct
-        // block IDs. `branch` is the arm's BranchLabel::Clause::index.
-        let mut block_counter: HashMap<u32, u32> = HashMap::new();
-        let mut branch_vec: Vec<BranchCount> = Vec::new();
-
         // Function stats: (fn_name, arity) -> (min_line, total_count).
         let mut fn_map: BTreeMap<(String, u32), (u32, u64)> = BTreeMap::new();
 
@@ -295,50 +288,17 @@ fn from_snapshot_impl(
                 };
             }
             fn_entry.1 = fn_entry.1.saturating_add(fn_count);
-
-            // --- branch coverage ---
-            for bc in &fn_cov.branch_coverage {
-                let node_line = bc.node_line;
-                // Assign a block number for this (module, node_line) pair,
-                // incrementing on each new branch node encountered at the
-                // same line.
-                let block = *block_counter.entry(node_line).or_insert_with(|| {
-                    // First encounter: block 0 for this line; subsequent
-                    // arms of the same node reuse the same block number,
-                    // so we only bump when we see a new node.
-                    0
-                });
-
-                // `index` is the arm number within this node.
-                let branch_index = match bc.label {
-                    BranchLabel::Clause { index, .. } => index,
-                };
-
-                let taken: u64 = bc.call_count.unwrap_or(if bc.hit { 1 } else { 0 });
-
-                branch_vec.push(BranchCount {
-                    line: node_line,
-                    block,
-                    branch: branch_index,
-                    taken,
-                });
-            }
-            // After processing a function's branches, we must identify which
-            // (node_line) groups are complete so new groups on the same line
-            // can get a new block number. Since branches arrive in arm order
-            // within a function, we detect "new node" as a decrease in index
-            // (arm index resets to 0 for each new branch node). Track the
-            // last arm index per node_line; when a new arm has index < last,
-            // a new node has started on that line.
         }
 
-        // Re-process branches to correctly assign block numbers.
-        // The approach above assigns block=0 to every branch on a given line,
-        // which is wrong when multiple branch nodes share a line. We redo
-        // this correctly by tracking when the arm index resets (drops back
-        // towards 0 while a previous arm existed at a higher index).
-        branch_vec.clear();
-        let mut block_counter2: HashMap<u32, (u32, u32)> = HashMap::new(); // node_line -> (current_block, last_index)
+        // --- branch coverage ---
+        // Assign a block number per (node_line): branch arms within one node
+        // arrive in ascending arm-index order, so an index that resets to 0
+        // while a previous arm existed at a higher index signals a new branch
+        // node sharing the same source line -- bump the block. `branch` is the
+        // arm's `BranchLabel::Clause::index`. (Best available without a node
+        // id in BranchLabel; documented on `BranchCount`.)
+        let mut branch_vec: Vec<BranchCount> = Vec::new();
+        let mut block_counter: HashMap<u32, (u32, u32)> = HashMap::new(); // node_line -> (current_block, last_index)
         for fn_cov in &mod_cov.functions {
             for bc in &fn_cov.branch_coverage {
                 let node_line = bc.node_line;
@@ -346,7 +306,7 @@ fn from_snapshot_impl(
                     BranchLabel::Clause { index, .. } => index,
                 };
 
-                let entry = block_counter2.entry(node_line).or_insert((0, u32::MAX));
+                let entry = block_counter.entry(node_line).or_insert((0, u32::MAX));
                 // If the current arm index is 0 and there was a previous arm,
                 // a new branch node has started on this line.
                 if branch_index == 0 && entry.1 != u32::MAX {

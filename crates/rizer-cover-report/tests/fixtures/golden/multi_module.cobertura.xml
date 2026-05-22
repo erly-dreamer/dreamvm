@@ -1,0 +1,25 @@
+<?xml version="1.0" ?>
+<coverage line-rate="0.8750" branch-rate="0.0000" lines-covered="7" lines-valid="8" branches-covered="0" branches-valid="0" version="0" timestamp="0">
+	<packages>
+		<package name="" line-rate="0.8750" branch-rate="0.0000">
+			<classes>
+				<class filename="/tmp/rizer_cover_gen_422190_4487/worker_a.erl" name="worker_a" line-rate="1.0000" branch-rate="0.0000">
+					<lines>
+						<line number="3" hits="3" branch="false"/>
+						<line number="5" hits="6" branch="false"/>
+						<line number="6" hits="6" branch="false"/>
+						<line number="7" hits="6" branch="false"/>
+						<line number="8" hits="12" branch="false"/>
+					</lines>
+				</class>
+				<class filename="/tmp/rizer_cover_gen_422190_4487/worker_b.erl" name="worker_b" line-rate="0.6667" branch-rate="0.0000">
+					<lines>
+						<line number="3" hits="4" branch="false"/>
+						<line number="4" hits="0" branch="false"/>
+						<line number="5" hits="4" branch="false"/>
+					</lines>
+				</class>
+			</classes>
+		</package>
+	</packages>
+</coverage>

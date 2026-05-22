@@ -1,5 +1,5 @@
 <?xml version="1.0" ?>
-<coverage line-rate="1.0000" branch-rate="0.0000" lines-covered="5" lines-valid="5">
+<coverage line-rate="1.0000" branch-rate="0.0000" lines-covered="5" lines-valid="5" branches-covered="0" branches-valid="0" version="0" timestamp="0">
 	<packages>
 		<package name="" line-rate="1.0000" branch-rate="0.0000">
 			<classes>

@@ -46,11 +46,16 @@ pub fn to_cobertura(report: &CoverageReport) -> String {
     let branch_rate = rate(covered_branches, total_branches);
 
     let mut out = String::with_capacity(estimate_capacity(report));
+    // `version` and `timestamp` are `#REQUIRED` by coverage-04.dtd. Both are
+    // fixed (version "0", timestamp "0") so output is deterministic for
+    // golden comparison; the timestamp carries no information consumers act on.
     let _ = write!(
         out,
         "<?xml version=\"1.0\" ?>\n\
          <coverage line-rate=\"{line_rate:.4}\" branch-rate=\"{branch_rate:.4}\" \
-         lines-covered=\"{covered_lines}\" lines-valid=\"{total_lines}\">\n\
+         lines-covered=\"{covered_lines}\" lines-valid=\"{total_lines}\" \
+         branches-covered=\"{covered_branches}\" branches-valid=\"{total_branches}\" \
+         version=\"0\" timestamp=\"0\">\n\
          \t<packages>\n\
          \t\t<package name=\"\" line-rate=\"{line_rate:.4}\" branch-rate=\"{branch_rate:.4}\">\n\
          \t\t\t<classes>\n"
@@ -81,15 +86,39 @@ fn render_class(out: &mut String, file: &FileCoverage) {
         xml_attr(file.module.as_str())
     );
 
-    let has_branches = !file.branches.is_empty();
+    // Aggregate branch arms per source line: (covered arms, total arms).
+    // A line is a branch point only if it actually has branch arms; only
+    // those lines get branch="true" + condition-coverage (the DTD/consumers
+    // expect the attribute whenever branch="true").
+    let mut per_line: std::collections::BTreeMap<u32, (u32, u32)> =
+        std::collections::BTreeMap::new();
+    for bc in &file.branches {
+        let e = per_line.entry(bc.line).or_insert((0, 0));
+        e.1 += 1;
+        if bc.taken > 0 {
+            e.0 += 1;
+        }
+    }
 
     for lc in &file.lines {
-        let branch_attr = if has_branches { "true" } else { "false" };
-        let _ = writeln!(
-            out,
-            "\t\t\t\t\t\t<line number=\"{}\" hits=\"{}\" branch=\"{branch_attr}\"/>",
-            lc.line, lc.count
-        );
+        match per_line.get(&lc.line) {
+            Some(&(covered, total)) => {
+                let pct = if total == 0 { 0 } else { covered * 100 / total };
+                let _ = writeln!(
+                    out,
+                    "\t\t\t\t\t\t<line number=\"{}\" hits=\"{}\" branch=\"true\" \
+                     condition-coverage=\"{pct}% ({covered}/{total})\"/>",
+                    lc.line, lc.count
+                );
+            }
+            None => {
+                let _ = writeln!(
+                    out,
+                    "\t\t\t\t\t\t<line number=\"{}\" hits=\"{}\" branch=\"false\"/>",
+                    lc.line, lc.count
+                );
+            }
+        }
     }
 
     out.push_str("\t\t\t\t\t</lines>\n\t\t\t\t</class>\n");

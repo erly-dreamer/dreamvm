@@ -34,7 +34,7 @@ struct CoverallsReport<'a> {
 struct SourceFile<'a> {
     name: &'a str,
     coverage: Vec<Option<u64>>,
-    branches: Vec<u32>,
+    branches: Vec<u64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -67,19 +67,19 @@ fn build_source_file(file: &FileCoverage) -> SourceFile<'_> {
         cov
     };
 
-    // Flatten branch quads: [line, block, branch, taken, ...].
-    let branches: Vec<u32> = file
+    // Flatten branch quads: [line, block, branch, taken, ...]. JSON integers
+    // are unbounded, so the whole array is u64 -- `taken` is preserved at full
+    // width (long-running workloads can exceed u32) and the position fields
+    // widen losslessly.
+    let branches: Vec<u64> = file
         .branches
         .iter()
         .flat_map(|bc| {
             [
-                bc.line,
-                bc.block,
-                bc.branch,
-                // taken is u64; truncate to u32 for the Coveralls wire format.
-                // The spec uses u32 for taken in the branches array. Very large
-                // counts are clamped to u32::MAX.
-                bc.taken.min(u64::from(u32::MAX)) as u32,
+                u64::from(bc.line),
+                u64::from(bc.block),
+                u64::from(bc.branch),
+                bc.taken,
             ]
         })
         .collect();

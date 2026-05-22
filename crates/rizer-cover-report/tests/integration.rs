@@ -45,61 +45,46 @@ fn load_cover_data(fixture: &str) -> rizer_cover::CoverData {
 // Golden-file helpers
 // ---------------------------------------------------------------------------
 
-fn read_golden(name: &str) -> String {
+/// Compare `rendered` against the committed golden `name`. Set
+/// `REGEN_GOLDEN=1` to (re)write the golden from `rendered` instead of
+/// asserting -- the deliberate regeneration path after an intentional
+/// format change. Without the env var this is a strict equality check.
+fn assert_golden(name: &str, rendered: &str) {
     let path = golden_dir().join(name);
-    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("reading golden {name}: {e}"))
+    if std::env::var_os("REGEN_GOLDEN").is_some() {
+        std::fs::write(&path, rendered).unwrap_or_else(|e| panic!("writing golden {name}: {e}"));
+        return;
+    }
+    let golden =
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("reading golden {name}: {e}"));
+    assert_eq!(
+        rendered, &golden,
+        "output does not match golden file {name}"
+    );
 }
 
 // ---------------------------------------------------------------------------
 // Golden-file tests: single-module fixture
 // ---------------------------------------------------------------------------
 
-#[test]
-fn golden_single_module_lcov() {
-    let data = load_cover_data("single-module");
+/// Render all four formats for a fixture and golden-compare each.
+fn assert_all_goldens(fixture: &str, stem: &str) {
+    let data = load_cover_data(fixture);
     let report = CoverageReport::from_cover_data(&data);
-    let rendered = to_lcov(&report);
-    let golden = read_golden("single_module.info");
-    assert_eq!(
-        rendered, golden,
-        "lcov output does not match golden file single_module.info"
-    );
+    assert_golden(&format!("{stem}.info"), &to_lcov(&report));
+    assert_golden(&format!("{stem}.cobertura.xml"), &to_cobertura(&report));
+    assert_golden(&format!("{stem}.coveralls.json"), &to_coveralls(&report));
+    assert_golden(&format!("{stem}.html"), &to_html(&report));
 }
 
 #[test]
-fn golden_single_module_cobertura() {
-    let data = load_cover_data("single-module");
-    let report = CoverageReport::from_cover_data(&data);
-    let rendered = to_cobertura(&report);
-    let golden = read_golden("single_module.cobertura.xml");
-    assert_eq!(
-        rendered, golden,
-        "Cobertura output does not match golden file single_module.cobertura.xml"
-    );
+fn golden_single_module_all_formats() {
+    assert_all_goldens("single-module", "single_module");
 }
 
 #[test]
-fn golden_single_module_coveralls() {
-    let data = load_cover_data("single-module");
-    let report = CoverageReport::from_cover_data(&data);
-    let rendered = to_coveralls(&report);
-    let golden = read_golden("single_module.coveralls.json");
-    assert_eq!(
-        rendered, golden,
-        "Coveralls output does not match golden file single_module.coveralls.json"
-    );
-}
-
-#[test]
-fn golden_single_module_html() {
-    let data = load_cover_data("single-module");
-    let report = CoverageReport::from_cover_data(&data);
-    let rendered = to_html(&report);
-    let golden = read_golden("single_module.html");
-    assert_eq!(
-        rendered, golden,
-        "HTML output does not match golden file single_module.html"
-    );
+fn golden_multi_module_all_formats() {
+    assert_all_goldens("multi-module", "multi_module");
 }
 
 // ---------------------------------------------------------------------------
@@ -784,6 +769,71 @@ fn snapshot_branch_mode_maps_branch_label_to_block_branch() {
     assert_eq!(b1.block, 0); // same node -> same block
     assert_eq!(b1.branch, 1); // arm index 1
     assert_eq!(b1.taken, 0); // call_count=0
+}
+
+#[test]
+fn cobertura_branch_line_gets_condition_coverage() {
+    // A branch-mode snapshot with line coverage on the branch node line:
+    // line 10 has two arms, one taken -> branch="true" condition-coverage
+    // "50% (1/2)"; a non-branch line (11) -> branch="false", no condition.
+    let snap = make_snapshot(
+        CoverageMode::Branch,
+        vec![ModuleCoverage {
+            module: atom("brmod"),
+            functions: vec![FunctionCoverage {
+                function: atom("p"),
+                arity: 1,
+                clauses: vec![],
+                line_coverage: vec![
+                    LineCoverage {
+                        line: 10,
+                        hit: true,
+                        call_count: Some(5),
+                    },
+                    LineCoverage {
+                        line: 11,
+                        hit: true,
+                        call_count: Some(5),
+                    },
+                ],
+                branch_coverage: vec![
+                    BranchCoverage {
+                        node_line: 10,
+                        label: BranchLabel::Clause { index: 0, total: 2 },
+                        branch_kind: BranchKind::Case,
+                        generated: false,
+                        hit: true,
+                        call_count: Some(3),
+                    },
+                    BranchCoverage {
+                        node_line: 10,
+                        label: BranchLabel::Clause { index: 1, total: 2 },
+                        branch_kind: BranchKind::Case,
+                        generated: false,
+                        hit: false,
+                        call_count: Some(0),
+                    },
+                ],
+            }],
+        }],
+    );
+    let report = CoverageReport::from_snapshot(&snap);
+    let xml = to_cobertura(&report);
+    assert!(
+        xml.contains(
+            "<line number=\"10\" hits=\"5\" branch=\"true\" condition-coverage=\"50% (1/2)\"/>"
+        ),
+        "branch line 10 missing condition-coverage:\n{xml}"
+    );
+    assert!(
+        xml.contains("<line number=\"11\" hits=\"5\" branch=\"false\"/>"),
+        "non-branch line 11 should be branch=\"false\":\n{xml}"
+    );
+    // Top-level branch totals reflect the one-of-two covered arm.
+    assert!(
+        xml.contains("branches-covered=\"1\" branches-valid=\"2\""),
+        "branch totals wrong:\n{xml}"
+    );
 }
 
 #[test]
