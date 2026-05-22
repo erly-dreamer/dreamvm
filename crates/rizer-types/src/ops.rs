@@ -119,8 +119,22 @@ pub fn is_subtype_in(ctx: &TypeCtx, a: Type, b: Type, current_module: Option<&Mo
     {
         return false;
     }
+    // This path constructs `a & ~b`, so it is subject to the same
+    // expand-limit bound as `sup` / `inf`: establish a top-level
+    // `BddOpScope` so `bump_node_count` accumulates against a counter that
+    // is reset on entry and consulted here, rather than drifting across
+    // unrelated calls. Over the limit, return the conservative `false`
+    // (cannot prove a subtype). The nested `is_empty_in` enters a
+    // non-owning scope and shares this counter.
+    let scope = crate::widening::BddOpScope::enter(ctx);
+    if scope.over_limit() {
+        return false;
+    }
     let neg_b = bdd::apply::bdd_not(ctx, b);
     let inter = bdd::apply::bdd_and(ctx, a, neg_b);
+    if scope.over_limit() {
+        return false;
+    }
     is_empty_in(ctx, inter, current_module)
 }
 
@@ -136,11 +150,24 @@ pub fn is_subtype(ctx: &TypeCtx, a: Type, b: Type) -> bool {
 /// In-module opaques are substituted with their bodies up front before
 /// the emptiness walk; out-of-module opaques pass through unchanged.
 pub fn is_empty_in(ctx: &TypeCtx, t: Type, current_module: Option<&ModuleRef>) -> bool {
+    // The emptiness walk merges map shapes and resolves bodies, both of
+    // which construct BDDs (`bdd_and`). Establish a top-level `BddOpScope`
+    // so those constructions are bounded by the same `expand_limit` as
+    // `sup` / `inf`; over the limit, return the conservative `false`
+    // (cannot prove empty). When called from `is_subtype_in` this nests as
+    // a non-owning scope sharing the existing counter.
+    let scope = crate::widening::BddOpScope::enter(ctx);
+    if scope.over_limit() {
+        return false;
+    }
     let t = if let Some(cm) = current_module {
         bdd::substitute::substitute_in_module_opaques(ctx, t, cm)
     } else {
         t
     };
+    if scope.over_limit() {
+        return false;
+    }
     bdd::leaf::is_empty_bdd(ctx, t, current_module)
 }
 

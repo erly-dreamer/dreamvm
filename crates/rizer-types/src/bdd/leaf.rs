@@ -712,7 +712,7 @@ fn check_map_kind(
 
     for n in &line.negative {
         if let AtomKind::Map(neg_shape) = n
-            && map_shape_subsumed_by(ctx, &merged, neg_shape, assumptions, current_module)
+            && map_shape_subsumed_by(&merged, neg_shape)
         {
             return true;
         }
@@ -722,15 +722,12 @@ fn check_map_kind(
 
 /// Conservative map-shape subsumption: `true` when every value admitted by
 /// `pos` is provably admitted by `neg`. The current rule is identity
-/// (same required / optional / rest shapes); a future map-subtype
-/// decision can extend this without disturbing the call site.
-fn map_shape_subsumed_by(
-    _ctx: &TypeCtx,
-    pos: &MapShape,
-    neg: &MapShape,
-    _assumptions: &HashMap<Type, bool>,
-    _current_module: Option<&ModuleRef>,
-) -> bool {
+/// (same required / optional / rest shapes), a sound under-approximation:
+/// it never reports a non-empty line empty. A future finer map-subtype
+/// decision (non-identical required / optional / rest shapes) would need
+/// the ctx and the in-flight assumptions; the call site passes both today,
+/// so widening this signature back is a local change.
+fn map_shape_subsumed_by(pos: &MapShape, neg: &MapShape) -> bool {
     pos == neg
 }
 

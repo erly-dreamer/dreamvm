@@ -149,6 +149,16 @@ solver itself lives in the inference crate, not here.
   a primed-signature cache) -- at which point a `PrimedType`-style
   serializable projection is the right shape, per ADR 0014. Diarizer's
   `PrimedType` is precedent.
+- **Finer map-shape subsumption in the emptiness walk.** When deciding
+  whether a positive map line is cancelled by a negative one, the lattice
+  only treats *identical* map shapes (same required / optional / rest) as
+  subsuming. This is a sound under-approximation -- it never reports a
+  non-empty line empty -- so correctness holds; it can just miss some
+  provably-empty lines whose shapes differ structurally. Trigger: a
+  consumer whose analysis materially loses precision on map negation (the
+  precise rule needs the ctx and in-flight assumptions, both already
+  threaded to the call site). Pre-1.0 the conservative rule is the right
+  shape; the precise rule earns its place on contact.
 - **Differential against Elixir `Module.Types.Descr`.** A strong
   cross-implementation check, but `Descr` is not a stable public API and
   wiring it is its own infra task. The lattice laws (property tests) are

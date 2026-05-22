@@ -293,6 +293,48 @@ fn expand_limit_bounds_large_construction() {
     );
 }
 
+/// The subtype / emptiness paths now establish a top-level `BddOpScope`, so
+/// the per-op node counter is reset on entry and the `expand_limit` bounds
+/// the `a & ~b` construction the same way it bounds `sup` / `inf`. This test
+/// pins the *no-corruption* property: a batch of subtype queries under a
+/// live (non-zero) cap leaves a subsequent precise lattice fact intact. It
+/// guards against a future change that wires these paths into the counter
+/// incorrectly (e.g. leaking a non-reset count into the next op).
+#[test]
+fn subtype_queries_do_not_leak_node_count() {
+    // Generous enough that the genuine queries below stay precise, but
+    // non-zero so the counter machinery is live (a 0 cap would no-op the
+    // whole guard and defeat the test).
+    let params = WideningParams {
+        expand_limit: 50_000,
+        ..uncapped()
+    };
+    let ctx = TypeCtx::with_widening(params);
+    let any = ctx.any();
+
+    // A batch of subtype queries, each constructing `a & ~b`.
+    for n in 0..50 {
+        let a = ctx.tuple(vec![any; n % 5 + 1]);
+        let b = ctx.atom_lit(format!("q_{n}").parse().unwrap());
+        // A tuple is never a subtype of an atom literal.
+        assert!(!ops::is_subtype(&ctx, a, b));
+    }
+
+    // After all that work, a precise lattice fact must still compute
+    // correctly: `integer() <: number()`. If the counter had leaked, this
+    // could spuriously widen and break.
+    let int = ctx.integer();
+    let num = ctx.number();
+    assert!(
+        ops::is_subtype(&ctx, int, num),
+        "integer() <: number() must hold after a batch of subtype queries"
+    );
+    assert!(
+        !ops::is_empty(&ctx, int),
+        "integer() is non-empty after a batch of subtype queries"
+    );
+}
+
 // --- preset sanity --------------------------------------------------------
 
 /// The named presets carry the documented knob values; `Default` is what
