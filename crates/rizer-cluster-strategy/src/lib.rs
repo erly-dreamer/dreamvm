@@ -11,6 +11,8 @@
 //! - [`StaticStrategy`]: fixed list from configuration.
 //! - [`EpmdLocalStrategy`]: queries the local EPMD daemon's `NAMES_REQ`.
 //! - [`DnsStrategy`]: resolves `A` / `AAAA` records via the system resolver.
+//! - [`CombinedStrategy`]: additive union of several strategies (static
+//!   bootstrap + dynamic discovery under one poll surface).
 //!
 //! Design philosophy is inspired by Elixir's `libcluster`
 //! (<https://github.com/bitwalker/libcluster>); the surface is this crate's
@@ -31,10 +33,12 @@ use rizer_symbols::NodeName;
 
 pub use rizer_epmd_blocking::ConnectOptions as EpmdConnectOptions;
 
+mod combined;
 mod dns;
 mod epmd_local;
 mod static_strategy;
 
+pub use combined::CombinedStrategy;
 pub use dns::{DnsQuery, DnsStrategy};
 pub use epmd_local::EpmdLocalStrategy;
 pub use static_strategy::StaticStrategy;

@@ -250,8 +250,8 @@ correct by construction: an EPMD daemon answers for exactly
 one host (its own); `NAMES_RESP` carries name + port pairs,
 not name + host pairs. A consumer that wants to survey
 multiple EPMD daemons instantiates one `EpmdLocalStrategy`
-per host and merges the updates externally (or uses a future
-`CombinedStrategy` -- see Open question 4).
+per host and merges the updates externally (or wraps them in a
+`CombinedStrategy`).
 
 Each call opens a fresh TCP connection (matches OTP's own
 behaviour: EPMD closes the socket after `NAMES_RESP`). The
@@ -428,35 +428,24 @@ Open questions.
   (the SRV record's target is a hostname, not an IP),
   closing the "we always have to use IPs" cut documented
   under `AHost` above. See Open question 1.
-- **`CombinedStrategy { inner: Vec<Box<dyn
-  DiscoveryStrategy>> }`.** In-domain, must-build-before-ready
-  (belongs in pending implementation, not deferred). A deployment
-  with a static bootstrap list *plus* DNS-discovered nodes (the
-  bootstrap nodes seed the cluster, DNS adds new pods as they come
-  up) is a common shape; making consumers instantiate two
-  strategies and merge diffs by hand is an incomplete discovery
-  surface. The obvious shape ships now: **additive union** -- a
-  peer reported by *any* inner strategy is present, and a peer is
-  `removed` only when *no* inner strategy still reports it. That is
-  safe (additive; it cannot flap a peer one strategy still sees)
-  and complete for the common case. Conflict resolution when
-  strategies actively disagree on `steady` is a documented
-  refinement, not a blocker -- pre-1.0, ship additive-union and
-  refine if a consumer hits a genuine disagreement case. The
-  trait-object cost (one heap allocation per inner strategy plus
-  dynamic dispatch per poll) is real but cold-path -- discovery
-  polls are infrequent -- and named in the perf budget. Open
-  question 4 tracks the conflict-resolution refinement, not the
-  base shape.
 
 ## Definition of done for v0.1
 
 - The `DiscoveryStrategy` trait, the `DiscoveryUpdate` struct,
-  the `DiscoveryError` enum, and the three reference
+  the `DiscoveryError` enum, and the four reference
   implementations (`StaticStrategy`, `EpmdLocalStrategy`,
-  `DnsStrategy` with `DnsQuery::AHost` only) implemented per
-  the surface above. No `unsafe`, no `panic!` on user input,
-  no `unwrap` outside tests.
+  `DnsStrategy` with `DnsQuery::AHost` only, and
+  `CombinedStrategy`) implemented per the surface above. No
+  `unsafe`, no `panic!` on user input, no `unwrap` outside tests.
+- `CombinedStrategy` combines inner strategies under
+  **additive-union** semantics: a node reported by any inner is
+  present; a node is `removed` only once no inner still reports
+  it. It reconstructs each inner's absolute membership from its
+  diffs, unions them, and diffs the union against its own
+  baseline. A single inner poll failure retains that inner's
+  last-known set (anti-flap); `poll` errors only when every
+  inner fails. `steady` requires all inners successful and
+  steady; `poll_interval` is the minimum inner interval.
 - Unit tests covering each strategy's diff logic:
   - `StaticStrategy` emits the full list on first poll, then
     `steady = true` with empty diffs.
@@ -464,6 +453,9 @@ Open questions.
     responses (added / removed / unchanged combinations).
   - `DnsStrategy` diffs correctly across simulated resolver
     output (added / removed / unchanged combinations).
+  - `CombinedStrategy`: present-if-any, removed-only-when-none,
+    single-inner-failure retains peers, all-inners-fail errors,
+    steady-only-when-all-steady, `poll_interval` is the minimum.
 - One `DiscoveryError`-variant test per failure-classification
   path the strategy surfaces (EPMD unreachable / connection
   refused / family mismatch -> `DiscoveryError::Io`; malformed
@@ -528,6 +520,12 @@ Concretely:
 - Budget: "don't be embarrassing." Diff computation is
   `O(n)` set intersection plus `O(n log n)` final sort; for
   clusters in the hundreds this is negligible.
+- `CombinedStrategy` adds one heap allocation per inner strategy
+  (the `Box<dyn DiscoveryStrategy>`) at construction plus dynamic
+  dispatch per inner poll, and holds one `HashSet` per inner to
+  reconstruct absolute membership. All cold-path (discovery polls
+  are seconds-to-minutes apart); the per-poll union is `O(total
+  nodes)`. Not benchmarked, same rationale as above.
 - Benchmarks: not earned. If a workload surfaces where a
   strategy is polled at sub-second rates against a wide-cluster
   source, reconsider; the measurement target would be diff
@@ -537,8 +535,8 @@ Concretely:
 
 - **Per-strategy in-crate unit tests** (`#[cfg(test)] mod tests`
   inside `src/static_strategy.rs`, `src/epmd_local.rs`,
-  `src/dns.rs`). Each module exercises its own diff logic
-  against a controlled inner source:
+  `src/dns.rs`, `src/combined.rs`). Each module exercises its own
+  diff logic against a controlled inner source:
   - `StaticStrategy`: assert first-poll emits the full list,
     subsequent polls return empty diffs with `steady = true`,
     empty list is accepted.
@@ -549,6 +547,11 @@ Concretely:
   - `DnsStrategy`: hand-construct resolver output via a test
     constructor that bypasses the system resolver, assert
     correct diffs across a sequence of polls.
+  - `CombinedStrategy`: a scripted inner strategy replays canned
+    poll results; assert present-if-any, removed-only-when-none,
+    single-inner-failure retains peers, all-inners-fail errors,
+    `steady` only when all inners steady, and `poll_interval` is
+    the minimum inner interval.
 - **Scripted-listener integration tests** (`tests/unit.rs`).
   A `TcpListener` bound to `127.0.0.1:0` accepts one
   connection per test, reads the client request bytes, writes
@@ -619,17 +622,18 @@ public surface plus `rizer-symbols` and
    a consumer surfaces a load profile where extending the poll
    interval after steady-state would meaningfully reduce DNS
    traffic.
-4. **Strategy combinators.** A consumer with both a static
-   bootstrap list and DNS-discovered nodes today instantiates
-   two strategies and merges their updates in their own driver
-   loop. A `CombinedStrategy { inner: Vec<Box<dyn
-   DiscoveryStrategy>> }` would collapse the merge. Listed as
-   a deferred-with-trigger entry under Out of scope; the open
-   question that survives is the merge-semantics design (union
-   vs intersection on `removed`, conflict resolution on
-   `steady`, ordering when two strategies report the same
-   `added` node in different polls), which falls due alongside
-   the first consumer profile to need it.
+4. **`CombinedStrategy` refinements.** The base
+   `CombinedStrategy` ships now with additive-union semantics
+   (a node is present if any inner reports it, removed only when
+   none does; a failing inner retains its peers; the combined
+   errors only when all inners fail). What remains open is
+   refinement for the cases additive-union deliberately does not
+   model: prompt-drop-on-failure (vs the current anti-flap
+   retention of a failing inner's peers) and active-disagreement
+   conflict resolution (two inners with contradictory views).
+   Both fall due only if a consumer profile surfaces a real need;
+   the additive-union default is safe and complete for the common
+   static-bootstrap-plus-dynamic shape.
 5. **Per-strategy retry backoff on `DiscoveryError`.** Today a
    strategy returning `DiscoveryError` is the consumer's
    problem -- the consumer typically retries on the next
@@ -709,6 +713,6 @@ The public API is designed against:
   resolver semantics `DnsStrategy::AHost` uses.
 
 The trait, the `DiscoveryUpdate` shape, the typed error enum,
-and the three reference implementations are this crate's
+and the four reference implementations are this crate's
 choices; the wire-format claims (EPMD reply parsing) come from
 `rizer-epmd`'s own oracle-backed coverage.
