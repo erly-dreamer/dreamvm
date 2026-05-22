@@ -118,9 +118,9 @@ Reference:
 ## Scope
 
 A single connection-owning handle, a typed `CleanupAction`
-enum covering the recurring shapes, four methods (`install`,
-`update`, `ping`, `cleanup_now`), and a typed error. The
-wire-shape protocol with the companion library is fixed at
+enum covering the recurring shapes, five methods (`install`,
+`update`, `ping`, `cleanup_now`, `dismiss`), and a typed error.
+The wire-shape protocol with the companion library is fixed at
 v0.1; the companion library's version is checked on install.
 
 ### Public surface
@@ -191,6 +191,17 @@ impl<'a, A: rizer_erldist::Adapter> Anchor<'a, A> {
     /// consumed; the synchronous reply confirms the
     /// actions completed (or surfaces the typed error).
     pub fn cleanup_now(
+        self,
+        timeout: Duration,
+    ) -> Result<(), AnchorError<A::Error>>;
+
+    /// Terminate the peer-side anchor WITHOUT running its
+    /// actions. The handle is consumed; the synchronous
+    /// reply confirms the anchor has exited cleanly. Use
+    /// after a destructive operation succeeds so the
+    /// revert anchor does not fire. For symmetric verbs
+    /// (revert == completion), cleanup_now already suffices.
+    pub fn dismiss(
         self,
         timeout: Duration,
     ) -> Result<(), AnchorError<A::Error>>;
@@ -310,6 +321,10 @@ exported functions).
 - `rizer_companion:cleanup_anchor(AnchorPid)` -> `ok |
   {error, Reason}`. Runs the registered actions
   synchronously, then terminates the anchor process.
+- `rizer_companion:dismiss_anchor(AnchorPid)` -> `ok |
+  {error, Reason}`. Terminates the anchor process WITHOUT
+  running its actions. The graceful-completion counterpart
+  to `cleanup_anchor`.
 - `rizer_companion:version()` -> `Integer`. The companion
   library's version. Checked once on `Anchor::install`;
   values below the crate's compile-time minimum surface
@@ -327,6 +342,8 @@ loop(LocalNodeName, Actions) ->
             loop(LocalNodeName, NewActions);
         {cleanup, From} ->
             run_actions(Actions),
+            From ! {anchor_reply, ok};
+        {dismiss, From} ->
             From ! {anchor_reply, ok}
     end.
 ```
@@ -386,19 +403,21 @@ in *Behavioural guarantees* below.
    `CompanionError::CompanionVsnMismatch` without sending the
    `install_anchor` RPC. Subsequent `update` / `ping` /
    `cleanup_now` calls trust the install-time check.
-6. **`cleanup_now` consumes the anchor; `nodedown` after
-   `cleanup_now` is a no-op.** The companion's
-   `cleanup_anchor` RPC sends `{cleanup, From}` to the
-   anchor pid; the anchor runs `run_actions/1` synchronously,
-   replies `{anchor_reply, ok}`, and exits normally. Because
-   the anchor process is gone, any subsequent `{nodedown, _}`
-   that would have been delivered to it is dropped by the
-   OTP mailbox -- the actions do not run twice.
-   `cleanup_now` always runs the actions, including the
-   graceful-shutdown case where the consumer is about to
-   disconnect; consumers who want "only on unexpected
-   disconnect" semantics drop the handle instead of calling
-   `cleanup_now`. See Open question 4.
+6. **`cleanup_now` and `dismiss` both consume the anchor;
+   `nodedown` after either is a no-op.** `cleanup_now`
+   sends `{cleanup, From}` to the anchor pid; the anchor
+   runs `run_actions/1` synchronously, replies
+   `{anchor_reply, ok}`, and exits. `dismiss` sends
+   `{dismiss, From}`; the anchor replies `{anchor_reply,
+   ok}` and exits WITHOUT running actions. In both cases
+   the anchor process is gone, so any subsequent
+   `{nodedown, _}` that would have been delivered to it is
+   dropped by the OTP mailbox -- the actions do not run
+   twice (after `cleanup_now`) and do not run at all
+   (after `dismiss`). Consumers who want "only on
+   unexpected disconnect" semantics call `dismiss` on the
+   success path; consumers who want the actions to run on
+   both paths use `cleanup_now` or simply drop the handle.
 
 ## Install failure semantics
 
@@ -530,6 +549,52 @@ recipe is uniform across both. Consumers that need to distinguish
 "first install" from "re-install" track that themselves (the
 `Anchor` handle alone does not carry the distinction).
 
+## Recipe: anchor-guarded destructive verbs
+
+Anchors compose naturally with operations that must be reverted
+if the consumer dies unexpectedly. Two patterns:
+
+**Symmetric verb** (revert == completion, e.g. `sys:suspend` ->
+`resume`): the cleanup action is the same as the completion
+action. Use `cleanup_now` on the success path -- it runs
+`resume` -- and the anchor fires the same `resume` if the
+consumer dies.
+
+```text
+actions = [Apply { sys, resume, [Pid] }]
+anchor = Anchor::install(rpc, adapter, local_node, actions, timeout)?;
+sys::suspend(Pid)?;  // or equivalent RPC
+// ... work ...
+// Success: cleanup_now runs resume (same as completion).
+anchor.cleanup_now(timeout)?;
+// Caller-death: anchor fires resume on {nodedown, _}.
+```
+
+**Asymmetric verb** (success != revert, e.g.
+`supervisor:start_child`): the success path should NOT run the
+revert. Use `dismiss` on the success path -- it exits the anchor
+without running actions -- and the anchor fires the revert only
+if the consumer dies.
+
+```text
+actions = [
+    Apply { supervisor, terminate_child, [Sup, ChildId] },
+    Apply { supervisor, delete_child,    [Sup, ChildId] },
+]
+anchor = Anchor::install(rpc, adapter, local_node, actions, timeout)?;
+supervisor::start_child(Sup, ChildSpec)?;  // or equivalent RPC
+// ... work ...
+// Success: dismiss exits the anchor; the child is kept.
+anchor.dismiss(timeout)?;
+// Caller-death: anchor runs terminate_child + delete_child on
+// {nodedown, _}, reverting the start.
+```
+
+Both patterns use `CleanupAction::Apply { module, function, args
+}` -- no new typed variants are needed. The action list is
+shape-validated on install; the semantics of what the MFA does
+are the consumer's responsibility per the scope contract.
+
 ## Companion library contract
 
 The peer-side library is `rizer_companion`, in the
@@ -655,33 +720,38 @@ Permanent, principled scope cuts.
 
 ## Definition of done for v0.1
 
-- The full public surface (`Anchor` + four methods,
+- The full public surface (`Anchor` + five methods,
   `CleanupAction` enum, `AnchorError` + `CompanionError`
   enums) implemented as documented. No `unsafe`, no
   `panic!` on user input; `expect` on static atoms and
   validated inputs (infallible by construction) is acceptable
   per resilience.md.
-- The five wire-shape RPCs encode and decode against the
-  declared protocol. The version probe runs on every
-  `install`.
+- `Anchor::dismiss` implemented: sends
+  `rizer_companion:dismiss_anchor(AnchorPid)` and returns
+  `Ok(())` on success; exits the peer-side anchor WITHOUT
+  running its registered actions.
+- The six wire-shape RPCs (including `dismiss_anchor`)
+  encode and decode against the declared protocol. The
+  version probe runs on every `install`.
 - Per-action 5-second timeout and skip-on-failure
   behaviour in the companion library, mirrored in the
   Rust-side test that exercises a slow action.
 - Mock-adapter unit / lifecycle tests
   (`tests/lifecycle.rs`, `tests/reply_unwrapping.rs`)
   via `rizer_otp_harness::mock::MockAdapter`: one test
-  per error variant, install/update/ping/cleanup_now
+  per error variant, install/update/ping/cleanup_now/dismiss
   envelope assertions, drop-without-cleanup_now does
   not RPC.
-- Real-OTP integration test (`tests/realotp.rs`,
-  `#[ignore]` by default) via
+- Real-OTP integration test (`tests/realotp.rs`) via
   `rizer_otp_harness::OtpFixture`: loads the
   `rizer_companion` library onto the ephemeral node,
   installs an anchor with a `DeleteEtsTable` action,
   drops the consumer's dist connection, reconnects, and
   asserts the ETS table is gone. Second scenario:
   explicit `cleanup_now` runs synchronously and the
-  reply confirms.
+  reply confirms. Third scenario: `dismiss` exits the
+  anchor without running the action; the ETS table still
+  exists afterward.
 - `pub use rizer_etf::TermDescription;` in `error.rs`;
   no local `TermDescription` redefinition (canonical
   type lives in `rizer-etf`).
@@ -727,18 +797,19 @@ Permanent, principled scope cuts.
 - **Mock-adapter lifecycle tests.** `MockAdapter`
   records sent envelopes and replies with canned terms.
   Coverage: install -> ping -> update -> cleanup_now
-  happy path; install with version-mismatch reply;
-  drop-without-cleanup_now issues no RPC; cleanup_now
-  consumes the handle (compile-time enforced by
-  `self`).
+  happy path; install -> dismiss happy path; install
+  with version-mismatch reply; drop-without-cleanup_now
+  issues no RPC; cleanup_now and dismiss each consume the
+  handle (compile-time enforced by `self`).
 - **Real-OTP integration test.** `OtpFixture` boots an
   ephemeral node with the `rizer_companion` library on
-  its code path. The test installs an anchor that will
-  `DeleteEtsTable(some_table)`; the consumer creates
-  the ETS table, drops the connection, reconnects, and
-  asserts the table is gone. Mirror scenario for
-  `cleanup_now` invokes the cleanup synchronously and
-  asserts the reply confirms.
+  its code path. Scenario 1: installs an anchor that
+  will `DeleteEtsTable(some_table)`; drops the
+  connection; asserts the table is gone. Scenario 2:
+  explicit `cleanup_now` runs synchronously; asserts the
+  reply confirms and the table is gone. Scenario 3:
+  `dismiss` exits the anchor without running actions;
+  asserts the table STILL EXISTS afterward.
 - **No separate oracle file.** Per ADR 0016 (adapter-
   crate oracle carve-out), this crate's wire shapes are
   the companion library's protocol, not an OTP-defined
@@ -823,19 +894,17 @@ Matches the rest of the phase-9.5 live family.
    should be re-examined at the same time -- a long
    action may still complete; a configurable
    "best-effort vs strict" mode may earn its place.
-4. **Conditional cleanup ("only on unexpected
-   disconnect").** Today `cleanup_now` always runs the
-   actions; the only way to install actions that *only*
-   fire on dropped-connection is to drop the handle
-   without calling `cleanup_now`, which works but is
-   indirect. A future `Anchor::dismiss(self)` that exits
-   the peer-side process without running actions, plus
-   `Anchor::cleanup_now` semantics unchanged, would name
-   the two intents directly. Trigger: a consumer profile
-   where the graceful-vs-unexpected distinction is
-   load-bearing (audit-trail tooling that wants different
-   side effects in the two cases). The current
-   drop-or-call surface covers the simpler cases.
+4. **Conditional cleanup ("only on unexpected disconnect").
+   Resolved.** `Anchor::dismiss` shipped (protocol vsn 4).
+   `dismiss` exits the peer-side anchor process WITHOUT
+   running its actions -- the graceful-completion
+   counterpart to `cleanup_now`. The safe-destructive-verb
+   consumer profile triggered it: `supervisor:start_child`
+   registers a revert anchor (`terminate_child` +
+   `delete_child`); on success the consumer calls
+   `dismiss` (keep the child); on caller-death the anchor
+   runs the revert. See *Recipe: anchor-guarded destructive
+   verbs*.
 5. **Anchor hierarchy / coalesced anchors.** A consumer
    building compound peer-side state (cover instrumentation
    plus a tracer plus an ETS table for the same logical
