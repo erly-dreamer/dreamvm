@@ -64,7 +64,7 @@ const MODULES: &[&str] = &[
     "code",        // kernel
     "dict",        // stdlib
     "erl_anno",    // stdlib
-    "ets",         // stdlib (actually in kernel, but resolvable via code:which)
+    "ets",         // stdlib
     "file",        // kernel
     "filename",    // stdlib
     "gb_sets",     // stdlib

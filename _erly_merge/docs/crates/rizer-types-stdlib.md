@@ -2,8 +2,10 @@
 
 - **Tier:** 3 (depends on `rizer-types` + `rizer-symbols`)
 - **Phase:** 10 (analysis tier)
-- **Status:** building (vertical-slice pilot over `lists`;
-  the full module set is the fan-out step -- see "Pilot status" below)
+- **Status:** building (35-module stdlib + kernel corpus landed; the
+  remaining path to `ready` is `erlang` BIF types via
+  `erl_bif_types.erl`-sourced overrides and the release-readiness
+  checklist walk -- see "Coverage status" below)
 - **Depends on:** `rizer-types` (tier 2, the lattice + `TypeCtx`),
   `rizer-symbols` (tier 1, `Mfa` / `Atom` / `ModuleRef`).
 
@@ -165,64 +167,55 @@ form was insufficient.
 - Scope doc matches the shipped surface; layer registered at tier 3;
   `just preflight` green.
 
-## Pilot status
+## Coverage status
 
-The crate currently ships a **vertical-slice pilot** that proves the
-full generation pipeline (`.beam` -> abstract code -> `rizer-spec`
-`SpecDb` -> `rizer-spec-lower` lattice types -> emitted builder source)
-on a small module set: **`lists`**. Status stays `building`, not
-`ready` -- a single-module corpus is not "complete and fit for
-production use within its declared domain."
+The corpus covers a **35-module stdlib + kernel surface** generated end
+to end through the pipeline (`.beam` -> abstract code -> `rizer-spec`
+`SpecDb` -> `rizer-spec-lower` lattice types -> emitted builder source):
+`application`, `array`, `base64`, `binary`, `calendar`, `code`, `dict`,
+`erl_anno`, `ets`, `file`, `filename`, `gb_sets`, `gb_trees`,
+`gen_event`, `gen_server`, `gen_statem`, `inet`, `io`, `io_lib`, `lists`,
+`logger`, `maps`, `math`, `orddict`, `ordsets`, `os`, `proplists`,
+`queue`, `rand`, `re`, `sets`, `string`, `supervisor`, `timer`,
+`unicode` (~1.2k signature builders). Status stays `building`, not
+`ready`: see "Remaining path to ready" below.
 
-What the pilot establishes and what remains:
+What is established:
 
 - The runtime API (`signature(&Mfa) -> Option<SigBuilder>`,
-  `build_signature`, the local `Signature` / `SigClause` types) is in
-  place and stable in shape.
-- `cargo xtask gen-types-stdlib` runs the whole pipeline against the
-  `mise.toml`-pinned OTP and emits committed builder source under
-  `src/generated/`. Adding a module to the pilot's module list and
-  rerunning is the fan-out mechanism.
-- **Emitter type-reference support (fan-out prerequisite -- design
-  resolved, see "Type-reference emission" above).** The `Type -> Rust
-  source` emitter currently fails loud on `Opaque` / `UserType`
-  references. The resolved design: opaque refs emit nominally
-  (`ctx.opaque`, no body); transparent refs emit `ctx.user_type` plus a
-  shared `register_stdlib_types(ctx)` body registry generated from a
-  whole-corpus single-`TypeCtx` lowering pass; out-of-corpus refs stay
-  nominal. `maps` was deferred from the pilot because `maps:filter/2`
-  references `maps:iterator/2` -- now known to be a *local opaque*, so
-  the opaque-nominal arm alone unblocks it.
-- **Foundation-bug prerequisites (surfaced by the candidate-surface
-  sweep).** Two lower-tier bugs block ~half the candidate modules and
-  must land before the corpus can claim the surface:
-  - `rizer-spec::from_forms` rejects the anonymous wildcard type
-    variable `_` with `UnboundTypeVar { name: "_" }`, blocking `sets`,
-    `ets`, `dict`, `orddict`, `queue`, `gb_trees`, `gb_sets`, `re`,
-    `supervisor`, `beam_lib`. In Erlang `_` in a type position is the
-    anonymous variable (`≈ any()`, each occurrence independent), never
-    "unbound"; the fix is local to `first_unbound_var`. (`rizer-spec-lower`
-    already lowers `_ -> any()`.)
-  - `rizer-erl-ast::parse_forms` reports `UnknownTypeTag { tag: "-" }`
-    on `rand`, which uses binary compile-time integer expressions
-    (`1 bsl 58` range bounds). This is the *already-documented*
-    out-of-scope case (only unary-minus integers are folded today), so
-    its disposition is: implement a small const-folder for binary
-    integer ops in type positions, or formally classify `rand` as
-    deferred-with-engineering-reason and exclude it. Decided when fanned
-    out.
-- **Fan-out (next step):** extend the generator's module list to the
-  full in-scope stdlib / kernel surface (`maps`, `sets`, `string`,
-  `binary`, `io` / `io_lib`, `ets`, the `gen_*` callbacks, ...; `erlang`
-  is preloaded and not in the `stdlib` ebin -- its resolution is its own
-  item). The exact "complete" set is finalised against the generated
-  surface per the Open Question below.
-- **Hand-written argument-dependent overrides** (`erlang:element/2`,
-  `lists:keyfind/3`, `lists:nth/2` element-typing, ...) are **not** in
-  the pilot. The pilot proves the spec-derived path only; overrides are
-  a fan-out concern (and the subject of the "Argument-dependent
-  signatures" Open Question). A function whose `.beam` carries no
-  `-spec` resolves to `None` -- the corpus never invents a signature.
+  `build_signature`, `register_stdlib_types`, the local `Signature` /
+  `SigClause` types) is stable.
+- `cargo xtask gen-types-stdlib` lowers the whole `MODULES` set into one
+  shared `TypeCtx`, resolves each module's `.beam` via `code:which/1`
+  (reaching stdlib *and* kernel uniformly), and emits the committed
+  `src/generated/` tree (per-module files + `types.rs` registry +
+  `mod.rs` dispatch). Adding a module to `MODULES` and rerunning is the
+  fan-out mechanism; `check-types-stdlib` is the determinism gate.
+- Type references resolve per "Type-reference emission" above: opaque
+  refs nominal, transparent refs via `register_stdlib_types`, out-of-
+  corpus refs (`sys`, `proc_lib`, `erlang`, ...) nominal at the declared
+  boundary.
+- Two lower-tier fixes that the fan-out depended on landed first:
+  `rizer-spec` accepting the `_` anonymous wildcard type variable, and
+  `rizer-erl-ast` folding binary compile-time integer ops in type
+  positions (`rand`'s `1 bsl N` range bounds). No module is excluded.
+
+### Remaining path to ready
+
+- **`erlang` BIF types via `erl_bif_types.erl`-sourced overrides.**
+  `erlang` is preloaded (not in any application's `ebin` reachable via
+  `code:which`), and crucially its BIF types come from the compiler's
+  internal `erl_bif_types.erl` table, *not* from `.beam` `-spec`s -- a
+  different source of truth and extraction pipeline. This is the
+  principal in-domain item before `ready`: a tool builder expects
+  `erlang:element/2`, `erlang:hd/1`, etc. Same mechanism covers any
+  other BIF whose `.beam` `-spec` is absent or weaker than what
+  `erl_bif_types.erl` declares.
+- **Release-readiness checklist walk (ADR 0005).** The `ready` flip is
+  held to the full checklist, not a vibe.
+
+A function whose `.beam` carries no `-spec` (and no override) resolves to
+`None` -- the corpus never invents a signature.
 
 ## Differential / correctness posture (ADR 0008)
 
@@ -253,31 +246,43 @@ no benchmark gate at v0.1.
   equivalent of `check-companion-beams`. Regenerate with
   `cargo xtask gen-types-stdlib`.
 - **Lookup tests** (`tests/lookup.rs`): a sample of well-known
-  signatures resolve and build into the expected lattice shapes,
-  asserted by subtyping against shapes verified from the OTP source
-  (`lib/stdlib/src/lists.erl`):
-  - monomorphic returns checked directly -- `lists:all/2 ->
-    boolean()`, `lists:flatlength/1 -> non_neg_integer()`,
-    `lists:concat/1 -> string()`;
-  - polymorphic specs (a `when`-constrained variable lowers to a
-    `ParamId` residue, not the substituted body) checked via
-    `substitute_params` -- e.g. `lists:reverse/1`'s arg becomes
-    `[integer()]` after substituting the param;
+  signatures across modules resolve and build into the expected lattice
+  shapes, asserted by subtyping against shapes verified from the OTP
+  source:
+  - monomorphic returns checked directly -- `string:length/1 ->
+    non_neg_integer()`, `binary:part/2 -> binary()`,
+    `calendar:day_of_the_week/3 -> 1..7`;
+  - `when`-constrained variables lower with the bound *substituted in*
+    (no `ParamId` residue): OTP's stdlib specs constrain their type
+    variables to `term()` (e.g. `reverse/1`'s `T :: term()`), so
+    `lists:reverse/1` lowers to `proper_list(any())` for arg and return
+    -- faithful to the deliberately-loose declared spec. A test also
+    asserts a non-`when` return did not silently widen to `any()`;
+  - cross-module transparent resolution -- after
+    `register_stdlib_types`, `file:change_time/2`'s `date_time` arg sees
+    through to `calendar:datetime/0`;
   - resolution edges -- out-of-coverage module, unknown name, wrong
     arity all return `None`.
-- **Override provenance:** N/A for the pilot (no overrides yet); when
-  fan-out adds them, every override carries a citing comment and a test
-  / lint asserts overrides are not silently diverging from the generated
-  set without a documented reason.
+- **Override provenance:** N/A until the `erl_bif_types.erl`-sourced
+  overrides land (the path to `ready`); each will carry a citing comment
+  and a test / lint asserting overrides do not silently diverge from the
+  generated set without a documented reason.
 
 ## Open questions
 
-- **Argument-dependent signatures.** Some functions (`erlang:element/2`,
-  `lists:keyfind/3`) have return types that depend on argument types /
-  values. Decide how much argument-sensitivity the lookup surface
-  models vs returns a widened result. Diarizer's `erlang_overrides`
-  shows the precedent for the high-value cases.
-- **Exact in-scope module set for v0.1 "complete."** Run the
-  tool-builder test: which modules would a third-party BEAM type tool
-  expect on day one. Finalize when building, against the generated
-  surface rather than a guessed list.
+- **Argument-dependent return *refinement* (resolved: out of domain).**
+  Some functions (`erlang:element/2`, `lists:keyfind/3`, `lists:nth/2`)
+  have return types that depend on argument *values* (e.g.
+  `element(2, {a, b}) -> b`). Refining a return from the concrete
+  argument types at a call site is the **inference layer's** job, not
+  the corpus's: the corpus provides the declared signature (a fact),
+  inference instantiates / refines it (a computation). The corpus does
+  not model value-dependent refinement. This is distinct from
+  `erl_bif_types.erl`-sourced *overrides*, which supply a more precise
+  *declared* signature where the `.beam` `-spec` is absent or weaker --
+  those are in-domain corpus facts (the path to `ready`).
+- **In-scope module set (resolved for v0.1).** The shipped 35-module
+  stdlib + kernel surface is the tool-builder-expected day-one set;
+  `erlang` (BIF types via `erl_bif_types.erl`) is the remaining
+  in-domain addition before `ready`. Elixir / Gleam stdlib follow as the
+  multi-language story matures (Deferred, above).

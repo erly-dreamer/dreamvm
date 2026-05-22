@@ -3,16 +3,20 @@
 //! Covers well-known signatures across multiple modules, verified against
 //! the OTP source the corpus is generated from. Module sources checked:
 //! `lib/stdlib/src/{lists,string,binary,queue,calendar}.erl`,
-//! `lib/kernel/src/{os,gen_server}.erl`.
+//! `lib/kernel/src/{os,gen_server,gen_statem,file,inet}.erl`.
 //!
-//! A note on type variables: a `-spec` whose argument / return type is a
-//! `when`-constrained variable (`reverse(List1) -> List2 when List1 ::
-//! [T], List2 :: [T]`) lowers with the constraint *bound* substituted in,
-//! so `reverse/1` carries `[T]` (a proper list) for both arg and return,
-//! linked through the shared element variable `T` (which stays a
-//! polymorphic `Param`). A bare element variable with no concrete
-//! constraint stays a `Param`; the lattice exposes `substitute_params`
-//! for a consumer that wants to monomorphise it further.
+//! A note on type variables: lowering substitutes each `when` constraint's
+//! *bound* into the signature. OTP's published stdlib specs constrain
+//! their type variables to `term()` -- e.g. `reverse(List1) -> List2 when
+//! List1 :: [T], List2 :: [T], T :: term()` -- so `reverse/1` lowers to
+//! `proper_list(any())` for both arg and return: faithful to the declared
+//! spec, which is deliberately loose (the polymorphic precision Dialyzer
+//! shows for `reverse` / `map` / `foldl` comes from inferred success
+//! typings, not these specs -- that is the inference layer's job, not the
+//! corpus's). A free element variable that appears only inside a bound and
+//! carries no constraint of its own *does* stay a polymorphic `Param`
+//! (the lattice exposes `substitute_params` to monomorphise it); OTP's
+//! stdlib rarely leaves one unconstrained.
 
 use rizer_symbols::{Atom, Mfa, ModuleRef, TypeRef};
 use rizer_types::{IntBound, IntRange, Type, TypeCtx, is_subtype};
@@ -258,6 +262,13 @@ fn os_getenv_1_returns_string_or_false() {
     assert!(
         is_subtype(&ctx, false_atom, clause.ret),
         "os:getenv/1 return must include the atom false"
+    );
+    // And it must NOT have widened to any(): the value half is a string,
+    // so a pid is not a possible return. (is_subtype(any(), ret) holds
+    // only when ret == any(), so this fails if the spec collapsed.)
+    assert!(
+        !is_subtype(&ctx, ctx.any(), clause.ret),
+        "os:getenv/1 return must be a strict subtype of any(), not widened"
     );
 }
 
