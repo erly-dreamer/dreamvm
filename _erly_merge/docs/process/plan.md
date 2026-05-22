@@ -70,28 +70,30 @@ threads retained below.
 
 ## Last completed
 
-**`rizer-spec-diff` subtyping wired onto the `rizer-types` lattice (reviewed).**
-The first real in-rizer consumer of the substrate -- a deliberate dry-run of
-the substrate-consumer wiring before the diarizer port leans on it. Replaced
-the hand-rolled "simple predicate" with lattice `is_subtype` (lower both
-`TypeExpr`s via `rizer-spec-lower`, compare both directions), shrinking the
-`Ambiguous` rate; the old `subtype_table` stayed green as the correctness
-anchor while the lattice decides strictly more. PM review caught a **soundness
-regression** (the bare `lower_type_expr` collapses unresolved local
-user-types to `any()`, fabricating narrow/wide verdicts); fixed by adding
-`rizer_spec_lower::lower_type_expr_in_module` (keeps unresolved locals
-nominal) and lowering each side under its home module. Fresh-eyes review then
-caught a dead-code footgun (the superseded public `is_subtype`) -- deleted --
-and two deferral costumes in the scope doc -- opaque-comparison reclassified
-out-of-domain (`TypeDeclDiff` owns body changes), per-position data re-grounded
-on the real ctx-lifetime blocker. Both crates stay `ready`. The substrate
-API gap this consumer surfaced (the `lower_type_expr` widening footgun) is
-logged for the diarizer lift in `~/diarizer-core-refactor.md` Section 8.3.
+**`rizer-spec` ill-founded-type detection (`ill_founded_types`, reviewed).**
+A least-fixpoint inhabitation analysis over the `SpecDb` type-decl graph that
+flags uninhabited (ill-founded) local `-type`/`-opaque` declarations
+(`t()::t().`, mutual cycles, `{integer(), stream()}` with no base). The
+documented "would use rizer-types" premise was **wrong** and corrected:
+rizer-types resolves recursion with a *greatest*-fixpoint (self-ref ->
+conservative non-empty), so `is_empty` cannot detect ill-foundedness; this is
+its own least-fixpoint pass (start uninhabited, mark inhabited to a fixpoint).
+Precision boundary handled: `[]` inhabits a proper `[T]` even when `T` is
+empty; a nonempty `[T,...]` or a required map key (`:=`) with empty value is
+uninhabited; remote/unknown refs assumed inhabited (no false positives --
+the safe direction for a warning). Fresh-eyes reviewed (sound, no
+false-positive path; two doc-comment nits fixed). The deferral reason was a
+weak near-costume ("pending prioritization"); doing it honored the
+completeness discipline (in-domain, trigger met, engineering-bounded).
 
-Prior chunk (substrate tier closed; detail in git): **`rizer-types-stdlib`
-flipped to `ready`** via the empirical false-premise finding (0 of 114
-spec-less functions documented -> no `erl_bif_types` overrides needed), the
-`check-types-stdlib-coverage` completeness gate, and the ADR-0005 walk.
+Prior chunk (detail in git): **`rizer-spec-diff` subtyping wired onto the
+`rizer-types` lattice** -- the first real in-rizer substrate consumer. Lattice
+`is_subtype` replaced the hand-rolled predicate (shrinks `Ambiguous`); PM
+review caught a soundness regression (unresolved user-types collapsing to
+`any()`), fixed via `lower_type_expr_in_module`; the dead predicate + two
+deferral costumes were cleaned up. Both crates stay `ready`. (Substrate tier
+closed just before: `rizer-types-stdlib` flipped to `ready` via the
+`check-types-stdlib-coverage` completeness gate + the false-premise finding.)
 
 ## Up next
 
@@ -105,9 +107,6 @@ several "lands when rizer-types does" deferrals across the workspace from
 *blocked* to *engineering-bounded-but-unprioritized*. Collected here so the
 wave is visible rather than scattered one-per-scope-doc:
 
-- **`rizer-spec` recursive-type detection** -- warn on ill-founded
-  recursive types (`-type t() :: t().`); needs fixed-point analysis over
-  the type graph. (`rizer-spec.md` Out-of-scope.)
 - **`rizer-spec-diff` per-position data** -- the Dialyzer-class subtyping
   predicate is **done** (lattice wired, `Ambiguous` rate shrunk;
   `rizer-hcr-safety` inherits the tighter findings). What remains deferred is
