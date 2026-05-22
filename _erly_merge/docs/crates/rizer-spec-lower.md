@@ -114,6 +114,21 @@ which the lattice resolves against the registered body (with the
 D-OPAQUE-VIEW rule). Recursive types terminate via the lattice's expand
 limits.
 
+### Predefined-builtin markers
+
+OTP's `erlang.erl` (preloaded) declares every predefined builtin type as a
+self-referential documentation stub: `-type atom() :: atom().`,
+`-type tuple() :: tuple().`, etc. These are NOT real redefinitions. A
+declaration whose name/arity is a recognized builtin AND whose body is a
+bare self-reference to that same name is treated as a *marker*: it is
+excluded from local shadowing and not registered as a body, so references
+resolve to the lattice builtin (`atom()` -> `ctx.atom_any()`), not to a
+self-referential `user_type(erlang:atom/0)`. A genuine redefinition (a
+builtin name with a *non*-self-ref body) still shadows the builtin per
+OTP-26+ semantics. (`record/0` is a recognized builtin erlang.erl
+self-refers but neither `is_builtin_type` nor `lower_builtin` models it
+yet; harmless -- no `-spec` references bare `record()`.)
+
 ### `when`-constraints and parametric polymorphism
 
 A `when V :: B` constraint's bound `B` is substituted into the signature,

@@ -168,14 +168,15 @@ design contract.
   dependency order: `rizer-types` (the set-theoretic BDD lattice,
   **ready (v0.1)** -- ADR 0027), `rizer-spec-lower` (the spec->lattice
   lowering bridge, **ready (v0.1)**), `rizer-types-stdlib` (OTP-faithful
-  signature corpus, **building** -- `lists` pilot landed; fanning out to
-  the full surface). The stdlib fan-out also drives two lower-tier fixes
-  surfaced by a candidate-surface sweep: `rizer-spec` accepting the `_`
-  anonymous wildcard type variable (blocks ~10 stdlib modules today), and
-  a disposition for binary compile-time integer expressions in type
-  positions in `rizer-erl-ast` (`rand`'s `1 bsl N` range bounds). Then --
-  shaped now, built when a concrete consumer is in view -- a faithful
-  unified
+  signature corpus, **building** -- 38-module stdlib + kernel + `erlang`
+  surface landed; `erl_bif_types`-sourced overrides for spec-less erlang
+  BIFs remain before `ready`). The fan-out drove (and landed) several
+  lower-tier fixes: `rizer-spec` accepting the `_` anonymous wildcard type
+  variable, `rizer-erl-ast` folding binary compile-time integer expressions
+  in type positions (`rand`'s `1 bsl N` range bounds), and `rizer-spec-lower`
+  preserving declared parametric polymorphism + resolving erlang's
+  predefined-builtin self-ref markers. Then -- shaped now, built when a
+  concrete consumer is in view -- a faithful unified
   IR (`rizer-ir`), a call graph over that IR (generalizing the current
   Core-Erlang `rizer-callgraph`), and signature inference. The line is
   fact-computing substrate (rizer / future `erly-*`) vs analysis policy
@@ -558,7 +559,7 @@ when the crate actually lands. Scope docs at
 | `rizer-xref`                   | 5    | 10    | ready (v0.1, modules-mode) |
 | `rizer-types`                  | 2    | 10    | ready (v0.1) |
 | `rizer-spec-lower`             | 4    | 10    | ready (v0.1) |
-| `rizer-types-stdlib`           | 3    | 10    | building (lists pilot) |
+| `rizer-types-stdlib`           | 3    | 10    | building (38-module corpus) |
 | `rizer-ir`                     | 4    | 10    | anticipated |
 | `rizer-typesig` ...            | 5+   | 10    | anticipated |
 | `rizer-cluster-mutate`         | 6    | --    | anticipated |

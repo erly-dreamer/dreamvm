@@ -209,8 +209,7 @@ and is never treated as unbound.
   `non_neg_integer() | undefined` is a subtype of `integer() |
   atom()` is a typing question, not a shape question.
   `rizer-spec-diff` does the structural diff over surface shape;
-  `rizer-types` (anticipated, deferred) would do the lattice
-  work.
+  `rizer-types` (now ready v0.1) does the lattice work.
 - **Type inhabitation / satisfaction.** "Does this `Term`
   satisfy this `TypeExpr`?" is not in scope. Consumers that
   need it (e.g. a Dialyzer-equivalent at HCR time) build the
@@ -249,8 +248,9 @@ and is never treated as unbound.
   ill-founded recursive types like `-type t() :: t().`.
   Engineering reason: detection requires fixed-point analysis
   over the type graph; not load-bearing for `rizer-spec-diff`'s
-  surface diff. Lands when `rizer-types` does (anticipated,
-  deferred).
+  surface diff. `rizer-types` (the lattice the analysis would use)
+  is now **ready (v0.1)**, so the trigger is met; the work itself
+  is engineering-bounded and deferred pending prioritization.
 - **OTP 28+ `nominal` types.** Tool-builder test: a recent
   OTP-shipped module declaring `-nominal foo()`. Engineering
   reason: `nominal` is OTP-28+ syntax (`erts/preloaded/src/

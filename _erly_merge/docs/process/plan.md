@@ -42,7 +42,7 @@ analysis policy (rules, severities, presentation) stays in an analyzer.
 Salsa-free by design (ADR 0003 + hot-path performance).
 
 **Substrate state:** `rizer-types` (ready), `rizer-spec-lower` (ready),
-`rizer-types-stdlib` (**building** -- 36-module stdlib + kernel + `erlang`
+`rizer-types-stdlib` (**building** -- 38-module stdlib + kernel + `erlang`
 corpus landed, ~1.5k builders). The fan-out drove five landed fixes:
 `rizer-spec` `_` wildcard, `rizer-spec-lower` body exposure
 (`type_bodies`), the emitter type-reference support (opaque->nominal,

@@ -249,8 +249,10 @@ for both paths; see the Deferred section.
   predicate for fewer `Ambiguous` verdicts. Engineering reason:
   porting Dialyzer's lattice is substantial work; v0.1 ships
   the simple predicate and the `Ambiguous` escape hatch is the
-  honest answer. Lifts when `rizer-types` materialises (see
-  `02-roadmap.md` phase 7+ for that crate's potential
+  honest answer. `rizer-types` is now ready (the set-theoretic
+  lattice exists), so the trigger is met; wiring it in to tighten
+  the predicate is engineering-bounded and deferred (see
+  `02-roadmap.md` for that crate's
   emergence).
 - **Opaque-type semantic comparison.** Tool-builder test:
   `-opaque token() :: integer().` on left, `-opaque token() ::
@@ -275,10 +277,11 @@ for both paths; see the Deferred section.
   classification already compares per-position; exposing the
   per-position vector in the variant requires a `rizer-types`
   typed-lattice representation to carry the position/type pair
-  meaningfully. Until that crate exists, the consumer-facing
-  verdict is per-function. Lands when `rizer-types` provides
-  typed-lattice support. The rizer-hcr-safety `SpecParameterNarrowed`
-  finding documents this boundary explicitly.
+  meaningfully. `rizer-types` is now **ready (v0.1)**, so the
+  trigger is met; wiring its lattice types into the per-position
+  data is engineering-bounded and deferred pending prioritization.
+  The rizer-hcr-safety `SpecParameterNarrowed` finding documents
+  this boundary explicitly.
 
 ## Definition of done for v0.1
 
@@ -411,8 +414,9 @@ Three load-bearing decisions:
   verdict is per-function, not per-position: `ParameterNarrowed`
   tells the consumer that some parameter narrowed but does not
   expose which position. Per-position consumer-facing data is
-  deferred until `rizer-types` provides typed-lattice support
-  (see Deferred section). Whole-shape "left <: right" verdicts
+  deferred -- `rizer-types` now provides the typed-lattice support
+  (trigger met), so this is engineering-bounded pending
+  prioritization (see Deferred section). Whole-shape "left <: right" verdicts
   would collapse even the aggregated signal; the per-position
   internal classification preserves it up to the per-function
   boundary.

@@ -225,8 +225,10 @@ NumFree:32, OldUniq:32>>]>>` (`beam_dict.erl`).
   internal, versioned (v3 on OTP 28, v4 on OTP 29), and decoding it
   pulls in `beam_types` lattice semantics that are a crate's worth of
   work on their own. v0.1 carries the index raw in `TypedReg`. Trigger:
-  a consumer needs the resolved type, or `rizer-types` lands and the
-  lattice decode can be shared. This is in-domain-deferred, not
+  a consumer needs the resolved type. (`rizer-types` has since landed, so
+  the lattice it could decode into now exists; the `beam_types` chunk
+  decode itself remains the crate's-worth-of-work blocker, awaiting
+  consumer demand.) This is in-domain-deferred, not
   out-of-domain: the operand is decoded and located; only the index ->
   type lattice step is held back.
 - **OTP-29 opcode tail (185-191) and the v4 `Type` chunk.** The

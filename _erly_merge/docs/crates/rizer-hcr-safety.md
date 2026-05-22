@@ -470,9 +470,10 @@ or add new variants (per the additive-evolution discipline).
 - **Type lattice and proper subtyping.** rizer-spec-diff's
   simple subtyping predicate (and its `Ambiguous` escape
   hatch) is what this crate consumes; we do not run a
-  set-theoretic typer here. When `rizer-types` lands (also
-  phase 10), this crate gains tighter findings that reduce
-  the ambiguity rate.
+  set-theoretic typer here. `rizer-types` (the set-theoretic
+  lattice) has since landed, so once rizer-spec-diff wires it in
+  this crate gains tighter findings that reduce the ambiguity
+  rate.
 - **Liveness analysis.** "Will this process be in the
   middle of a callback when the upgrade runs?" is a runtime
   question this crate does not answer. The code-server

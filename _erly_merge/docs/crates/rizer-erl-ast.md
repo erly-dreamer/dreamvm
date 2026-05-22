@@ -341,9 +341,10 @@ binaries) so error messages do not embed an entire decoded term.
 - `BadIntegerWidth { source: TryFromIntError, context: &'static
   str }` -- a value claiming to fit a narrower width didn't
   (arity overflow, line number out of range).
-- `IntegerOverflow { context: &'static str }` -- negation of an
-  integer literal overflowed (e.g. negating `i64::MIN` in a
-  type expression).
+- `IntegerOverflow { context: &'static str }` -- an integer
+  computation in a type expression could not be represented: negating
+  `i64::MIN`, or a `div`/`rem` by zero in a compile-time binary
+  integer operation (`context` names which).
 - `CodepointOutOfRange` -- an integer value used as a string
   codepoint exceeded `u32` range.
 - `InvalidCodepoint { value: u32 }` -- an integer value in a
