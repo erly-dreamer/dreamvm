@@ -3,7 +3,7 @@
 - **Tier:** 4 (depends on `rizer-spec`, `rizer-types`, `rizer-erl-ast`,
   `rizer-symbols`)
 - **Phase:** 10 (analysis tier)
-- **Status:** building (v0.1)
+- **Status:** ready (v0.1)
 - **Depends on:** `rizer-spec` (tier 3, `SpecDb` / `TypeDecl` /
   `FunctionType`), `rizer-erl-ast` (tier 2, the `TypeExpr` grammar),
   `rizer-types` (tier 2, the lattice + `TypeCtx`), `rizer-symbols`
@@ -72,8 +72,8 @@ The full Erlang type grammar `rizer-erl-ast::TypeExpr` exposes, lowered
 faithfully: builtins (`any`/`none`/`term`/`atom`/`integer` and the number
 tower/`boolean`/`pid`/`port`/`reference`), lists (`list`/`nonempty_list`/
 `nil`/`string`/improper lists), tuples (`tuple/0` any and fixed-arity),
-maps (required/optional entries, `map/0`), records (field-override
-lowering to the underlying tuple shape), functions (`fun/0`, fixed
+maps (required/optional entries, `map/0`), records (lowered to the
+any-arity `tuple()` approximation at v0.1; see Out of scope), functions (`fun/0`, fixed
 `fun((A) -> B)`, `bounded_fun` with `when`), unions, integer ranges,
 binary `<<_:B,_:_*U>>` shapes, literals (atom / integer, unary `-`),
 annotated types (annotation discarded), type variables (`ParamId` or
@@ -116,6 +116,21 @@ limits.
   protocol types, and Gleam HM-imported types may need dedicated handling.
   Trigger: an Elixir/Gleam analysis consumer in active work. Erlang is the
   canonical reference (CLAUDE.md); asymmetric depth is by design.
+- **Precise tagged-tuple record lowering.** `record/1` lowers to
+  `tuple()` (any-arity tuple) rather than the concrete tagged tuple
+  `{RecordName, Field1, ..., FieldN}`. The engineering blocker: a
+  record's field *list* (declaration order + arity) lives in the
+  `-record` attribute (`Form::Record`), not in the type form, and
+  `rizer-spec`'s `SpecDb` carries no record table -- there is nothing to
+  thread the ordered fields from. Emitting a fixed tuple from the field
+  *overrides* alone would place fields at hash-random positions (a
+  soundness hazard the sister analyzer guards against by widening to
+  `any()` when the table is absent); `tuple()` is the sound
+  approximation (a concrete tagged tuple is a subtype of it). Trigger: a
+  consumer threads a record table (a `BTreeMap<TypeRef, Vec<Atom>>`
+  field-order map) into the lowering entry points, at which point
+  `record/1` can lower to the precise tagged tuple with overrides applied
+  by position and unoverridden fields defaulting to `any()`.
 
 ## Definition of done for v0.1
 
@@ -168,12 +183,11 @@ hot work). "Don't be embarrassing" budget; no benchmark gate at v0.1.
 
 ## Open questions
 
-- **Record lowering target.** Erlang records are tuples
-  (`{RecordName, Field1, ...}`); decide whether `record/1` lowers to the
-  concrete tagged-tuple type (needs the record's field definitions, which
-  live in `-record` attributes, not the type form) or to a `tuple()`
-  approximation when the record definition is not in scope. Diarizer
-  threads a program-record-table; rizer-spec-lower needs the record
-  definitions available to be precise, else it approximates. Settle at
-  implementation against what `rizer-spec` / `rizer-erl-ast` expose for
-  record definitions.
+- **Record lowering target.** *Settled at implementation.* `rizer-spec`'s
+  `SpecDb` exposes no record table and `TypeExpr::Record` carries only the
+  record name plus per-field overrides (not the ordered field list, which
+  lives in `Form::Record`). With no field order threadable, the precise
+  tagged-tuple lowering is not expressible without a soundness hazard, so
+  `record/1` lowers to `tuple()` (any-arity tuple) at v0.1. See the
+  "Precise tagged-tuple record lowering" Deferred entry above for the
+  engineering trigger that unblocks the precise form.

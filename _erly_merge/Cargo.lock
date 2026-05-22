@@ -2317,6 +2317,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-spec-lower"
+version = "0.0.0"
+dependencies = [
+ "rizer-erl-ast",
+ "rizer-etf",
+ "rizer-spec",
+ "rizer-symbols",
+ "rizer-types",
+]
+
+[[package]]
 name = "rizer-supervisor"
 version = "0.0.0"
 dependencies = [

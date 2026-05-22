@@ -1,0 +1,992 @@
+//! The [`TypeExpr`] -> [`Type`] walker.
+//!
+//! Mirrors the absform type grammar one variant at a time. The
+//! fall-through for shapes we do not recognise (an unknown built-in
+//! name, a malformed arity, a stray variable) is [`TypeCtx::any`]: this
+//! crate never panics on a type form, so a newer OTP's grammar addition
+//! degrades to `any()` rather than crashing the consumer.
+
+use std::collections::BTreeSet;
+
+use rizer_erl_ast::{FunctionTypeShape, ListKind, MapEntryKind, MapTypeEntry, TypeExpr};
+use rizer_etf::{BigInt, Sign};
+use rizer_symbols::{Atom, ModuleRef, TypeRef};
+use rizer_types::{IntBound, IntRange, MapShape, Type, TypeCtx};
+
+use crate::scope::TypeParamScope;
+
+/// Unicode maximum code point, used for `char()` / `string()`.
+const UNICODE_MAX: i128 = 0x10_FFFF;
+
+/// The enclosing-module resolution context for a `lower_spec_db` walk.
+///
+/// Carries the module a local type reference resolves against and the set
+/// of local declarations that are `-opaque` (so a reference to one lowers
+/// to an `opaque` atom rather than a `user_type`). Threaded through the
+/// walker so an unrecognised local `Call` becomes a `user_type` /
+/// `opaque` reference into this module rather than widening to `any()`.
+#[derive(Debug, Clone)]
+pub(crate) struct LocalScope {
+    module: ModuleRef,
+    opaque_locals: BTreeSet<TypeRef>,
+}
+
+impl LocalScope {
+    pub(crate) fn new(module: ModuleRef, opaque_locals: BTreeSet<TypeRef>) -> Self {
+        Self {
+            module,
+            opaque_locals,
+        }
+    }
+}
+
+/// Lower a single type form into a lattice type, resolving type
+/// variables through `scope`.
+///
+/// LHS `-type` parameters and `when`-constraint variables bind to
+/// [`rizer_types::ParamId`]s via the scope; an unbound variable falls
+/// back to [`TypeCtx::any`]. Unrecognised / forward-compatible shapes
+/// also lower to `any()` -- this function never panics on a type form.
+///
+/// This bare entry point has no enclosing-module context: an
+/// unrecognised local type call (a reference to a user `-type` alias)
+/// lowers to `any()`, because there is no module identity to mint a
+/// `TypeRef` against. To resolve local user-type references, lower
+/// through [`crate::lower_spec_db`], which threads the module.
+pub fn lower_type_expr(ctx: &TypeCtx, expr: &TypeExpr, scope: &TypeParamScope) -> Type {
+    lower(ctx, expr, scope, None)
+}
+
+/// Module-aware lowering used by [`crate::lower_spec_db`]. An
+/// unrecognised local type call resolves to a `user_type` / `opaque`
+/// reference into `local`'s module instead of `any()`.
+pub(crate) fn lower_type_expr_in(
+    ctx: &TypeCtx,
+    expr: &TypeExpr,
+    scope: &TypeParamScope,
+    local: &LocalScope,
+) -> Type {
+    lower(ctx, expr, scope, Some(local))
+}
+
+/// The shared walker. `local` is `Some` during a `lower_spec_db` walk
+/// (local user-type references resolve) and `None` for a bare
+/// `lower_type_expr` call (they widen to `any()`).
+fn lower(
+    ctx: &TypeCtx,
+    expr: &TypeExpr,
+    scope: &TypeParamScope,
+    local: Option<&LocalScope>,
+) -> Type {
+    match expr {
+        TypeExpr::Var { name, .. } => lower_var(ctx, name, scope),
+        TypeExpr::Atom { value, .. } => ctx.atom_lit(value.clone()),
+        TypeExpr::Integer { value, .. } => ctx.int_range(IntRange::singleton(i128::from(*value))),
+        TypeExpr::Char { value, .. } => ctx.int_range(IntRange::singleton(i128::from(*value))),
+        TypeExpr::BigInteger { value, .. } => match bigint_to_i128(value) {
+            Some(n) => ctx.int_range(IntRange::singleton(n)),
+            // A literal that overflows i128 cannot be a precise singleton
+            // range; widen to integer() rather than fabricate a bound.
+            None => ctx.integer(),
+        },
+        TypeExpr::Range { low, high, .. } => lower_range(ctx, low, high),
+        TypeExpr::Binary {
+            base_size, unit, ..
+        } => lower_binary(ctx, base_size, unit),
+        TypeExpr::Union { variants, .. } => {
+            let members = variants
+                .iter()
+                .map(|v| lower(ctx, v, scope, local))
+                .collect();
+            ctx.union(members)
+        }
+        // Annotated type `Name :: Type`: the annotation is for human
+        // readers; the lattice type is the body.
+        TypeExpr::Annotated { body, .. } => lower(ctx, body, scope, local),
+        TypeExpr::Tuple { elements, .. } => {
+            let elems = elements
+                .iter()
+                .map(|e| lower(ctx, e, scope, local))
+                .collect();
+            ctx.tuple(elems)
+        }
+        TypeExpr::Map { entries, .. } => lower_map(ctx, entries, scope, local),
+        TypeExpr::Record { name, .. } => lower_record(ctx, name),
+        TypeExpr::List {
+            element, list_kind, ..
+        } => {
+            let elem = lower(ctx, element, scope, local);
+            match list_kind {
+                ListKind::Proper => ctx.proper_list(elem),
+                ListKind::Nonempty => ctx.nonempty_list(elem),
+            }
+        }
+        TypeExpr::Call {
+            module, name, args, ..
+        } => lower_call(ctx, module.as_ref(), name, args, scope, local),
+        TypeExpr::Fun { spec, .. } => lower_fun(ctx, spec, scope, local),
+    }
+}
+
+/// A type variable. `_` lowers to `any()`; a named variable resolves to
+/// its bound [`rizer_types::ParamId`] if in scope, else `any()` (a stray
+/// variable in a type body is malformed but does not panic the lowerer).
+fn lower_var(ctx: &TypeCtx, name: &Atom, scope: &TypeParamScope) -> Type {
+    let name = name.as_str();
+    if name == "_" {
+        return ctx.any();
+    }
+    match scope.lookup(name) {
+        Some(id) => ctx.param(id.0),
+        None => ctx.any(),
+    }
+}
+
+/// An integer range `Lo..Hi`. Both bounds must evaluate to integer
+/// literals; otherwise the range is not expressible and widens to
+/// `integer()`.
+fn lower_range(ctx: &TypeCtx, low: &TypeExpr, high: &TypeExpr) -> Type {
+    match (eval_int_literal(low), eval_int_literal(high)) {
+        (Some(lo), Some(hi)) => ctx.int_range(IntRange {
+            low: IntBound::Value(lo),
+            high: IntBound::Value(hi),
+        }),
+        _ => ctx.integer(),
+    }
+}
+
+/// A binary type spec `<<_:Base, _:_*Unit>>` -> `Bitstring { unit, base }`.
+/// Non-evaluable bounds widen to `bitstring()`.
+fn lower_binary(ctx: &TypeCtx, base_size: &TypeExpr, unit: &TypeExpr) -> Type {
+    let base = eval_int_literal(base_size).and_then(|v| u32::try_from(v).ok());
+    let unit = eval_int_literal(unit).and_then(|v| u32::try_from(v).ok());
+    match (base, unit) {
+        (Some(b), Some(u)) => ctx.bitstring(u, b),
+        _ => ctx.bitstring_any(),
+    }
+}
+
+/// A function type. `fun()` -> `function_any()`; `fun((...) -> R)` (arity
+/// wildcarded) loses the return type and lowers to `function_any()`
+/// (the lattice has no any-arity-with-known-return encoding); a fixed
+/// `fun((A, B) -> R)` lowers to a precise `Function([A, B], R)`.
+fn lower_fun(
+    ctx: &TypeCtx,
+    spec: &FunctionTypeShape,
+    scope: &TypeParamScope,
+    local: Option<&LocalScope>,
+) -> Type {
+    match spec {
+        FunctionTypeShape::Any => ctx.function_any(),
+        FunctionTypeShape::AnyArity { .. } => ctx.function_any(),
+        FunctionTypeShape::Fixed { args, result } => {
+            let domain = args.iter().map(|a| lower(ctx, a, scope, local)).collect();
+            let range = lower(ctx, result, scope, local);
+            ctx.function(domain, range)
+        }
+    }
+}
+
+/// A map type. Required entries (`:=`) populate `required`; assoc entries
+/// (`=>`) whose key is `any()` after lowering fold into the `rest` slot,
+/// otherwise populate `optional`. An empty entry list is a closed empty
+/// map (no rest), matching `#{}`.
+fn lower_map(
+    ctx: &TypeCtx,
+    entries: &[MapTypeEntry],
+    scope: &TypeParamScope,
+    local: Option<&LocalScope>,
+) -> Type {
+    let any = ctx.any();
+    let mut required: Vec<(Type, Type)> = Vec::new();
+    let mut optional: Vec<(Type, Type)> = Vec::new();
+    let mut rest: Option<(Type, Type)> = None;
+
+    for entry in entries {
+        let key = lower(ctx, &entry.key, scope, local);
+        let value = lower(ctx, &entry.value, scope, local);
+        match entry.kind {
+            MapEntryKind::Exact => required.push((key, value)),
+            MapEntryKind::Assoc => {
+                if key == any {
+                    rest = Some((key, value));
+                } else {
+                    optional.push((key, value));
+                }
+            }
+        }
+    }
+
+    ctx.map_with_shape(MapShape {
+        required,
+        optional,
+        rest,
+    })
+}
+
+/// A record type `#R{...}`.
+///
+/// Erlang records are tagged tuples `{R, Field1, ..., FieldN}`, but the
+/// field *list* (declaration order + arity) lives in the `-record`
+/// attribute, not in the type form -- and `rizer-spec`'s `SpecDb`
+/// carries no record table to thread here. Emitting a fixed tuple from
+/// the field *overrides* alone would put fields at hash-random positions
+/// (a soundness hazard), so we lower to `tuple()` (any-arity tuple).
+/// This is the documented v0.1 approximation (see the scope doc's
+/// Out-of-scope "Deferred" entry); the record's first element is the
+/// name atom `R`, but without the field list we cannot pin the arity, so
+/// the precise tagged-tuple lowering is deferred until a record table is
+/// threaded in.
+fn lower_record(ctx: &TypeCtx, _name: &Atom) -> Type {
+    ctx.tuple_any()
+}
+
+/// A type call `Name(...)` / `Module:Name(...)`.
+///
+/// `module = Some(M)` is a remote type reference. `module = None` with a
+/// recognised built-in name lowers to the built-in lattice type;
+/// otherwise it is a local user-type reference, resolved against
+/// `local`'s module (a `user_type` / `opaque` atom) when in a
+/// `lower_spec_db` walk, or widened to `any()` for a bare
+/// `lower_type_expr` call that has no module identity.
+fn lower_call(
+    ctx: &TypeCtx,
+    module: Option<&Atom>,
+    name: &Atom,
+    args: &[TypeExpr],
+    scope: &TypeParamScope,
+    local: Option<&LocalScope>,
+) -> Type {
+    if let Some(m) = module {
+        return lower_remote_type(ctx, m, name, args, scope, local);
+    }
+    lower_local_call(ctx, name, args, scope, local)
+}
+
+/// A local type call with no module qualifier.
+///
+/// A recognised built-in lowers to its lattice type. Otherwise it is a
+/// reference to a local `-type` / `-opaque` alias: in a `lower_spec_db`
+/// walk (`local` is `Some`) it lowers to a `user_type` / `opaque` atom
+/// over the enclosing module's `TypeRef`, which the ctx body table
+/// resolves; a bare `lower_type_expr` call (`local` is `None`) has no
+/// module identity, so it widens to `any()`.
+fn lower_local_call(
+    ctx: &TypeCtx,
+    name: &Atom,
+    args: &[TypeExpr],
+    scope: &TypeParamScope,
+    local: Option<&LocalScope>,
+) -> Type {
+    if let Some(t) = lower_builtin(ctx, name.as_str(), args, scope, local) {
+        return t;
+    }
+    let Some(local) = local else {
+        return ctx.any();
+    };
+    let lowered_args: Vec<Type> = args
+        .iter()
+        .map(|a| lower(ctx, a, scope, Some(local)))
+        .collect();
+    let r = TypeRef::new(local.module.clone(), name.clone(), clamp_arity(args.len()));
+    if local.opaque_locals.contains(&r) {
+        ctx.opaque(r, lowered_args)
+    } else {
+        ctx.user_type(r, lowered_args)
+    }
+}
+
+/// Resolve a built-in type name at the given arity. Returns `None` when
+/// the name is not a known built-in (the caller decides whether that is
+/// a user type or a fall-through to `any()`).
+fn lower_builtin(
+    ctx: &TypeCtx,
+    name: &str,
+    args: &[TypeExpr],
+    scope: &TypeParamScope,
+    local: Option<&LocalScope>,
+) -> Option<Type> {
+    let arity = args.len();
+    let lower_arg = |i: usize| lower(ctx, &args[i], scope, local);
+    let t = match (name, arity) {
+        // Universals.
+        ("any", 0) | ("term", 0) => ctx.any(),
+        ("none", 0) | ("no_return", 0) => ctx.none(),
+        // `dynamic()` erases to its bound (`any()`); provenance, if a
+        // consumer wants it, is recovered at the SpecDb layer.
+        ("dynamic", 0) => ctx.any(),
+
+        // Atoms.
+        ("atom", 0) | ("module", 0) | ("node", 0) => ctx.atom_any(),
+        ("boolean", 0) | ("bool", 0) => ctx.boolean(),
+
+        // Numerics.
+        ("integer", 0) => ctx.integer(),
+        ("non_neg_integer", 0) => ctx.non_neg_integer(),
+        ("pos_integer", 0) => ctx.pos_integer(),
+        ("neg_integer", 0) => ctx.int_range(IntRange {
+            low: IntBound::NegInf,
+            high: IntBound::Value(-1),
+        }),
+        ("char", 0) => ctx.int_range(IntRange {
+            low: IntBound::Value(0),
+            high: IntBound::Value(UNICODE_MAX),
+        }),
+        ("byte", 0) => ctx.int_range(IntRange {
+            low: IntBound::Value(0),
+            high: IntBound::Value(255),
+        }),
+        ("arity", 0) => ctx.int_range(IntRange {
+            low: IntBound::Value(0),
+            high: IntBound::Value(255),
+        }),
+        ("float", 0) => ctx.float(),
+        ("number", 0) => ctx.number(),
+
+        // Bitstrings.
+        ("binary", 0) => ctx.binary(),
+        ("nonempty_binary", 0) => ctx.bitstring(8, 8),
+        ("bitstring", 0) => ctx.bitstring_any(),
+        ("nonempty_bitstring", 0) => ctx.bitstring(1, 1),
+
+        // Lists.
+        ("nil", 0) => ctx.empty_list(),
+        ("string", 0) => ctx.proper_list(ctx.int_range(IntRange {
+            low: IntBound::Value(0),
+            high: IntBound::Value(UNICODE_MAX),
+        })),
+        ("nonempty_string", 0) => ctx.nonempty_list(ctx.int_range(IntRange {
+            low: IntBound::Value(0),
+            high: IntBound::Value(UNICODE_MAX),
+        })),
+        ("list", 0) => ctx.proper_list(ctx.any()),
+        ("list", 1) => ctx.proper_list(lower_arg(0)),
+        ("nonempty_list", 0) => ctx.nonempty_list(ctx.any()),
+        ("nonempty_list", 1) => ctx.nonempty_list(lower_arg(0)),
+        ("maybe_improper_list", 0) => {
+            let cons = ctx.cons(ctx.any(), ctx.any());
+            ctx.union(vec![ctx.empty_list(), cons])
+        }
+        ("maybe_improper_list", 2) => {
+            let head = lower_arg(0);
+            let tail = lower_arg(1);
+            let pl = ctx.proper_list(head);
+            let tail_union = ctx.union(vec![pl, tail, ctx.empty_list()]);
+            let cons = ctx.cons(head, tail_union);
+            ctx.union(vec![ctx.empty_list(), cons])
+        }
+        ("nonempty_improper_list", 2) => {
+            let head = lower_arg(0);
+            let tail = lower_arg(1);
+            let pl = ctx.proper_list(head);
+            let tail_union = ctx.union(vec![pl, tail]);
+            ctx.cons(head, tail_union)
+        }
+        ("nonempty_maybe_improper_list", 0) => ctx.cons(ctx.any(), ctx.any()),
+        ("nonempty_maybe_improper_list", 2) => {
+            let head = lower_arg(0);
+            let tail = lower_arg(1);
+            let pl = ctx.proper_list(head);
+            let tail_union = ctx.union(vec![pl, tail, ctx.empty_list()]);
+            ctx.cons(head, tail_union)
+        }
+
+        // Tuples.
+        ("tuple", 0) => ctx.tuple_any(),
+
+        // Functions.
+        ("function", 0) | ("fun", 0) => ctx.function_any(),
+
+        // Identifiers.
+        ("pid", 0) => ctx.pid(),
+        ("port", 0) => ctx.port(),
+        ("reference", 0) => ctx.reference(),
+        ("identifier", 0) => ctx.union(vec![ctx.pid(), ctx.port(), ctx.reference()]),
+
+        // `map()` / `map/0`: any map. An any-arity open map.
+        ("map", 0) => ctx.map_any(),
+
+        // Compound BIFs we expand to lattice shapes.
+        ("mfa", 0) => ctx.tuple(vec![
+            ctx.atom_any(),
+            ctx.atom_any(),
+            ctx.int_range(IntRange {
+                low: IntBound::Value(0),
+                high: IntBound::Value(255),
+            }),
+        ]),
+        ("timeout", 0) => {
+            let inf = ctx.atom_lit(static_atom("infinity"));
+            ctx.union(vec![inf, ctx.non_neg_integer()])
+        }
+
+        // `iolist` / `iodata`: recursive aliases in the `erlang` prelude.
+        // Emit a user-type reference into the `erlang` module so a
+        // consumer that registers the prelude bodies resolves them
+        // transparently; without a registered body the lattice treats
+        // the reference as opaque (safe).
+        ("iolist", 0) => ctx.user_type(erlang_type_ref("iolist", 0), Vec::new()),
+        ("iodata", 0) => ctx.user_type(erlang_type_ref("iodata", 0), Vec::new()),
+
+        // Not a recognised built-in at this arity.
+        _ => return None,
+    };
+    Some(t)
+}
+
+/// A remote type reference `Module:Name(Args)` -> a `user_type` atom over
+/// the foreign `TypeRef`. The lattice treats it opaquely until a body is
+/// registered for that ref (which only happens for the foreign module's
+/// own `-type` declarations).
+fn lower_remote_type(
+    ctx: &TypeCtx,
+    module: &Atom,
+    name: &Atom,
+    args: &[TypeExpr],
+    scope: &TypeParamScope,
+    local: Option<&LocalScope>,
+) -> Type {
+    let lowered_args: Vec<Type> = args.iter().map(|a| lower(ctx, a, scope, local)).collect();
+    let r = TypeRef::new(
+        ModuleRef::from_atom(module),
+        name.clone(),
+        clamp_arity(args.len()),
+    );
+    ctx.user_type(r, lowered_args)
+}
+
+/// Best-effort integer literal evaluator for range / binary bounds.
+/// Handles plain integer / char / big-integer literals; non-literals
+/// (variables, calls) return `None`.
+fn eval_int_literal(expr: &TypeExpr) -> Option<i128> {
+    match expr {
+        TypeExpr::Integer { value, .. } => Some(i128::from(*value)),
+        TypeExpr::Char { value, .. } => Some(i128::from(*value)),
+        TypeExpr::BigInteger { value, .. } => bigint_to_i128(value),
+        _ => None,
+    }
+}
+
+/// Convert a [`BigInt`] (sign + little-endian base-256 digits) to `i128`,
+/// returning `None` on overflow.
+fn bigint_to_i128(b: &BigInt) -> Option<i128> {
+    let mut mag: i128 = 0;
+    for &digit in b.digits.iter().rev() {
+        mag = mag.checked_mul(256)?.checked_add(i128::from(digit))?;
+    }
+    match b.sign {
+        Sign::Positive => Some(mag),
+        Sign::Negative => mag.checked_neg(),
+    }
+}
+
+/// Clamp a `usize` arity to the `u8` arity space `TypeRef` uses. OTP caps
+/// type arity at 255; anything larger is malformed and saturates.
+fn clamp_arity(arity: usize) -> u8 {
+    u8::try_from(arity).unwrap_or(u8::MAX)
+}
+
+/// A `TypeRef` in the `erlang` prelude module.
+fn erlang_type_ref(name: &str, arity: u8) -> TypeRef {
+    TypeRef::new(
+        ModuleRef::Erlang(static_atom("erlang")),
+        static_atom(name),
+        arity,
+    )
+}
+
+/// Build an `Atom` from a known-good static `&str`. The names passed here
+/// are compile-time constants well within OTP's atom-length cap, so the
+/// construction cannot fail.
+fn static_atom(s: &str) -> Atom {
+    Atom::from_utf8(s.as_bytes()).expect("static atom within length cap")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rizer_erl_ast::Anno;
+    use rizer_types::{is_empty, is_subtype};
+
+    use crate::lower_type_expr;
+
+    // ---- TypeExpr construction helpers ------------------------------
+
+    fn atom(s: &str) -> Atom {
+        Atom::from_utf8(s.as_bytes()).expect("test atom")
+    }
+
+    /// A built-in / local / remote type call.
+    fn call(module: Option<&str>, name: &str, args: Vec<TypeExpr>) -> TypeExpr {
+        TypeExpr::Call {
+            module: module.map(atom),
+            name: atom(name),
+            args,
+            anno: Anno::default(),
+        }
+    }
+
+    /// `Name()` -- a zero-arg type call (the common built-in shape).
+    fn builtin(name: &str) -> TypeExpr {
+        call(None, name, Vec::new())
+    }
+
+    fn var(name: &str) -> TypeExpr {
+        TypeExpr::Var {
+            name: atom(name),
+            anno: Anno::default(),
+        }
+    }
+
+    fn int_lit(value: i64) -> TypeExpr {
+        TypeExpr::Integer {
+            value,
+            anno: Anno::default(),
+        }
+    }
+
+    fn atom_lit(value: &str) -> TypeExpr {
+        TypeExpr::Atom {
+            value: atom(value),
+            anno: Anno::default(),
+        }
+    }
+
+    fn empty_scope() -> TypeParamScope {
+        TypeParamScope::new()
+    }
+
+    // Mutual-subtype is set equality in the lattice.
+    fn same(ctx: &TypeCtx, a: Type, b: Type) -> bool {
+        is_subtype(ctx, a, b) && is_subtype(ctx, b, a)
+    }
+
+    // ---- Builtins ---------------------------------------------------
+
+    #[test]
+    fn builtins_lower_to_their_lattice_constructors() {
+        let ctx = TypeCtx::new();
+        let s = empty_scope();
+        let cases: Vec<(&str, Type)> = vec![
+            ("any", ctx.any()),
+            ("term", ctx.any()),
+            ("none", ctx.none()),
+            ("no_return", ctx.none()),
+            ("atom", ctx.atom_any()),
+            ("boolean", ctx.boolean()),
+            ("integer", ctx.integer()),
+            ("non_neg_integer", ctx.non_neg_integer()),
+            ("pos_integer", ctx.pos_integer()),
+            ("float", ctx.float()),
+            ("number", ctx.number()),
+            ("binary", ctx.binary()),
+            ("bitstring", ctx.bitstring_any()),
+            ("pid", ctx.pid()),
+            ("port", ctx.port()),
+            ("reference", ctx.reference()),
+            ("nil", ctx.empty_list()),
+            ("map", ctx.map_any()),
+            ("tuple", ctx.tuple_any()),
+            ("function", ctx.function_any()),
+            ("fun", ctx.function_any()),
+        ];
+        for (name, expected) in cases {
+            let got = lower_type_expr(&ctx, &builtin(name), &s);
+            assert!(
+                same(&ctx, got, expected),
+                "builtin `{name}` lowered to the wrong lattice type"
+            );
+        }
+    }
+
+    #[test]
+    fn dynamic_erases_to_any() {
+        let ctx = TypeCtx::new();
+        let got = lower_type_expr(&ctx, &builtin("dynamic"), &empty_scope());
+        assert!(same(&ctx, got, ctx.any()));
+    }
+
+    #[test]
+    fn char_byte_arity_have_expected_ranges() {
+        let ctx = TypeCtx::new();
+        let s = empty_scope();
+        let char_t = lower_type_expr(&ctx, &builtin("char"), &s);
+        let byte_t = lower_type_expr(&ctx, &builtin("byte"), &s);
+        // byte() is a subtype of char() (0..255 within 0..0x10FFFF), and
+        // both are subtypes of non_neg_integer().
+        assert!(is_subtype(&ctx, byte_t, char_t));
+        assert!(is_subtype(&ctx, char_t, ctx.non_neg_integer()));
+        assert!(!is_subtype(&ctx, char_t, byte_t));
+    }
+
+    #[test]
+    fn nonempty_binary_is_distinct_from_binary_and_excludes_empty() {
+        let ctx = TypeCtx::new();
+        let s = empty_scope();
+        let bin = lower_type_expr(&ctx, &builtin("binary"), &s);
+        let nonempty = lower_type_expr(&ctx, &builtin("nonempty_binary"), &s);
+        let empty = ctx.bitstring(0, 0);
+        assert_ne!(bin, nonempty, "nonempty_binary() must differ from binary()");
+        assert!(is_subtype(&ctx, empty, bin), "<<>> is a binary()");
+        assert!(
+            !is_subtype(&ctx, empty, nonempty),
+            "<<>> is not a nonempty_binary()"
+        );
+    }
+
+    // ---- Literals ---------------------------------------------------
+
+    #[test]
+    fn integer_literal_is_singleton_range() {
+        let ctx = TypeCtx::new();
+        let got = lower_type_expr(&ctx, &int_lit(42), &empty_scope());
+        let expected = ctx.int_range(IntRange::singleton(42));
+        assert!(same(&ctx, got, expected));
+        // 42 is a subtype of integer(); 43 is not a subtype of {42}.
+        assert!(is_subtype(&ctx, got, ctx.integer()));
+        let forty_three = ctx.int_range(IntRange::singleton(43));
+        assert!(!is_subtype(&ctx, forty_three, got));
+    }
+
+    #[test]
+    fn negative_big_integer_literal_lowers_within_i128() {
+        let ctx = TypeCtx::new();
+        // BigInteger carrying -300 (LE digits [44, 1] = 300, negative).
+        let big = TypeExpr::BigInteger {
+            value: BigInt {
+                sign: Sign::Negative,
+                digits: vec![44, 1],
+            },
+            anno: Anno::default(),
+        };
+        let got = lower_type_expr(&ctx, &big, &empty_scope());
+        let expected = ctx.int_range(IntRange::singleton(-300));
+        assert!(same(&ctx, got, expected));
+    }
+
+    #[test]
+    fn atom_literal_lowers_to_singleton_atom() {
+        let ctx = TypeCtx::new();
+        let got = lower_type_expr(&ctx, &atom_lit("ok"), &empty_scope());
+        let expected = ctx.atom_lit(atom("ok"));
+        assert!(same(&ctx, got, expected));
+        assert!(is_subtype(&ctx, got, ctx.atom_any()));
+        let other = ctx.atom_lit(atom("error"));
+        assert!(!is_subtype(&ctx, other, got));
+    }
+
+    // ---- Unions, ranges --------------------------------------------
+
+    #[test]
+    fn union_lowers_to_lattice_union() {
+        let ctx = TypeCtx::new();
+        let u = TypeExpr::Union {
+            variants: vec![atom_lit("ok"), int_lit(1)],
+            anno: Anno::default(),
+        };
+        let got = lower_type_expr(&ctx, &u, &empty_scope());
+        let expected = ctx.union(vec![
+            ctx.atom_lit(atom("ok")),
+            ctx.int_range(IntRange::singleton(1)),
+        ]);
+        assert!(same(&ctx, got, expected));
+        assert!(is_subtype(&ctx, ctx.atom_lit(atom("ok")), got));
+        assert!(is_subtype(&ctx, ctx.int_range(IntRange::singleton(1)), got));
+    }
+
+    #[test]
+    fn range_lowers_to_int_range() {
+        let ctx = TypeCtx::new();
+        let r = TypeExpr::Range {
+            low: Box::new(int_lit(1)),
+            high: Box::new(int_lit(10)),
+            anno: Anno::default(),
+        };
+        let got = lower_type_expr(&ctx, &r, &empty_scope());
+        let expected = ctx.int_range(IntRange {
+            low: IntBound::Value(1),
+            high: IntBound::Value(10),
+        });
+        assert!(same(&ctx, got, expected));
+        assert!(is_subtype(&ctx, ctx.int_range(IntRange::singleton(5)), got));
+        assert!(!is_subtype(
+            &ctx,
+            ctx.int_range(IntRange::singleton(11)),
+            got
+        ));
+    }
+
+    // ---- Lists ------------------------------------------------------
+
+    #[test]
+    fn list_kinds_lower_to_proper_and_nonempty() {
+        let ctx = TypeCtx::new();
+        let proper = TypeExpr::List {
+            element: Box::new(builtin("integer")),
+            list_kind: ListKind::Proper,
+            anno: Anno::default(),
+        };
+        let nonempty = TypeExpr::List {
+            element: Box::new(builtin("integer")),
+            list_kind: ListKind::Nonempty,
+            anno: Anno::default(),
+        };
+        let proper_t = lower_type_expr(&ctx, &proper, &empty_scope());
+        let nonempty_t = lower_type_expr(&ctx, &nonempty, &empty_scope());
+        assert!(same(&ctx, proper_t, ctx.proper_list(ctx.integer())));
+        // [] is a proper list but not a nonempty one.
+        assert!(is_subtype(&ctx, ctx.empty_list(), proper_t));
+        assert!(!is_subtype(&ctx, ctx.empty_list(), nonempty_t));
+        // nonempty <: proper.
+        assert!(is_subtype(&ctx, nonempty_t, proper_t));
+    }
+
+    #[test]
+    fn bare_nil_call_lowers_to_empty_list() {
+        let ctx = TypeCtx::new();
+        let got = lower_type_expr(&ctx, &builtin("nil"), &empty_scope());
+        assert!(same(&ctx, got, ctx.empty_list()));
+    }
+
+    // ---- Tuples -----------------------------------------------------
+
+    #[test]
+    fn fixed_tuple_lowers_with_element_types() {
+        let ctx = TypeCtx::new();
+        let t = TypeExpr::Tuple {
+            elements: vec![atom_lit("ok"), builtin("integer")],
+            anno: Anno::default(),
+        };
+        let got = lower_type_expr(&ctx, &t, &empty_scope());
+        let expected = ctx.tuple(vec![ctx.atom_lit(atom("ok")), ctx.integer()]);
+        assert!(same(&ctx, got, expected));
+        // A fixed tuple is a subtype of tuple().
+        assert!(is_subtype(&ctx, got, ctx.tuple_any()));
+    }
+
+    #[test]
+    fn tuple_any_admits_fixed_tuples() {
+        let ctx = TypeCtx::new();
+        let got = lower_type_expr(&ctx, &builtin("tuple"), &empty_scope());
+        let fixed = ctx.tuple(vec![ctx.integer()]);
+        assert!(same(&ctx, got, ctx.tuple_any()));
+        assert!(is_subtype(&ctx, fixed, got));
+    }
+
+    // ---- Maps -------------------------------------------------------
+
+    #[test]
+    fn map_required_and_optional_entries() {
+        let ctx = TypeCtx::new();
+        let m = TypeExpr::Map {
+            entries: vec![
+                MapTypeEntry {
+                    kind: MapEntryKind::Exact,
+                    key: atom_lit("name"),
+                    value: builtin("binary"),
+                    anno: Anno::default(),
+                },
+                MapTypeEntry {
+                    kind: MapEntryKind::Assoc,
+                    key: atom_lit("age"),
+                    value: builtin("integer"),
+                    anno: Anno::default(),
+                },
+            ],
+            anno: Anno::default(),
+        };
+        let got = lower_type_expr(&ctx, &m, &empty_scope());
+        let expected = ctx.map_with_shape(MapShape {
+            required: vec![(ctx.atom_lit(atom("name")), ctx.binary())],
+            optional: vec![(ctx.atom_lit(atom("age")), ctx.integer())],
+            rest: None,
+        });
+        assert!(same(&ctx, got, expected));
+    }
+
+    #[test]
+    fn map_assoc_any_key_folds_into_rest() {
+        let ctx = TypeCtx::new();
+        let m = TypeExpr::Map {
+            entries: vec![MapTypeEntry {
+                kind: MapEntryKind::Assoc,
+                key: builtin("any"),
+                value: builtin("any"),
+                anno: Anno::default(),
+            }],
+            anno: Anno::default(),
+        };
+        let got = lower_type_expr(&ctx, &m, &empty_scope());
+        assert!(same(&ctx, got, ctx.map_any()));
+    }
+
+    // ---- Funs -------------------------------------------------------
+
+    #[test]
+    fn fixed_fun_lowers_to_function_domain_range() {
+        let ctx = TypeCtx::new();
+        let f = TypeExpr::Fun {
+            spec: FunctionTypeShape::Fixed {
+                args: vec![builtin("integer")],
+                result: Box::new(builtin("atom")),
+            },
+            anno: Anno::default(),
+        };
+        let got = lower_type_expr(&ctx, &f, &empty_scope());
+        let expected = ctx.function(vec![ctx.integer()], ctx.atom_any());
+        assert!(same(&ctx, got, expected));
+        assert!(is_subtype(&ctx, got, ctx.function_any()));
+    }
+
+    #[test]
+    fn fun_any_and_any_arity_lower_to_function_any() {
+        let ctx = TypeCtx::new();
+        let any_fun = TypeExpr::Fun {
+            spec: FunctionTypeShape::Any,
+            anno: Anno::default(),
+        };
+        let any_arity = TypeExpr::Fun {
+            spec: FunctionTypeShape::AnyArity {
+                result: Box::new(builtin("integer")),
+            },
+            anno: Anno::default(),
+        };
+        assert!(same(
+            &ctx,
+            lower_type_expr(&ctx, &any_fun, &empty_scope()),
+            ctx.function_any()
+        ));
+        assert!(same(
+            &ctx,
+            lower_type_expr(&ctx, &any_arity, &empty_scope()),
+            ctx.function_any()
+        ));
+    }
+
+    // ---- Binary -----------------------------------------------------
+
+    #[test]
+    fn binary_shape_lowers_to_bitstring_unit_base() {
+        let ctx = TypeCtx::new();
+        // <<_:16, _:_*8>> -> Bitstring { unit: 8, base: 16 }.
+        let b = TypeExpr::Binary {
+            base_size: Box::new(int_lit(16)),
+            unit: Box::new(int_lit(8)),
+            anno: Anno::default(),
+        };
+        let got = lower_type_expr(&ctx, &b, &empty_scope());
+        let expected = ctx.bitstring(8, 16);
+        assert!(same(&ctx, got, expected));
+    }
+
+    // ---- Annotated --------------------------------------------------
+
+    #[test]
+    fn annotated_type_discards_annotation_keeps_body() {
+        let ctx = TypeCtx::new();
+        let a = TypeExpr::Annotated {
+            name: atom("X"),
+            body: Box::new(builtin("integer")),
+            anno: Anno::default(),
+        };
+        let got = lower_type_expr(&ctx, &a, &empty_scope());
+        assert!(same(&ctx, got, ctx.integer()));
+    }
+
+    // ---- Type variables --------------------------------------------
+
+    #[test]
+    fn bound_var_lowers_to_param_and_substitutes() {
+        use rizer_types::{ParamId, substitute_params};
+        use std::collections::HashMap;
+
+        let ctx = TypeCtx::new();
+        let mut scope = TypeParamScope::new();
+        let id = scope.bind("A");
+        let got = lower_type_expr(&ctx, &var("A"), &scope);
+        assert!(
+            same(&ctx, got, ctx.param(id.0)),
+            "A must lower to its Param"
+        );
+
+        // Round-trip through substitute_params: replacing Param(id) with
+        // integer() yields integer().
+        let subst: HashMap<ParamId, Type> = [(id, ctx.integer())].into_iter().collect();
+        let substituted = substitute_params(&ctx, got, &subst);
+        assert!(same(&ctx, substituted, ctx.integer()));
+    }
+
+    #[test]
+    fn underscore_var_lowers_to_any() {
+        let ctx = TypeCtx::new();
+        let got = lower_type_expr(&ctx, &var("_"), &empty_scope());
+        assert!(same(&ctx, got, ctx.any()));
+    }
+
+    #[test]
+    fn unbound_var_lowers_to_any() {
+        let ctx = TypeCtx::new();
+        // "B" is not bound in the (empty) scope.
+        let got = lower_type_expr(&ctx, &var("B"), &empty_scope());
+        assert!(same(&ctx, got, ctx.any()));
+    }
+
+    // ---- User / remote types ---------------------------------------
+
+    #[test]
+    fn bare_local_user_type_widens_to_any_without_module_context() {
+        let ctx = TypeCtx::new();
+        // A non-builtin local call has no module identity in the bare
+        // entry point, so it widens to any().
+        let got = lower_type_expr(&ctx, &call(None, "my_alias", Vec::new()), &empty_scope());
+        assert!(same(&ctx, got, ctx.any()));
+    }
+
+    #[test]
+    fn remote_type_lowers_to_user_type_reference() {
+        let ctx = TypeCtx::new();
+        let got = lower_type_expr(
+            &ctx,
+            &call(Some("queue"), "queue", vec![builtin("integer")]),
+            &empty_scope(),
+        );
+        let r = TypeRef::new(ModuleRef::Erlang(atom("queue")), atom("queue"), 1);
+        let expected = ctx.user_type(r, vec![ctx.integer()]);
+        // Unresolved (no body registered), so it is its own reference node.
+        assert_eq!(got, expected);
+    }
+
+    // ---- Fallback ---------------------------------------------------
+
+    #[test]
+    fn unknown_builtin_name_falls_back_to_any() {
+        let ctx = TypeCtx::new();
+        // A name that is not a recognised builtin and has no module ->
+        // any() in the bare path (forward-compat shape, never panics).
+        let got = lower_type_expr(
+            &ctx,
+            &call(None, "some_future_builtin", Vec::new()),
+            &empty_scope(),
+        );
+        assert!(same(&ctx, got, ctx.any()));
+        assert!(!is_empty(&ctx, got));
+    }
+
+    // ---- Record (v0.1 approximation) -------------------------------
+
+    #[test]
+    fn record_lowers_to_tuple_any_approximation() {
+        let ctx = TypeCtx::new();
+        let rec = TypeExpr::Record {
+            name: atom("state"),
+            field_overrides: vec![],
+            anno: Anno::default(),
+        };
+        let got = lower_type_expr(&ctx, &rec, &empty_scope());
+        // v0.1: any-arity tuple (no record field table is threadable from
+        // SpecDb). A concrete tagged tuple is a subtype of this.
+        assert!(same(&ctx, got, ctx.tuple_any()));
+        let concrete = ctx.tuple(vec![ctx.atom_lit(atom("state")), ctx.integer()]);
+        assert!(is_subtype(&ctx, concrete, got));
+    }
+}

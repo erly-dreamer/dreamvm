@@ -998,6 +998,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-project-probe", 4),
         ("rizer-rpc", 4),
         ("rizer-spec-diff", 4),
+        ("rizer-spec-lower", 4),
         ("rizer-tracer-client", 4),
         ("rizer-ttb", 4),
         // Layer 5: blocking adapter crates and analysis-tier model crates.
