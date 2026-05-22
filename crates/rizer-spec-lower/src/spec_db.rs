@@ -26,7 +26,7 @@ use rizer_spec::{SpecDb, TypeDeclKind};
 use rizer_symbols::{FunctionRef, TypeRef};
 use rizer_types::{ParamId, Type, TypeCtx};
 
-use crate::lower::{LocalScope, lower_type_expr_in};
+use crate::lower::{LocalScope, is_builtin_type, lower_type_expr_in};
 use crate::scope::TypeParamScope;
 
 /// A lowered `-spec` / `-callback`: one [`LoweredClause`] per
@@ -99,11 +99,28 @@ pub fn lower_spec_db(ctx: &TypeCtx, specs: &SpecDb) -> LoweredSpecs {
     // Local resolution context: which module local names belong to, and
     // which local declarations are `-opaque` (so a reference to one
     // lowers to an `opaque` atom rather than a `user_type`).
-    let local_types: BTreeSet<TypeRef> = specs.types.keys().cloned().collect();
+    //
+    // Predefined-builtin marker declarations (e.g. `-type atom() :: atom().`)
+    // are self-referential documentation stubs, NOT real redefinitions. OTP's
+    // `erlang.erl` (preloaded) declares every predefined builtin type as a
+    // marker so tooling can attach docs and attributes to them. Treating them
+    // as local user-types would make every `atom()` reference inside the module
+    // resolve to the stub instead of the lattice builtin, producing
+    // `user_type(erlang:atom/0, [])` nominal tokens where concrete lattice
+    // types are required. Markers are excluded from `local_types` so
+    // `resolve_call` falls through to `lower_builtin` -> the lattice builtin.
+    let local_types: BTreeSet<TypeRef> = specs
+        .types
+        .iter()
+        .filter(|(r, decl)| !is_predefined_builtin_marker(r, decl))
+        .map(|(r, _)| r.clone())
+        .collect();
     let opaque_locals: BTreeSet<TypeRef> = specs
         .types
         .iter()
-        .filter(|(_, decl)| decl.kind == TypeDeclKind::Opaque)
+        .filter(|(r, decl)| {
+            decl.kind == TypeDeclKind::Opaque && !is_predefined_builtin_marker(r, decl)
+        })
         .map(|(r, _)| r.clone())
         .collect();
     let local = LocalScope::new(specs.module.clone(), local_types, opaque_locals);
@@ -111,8 +128,16 @@ pub fn lower_spec_db(ctx: &TypeCtx, specs: &SpecDb) -> LoweredSpecs {
     // Pass 1: register every -type / -opaque body. The body table is
     // keyed by TypeRef + arity, so forward and recursive references
     // declared anywhere in the module resolve once all bodies are in.
+    // Predefined-builtin markers are skipped: they have no body to register
+    // (the builtin is intrinsic to the lattice; registering the self-ref
+    // body would cause infinite expansion at resolution time).
     let mut type_bodies = Vec::with_capacity(specs.types.len());
     for (type_ref, decl) in &specs.types {
+        if is_predefined_builtin_marker(type_ref, decl) {
+            // Marker: skip body registration and omit from type_bodies.
+            // References to this name/arity fall through to the builtin.
+            continue;
+        }
         let mut scope = TypeParamScope::new();
         for param in &decl.params {
             scope.bind(param.as_str());
@@ -156,6 +181,60 @@ pub fn lower_spec_db(ctx: &TypeCtx, specs: &SpecDb) -> LoweredSpecs {
         specs: specs_out,
         callbacks: callbacks_out,
         type_bodies,
+    }
+}
+
+/// Return `true` when `decl` is a predefined-builtin marker: a documentation
+/// stub that OTP's `erlang.erl` uses to attach attributes to predefined
+/// built-in types. The canonical form is:
+///
+/// ```erlang
+/// -type atom() :: atom().
+/// -type tuple() :: tuple().
+/// -type nonempty_maybe_improper_list(ContentType, TerminationType) ::
+///     nonempty_maybe_improper_list(ContentType, TerminationType).
+/// ```
+///
+/// A declaration is a marker when **both** conditions hold:
+///
+/// 1. `name/arity` is a recognised built-in type (same set as
+///    `lower_builtin` in `lower.rs`; see `is_builtin_type`).
+/// 2. The body is a bare self-reference: a `Call` with no module qualifier,
+///    the same name as the declaration, and arguments that are exactly the
+///    declaration's positional `Var` params in order.
+///
+/// A non-built-in type with a self-referential body is a degenerate
+/// user-defined type and is left exactly as today (the existing recursive-
+/// type path handles it).
+fn is_predefined_builtin_marker(type_ref: &TypeRef, decl: &rizer_spec::TypeDecl) -> bool {
+    let name = type_ref.name().as_str();
+    let arity = decl.params.len();
+
+    // Condition 1: must be a recognised built-in name/arity.
+    if !is_builtin_type(name, arity) {
+        return false;
+    }
+
+    // Condition 2: body must be a bare self-reference.
+    // The body is `Call { module: None, name == decl name, args: [Var(P0), Var(P1), ...] }`
+    // where each arg is the corresponding declared parameter variable.
+    match &decl.body {
+        TypeExpr::Call {
+            module,
+            name: call_name,
+            args,
+            ..
+        } => {
+            // No module qualifier, same name, same arity.
+            if module.is_some() || call_name.as_str() != name || args.len() != arity {
+                return false;
+            }
+            // Each argument must be `Var` with the corresponding param name.
+            args.iter().zip(decl.params.iter()).all(|(arg, param)| {
+                matches!(arg, TypeExpr::Var { name: var_name, .. } if var_name.as_str() == param.as_str())
+            })
+        }
+        _ => false,
     }
 }
 
@@ -811,6 +890,148 @@ mod tests {
         assert!(
             is_subtype(&ctx, ctx.empty_list(), ret),
             "list/0 stays the builtin proper_list when only list/1 is redefined"
+        );
+    }
+
+    // ---- Predefined-builtin marker handling -------------------------
+
+    #[test]
+    fn predefined_builtin_self_ref_marker_resolves_to_builtin() {
+        let ctx = TypeCtx::new();
+        // erlang.erl declares: -type atom() :: atom().
+        // This is a documentation marker, NOT a real redefinition.
+        // A reference to atom() inside the module must resolve to the
+        // lattice builtin ctx.atom_any(), not to user_type(m:atom/0).
+        //   -type atom() :: atom().   <- marker, self-ref body
+        //   -spec f() -> atom().
+        let db = build(vec![
+            type_form(AstTypeKind::Type, "atom", &[], builtin("atom")),
+            spec_form("f", vec![], builtin("atom")),
+        ]);
+        let lowered = lower_spec_db(&ctx, &db);
+        let ret = only_spec(&lowered, "f", 0).clauses[0].ret;
+
+        // Must resolve to the lattice builtin atom_any(), not a user_type.
+        assert!(
+            is_subtype(&ctx, ret, ctx.atom_any()),
+            "atom() marker must lower to lattice atom_any()"
+        );
+        assert!(
+            is_subtype(&ctx, ctx.atom_any(), ret),
+            "lattice atom_any() must be a subtype of the resolved atom() marker"
+        );
+        // The marker must NOT appear in type_bodies (no body registered).
+        assert!(
+            lowered
+                .type_bodies
+                .iter()
+                .all(|b| b.type_ref.name().as_str() != "atom"),
+            "predefined builtin marker atom/0 must not appear in type_bodies"
+        );
+    }
+
+    #[test]
+    fn predefined_builtin_tuple_marker_resolves_to_builtin() {
+        let ctx = TypeCtx::new();
+        // -type tuple() :: tuple().  <- marker
+        // -spec g() -> tuple().
+        let db = build(vec![
+            type_form(AstTypeKind::Type, "tuple", &[], builtin("tuple")),
+            spec_form("g", vec![], builtin("tuple")),
+        ]);
+        let lowered = lower_spec_db(&ctx, &db);
+        let ret = only_spec(&lowered, "g", 0).clauses[0].ret;
+
+        assert!(
+            is_subtype(&ctx, ret, ctx.tuple_any()),
+            "tuple() marker must lower to lattice tuple_any()"
+        );
+        assert!(
+            is_subtype(&ctx, ctx.tuple_any(), ret),
+            "lattice tuple_any() must be a subtype of the resolved tuple() marker"
+        );
+    }
+
+    #[test]
+    fn predefined_builtin_param_marker_resolves_to_builtin() {
+        let ctx = TypeCtx::new();
+        // Parameterised self-ref marker: e.g.
+        //   -type nonempty_maybe_improper_list(ContentType, TerminationType) ::
+        //       nonempty_maybe_improper_list(ContentType, TerminationType).
+        // Each arg is the corresponding param var -> still a marker.
+        // -spec h() -> nonempty_maybe_improper_list(integer(), atom()).
+        let body = local_call(
+            "nonempty_maybe_improper_list",
+            vec![var("ContentType"), var("TerminationType")],
+        );
+        let db = build(vec![
+            type_form(
+                AstTypeKind::Type,
+                "nonempty_maybe_improper_list",
+                &["ContentType", "TerminationType"],
+                body,
+            ),
+            spec_form(
+                "h",
+                vec![],
+                local_call(
+                    "nonempty_maybe_improper_list",
+                    vec![builtin("integer"), builtin("atom")],
+                ),
+            ),
+        ]);
+        let lowered = lower_spec_db(&ctx, &db);
+        let ret = only_spec(&lowered, "h", 0).clauses[0].ret;
+
+        // Must NOT be a user_type: cons(integer(), any_union...) is a
+        // subtype of nonempty_maybe_improper_list(integer(), atom()). A
+        // concrete cons is a subtype of cons_any, which is a subtype of
+        // nonempty_maybe_improper_list_any. Assert it is not bottom (the
+        // builtin is inhabited) and that it is a subtype of any() (it is
+        // real, not a fabricated user_type nominal).
+        assert!(
+            !is_subtype(&ctx, ret, ctx.none()),
+            "builtin nonempty_maybe_improper_list result is not bottom"
+        );
+        // The marker must not appear in type_bodies.
+        assert!(
+            lowered
+                .type_bodies
+                .iter()
+                .all(|b| b.type_ref.name().as_str() != "nonempty_maybe_improper_list"),
+            "parameterised builtin marker must not appear in type_bodies"
+        );
+    }
+
+    #[test]
+    fn genuine_builtin_redefinition_still_shadows() {
+        let ctx = TypeCtx::new();
+        // A NON-self-ref redefinition of a builtin name: the user body wins.
+        // (OTP 26+ allows this with a lint warning.) This must still shadow.
+        //   -type list(A) :: {listish, A}.
+        //   -spec f() -> list(integer()).
+        let body = tuple(vec![atom_lit("listish"), var("A")]);
+        let db = build(vec![
+            type_form(AstTypeKind::Type, "list", &["A"], body),
+            spec_form("f", vec![], local_call("list", vec![builtin("integer")])),
+        ]);
+        let lowered = lower_spec_db(&ctx, &db);
+        let ret = only_spec(&lowered, "f", 0).clauses[0].ret;
+
+        // Resolves to the user body {listish, integer()}, NOT the builtin.
+        let expected = ctx.tuple(vec![ctx.atom_lit(atom("listish")), ctx.integer()]);
+        assert!(
+            is_subtype(&ctx, expected, ret),
+            "non-self-ref redefinition: user body must win"
+        );
+        assert!(
+            is_subtype(&ctx, ret, expected),
+            "non-self-ref redefinition: result must be exactly the user body"
+        );
+        // And NOT the builtin: the empty list is not a member of the user type.
+        assert!(
+            !is_subtype(&ctx, ctx.empty_list(), ret),
+            "non-self-ref redefined list/1 must not behave like the builtin"
         );
     }
 

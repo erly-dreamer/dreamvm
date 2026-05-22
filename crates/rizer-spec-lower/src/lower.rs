@@ -325,9 +325,83 @@ fn lower_local_call(
     }
 }
 
+/// Return `true` when `name`/`arity` names a known built-in type.
+///
+/// Used by `spec_db` to detect predefined-builtin self-ref markers:
+/// `-type atom() :: atom().` is a marker (builtin name, self-ref body),
+/// not a real local redefinition. This predicate must cover the **same
+/// set** of `(name, arity)` pairs that `lower_builtin` recognises;
+/// keep the two in sync when adding a new built-in.
+pub(crate) fn is_builtin_type(name: &str, arity: usize) -> bool {
+    matches!(
+        (name, arity),
+        // Universals.
+        ("any", 0)
+            | ("term", 0)
+            | ("none", 0)
+            | ("no_return", 0)
+            | ("dynamic", 0)
+            // Atoms.
+            | ("atom", 0)
+            | ("module", 0)
+            | ("node", 0)
+            | ("boolean", 0)
+            | ("bool", 0)
+            // Numerics.
+            | ("integer", 0)
+            | ("non_neg_integer", 0)
+            | ("pos_integer", 0)
+            | ("neg_integer", 0)
+            | ("char", 0)
+            | ("byte", 0)
+            | ("arity", 0)
+            | ("float", 0)
+            | ("number", 0)
+            // Bitstrings.
+            | ("binary", 0)
+            | ("nonempty_binary", 0)
+            | ("bitstring", 0)
+            | ("nonempty_bitstring", 0)
+            // Lists.
+            | ("nil", 0)
+            | ("string", 0)
+            | ("nonempty_string", 0)
+            | ("list", 0)
+            | ("list", 1)
+            | ("nonempty_list", 0)
+            | ("nonempty_list", 1)
+            | ("maybe_improper_list", 0)
+            | ("maybe_improper_list", 2)
+            | ("nonempty_improper_list", 2)
+            | ("nonempty_maybe_improper_list", 0)
+            | ("nonempty_maybe_improper_list", 2)
+            // Tuples.
+            | ("tuple", 0)
+            // Functions.
+            | ("function", 0)
+            | ("fun", 0)
+            // Identifiers.
+            | ("pid", 0)
+            | ("port", 0)
+            | ("reference", 0)
+            | ("identifier", 0)
+            // Maps.
+            | ("map", 0)
+            // Compound.
+            | ("mfa", 0)
+            | ("timeout", 0)
+            // erlang-prelude recursive aliases.
+            | ("iolist", 0)
+            | ("iodata", 0)
+    )
+}
+
 /// Resolve a built-in type name at the given arity. Returns `None` when
 /// the name is not a known built-in (the caller decides whether that is
 /// a user type or a fall-through to `any()`).
+///
+/// Must cover the same `(name, arity)` set as [`is_builtin_type`]; keep
+/// the two in sync when adding a new built-in.
 fn lower_builtin(
     ctx: &TypeCtx,
     name: &str,
