@@ -34,14 +34,12 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**The must-build backlog is cleared, and the `ready` bar is now mechanically
-enforced.** Every `Status: ready` crate's "Must build before ready" section is
-empty/`(None outstanding)`, verified by the new `check-roadmap-status`
-coherence gate (97 crates). The whole-session arc -- ~10 crates that were
-`ready` while carrying outstanding must-build items, all swept honest -- is in
-*Last completed*.
+**Active campaign (this session): work the erldist honesty chunk -> rizer-rpc-live
+-> the parked wishlist (childspec, encode oracle, anchor-verb wrapper,
+start_child/2), excluding the OTP-29 pass.** The erldist honesty chunk is
+DONE (see *Last completed*).
 
-**Next major piece: `rizer-rpc-live`** (phase 9.5 candidate, on the roadmap) --
+**Active item: `rizer-rpc-live`** (phase 9.5 candidate, on the roadmap) --
 extract the shared `-live` client base. The survey measured 17 of 19 `-live`
 crates as byte-identical except their error type: a `LiveClient<A: Adapter>`
 core + a `LiveError` trait (`from_connect`/`from_adapter`/`from_rpc_timeout`/
@@ -50,37 +48,41 @@ core + a `LiveError` trait (`from_connect`/`from_adapter`/`from_rpc_timeout`/
 `DistConnection` and `NodePeerHandle` alike. `cover-live` (borrow-based) and the
 `TraceSession`/`CoverSession` lifecycle wrappers stay separate. Forcing function
 met; needs a design pass, then a 17-crate migration -- its own focused effort.
-Per-instance `rpc_timeout` lands here, not as 17 blind field-adds.
+Per-instance `rpc_timeout` lands here, not as 17 blind field-adds. NB: the
+ALTACT_SIG reply-shape change just landed in `rizer-rpc::on_event`; the shared
+base inherits it.
 
-Also on the roadmap as a candidate: **`rizer-childspec`** (phase 10) -- the
-supervisor child-spec source extractor that unblocks hcr-safety's deferred
-child-spec-module finding.
-
-Lower-priority parked candidates (`rizer-cover-report`; anchor-backed
-destructive-verb wrapper; `supervisor:start_child/2`) and the
-OTP-29 / multi-OTP / serde threads remain below.
+Then the parked wishlist (see *Up next* / *Other active threads*):
+`rizer-childspec` (-> unblocks hcr-safety slice 2), encode-direction oracle
+(erldist + rpc, #18), anchor-backed destructive-verb wrapper,
+`supervisor:start_child/2`.
 
 ## Last completed
 
-**Must-build backlog sweep + the ready/must-build coherence gate (multi-chunk
-session).** Closed every in-domain must-build item across the workspace and
-made `ready` honest, mechanically:
-- **Builds:** `rizer-callgraph` (apply/3 + make_fun + cross-language),
-  `rizer-crashdump-diff` (4 diff axes), `rizer-supervisor::get_callback_module/1`,
-  `rizer-code-server-model::would_atomic_load`, `rizer-config::resolved_with`,
-  `rizer-app-resource` (typed `ApiSurface`), `rizer-erldist-tls-blocking`
-  (in-memory PEM + OCSP stapling), `rizer-hcr-safety`
-  (`ApplicationCallbackModuleUpgraded` finding), and `rizer-node` (inbound TLS
-  via the `PeerConn` enum + node-side EPMD).
-- **The pattern:** verifying each scope doc against code/OTP-source *before*
-  building caught a wrong premise on *every* item -- in two flavors (work
-  already done; a claimed data-shape/dependency that doesn't exist). Each was
-  reconciled in its crate doc with the OTP grounding.
-- **The integrity gate:** `cargo xtask check-roadmap-status` now fails any
-  `ready` crate with a pending must-build section. ~10 crates had violated this
-  silently; all now honest. ADR 0005's prose discipline finally has teeth.
-- **Roadmap:** added `rizer-childspec` + `rizer-rpc-live` candidates.
-All gates green; full `just preflight` green (5938+ tests).
+**rizer-erldist honesty chunk (4 must-land items + latent-bug fixes + gate
+hardening).** A *foundational protocol crate* was flying a false `Status:
+ready` with four genuine "must land before ready" items parked under a bold
+subsection the coherence gate's H3 key did not scan. All four built, OTP-
+grounded, each its own gate-green commit + fresh-eyes review:
+- **E1 ALTACT_SIG_SEND (op 37):** typed `DistMessage::AltactSigSend`
+  (`AltactTarget` Pid/Alias/Name + prio/exit/token) decode + encode; added
+  `DFlag::AltactSig` to `DFlags::default()` (OTP's modern default). Once
+  negotiated, OTP-28+ delivers alias replies (every `rpc:call` result) as op 37
+  -- so the reply matchers in `rizer-rpc::on_event`, `rizer-node::is_rpc_reply`,
+  and `rizer-erldist-blocking::health_reply_matches` were taught the new shape.
+  Oracle regenerated; full workspace (6015 tests) green against live OTP 28.3.
+- **E2 DFLAG_NAME_ME initiation + latent bug:** host-only `send_name`,
+  PUBLISHED cleared, creation 0; on `named:` the initiator now ADOPTS the
+  assigned name+creation (was parsed-and-dropped) with host validation. Real-
+  OTP-acceptor differential test in rizer-erldist-blocking.
+- **E3 inflight traffic hook:** `TrafficObserver` (Send+Sync) on `Connection`
+  + both blocking adapters; frame-aligned bytes + decoded event/message.
+- **E4 full DFLAG_DIST_MANDATORY enforcement:** checked after
+  `expand_mandatory_25_flag` (fixed a latent raw-bit check that ignored the
+  OTP-25 digest shorthand); `MandatoryFlagsMissing { missing: DFlags }`.
+- **Gate hardened:** `check-roadmap-status` now also catches the bold-
+  subsection marker-phrase form erldist used to evade it (the
+  enforcement-gate blind spot). Scope doc reconciled; gate passes on 97 crates.
 
 ## Up next
 
@@ -113,30 +115,13 @@ this loop. See *Last completed*.)
   CI-enforced by `check-roadmap-status`). Honest deferrals kept with
   real blockers: `-live` async loop (`rizer-erldist-tokio`), tls-blocking
   native-certs (CI-matrix), epmd-blocking auto-reconnect (creation drift).
-- **rizer-erldist is DISHONESTLY `ready` -- top integrity priority.**
-  Its scope doc says `Status: ready (v0.1)` but carries an explicit
-  "In-domain, not yet implemented (**must land before ready**)"
-  subsection with four items, each with stated reasons the doc *itself*
-  rebuts as non-blockers: (1) **dynamic node names** (DFLAG_NAME_ME
-  initiation -- and the acceptor-side path has a *latent bug*: it does
-  not update `self.local` after a name is granted); (2) **ALTACT_SIG_SEND**
-  (op 37, OTP 28+, in range; currently surfaced as `UnsupportedOp`);
-  (3) the **inflight traffic-capture hook** (ship the obvious `Send + Sync`
-  callback; consumer owns buffering); (4) **full mandatory-flag-set
-  enforcement** (DFLAG_DIST_MANDATORY_25 + V4_NC). These are genuinely
-  must-build (the doc's own deferral reasons are "undone work / shape
-  costume", not blockers), so a *foundational protocol crate* is falsely
-  `ready`. **The new coherence gate MISSES this** -- the items live under
-  `## Currently implemented / Pending implementation`, not the
-  `### Must build before ready` heading the gate keys on (verified: only
-  erldist evades this way). Next step is a coupled chunk: build the four
-  items (+ fix the DFLAG_NAME_ME latent bug; needs OTP `'named:'` fixture
-  capture), THEN broaden `check-roadmap-status` to also catch the
-  marker-phrase ("must land/build before ready") form so the heading-
-  convention blind spot can't recur. Broadening the gate before erldist
-  is honest would (correctly) red the build. The encode-direction oracle
-  (Open Q10) is the test-discipline half; FRAGMENTS stays a bounded
-  deferral; the typed TraceToken is out-of-domain (-> `rizer-seqtrace`).
+- **rizer-erldist honesty -- DONE.** All four items built, latent bugs
+  fixed, scope doc reconciled, and the coherence gate broadened to the
+  bold-subsection marker-phrase form (so the blind spot can't recur). See
+  *Last completed*. Remaining erldist tail: the op-37 differential-ORACLE
+  scenario is folded into the encode-direction oracle work below (decode is
+  already real-OTP-validated via rizer-node realotp). FRAGMENTS stays a
+  bounded deferral; the typed TraceToken is out-of-domain (-> `rizer-seqtrace`).
 - **Encode-direction differential oracle (rizer-erldist +
   rizer-rpc).** ADR-0008 audit found these two are the only
   live-encoder crates whose oracle is decode-direction-only
