@@ -514,9 +514,9 @@ Concretely:
   crate's own work -- a `HashSet` symmetric-difference plus a
   small post-hoc sort for stable output -- is microseconds for
   any realistic cluster size. `HashSet` rather than `BTreeSet`
-  because `NodeName` (in `rizer-symbols`) does not implement
-  `Ord`; the deterministic-output property is preserved via the
-  post-hoc sort on raw string.
+  for `O(1)` membership during the set difference; deterministic
+  output is restored by a post-hoc `sort` (`NodeName` derives
+  `Ord`).
 - Budget: "don't be embarrassing." Diff computation is
   `O(n)` set intersection plus `O(n log n)` final sort; for
   clusters in the hundreds this is negligible.
