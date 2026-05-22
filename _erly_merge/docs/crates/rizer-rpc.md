@@ -1104,15 +1104,25 @@ and the connection's lifecycle.
    footgun's timeout was the opposite direction, `rizer-node` as
    server having to *preserve* OTP's 5-word ref). The realotp rpc
    suite passing confirms the 3-word caller alias round-trips.
-   Faithful fix (deferred, unforced): emit a 5-word pid-ref
-   embedding `self_pid` with the marker bit set -- bounded but
-   requires pinning the exact `ERTS_REF1_PID_MARKER_BIT__` value
-   and owner-pid encoding against ERTS, and we will not guess them
-   (no-fabrication discipline). Pinned by
+   **Researched: a byte-faithful 5-word pid-ref is unachievable for
+   a non-VM peer.** `write_pid_ref_thing` (`erts/emulator/beam/
+   erl_term.h:909-919`) packs the extra words as
+   `num[3] = PID & 0xffffffff; num[4] = (PID >> 32) & 0xffffffff`,
+   where `PID` is `c_p->common.id` -- the *internal* pid Eterm
+   (`(process-table-data << 4) | PID_TAG`), not the external
+   `(id, serial)`. (The captured `word[3] = 1283 = 0x503` decodes
+   as tag `0x3` + data `0x50` = process-table slot 80, for a pid
+   whose external `id` was 10 -- the slot is a VM allocation, not a
+   function of the external id.) `rizer` has no process table, so it
+   cannot derive a faithful internal-pid value for its fabricated
+   `self_pid`; a 5-word ref with *invented* embedded-pid words would
+   violate no-fabrication and buy nothing functionally (OTP never
+   reads a *remote* alias's embedded pid -- it routes by node). The
+   honest 3-word ordinary ref is therefore the correct terminal
+   answer, **not** a deferral pending effort, unless OTP changes how
+   it routes remote aliases. Pinned by
    `rpc_alias_ref_shape_divergence_is_pinned` so a change on either
-   side surfaces. Trigger to close: a consumer needs `rizer`'s
-   outbound alias refs byte-identical to OTP's (e.g. a
-   capture-diffing tool).
+   side surfaces.
 
 ## Notes on design choices
 
