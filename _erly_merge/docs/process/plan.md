@@ -161,6 +161,28 @@ via lattice-law proptests).
 The parked wishlist threads below are now the active work (in *Now*).
 OTP-29 adoption excluded by the maintainer.
 
+### Unblocked by `rizer-types` landing (trigger met, pending prioritization)
+
+`rizer-types` shipping `ready` this campaign was a keystone: it flipped
+several "lands when rizer-types does" deferrals across the workspace from
+*blocked* to *engineering-bounded-but-unprioritized*. Collected here so the
+wave is visible rather than scattered one-per-scope-doc:
+
+- **`rizer-spec` recursive-type detection** -- warn on ill-founded
+  recursive types (`-type t() :: t().`); needs fixed-point analysis over
+  the type graph. (`rizer-spec.md` Out-of-scope.)
+- **`rizer-spec-diff` precision** -- per-position `ParameterNarrowed`
+  data, and the sophisticated (Dialyzer-class) subtyping predicate that
+  shrinks the `Ambiguous` rate; both wire `rizer-types` lattice types in.
+  `rizer-hcr-safety` inherits the tighter findings. (`rizer-spec-diff.md`.)
+- **`rizer-beam-disasm` `Type`-chunk decode** -- only *partially*
+  unblocked: the lattice to decode into now exists, but decoding OTP's
+  internal `beam_types` chunk remains its own crate's-worth-of-work
+  blocker. (`rizer-beam-disasm.md`.)
+
+None is on the critical path (the diarizer adoption is) -- they are real,
+scoped, and ready to pull when prioritized.
+
 ### Other active threads (parked behind the buildout)
 
 - **Deferral-discipline scrub -- DONE; periodic cross-cutting audit --

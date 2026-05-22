@@ -184,7 +184,14 @@ design contract.
   not rizer's). The substrate is salsa-free by design. **Trigger** for
   items past `rizer-types-stdlib`: an analyzer or other concrete consumer
   being wired onto the substrate, so the IR and inference design is
-  validated against real use rather than guessed.
+  validated against real use rather than guessed. **The named consumer is
+  the diarizer adoption** (the campaign's end goal): a thin first slice
+  refactors diarizer's type module onto `rizer-types` + `rizer-types-stdlib`
+  (dropping its salsa lattice -- the performance goal), keeping diarizer's
+  own IR/inference initially; the IR/callgraph/inference migration is the
+  second slice, anchored by that now-real consumer. This is the move that
+  un-defers the whole tier. Maintainer greenlight pending; detail in
+  `~/diarizer-core-refactor.md` and `docs/process/plan.md` *Now*.
 
 - **`rizer-cluster-mutate`** -- the mutating sibling of
   `rizer-cluster`. Same `(PendingId, DistMessage, ReplyParser)`
