@@ -6,9 +6,10 @@
 //!
 //! Covered: `is_empty(none())` / `!is_empty(any())`; `is_subtype`
 //! reflexivity + `none() <: t <: any()`; subtype transitivity; `sup` /
-//! `inf` commutativity; identity / annihilation laws; double-negation
-//! involution; `a <: b iff is_empty(a & ~b)`; `is_empty(t) iff
-//! is_subtype(t, none())`; union / intersection absorption.
+//! `inf` commutativity, associativity, and idempotence; identity /
+//! annihilation laws; double-negation involution; `a <: b iff
+//! is_empty(a & ~b)`; `is_empty(t) iff is_subtype(t, none())`; union /
+//! intersection absorption.
 //!
 //! Limits (deliberate, for a seconds-not-minutes harness): no Param /
 //! UserType / Opaque generation (those need a populated body table,
@@ -417,5 +418,63 @@ proptest! {
         let ab = ops::inf(&ctx, a, b);
         let abb = ops::inf(&ctx, a, ab);
         prop_assert_eq!(ab, abb);
+    }
+
+    /// `sup` is associative: `(a | b) | c` has the same value-set as
+    /// `a | (b | c)`. `balanced_reduce` pairs union inputs in a
+    /// tree rather than a left-fold and relies on this. Checked by mutual
+    /// subtyping rather than index equality: the two groupings can reach
+    /// distinct-but-equivalent canonical handles.
+    #[test]
+    fn sup_is_associative(
+        a_shape in arb_shape(),
+        b_shape in arb_shape(),
+        c_shape in arb_shape(),
+    ) {
+        let ctx = TypeCtx::new();
+        let a = build_type(&ctx, &a_shape);
+        let b = build_type(&ctx, &b_shape);
+        let c = build_type(&ctx, &c_shape);
+        let left = ops::sup(&ctx, ops::sup(&ctx, a, b), c);
+        let right = ops::sup(&ctx, a, ops::sup(&ctx, b, c));
+        prop_assert!(ops::is_subtype(&ctx, left, right), "(a|b)|c <: a|(b|c)");
+        prop_assert!(ops::is_subtype(&ctx, right, left), "a|(b|c) <: (a|b)|c");
+    }
+
+    /// `inf` is associative: `(a & b) & c` equivalent to `a & (b & c)`.
+    /// The intersection dual of `balanced_reduce`'s associativity
+    /// assumption.
+    #[test]
+    fn inf_is_associative(
+        a_shape in arb_shape(),
+        b_shape in arb_shape(),
+        c_shape in arb_shape(),
+    ) {
+        let ctx = TypeCtx::new();
+        let a = build_type(&ctx, &a_shape);
+        let b = build_type(&ctx, &b_shape);
+        let c = build_type(&ctx, &c_shape);
+        let left = ops::inf(&ctx, ops::inf(&ctx, a, b), c);
+        let right = ops::inf(&ctx, a, ops::inf(&ctx, b, c));
+        prop_assert!(ops::is_subtype(&ctx, left, right), "(a&b)&c <: a&(b&c)");
+        prop_assert!(ops::is_subtype(&ctx, right, left), "a&(b&c) <: (a&b)&c");
+    }
+
+    /// `sup` is idempotent: `a | a == a`. Index equality is the hash-cons
+    /// identity; a `sup` of a type with itself must intern back to the same
+    /// handle.
+    #[test]
+    fn sup_is_idempotent(shape in arb_shape()) {
+        let ctx = TypeCtx::new();
+        let a = build_type(&ctx, &shape);
+        prop_assert_eq!(ops::sup(&ctx, a, a), a, "a | a == a");
+    }
+
+    /// `inf` is idempotent: `a & a == a`.
+    #[test]
+    fn inf_is_idempotent(shape in arb_shape()) {
+        let ctx = TypeCtx::new();
+        let a = build_type(&ctx, &shape);
+        prop_assert_eq!(ops::inf(&ctx, a, a), a, "a & a == a");
     }
 }
