@@ -2320,6 +2320,7 @@ dependencies = [
 name = "rizer-spec-lower"
 version = "0.0.0"
 dependencies = [
+ "rizer-beam-format",
  "rizer-erl-ast",
  "rizer-etf",
  "rizer-spec",

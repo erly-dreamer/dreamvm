@@ -143,9 +143,10 @@ limits.
 - Type variables and `when` constraints bind to `ParamId`s correctly and
   round-trip through the lattice's `substitute_params`.
 - Tests over real committed fixtures (lower the specs of a real `.beam`'s
-  Dbgi and assert the resulting lattice types via subtyping). Scope doc
-  matches the shipped API; layer registered at tier 4; `just preflight`
-  green.
+  Dbgi and assert the resulting lattice types via subtyping -- see
+  `tests/realfixture.rs`, which drives the OTP `gen_server.beam` end to
+  end). Scope doc matches the shipped API; layer registered at tier 4;
+  `just preflight` green.
 
 ## Why no differential oracle (ADR 0008 N/A)
 
@@ -170,8 +171,10 @@ hot work). "Don't be embarrassing" budget; no benchmark gate at v0.1.
 ## Test strategy
 
 - **Real-fixture lowering:** lower the `-spec`s extracted from a committed
-  `.beam`'s Dbgi (reuse an existing fixture) and assert the lattice types
-  by subtyping (e.g. `lists:reverse/1`'s arg is a subtype of `list()`).
+  `.beam`'s Dbgi (reuses the `gen_server.beam` fixture committed under
+  `rizer-behaviours`) and assert the lattice types by subtyping (e.g.
+  `gen_server:reqids_size/1` returns `non_neg_integer()`,
+  `reply/2` returns the singleton atom `ok`). See `tests/realfixture.rs`.
 - **Per-form unit tests:** each `TypeExpr` variant lowers to the expected
   lattice shape (unions, ranges, maps required/optional, records, funs,
   bounded funs with constraints, user/remote types, type vars).

@@ -69,13 +69,14 @@ pub fn lower_spec_db(ctx: &TypeCtx, specs: &SpecDb) -> LoweredSpecs {
     // Local resolution context: which module local names belong to, and
     // which local declarations are `-opaque` (so a reference to one
     // lowers to an `opaque` atom rather than a `user_type`).
+    let local_types: BTreeSet<TypeRef> = specs.types.keys().cloned().collect();
     let opaque_locals: BTreeSet<TypeRef> = specs
         .types
         .iter()
         .filter(|(_, decl)| decl.kind == TypeDeclKind::Opaque)
         .map(|(r, _)| r.clone())
         .collect();
-    let local = LocalScope::new(specs.module.clone(), opaque_locals);
+    let local = LocalScope::new(specs.module.clone(), local_types, opaque_locals);
 
     // Pass 1: register every -type / -opaque body. The body table is
     // keyed by TypeRef + arity, so forward and recursive references
@@ -442,6 +443,57 @@ mod tests {
         let ret = only_spec(&lowered, "one", 0).clauses[0].ret;
         assert!(is_subtype(&ctx, ret, ctx.integer()));
         assert!(is_subtype(&ctx, ctx.integer(), ret));
+    }
+
+    #[test]
+    fn local_type_redefining_a_builtin_resolves_to_user_body() {
+        let ctx = TypeCtx::new();
+        // OTP 26+ allows redefining a builtin name (with a lint warning);
+        // the local body shadows the builtin. Here `list/1` is redefined
+        // as a tuple, so a reference to `list(integer())` must resolve to
+        // the user body `{listish, integer()}`, NOT the builtin
+        // `proper_list(integer())`.
+        //   -type list(A) :: {listish, A}.
+        //   -spec f() -> list(integer()).
+        let body = tuple(vec![atom_lit("listish"), var("A")]);
+        let db = build(vec![
+            type_form(AstTypeKind::Type, "list", &["A"], body),
+            spec_form("f", vec![], local_call("list", vec![builtin("integer")])),
+        ]);
+        let lowered = lower_spec_db(&ctx, &db);
+        let ret = only_spec(&lowered, "f", 0).clauses[0].ret;
+
+        // Resolves to the user body {listish, integer()}.
+        let expected = ctx.tuple(vec![ctx.atom_lit(atom("listish")), ctx.integer()]);
+        assert!(is_subtype(&ctx, expected, ret));
+        assert!(is_subtype(&ctx, ret, expected));
+        // And NOT to the builtin proper_list(integer()): the empty list
+        // (a member of proper_list) is not a member of the user tuple type.
+        assert!(
+            !is_subtype(&ctx, ctx.empty_list(), ret),
+            "redefined list/1 must not behave like the builtin proper_list"
+        );
+    }
+
+    #[test]
+    fn builtin_at_unredefined_arity_still_resolves_to_builtin() {
+        let ctx = TypeCtx::new();
+        // Redefining `list/1` must not shadow `list/0`: a reference to the
+        // bare builtin `list()` (arity 0) still lowers to the builtin
+        // proper_list(any()), which admits the empty list.
+        //   -type list(A) :: {listish, A}.
+        //   -spec g() -> list().
+        let body = tuple(vec![atom_lit("listish"), var("A")]);
+        let db = build(vec![
+            type_form(AstTypeKind::Type, "list", &["A"], body),
+            spec_form("g", vec![], local_call("list", vec![])),
+        ]);
+        let lowered = lower_spec_db(&ctx, &db);
+        let ret = only_spec(&lowered, "g", 0).clauses[0].ret;
+        assert!(
+            is_subtype(&ctx, ctx.empty_list(), ret),
+            "list/0 stays the builtin proper_list when only list/1 is redefined"
+        );
     }
 
     // ---- Callbacks --------------------------------------------------

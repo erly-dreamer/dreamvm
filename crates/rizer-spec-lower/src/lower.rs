@@ -20,21 +20,29 @@ const UNICODE_MAX: i128 = 0x10_FFFF;
 
 /// The enclosing-module resolution context for a `lower_spec_db` walk.
 ///
-/// Carries the module a local type reference resolves against and the set
-/// of local declarations that are `-opaque` (so a reference to one lowers
-/// to an `opaque` atom rather than a `user_type`). Threaded through the
-/// walker so an unrecognised local `Call` becomes a `user_type` /
-/// `opaque` reference into this module rather than widening to `any()`.
+/// Carries the module a local type reference resolves against, the set of
+/// all locally-declared type refs (so a local declaration shadows a
+/// builtin of the same name/arity, per OTP-26+ resolution), and the subset
+/// of those that are `-opaque` (so a reference to one lowers to an
+/// `opaque` atom rather than a `user_type`). Threaded through the walker so
+/// an unrecognised local `Call` becomes a `user_type` / `opaque` reference
+/// into this module rather than widening to `any()`.
 #[derive(Debug, Clone)]
 pub(crate) struct LocalScope {
     module: ModuleRef,
+    local_types: BTreeSet<TypeRef>,
     opaque_locals: BTreeSet<TypeRef>,
 }
 
 impl LocalScope {
-    pub(crate) fn new(module: ModuleRef, opaque_locals: BTreeSet<TypeRef>) -> Self {
+    pub(crate) fn new(
+        module: ModuleRef,
+        local_types: BTreeSet<TypeRef>,
+        opaque_locals: BTreeSet<TypeRef>,
+    ) -> Self {
         Self {
             module,
+            local_types,
             opaque_locals,
         }
     }
@@ -278,6 +286,27 @@ fn lower_local_call(
     scope: &TypeParamScope,
     local: Option<&LocalScope>,
 ) -> Type {
+    // A local `-type` / `-opaque` declaration shadows a builtin of the
+    // same name/arity (OTP 26+ allows the redefinition with a lint
+    // warning; the user body wins). So when this module declares the
+    // name/arity, resolve to the registered local body before falling
+    // through to the builtin. The common case (no redefinition) finds no
+    // registered local ref and falls through to `lower_builtin` unchanged.
+    if let Some(local) = local {
+        let r = TypeRef::new(local.module.clone(), name.clone(), clamp_arity(args.len()));
+        if local.local_types.contains(&r) {
+            let lowered_args = args
+                .iter()
+                .map(|a| lower(ctx, a, scope, Some(local)))
+                .collect();
+            return if local.opaque_locals.contains(&r) {
+                ctx.opaque(r, lowered_args)
+            } else {
+                ctx.user_type(r, lowered_args)
+            };
+        }
+    }
+
     if let Some(t) = lower_builtin(ctx, name.as_str(), args, scope, local) {
         return t;
     }
@@ -345,9 +374,9 @@ fn lower_builtin(
 
         // Bitstrings.
         ("binary", 0) => ctx.binary(),
-        ("nonempty_binary", 0) => ctx.bitstring(8, 8),
+        ("nonempty_binary", 0) => ctx.nonempty_binary(),
         ("bitstring", 0) => ctx.bitstring_any(),
-        ("nonempty_bitstring", 0) => ctx.bitstring(1, 1),
+        ("nonempty_bitstring", 0) => ctx.nonempty_bitstring(),
 
         // Lists.
         ("nil", 0) => ctx.empty_list(),

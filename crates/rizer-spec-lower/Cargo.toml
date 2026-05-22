@@ -23,3 +23,10 @@ rizer-etf = { path = "../rizer-etf" }
 rizer-erl-ast = { path = "../rizer-erl-ast" }
 rizer-spec = { path = "../rizer-spec" }
 rizer-types = { path = "../rizer-types" }
+
+[dev-dependencies]
+# Real-fixture end-to-end test only: parse a committed OTP `.beam`'s Dbgi
+# chunk to abstract code so the lowering can run against forms from the
+# real compiler, not constructed input. Test-only; does not affect the
+# crate's layer (the public surface still starts from already-parsed AST).
+rizer-beam-format = { path = "../rizer-beam-format" }
