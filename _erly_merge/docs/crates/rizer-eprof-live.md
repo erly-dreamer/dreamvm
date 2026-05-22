@@ -43,10 +43,10 @@ eprof differs from cprof in a fundamental way: `eprof:analyze/*`
 does not return a term -- it writes to stdout and to the file set by
 `eprof:log/1` and returns `ok` or `nothing_to_analyze`. To obtain
 typed output, this crate redirects output to a known temp file
-(`/tmp/rizer_eprof_live.log`), calls `analyze(total, [])`, retrieves
-the file via `file:read_file/1`, and parses locally with
-`rizer_eprof::parse`. The temp file is deleted after a successful parse
-(best-effort).
+(`/tmp/rizer_eprof_live.log`), calls `analyze(total, [])` or
+`analyze(procs, [])`, retrieves the file via `file:read_file/1`, and
+parses locally with `rizer_eprof::parse`. The temp file is deleted
+after a successful parse (best-effort).
 
 This is a lifecycle-flavoured phase-9.5 wrapper per ADR 0017's
 lifecycle carve-out: the value-add is lifecycle ownership
@@ -67,8 +67,9 @@ References:
     wrapped by this crate. Returns `profiling` or `{error, Reason}`.
   - `stop_profiling/0` (line 379): returns `profiling_stopped` or
     `profiling_already_stopped`.
-  - `analyze/2` (line 145): `analyze(total, [])` writes aggregated
-    data to the log file; returns `ok` or `nothing_to_analyze`.
+  - `analyze/2` (line 145): `analyze(Type, [])` where `Type` is
+    `total` (single aggregate block) or `procs` (one block per traced
+    pid); returns `ok` or `nothing_to_analyze`.
 
 Tool builders reach for this crate when they need:
 
@@ -83,9 +84,10 @@ Tool builders reach for this crate when they need:
 
 ## Scope
 
-A single connection type with eight BIF wrappers (`start/0`,
+A single connection type with nine BIF wrappers (`start/0`,
 `log/1`, `start_profiling/2` via `EprofScope` + `EprofPattern`,
-`stop_profiling/0`, `analyze/2`, `stop/0`, plus internal
+`stop_profiling/0`, `analyze/2` in both total and procs modes
+(`analyze` and `analyze_procs`), `stop/0`, plus internal
 `file:read_file/1` and `file:delete/1`), an `EprofScope` enum,
 an `EprofPattern` type, one `sample` sugar method, and a typed error.
 
@@ -154,6 +156,7 @@ impl<A: Adapter> EprofLive<A> {
     ) -> Result<(), EprofLiveError>;
     pub fn stop_profiling(&mut self) -> Result<(), EprofLiveError>;
     pub fn analyze(&mut self) -> Result<EprofAnalysis, EprofLiveError>;
+    pub fn analyze_procs(&mut self) -> Result<EprofAnalysis, EprofLiveError>;
     pub fn stop(&mut self) -> Result<(), EprofLiveError>;
 
     pub fn peer(&self) -> &PeerInfo;
@@ -270,11 +273,6 @@ pub enum EprofLiveError {
   preferred tool-builder pattern and profile/* interacts with
   the same gen_server state. Tool builders that need the profile/*
   shape use the raw RPC layer.
-- **`eprof:analyze(procs, ...)` mode.** Per-process output depends
-  on the number of traced processes (non-deterministic at
-  construction time). The `total` mode produces a single aggregate
-  block that maps cleanly to the `EprofAnalysis` shape. Procs mode
-  is out-of-domain for this release.
 - **`eprof:dump/0` / `eprof:dump_data/0`.** Internal data-extraction
   BIFs for the raw `#bpd{}` record. Not part of the public eprof
   API contract; format is undocumented and subject to change.
@@ -287,13 +285,6 @@ pub enum EprofLiveError {
 
 ### Deferred (with engineering reason)
 
-- **`eprof:analyze(procs, ...)` mode.** The `EprofAnalysis` type
-  already supports both modes (via `rizer-eprof`); exposing procs
-  mode from the live wrapper would require surfacing an
-  `EprofMode` argument or a separate method. Engineering reason:
-  total mode covers the most common tool-builder need (aggregate
-  per-node timing); procs mode surfaces when a consumer needs
-  per-process attribution. Lands when a consumer surfaces it.
 - **Configurable temp file path.** Fixed path simplifies the API;
   a configurable path requires coordination between the consumer
   and the remote node. Lands if a consumer needs concurrent sessions.
@@ -306,8 +297,10 @@ pub enum EprofLiveError {
 
 - `EprofLive::connect`, `EprofLive::start`, `EprofLive::log`,
   `EprofLive::start_profiling`, `EprofLive::stop_profiling`,
-  `EprofLive::analyze`, `EprofLive::stop`, `EprofLive::sample`,
-  `EprofLive::peer`, `EprofLive::close` implemented as documented.
+  `EprofLive::analyze` (total mode), `EprofLive::analyze_procs`
+  (procs mode -- per-process attribution via `EprofMode::Procs`),
+  `EprofLive::stop`, `EprofLive::sample`, `EprofLive::peer`,
+  `EprofLive::close` implemented as documented.
 - `EprofScope` enum with `Empty`, `Named`, and `AllProcesses` variants.
 - `EprofPattern` struct with `PatternPart` and `PatternArity` enums;
   `ANY`, `module`, `module_function`, and `mfa` constructors.
@@ -316,11 +309,12 @@ pub enum EprofLiveError {
 - Layer 5 entry in `crates/xtask/src/main.rs::layer_map`.
 - Workspace `Cargo.toml` member entry.
 - Unit tests:
-  - `tests/wire_encoding.rs`: argument encoding for all nine
+  - `tests/wire_encoding.rs`: argument encoding for all ten
     envelope encoders (eprof:start, eprof:stop, eprof:log,
     start_profiling Empty/Named-single/Named-multiple/AllProcesses,
-    stop_profiling, analyze, file:read_file, file:delete,
-    timer:sleep). Small/Integer boundary verified for sleep args.
+    stop_profiling, analyze (total), analyze (procs), file:read_file,
+    file:delete, timer:sleep). Small/Integer boundary verified for
+    sleep args.
   - `tests/lifecycle.rs`: mock-adapter sequencing -- fine-grained
     sequence records eight envelopes in order; sample records nine;
     drop sends nothing; UnexpectedReply leaves connection usable;
@@ -330,13 +324,15 @@ pub enum EprofLiveError {
     eprof:start already-started is Ok.
   - `tests/reply_unwrapping.rs`: start/stop/log/start_profiling/
     stop_profiling happy + error paths; analyze ok + nothing_to_analyze
-    + unexpected + FileRead + Decode; stop happy + error; sample
-    happy flow; zero-duration InvalidWindow; error-then-success
-    connection reuse.
+    + unexpected + FileRead + Decode; analyze_procs ok (procs-mode text
+    -> `EprofMode::Procs`, two process blocks) + nothing_to_analyze;
+    stop happy + error; sample happy flow; zero-duration InvalidWindow;
+    error-then-success connection reuse.
   - `src/error.rs` inline unit tests: per-variant display, From impls.
-- Real-OTP integration tests (`tests/realotp.rs`, `#[ignore]`):
-  sample(AllProcesses, ANY, 50ms) -> non-empty analysis;
-  fine-grained sequence; named scope (code_server).
+- Real-OTP integration tests (`tests/realotp.rs`; self-skip when
+  toolchain absent): sample lifecycle; manual fine-grained sequence
+  under workload (total mode); analyze_procs under workload
+  (`EprofMode::Procs`, non-empty processes); named scope (code_server).
 - All five preflight gates green.
 - Roadmap row updated to `ready (v0.1)`.
 
@@ -391,12 +387,10 @@ no async-std, no salsa, no logging. `Send`; not `Sync`.
 
 ## Open questions
 
-1. **Should `analyze` expose procs mode?** Total mode is the current
-   default. A consumer that wants per-process attribution would need
-   procs mode. If surfaced, an `EprofMode` argument or a separate
-   `analyze_procs()` method would be needed. Same trigger as cprof's
-   deferred scoped-analyse variants: surfaces when a consumer has
-   the need.
+1. ~~**Should `analyze` expose procs mode?**~~ *Resolved.* `analyze_procs()`
+   ships as a sibling to `analyze()`. Total mode stays the default for
+   `sample()`; procs mode is available via the fine-grained controls.
+   `EprofAnalysis::mode()` distinguishes the result.
 2. **Should the temp file path be configurable?** Fixed path is the
    simplest design for single-session use. A configurable path
    complicates the API; a UUID suffix would require an additional
@@ -457,10 +451,12 @@ no async-std, no salsa, no logging. `Send`; not `Sync`.
   without requiring the consumer to orchestrate a second connection
   is a single `timer:sleep/1` RPC between start_profiling and
   stop_profiling. This is the same pattern as cprof-live.
-- **`eprof:analyze(total, [])` always.** Total mode produces a
-  single aggregate block; the `EprofAnalysis` shape handles both
-  modes, but total is the most useful default for tool builders
-  that want a single summary. Procs mode is deferred.
+- **`analyze()` uses total mode; `analyze_procs()` uses procs mode.**
+  Total mode produces a single aggregate block -- the most useful
+  default for tool builders that want a single summary per node.
+  Procs mode exposes per-process attribution for tool builders that
+  need to attribute cost to individual processes. Both are available
+  as separate methods; `sample()` uses total mode.
 - **File retrieve via `file:read_file/1`.** eprof's analyze writes
   to file (stdout and log file); there is no term-returning analyze
   variant. `file:read_file/1` on the remote is the standard OTP

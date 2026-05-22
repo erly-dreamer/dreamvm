@@ -20,7 +20,7 @@
 use std::thread;
 use std::time::Duration;
 
-use rizer_eprof_live::{EprofLive, EprofLiveError, EprofPattern, EprofScope};
+use rizer_eprof_live::{EprofLive, EprofLiveError, EprofMode, EprofPattern, EprofScope};
 use rizer_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep};
 use rizer_symbols::Atom;
 
@@ -173,6 +173,65 @@ fn manual_named_profiling_observes_workload() {
         "expected at least one process block in the analysis"
     );
 
+    live.close();
+}
+
+/// Procs-mode manual sequence: `analyze_procs` yields `EprofMode::Procs`
+/// and a non-empty process list when profiling under a guaranteed workload.
+///
+/// Drives the same peer-side workload as `manual_named_profiling_observes_workload`
+/// (application_controller:handle_call/3 via application:which_applications/0 every
+/// 20ms). After stop_profiling, calls `analyze_procs` instead of `analyze`
+/// and asserts `mode() == EprofMode::Procs` and `!processes().is_empty()`.
+///
+/// Exact process count and pid values are not asserted -- procs output is
+/// non-deterministic in process count. Mode and non-empty are the load-bearing
+/// correctness checks.
+#[test]
+fn analyze_procs_yields_procs_mode_and_non_empty_processes() {
+    let fixture = match OtpFixture::start(&OtpNodeSpec::new("eproflivetest4").eval(WORKLOAD_EVAL)) {
+        Some(f) => f,
+        None => return,
+    };
+
+    let mut live = connect_to_fixture(&fixture);
+
+    assert!(
+        fixture.wait_for_registered_name("eprof_workload", Duration::from_secs(5)),
+        "eprof_workload never registered -- boot eval did not start the workload loop"
+    );
+
+    let app_ctrl = known_atom("application_controller");
+    let pattern = EprofPattern::mfa(app_ctrl.clone(), known_atom("handle_call"), 3);
+
+    live.start().expect("eprof:start/0");
+    live.log().expect("eprof:log/1");
+    live.start_profiling(&EprofScope::Named(vec![app_ctrl]), &pattern)
+        .expect("start_profiling(Named(app_ctrl), mfa(app_ctrl:handle_call/3))");
+
+    thread::sleep(Duration::from_millis(200));
+
+    live.stop_profiling().expect("stop_profiling/0");
+
+    let analysis = live.analyze_procs().expect("analyze_procs()");
+    let (total_calls, total_us) = analysis.totals();
+    eprintln!(
+        "analyze_procs: mode={:?}, processes={}, total_calls={total_calls}, total_us={total_us}us",
+        analysis.mode(),
+        analysis.processes().len()
+    );
+
+    assert_eq!(
+        analysis.mode(),
+        EprofMode::Procs,
+        "analyze_procs must return EprofMode::Procs"
+    );
+    assert!(
+        !analysis.processes().is_empty(),
+        "expected at least one process block from analyze_procs under workload"
+    );
+
+    live.stop().expect("eprof:stop/0");
     live.close();
 }
 

@@ -200,10 +200,9 @@ pub fn encode_stop_profiling_call() -> RpcEnvelope {
 /// Writes the aggregated (total-mode) analysis to the log file set
 /// by `eprof:log/1`. Returns `ok` or `nothing_to_analyze`.
 ///
-/// Total mode is chosen because it produces a single aggregate block
-/// that maps cleanly to a single `EprofProcess` in `EprofAnalysis`,
-/// and because the procs-mode output depends on the number of traced
-/// processes (non-deterministic at construction time).
+/// Total mode produces a single aggregate block that maps cleanly to a
+/// single `EprofProcess` in `EprofAnalysis`. Use
+/// `encode_analyze_procs_call` for per-process attribution.
 ///
 /// Reference: `eprof.erl` `analyze/2` (line 145).
 pub fn encode_analyze_call() -> RpcEnvelope {
@@ -211,6 +210,26 @@ pub fn encode_analyze_call() -> RpcEnvelope {
         module: atom("eprof"),
         function: atom("analyze"),
         args: two_args(Term::Atom(atom("total")), Term::Nil),
+        label: "eprof:analyze/2",
+    }
+}
+
+/// Encode an `eprof:analyze(procs, [])` RPC envelope.
+///
+/// Writes per-process attribution to the log file set by `eprof:log/1`.
+/// Returns `ok` or `nothing_to_analyze`. The resulting file starts with
+/// one `****** Process <Pid> ...` block per traced pid; `rizer_eprof::parse`
+/// produces an `EprofAnalysis` with `mode() == EprofMode::Procs` and
+/// one `EprofProcess` entry per traced process.
+///
+/// Use `encode_analyze_call` for a single aggregate total block.
+///
+/// Reference: `eprof.erl` `analyze/2` (line 145).
+pub fn encode_analyze_procs_call() -> RpcEnvelope {
+    RpcEnvelope {
+        module: atom("eprof"),
+        function: atom("analyze"),
+        args: two_args(Term::Atom(atom("procs")), Term::Nil),
         label: "eprof:analyze/2",
     }
 }

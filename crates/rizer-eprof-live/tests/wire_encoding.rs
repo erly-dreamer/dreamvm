@@ -8,9 +8,9 @@
 //! rizer-eprof-live). Wire-format oracle lives in rizer-eprof / rizer-etf.
 
 use rizer_eprof_live::_internals::{
-    encode_analyze_call, encode_delete_file_call, encode_eprof_start_call, encode_eprof_stop_call,
-    encode_log_call, encode_read_file_call, encode_sleep_call, encode_start_profiling_call,
-    encode_stop_profiling_call,
+    encode_analyze_call, encode_analyze_procs_call, encode_delete_file_call,
+    encode_eprof_start_call, encode_eprof_stop_call, encode_log_call, encode_read_file_call,
+    encode_sleep_call, encode_start_profiling_call, encode_stop_profiling_call,
 };
 use rizer_eprof_live::{EprofPattern, EprofScope};
 use rizer_etf::Term;
@@ -225,6 +225,27 @@ fn analyze_encodes_eprof_analyze_total_empty_opts() {
             assert_eq!(elements.len(), 2);
             assert!(matches!(tail.as_ref(), Term::Nil));
             assert_eq!(elements[0], atom_term("total"));
+            assert_eq!(elements[1], Term::Nil, "opts must be empty list (Nil)");
+        }
+        other => panic!("expected List, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// eprof:analyze/2 -- procs mode
+// ---------------------------------------------------------------------------
+
+#[test]
+fn analyze_procs_encodes_eprof_analyze_procs_empty_opts() {
+    let env = encode_analyze_procs_call();
+    assert_eq!(env.module.as_str(), "eprof");
+    assert_eq!(env.function.as_str(), "analyze");
+    assert_eq!(env.label, "eprof:analyze/2");
+    match &env.args {
+        Term::List { elements, tail } => {
+            assert_eq!(elements.len(), 2);
+            assert!(matches!(tail.as_ref(), Term::Nil));
+            assert_eq!(elements[0], atom_term("procs"));
             assert_eq!(elements[1], Term::Nil, "opts must be empty list (Nil)");
         }
         other => panic!("expected List, got {other:?}"),

@@ -31,7 +31,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
-use rizer_eprof_live::{EprofLive, EprofLiveError, EprofPattern, EprofScope};
+use rizer_eprof_live::{EprofLive, EprofLiveError, EprofMode, EprofPattern, EprofScope};
 use rizer_erldist::DistMessage;
 use rizer_etf::Term;
 use rizer_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
@@ -58,6 +58,39 @@ fn valid_analysis_text() -> String {
 /// `{ok, Binary}` reply for file:read_file with valid eprof text.
 fn read_file_ok_reply() -> Term {
     let text = valid_analysis_text();
+    Term::Tuple(vec![atom_term("ok"), Term::Binary(text.into_bytes())])
+}
+
+/// Minimal valid Procs-mode analysis text with two process blocks.
+///
+/// Matches the format written by eprof:analyze(procs, []):
+///   ****** Process <Pid> -- pct% of profiled time ***
+///   FUNCTION  CALLS  %  TIME  [uS / CALLS]
+///   ...rows...
+///   Total: ...
+fn valid_procs_analysis_text() -> String {
+    concat!(
+        "\n",
+        "****** Process <0.84.0>    -- 60.00 % of profiled time *** \n",
+        "FUNCTION          CALLS        %  TIME  [uS / CALLS]\n",
+        "--------          -----  -------  ----  [----------]\n",
+        "lists:seq/2           1   100.00     3       [3.00]\n",
+        "---------         -----  -------  ----  [----------]\n",
+        "Total:                1  100.00%     3       [3.00]\n",
+        "\n",
+        "****** Process <0.85.0>    -- 40.00 % of profiled time *** \n",
+        "FUNCTION          CALLS        %  TIME  [uS / CALLS]\n",
+        "--------          -----  -------  ----  [----------]\n",
+        "lists:seq/2           1   100.00     2       [2.00]\n",
+        "---------         -----  -------  ----  [----------]\n",
+        "Total:                1  100.00%     2       [2.00]\n",
+    )
+    .to_string()
+}
+
+/// `{ok, Binary}` reply for file:read_file with valid procs-mode eprof text.
+fn read_file_procs_ok_reply() -> Term {
+    let text = valid_procs_analysis_text();
     Term::Tuple(vec![atom_term("ok"), Term::Binary(text.into_bytes())])
 }
 
@@ -302,6 +335,44 @@ fn analyze_malformed_text_returns_decode_error() {
             }
         ),
         "expected Decode error, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// analyze_procs() reply paths
+// ---------------------------------------------------------------------------
+
+#[test]
+fn analyze_procs_ok_with_procs_file_returns_procs_mode_analysis() {
+    let replies = vec![
+        atom_term("ok"),            // eprof:analyze -> ok
+        read_file_procs_ok_reply(), // file:read_file -> {ok, Binary}
+        atom_term("ok"),            // file:delete -> ok
+    ];
+    let (mut live, _) = build_live(replies);
+    let result = live.analyze_procs();
+    assert!(result.is_ok(), "expected Ok(EprofAnalysis), got {result:?}");
+    let analysis = result.unwrap();
+    assert_eq!(
+        analysis.mode(),
+        EprofMode::Procs,
+        "analyze_procs must return Procs mode"
+    );
+    assert_eq!(
+        analysis.processes().len(),
+        2,
+        "expected two process blocks, got {}",
+        analysis.processes().len()
+    );
+}
+
+#[test]
+fn analyze_procs_nothing_to_analyze_returns_error() {
+    let (mut live, _) = build_live(vec![atom_term("nothing_to_analyze")]);
+    let err = live.analyze_procs().unwrap_err();
+    assert!(
+        matches!(err, EprofLiveError::NothingToAnalyze),
+        "expected NothingToAnalyze, got {err:?}"
     );
 }
 

@@ -15,9 +15,10 @@ use rizer_symbols::{Atom, NodeName, Pid};
 use crate::error::EprofLiveError;
 use crate::scope::{EprofPattern, EprofScope};
 use crate::wire::{
-    self, RpcEnvelope, encode_analyze_call, encode_delete_file_call, encode_eprof_start_call,
-    encode_eprof_stop_call, encode_erlang_processes_call, encode_log_call, encode_sleep_call,
-    encode_start_profiling_call, encode_start_profiling_pids_call, encode_stop_profiling_call,
+    self, RpcEnvelope, encode_analyze_call, encode_analyze_procs_call, encode_delete_file_call,
+    encode_eprof_start_call, encode_eprof_stop_call, encode_erlang_processes_call, encode_log_call,
+    encode_sleep_call, encode_start_profiling_call, encode_start_profiling_pids_call,
+    encode_stop_profiling_call,
 };
 
 /// Default envelope timeout for eprof BIF calls.
@@ -305,6 +306,32 @@ impl<A: Adapter> EprofLive<A> {
         let reply = self
             .0
             .run_rpc_with_timeout(encode_analyze_call(), ANALYZE_RPC_TIMEOUT)?;
+        let analyzed = extract_analyze_reply(reply)?;
+        if !analyzed {
+            return Err(EprofLiveError::NothingToAnalyze);
+        }
+        self.read_and_parse_log()
+    }
+
+    /// Collect per-process call-time data via `eprof:analyze(procs, [])`,
+    /// read the resulting file, and parse it into an `EprofAnalysis`.
+    ///
+    /// Mirrors [`analyze`] but requests procs mode instead of total.
+    /// The returned analysis has `mode() == EprofMode::Procs` and one
+    /// `EprofProcess` entry per traced pid (rather than a single
+    /// aggregate block from total mode).
+    ///
+    /// Must be called after `stop_profiling` and `log`. Returns
+    /// `NothingToAnalyze` when eprof reports no data. The temp file is
+    /// deleted after a successful parse (best-effort cleanup).
+    ///
+    /// [`analyze`]: EprofLive::analyze
+    ///
+    /// Reference: `eprof.erl` `analyze/2` (line 145).
+    pub fn analyze_procs(&mut self) -> Result<EprofAnalysis, EprofLiveError> {
+        let reply = self
+            .0
+            .run_rpc_with_timeout(encode_analyze_procs_call(), ANALYZE_RPC_TIMEOUT)?;
         let analyzed = extract_analyze_reply(reply)?;
         if !analyzed {
             return Err(EprofLiveError::NothingToAnalyze);
