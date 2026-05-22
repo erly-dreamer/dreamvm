@@ -69,6 +69,20 @@ generalizing the Core-Erlang `rizer-callgraph`, and signature inference.
 Built when a concrete consumer (an analyzer) is wired onto the substrate,
 so the IR/inference design is validated against real use, not guessed.
 
+**Recommended next arc (maintainer call, cross-repo): begin the diarizer
+adoption.** The "built-at-wiring" consumer is the diarizer port itself --
+nothing anchors the IR/inference tier until we make it. The substrate
+(lattice + spec-lower + 38-module polymorphic corpus) is now mature enough
+to begin: a thin first slice refactors diarizer's type module onto
+`rizer-types` (dropping its salsa lattice -- the performance goal) +
+`rizer-types-stdlib` (replacing its `builtins`), keeping diarizer's own
+IR/inference/rules initially. That validates the substrate against real
+analysis needs, surfaces API gaps, and ships value without speculatively
+building `rizer-ir`. The corpus being `building` does not block it. The
+second slice (migrate IR/callgraph/inference into rizer / `erly-*`) follows,
+anchored by the now-real consumer. Detail + the deferred
+`register_stdlib_types` handle-API footgun in `~/diarizer-core-refactor.md`.
+
 Stop and fix any bug / design issue surfaced along the way. The parked
 wishlist (OTP-29 adoption excluded) is deferred behind this campaign;
 threads retained below.

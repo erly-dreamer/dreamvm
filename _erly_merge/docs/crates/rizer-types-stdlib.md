@@ -309,6 +309,14 @@ no benchmark gate at v0.1.
   set; `erl_bif_types.erl`-sourced overrides for spec-less `erlang` BIFs
   are the remaining in-domain addition before `ready`. Elixir / Gleam
   stdlib follow as the multi-language story matures (Deferred, above).
+- **`register_stdlib_types` is silently lossy if not called (deferred
+  ergonomics).** Transparent aliases (and `erlang`'s `term()` / `string()`)
+  resolve only after the consumer calls `register_stdlib_types(ctx)` once;
+  forget it and they stay nominal `user_type` tokens -- no error, just
+  imprecision. A handle-based API (`StdlibTypes::loaded(ctx) -> Handle`,
+  with lookups on the handle) would make the precondition unforgeable.
+  Deferred: pre-1.0 shape is cheap, and the right ergonomics want a real
+  consumer to anchor them. Revisit when the diarizer adoption wires up.
 - **Union/intersection/map member emission is canonically sorted.**
   The emitter sorts union and intersection member strings, and required /
   optional map entry strings, before joining. This makes regeneration diffs
