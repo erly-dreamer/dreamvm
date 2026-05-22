@@ -137,6 +137,22 @@ pub struct HcrSafetyInput<'a> {
     /// succeed right now?" / "are there processes still
     /// holding old code that block this upgrade?".
     pub code_server: Option<&'a rizer_code_server_model::Snapshot>,
+
+    /// The parsed `.app` resource for the application that owns
+    /// the module under upgrade, if available. When present, the
+    /// analyzer checks whether the module being upgraded is the
+    /// application's `{mod, {Module, Args}}` callback.
+    /// Slice 1 finding: `ApplicationCallbackModuleUpgraded` (Risky).
+    pub app_resource: Option<&'a rizer_app_resource::App>,
+
+    /// Supervisor child specs, one `SupervisorModuleSpecs` per
+    /// supervisor module in the project (each extracted via
+    /// `rizer_childspec::extract_child_specs`). When present, the
+    /// analyzer checks whether the module under upgrade is named
+    /// in any supervisor's child spec -- as a start MFA module or
+    /// in a child's `modules` list.
+    /// Slice 2 finding: `SupervisorChildModuleUpgraded` (Risky).
+    pub supervisor_child_specs: Option<&'a [SupervisorModuleSpecs]>,
 }
 ```
 
@@ -382,6 +398,18 @@ pub enum FindingKind {
         new_otp_release: Option<String>,
     },
 
+    // ----- Supervisor child-spec -----
+
+    /// The module under upgrade is named in a supervisor's child spec --
+    /// either as a child's start module or in a child's `modules` list.
+    /// Risky (review-this): the upgrade touches a supervised process, so
+    /// the child's restart strategy and code_change ordering are in play.
+    SupervisorChildModuleUpgraded {
+        supervisor: rizer_symbols::Atom,
+        module: rizer_symbols::Atom,
+        via: ChildSpecRef,
+    },
+
     // ----- Meta -----
 
     /// A check that requires an optional input was skipped
@@ -391,6 +419,14 @@ pub enum FindingKind {
         check: &'static str,
         missing: &'static str,
     },
+}
+
+pub enum ChildSpecRef {
+    /// The module is a child's start MFA module (the behaviour module).
+    StartModule,
+    /// The module appears in a child's `modules` list (release_handler
+    /// code_change scope).
+    ModulesList,
 }
 
 pub enum ChangeConfidence {
@@ -460,17 +496,25 @@ callback declared in its `.app` resource. The input is
 when absent a `CheckSkippedMissingInput` finding is emitted.
 Severity is `Risky` (review-this signal, not inherently unsafe).
 
-### Deferred (with engineering reason)
+Slice 2 shipped: the `SupervisorChildModuleUpgraded` finding detects
+when the module under upgrade is named in any supervisor's child spec --
+either as a child's start MFA module (`via: StartModule`) or in a
+child's `modules` list (`via: ModulesList`). The input is
+`HcrSafetyInput::supervisor_child_specs: Option<&[SupervisorModuleSpecs]>`;
+the consumer extracts specs per supervisor module via
+`rizer_childspec::extract_child_specs` and collects them into
+`SupervisorModuleSpecs { supervisor: Atom, specs: SupervisorChildSpecs }`.
+When absent, a `CheckSkippedMissingInput` finding is emitted. Severity is
+`Risky` (review-this signal): the upgrade touches a supervised process so
+the child's restart strategy and code_change ordering are in play.
+Conservative unknown handling: `Resolved::Unknown` and `Modules::Dynamic`
+are never matched -- a finding is only emitted from statically-known
+values. `StartModule` is preferred over `ModulesList` when a single child
+matches both (start is checked first; one finding per child). Dedup
+across multiple children in the same supervisor that match identically
+(one finding per `(supervisor, via)` pair regardless of child count).
 
-- **Child-spec-module finding.** "The module under upgrade is named
-  in a `supervisor:init/1` child spec" requires source-level
-  supervisor analysis (parsing `init/1` child-spec maps/tuples) -- a
-  capability no current crate provides. `rizer-app-resource` is
-  `.app`-resource only; `rizer-callgraph` is call edges, not child-
-  spec extraction. Engineering reason: the child-spec extractor does
-  not exist; building it is its own crate-sized effort. Deferred
-  until a child-spec source analyzer lands (candidate crate
-  `rizer-childspec` is now on the roadmap as the unblock trigger).
+### Deferred (with engineering reason)
 
 - **Multi-module analysis.** v0.1 analyzes one module pair
   at a time. A release upgrade typically touches many
