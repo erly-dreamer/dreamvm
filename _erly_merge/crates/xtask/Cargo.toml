@@ -21,3 +21,14 @@ tempfile = "3"
 # md-5 is used by the erldist oracle canonicalizer to recompute the
 # challenge_ack digest after substituting the canonical OTP challenge.
 md-5 = { workspace = true }
+
+# The gen-types-stdlib generator runs the full spec-lowering pipeline
+# in-process (beam -> abstract code -> SpecDb -> lattice types) and emits
+# the resulting types as builder source. Build-time only; xtask is not in
+# the runtime layer DAG (check-layers validates runtime crates only).
+rizer-beam-format = { path = "../rizer-beam-format" }
+rizer-erl-ast = { path = "../rizer-erl-ast" }
+rizer-spec = { path = "../rizer-spec" }
+rizer-spec-lower = { path = "../rizer-spec-lower" }
+rizer-types = { path = "../rizer-types" }
+rizer-symbols = { path = "../rizer-symbols" }

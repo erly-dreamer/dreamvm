@@ -2479,6 +2479,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-types-stdlib"
+version = "0.0.0"
+dependencies = [
+ "rizer-symbols",
+ "rizer-types",
+]
+
+[[package]]
 name = "rizer-xref"
 version = "0.0.0"
 dependencies = [
@@ -3506,6 +3514,12 @@ version = "0.0.0"
 dependencies = [
  "cargo_metadata",
  "md-5",
+ "rizer-beam-format",
+ "rizer-erl-ast",
+ "rizer-spec",
+ "rizer-spec-lower",
+ "rizer-symbols",
+ "rizer-types",
  "serde",
  "tempfile",
  "toml 0.9.12+spec-1.1.0",

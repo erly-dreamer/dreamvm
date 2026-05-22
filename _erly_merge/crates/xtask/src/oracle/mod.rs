@@ -59,6 +59,7 @@ mod rpc;
 mod spec;
 mod trace_events;
 mod ttb;
+mod types_stdlib;
 mod xref;
 
 pub use app_resource::*;
@@ -101,4 +102,5 @@ pub use rpc::*;
 pub use spec::*;
 pub use trace_events::*;
 pub use ttb::*;
+pub use types_stdlib::*;
 pub use xref::*;
