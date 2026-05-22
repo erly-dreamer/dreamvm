@@ -80,7 +80,14 @@ pub struct SpecDb {
     pub optional_callbacks: BTreeSet<FunctionRef>,
     pub exported_types: BTreeSet<TypeRef>,
 }
+
+pub fn ill_founded_types(db: &SpecDb) -> Vec<TypeRef>;
 ```
+
+`ill_founded_types` reports local `-type` / `-opaque` / `-nominal`
+declarations that have no finite inhabitant (ill-founded). See
+"Ill-founded type detection" below for the algorithm and precision
+rules.
 
 `BTreeMap` / `BTreeSet` (not `HashMap` / `HashSet`) so iteration
 order is deterministic; consumers diffing two `SpecDb`s benefit
@@ -201,6 +208,54 @@ value" placeholder (each occurrence independent), pervasive in OTP
 stdlib parameterised types (`gb_trees:tree(_, _)`, `sets`, `dict`, ...),
 and is never treated as unbound.
 
+### Ill-founded type detection
+
+`ill_founded_types(db: &SpecDb) -> Vec<TypeRef>` reports local type
+declarations that have no finite inhabitant. The canonical cases are
+direct self-reference (`-type t() :: t().`), mutual recursion with no
+base case (`-type a() :: b(). -type b() :: a().`), and structural
+recursion with no base case (`-type stream() :: {integer(), stream()}.`).
+An explicit empty alias (`-type e() :: none().`) is also reported.
+
+**Algorithm.** Least-fixpoint inhabitation over the type-declaration
+graph. This is a **least**-fixpoint question ("does a finite inhabitant
+exist?"), which is the opposite of the greatest-fixpoint question that
+`rizer-types` answers. `rizer-types` conservatively answers "non-empty"
+for `t() :: t()` (greatest-fixpoint / widening semantics); that is the
+correct answer for subtyping and refinement but the wrong answer for
+inhabitation. `ill_founded_types` does NOT use `rizer-types`.
+
+Start every local type-ref as UNKNOWN. Each iteration marks a type
+inhabited when its body is inhabited under current knowledge (using the
+rules below). Repeat until stable. Any type still not inhabited is
+ill-founded.
+
+**Inhabitation rules (selected precision boundary):**
+
+- `none()` / `no_return()` / `never` -> uninhabited.
+- `Union{variants}` -> inhabited iff ANY variant is inhabited.
+- `Tuple{elements}` -> inhabited iff ALL elements are inhabited.
+- `[T]` (proper list) -> **always** inhabited: `[]` inhabits it even
+  when `T` is ill-founded.
+- `[T, ...]` (nonempty list) -> inhabited iff `T` is inhabited.
+- Map with a required (`:=`) entry whose value type is uninhabited ->
+  uninhabited (that key cannot be filled). Optional (`=>`) entries never
+  block inhabitation; `#{}` inhabits any map with only optional entries.
+- Local `Call{module: None, name, arity}` -> look up by `(name, arity)`
+  in the current fixpoint state.
+- Remote `Call{module: Some(_), ...}` or a name not declared locally ->
+  conservatively inhabited (single-module analysis cannot inspect foreign
+  bodies).
+- `Var` (type parameter) -> inhabited (can be instantiated to any
+  inhabited type). Parametric declarations are evaluated at the
+  declaration level, not at a specific use site; `-type box(A) :: {A}.`
+  is well-founded even though `box(none())` would be empty.
+
+**Cycle-witness detail.** The witnessing cycle could be recovered by
+tracing which types remained uninhabited at fixpoint and following their
+reference edges. That enrichment is speculative future work; the current
+surface returns the uninhabited `TypeRef`s only.
+
 ## Out of scope
 
 ### Out of domain
@@ -215,6 +270,10 @@ and is never treated as unbound.
   need it (e.g. a Dialyzer-equivalent at HCR time) build the
   inhabitation predicate on top of `rizer-spec` and
   `rizer-types`.
+- **Use-site emptiness.** `ill_founded_types` flags ill-founded
+  *declarations*. Whether a specific instantiation like `box(none())`
+  is inhabited is a use-site question; that analysis requires
+  cross-module type resolution and is not in scope here.
 - **Spec inference.** Given a function body, infer its spec.
   Different research problem; entire crates' worth of work.
 - **Cross-module name resolution.** A `module:type()` reference
@@ -244,13 +303,6 @@ and is never treated as unbound.
   behaviour module's `-callback` set. Multi-module work
   belongs in `rizer-spec-diff` or higher; this crate stays
   single-module.
-- **Recursive-type detection.** Tool-builder test: warn on
-  ill-founded recursive types like `-type t() :: t().`.
-  Engineering reason: detection requires fixed-point analysis
-  over the type graph; not load-bearing for `rizer-spec-diff`'s
-  surface diff. `rizer-types` (the lattice the analysis would use)
-  is now **ready (v0.1)**, so the trigger is met; the work itself
-  is engineering-bounded and deferred pending prioritization.
 - **OTP 28+ `nominal` types.** Tool-builder test: a recent
   OTP-shipped module declaring `-nominal foo()`. Engineering
   reason: `nominal` is OTP-28+ syntax (`erts/preloaded/src/
@@ -303,6 +355,15 @@ and is never treated as unbound.
   ADR 0008's real-fixture-spine discipline).
 - Unit tests for hand-constructed forms covering every
   `TypeDeclKind` variant and every `SpecError` variant.
+- `ill_founded_types` implemented with least-fixpoint inhabitation
+  over `SpecDb.types`. Unit tests covering: direct self-reference,
+  mutual recursion, structural stream recursion, `none()` alias;
+  and well-founded cases: tree with base case, proper list of
+  ill-founded element (the `[]`-inhabits-`[T]` trap case), nonempty
+  list of ill-founded element (IS flagged), parametric `box(A)`,
+  remote type reference (conservatively inhabited), map with only
+  optional entries referencing ill-founded type (inhabited), map
+  with required entry whose value is ill-founded (uninhabited).
 - Layer 3 entry in `crates/xtask/src/main.rs::layer_map`. All
   five gates green.
 - Scope-doc Status set to `ready` (Release: v0.1) and the
