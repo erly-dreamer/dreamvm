@@ -94,26 +94,24 @@ Excluded by the maintainer: the OTP-29 adoption pass.
 
 ## Last completed
 
-**`rizer-types-stdlib` fanned out to 36 modules incl. `erlang` (~1.5k
-builders, reviewed).** The generator resolves each module's `.beam` via
-`code:which/1` (stdlib + kernel; preloaded `erlang` resolved at the erts
-ebin) and lowers the full `MODULES` set into one shared `TypeCtx`. Adding
-`erlang` surfaced a real lowerer bug: `erlang.erl` declares the predefined
-builtins self-referentially (`-type atom() :: atom().`), which the
-local-shadow rule turned into self-referential `user_type(erlang:atom/0)`
-tokens instead of the lattice builtins. Fixed in `rizer-spec-lower`: a
-builtin-named decl with a bare self-reference body is a predefined marker
--> resolves to the builtin, not a shadow (genuine redefinitions still
-shadow). `element/2` now lowers to `(pos_integer(), tuple()) -> term()`.
-Earlier prerequisites that cleared the whole candidate set: `rizer-spec`
-`_` wildcard; `rizer-erl-ast` BigInt folding of binary compile-time
-integer ops (unblocked `rand`). A fidelity dig corrected a misconception
-now captured durably: OTP stdlib specs constrain their type variables to
-`term()`, so the corpus's all-`any()` polymorphic signatures are faithful
-to the declared (deliberately-loose) spec -- precision comes from
-inference's success typings, not these specs. All chunks fresh-eyes
-reviewed (two tautological assertions and an i128 `checked_shl`
-value-overflow caught + fixed along the way). `check-types-stdlib`
+**`rizer-types-stdlib` precision + buttoning-up pass (reviewed).** Three
+small cleanups landed: a single `BUILTIN_TYPES` source of truth (de-dup of
+`is_builtin_type` / `lower_builtin`), canonical-sorted union/intersection/
+map members at emission (stable regen diffs), and `sys` + `proc_lib` added
+(38 modules; resolves the common `gen_*` out-of-corpus refs). Then the
+crown jewel: **`rizer-spec-lower` now preserves declared parametric
+polymorphism.** A `when` var bound to the top type (`A :: term()`) stays a
+free `Param` instead of flattening to `any()`, so `lists:map/2` is
+`(fun((A) -> B), [A]) -> [B]` and `reverse/1` is `([T]) -> [T]` (linked) --
+faithful to OTP's spec, recovering the precision the corpus exists for. (This
+*corrects* the earlier "all-`any()` is faithful, precision is inference's
+job" framing: the polymorphism is declared IN the spec, so preserving it is
+the lowering's job; inference is for *undeclared* success typings.)
+Consumer contract: instantiate free `Param`s per call site
+(`substitute_params`). The earlier erlang chunk (predefined-builtin
+self-ref markers -> lattice builtins; `element/2` => `(pos_integer(),
+tuple()) -> term()`) and the fan-out fixes (`_` wildcard, BigInt int-op
+folding) are in git. All fresh-eyes reviewed; `check-types-stdlib`
 (determinism gate) green across all 38 generated files.
 
 <details><summary>rizer-types keystone (shipped ready earlier)</summary>

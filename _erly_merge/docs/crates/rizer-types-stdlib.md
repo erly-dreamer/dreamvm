@@ -112,6 +112,24 @@ set in one pass and emits per-module signature files plus one shared
 `generated/types.rs` (the body registry); `check-types-stdlib` re-renders
 the whole set and diffs each file.
 
+### Parametric polymorphism (resolved)
+
+OTP's higher-order specs declare type variables (`lists:map(Fun, List1) ->
+List2 when Fun :: fun((A) -> B), List1 :: [A], List2 :: [B], A :: term(),
+B :: term()`). A var bound to the top type (`A :: term()`) is a genuine
+universally-quantified type variable, so `rizer-spec-lower` keeps it as a
+free `Param` rather than flattening it to `any()`. The corpus therefore
+carries the *declared* polymorphism: `map/2` is `(fun((A) -> B), [A]) ->
+[B]`, `reverse/1` is `([T]) -> [T]`. This is faithful to the spec (and to
+what Dialyzer propagates from the contract), not the lossy all-`any()`
+reading. It is **not** inference: preserving *declared* polymorphism is
+this layer's job; deriving *undeclared* success typings from a function's
+body is the inference layer's. **Consumer contract:** a signature may
+contain free `Param`s; the consumer instantiates them at the call site
+(`rizer_types::substitute_params`). An uninstantiated `param(N)` is an
+opaque placeholder, not a wildcard (`integer()` is not a subtype of a bare
+`param(N)`), so a consumer that wants "accepts anything" must instantiate.
+
 ### Generation (no fabrication)
 
 The corpus is **generated, never transcribed from memory**. A new
@@ -256,12 +274,13 @@ no benchmark gate at v0.1.
   - monomorphic returns checked directly -- `string:length/1 ->
     non_neg_integer()`, `binary:part/2 -> binary()`,
     `calendar:day_of_the_week/3 -> 1..7`;
-  - `when`-constrained variables lower with the bound *substituted in*
-    (no `ParamId` residue): OTP's stdlib specs constrain their type
-    variables to `term()` (e.g. `reverse/1`'s `T :: term()`), so
-    `lists:reverse/1` lowers to `proper_list(any())` for arg and return
-    -- faithful to the deliberately-loose declared spec. A test also
-    asserts a non-`when` return did not silently widen to `any()`;
+  - `when`-constrained variables lower with the bound *substituted in*,
+    except a var bound to the top type (`T :: term()`) which stays a
+    polymorphic `Param` -- so `lists:reverse/1` is `([T]) -> [T]` (arg and
+    return share the element param) and `lists:map/2` is
+    `(fun((A) -> B), [A]) -> [B]`; the test instantiates `T := integer()`
+    and asserts both sides become `[integer()]`. A monomorphic return is
+    also checked to not have silently widened to `any()`;
   - cross-module transparent resolution -- after
     `register_stdlib_types`, `file:change_time/2`'s `date_time` arg sees
     through to `calendar:datetime/0`;

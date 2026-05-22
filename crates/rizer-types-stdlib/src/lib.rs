@@ -48,6 +48,19 @@
 //! resolve to their body only after the consumer calls
 //! [`register_stdlib_types`] once on its `TypeCtx`; until then they remain
 //! unresolved nominal references.
+//!
+//! # Parametric polymorphism
+//!
+//! Signatures preserve the declared polymorphism of OTP's specs: a type
+//! variable bound to the top type (`A :: term()`) stays a free
+//! [`rizer_types::ParamId`] rather than flattening to `any()`. So
+//! `lists:map/2` is `(fun((A) -> B), [A]) -> [B]` and `lists:reverse/1` is
+//! `([T]) -> [T]` -- the element/return links are real, not lost.
+//! **Consumers instantiate these `Param`s at the call site** (substitute
+//! them with the actual argument types via
+//! [`rizer_types::substitute_params`]); an uninstantiated `Param` is an
+//! opaque "some type" placeholder, not a wildcard, so `integer()` is *not*
+//! a subtype of a bare `param(N)`.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

@@ -114,6 +114,22 @@ which the lattice resolves against the registered body (with the
 D-OPAQUE-VIEW rule). Recursive types terminate via the lattice's expand
 limits.
 
+### `when`-constraints and parametric polymorphism
+
+A `when V :: B` constraint's bound `B` is substituted into the signature,
+so the constrained structure survives -- EXCEPT when `B` is the top type
+(`term()` / `any()`): then `V` is a genuine universally-quantified type
+variable and stays a free `Param` rather than collapsing to `any()`. This
+preserves the declared polymorphism of OTP's higher-order specs:
+`lists:map(Fun, List1) -> List2 when Fun :: fun((A) -> B), List1 :: [A],
+List2 :: [B], A :: term(), B :: term()` lowers to `(fun((A) -> B), [A]) ->
+[B]` with `A`, `B` as free `Param`s linking the positions, not the lossy
+`(fun((any()) -> any()), [any()]) -> [any()]`. Free element variables that
+appear only inside a bound (`T` in `A :: [T]`) likewise stay `Param`s.
+(A bare spec variable with no `when` constraint at all -- `-spec id(X) ->
+X.` -- still lowers to `any()`; binding constraint-free spec variables to
+`Param`s is a deferred follow-up.)
+
 ## Out of scope
 
 ### Out of domain
