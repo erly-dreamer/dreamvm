@@ -2,10 +2,12 @@
 
 use std::time::Duration;
 
-use rizer_erldist::{DistMessage, HandshakeIdentity, PeerInfo};
-use rizer_erldist_blocking::{ConnectOptions, DistConnection};
+use rizer_erldist::HandshakeIdentity;
+use rizer_erldist::PeerInfo;
+use rizer_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use rizer_etf::Term;
-use rizer_rpc::{LocalCaller, PendingId, Rpc};
+use rizer_rpc::Rpc;
+use rizer_rpc_live::LiveClient;
 use rizer_symbols::{Atom, NodeName};
 
 use crate::error::FprofLiveError;
@@ -14,7 +16,6 @@ use crate::wire::{
     self, RpcEnvelope, encode_profile0_call, encode_profile1_call, encode_sleep_call,
     encode_trace_start_call, encode_trace_stop_call,
 };
-use rizer_erldist_blocking::Adapter;
 
 /// Default trace filename used by fprof when no `{file, Name}` option
 /// is given. Matches `?TRACE_FILE` in `fprof.erl`.
@@ -34,9 +35,11 @@ pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 /// A live connection to a remote BEAM node for function-call profiling
 /// via `fprof:trace/1` (start/stop) and `fprof:profile/0,1`.
 ///
-/// Generic over the control-plane adapter so tests can substitute a
-/// recording mock; production code uses the default [`DistConnection`]
-/// adapter via [`FprofLive::connect`].
+/// A thin newtype over the shared [`LiveClient`] (which owns the adapter,
+/// the RPC correlation state machine, and the per-call timeout); this type
+/// adds the typed fprof query surface. Generic over the control-plane adapter
+/// so tests can substitute a recording mock; production code uses the default
+/// [`DistConnection`] adapter via [`FprofLive::connect`].
 ///
 /// ## Lifecycle
 ///
@@ -66,11 +69,7 @@ pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 /// [`trace_start`]: FprofLive::trace_start
 /// [`trace_stop`]: FprofLive::trace_stop
 /// [`profile`]: FprofLive::profile
-pub struct FprofLive<A: Adapter = DistConnection> {
-    adapter: A,
-    rpc: Rpc,
-    peer_info: PeerInfo,
-}
+pub struct FprofLive<A: Adapter = DistConnection>(LiveClient<A, FprofLiveError>);
 
 impl FprofLive<DistConnection> {
     /// Connect to a remote BEAM node and prepare for function-call profiling.
@@ -79,27 +78,48 @@ impl FprofLive<DistConnection> {
     /// [`rizer_erldist_blocking::connect`], synthesises the local
     /// caller identity for the [`Rpc`] state machine, and probes the
     /// peer for its `user` group pid so subsequent calls inherit a
-    /// responsive group leader. See
-    /// [`FprofLive::bootstrap_default_gleader`] for why.
+    /// responsive group leader. See the `bootstrap_default_gleader` note
+    /// below for why.
+    ///
+    /// **Why the gleader bootstrap is mandatory for fprof.** fprof's
+    /// `profile/N` and `analyse/N` capture `group_leader()` from the
+    /// *calling* process at request-build time (`fprof.erl:1084`, `1102`,
+    /// `1259`) and store it on the `#profile{}` / `#analyse{}` records.
+    /// The calling process is the rex worker spawned on the peer; its
+    /// group leader is the `Gleader` slot of our `rpc:call` envelope.
+    /// With the [`Rpc::call`] default of `self_pid` (a synthesised pid
+    /// with no real local process behind it), fprof captures that dead
+    /// pid as its IO target. Subsequent
+    /// `io:format(GroupLeader, "Processing data...~n", [])` at
+    /// `fprof.erl:3148` and similar calls block forever waiting for
+    /// an `io_reply` from our dead synthesised pid.
+    ///
+    /// Setting the peer-side `user` group pid as the default `Gleader`
+    /// makes fprof capture a real, responsive io server. This matches
+    /// the semantics `erpc:call` gets for free.
+    ///
+    /// If `whereis(user)` returns the atom `undefined` (e.g. an embedded
+    /// BEAM without the standard io stack) the default remains `None` and
+    /// the legacy `self_pid` behaviour applies; the documented hang is
+    /// unavoidable in that environment without a real local io server.
+    ///
+    /// References: `rpc.erl:173-200` (rex worker `set_group_leader`),
+    /// `fprof.erl:1259`, `fprof.erl:3148`.
     pub fn connect(
         local: &HandshakeIdentity,
         peer: &NodeName,
         cookie: &str,
         options: &ConnectOptions,
     ) -> Result<Self, FprofLiveError> {
-        let conn = rizer_erldist_blocking::connect(local, peer, cookie, options)
-            .map_err(FprofLiveError::Connect)?;
-        let peer_info = conn.peer().clone();
-        let lc = LocalCaller::try_from(local)
-            .expect("caller-supplied HandshakeIdentity must carry non-zero creation for distribution-tier RPC");
-        let rpc = Rpc::new(lc, false);
-        let mut live = Self {
-            adapter: conn,
-            rpc,
-            peer_info,
-        };
-        live.bootstrap_default_gleader()?;
-        Ok(live)
+        let mut inner = LiveClient::connect(local, peer, cookie, options)?;
+        // LiveClient defaults to 5s; override to fprof's 30s budget before the
+        // gleader bootstrap (which issues an RPC under this deadline).
+        inner.set_rpc_timeout(DEFAULT_RPC_TIMEOUT);
+        // Bootstrap the default group leader: fprof's profile/analyse produce
+        // IO that must reach the peer-side `user` server; without this they
+        // block on a dead synthesised pid.
+        bootstrap_default_gleader(&mut inner)?;
+        Ok(Self(inner))
     }
 }
 
@@ -111,74 +131,33 @@ impl<A: Adapter> FprofLive<A> {
     /// [`FprofLive::connect`].
     #[doc(hidden)]
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
-        Self {
-            adapter,
-            rpc,
-            peer_info,
-        }
+        let mut inner = LiveClient::with_adapter(adapter, rpc, peer_info);
+        inner.set_rpc_timeout(DEFAULT_RPC_TIMEOUT);
+        Self(inner)
+    }
+
+    /// The per-call RPC timeout (the round-trip deadline each query waits
+    /// for a reply before returning [`FprofLiveError::RpcTimeout`]).
+    /// Defaults to [`DEFAULT_RPC_TIMEOUT`] (30s).
+    pub fn rpc_timeout(&self) -> Duration {
+        self.0.rpc_timeout()
+    }
+
+    /// Set the per-call RPC timeout. Tool builders tune this to their
+    /// deployment. Applies to every subsequent query on this client.
+    pub fn set_rpc_timeout(&mut self, timeout: Duration) {
+        self.0.set_rpc_timeout(timeout);
     }
 
     /// The validated identity of the remote peer.
     pub fn peer(&self) -> &PeerInfo {
-        &self.peer_info
+        self.0.peer()
     }
 
     /// Explicit close. Equivalent to letting `FprofLive` drop;
     /// surfaced for symmetry with `rizer-erldist-blocking::DistConnection`.
     pub fn close(self) {
-        drop(self);
-    }
-
-    /// Probe the peer for its `user` group pid and store it as the
-    /// default `Gleader` slot for subsequent `Rpc::call` envelopes.
-    ///
-    /// **Why this is mandatory for fprof.** fprof's `profile/N` and
-    /// `analyse/N` capture `group_leader()` from the *calling* process
-    /// at request-build time (`fprof.erl:1084`, `1102`, `1259`) and
-    /// store it on the `#profile{}` / `#analyse{}` records. The
-    /// calling process is the rex worker spawned on the peer; its
-    /// group leader is the `Gleader` slot of our `rpc:call` envelope.
-    /// With the [`rizer_rpc::Rpc::call`] default of `self_pid` (a
-    /// synthesised pid with no real local process behind it), fprof
-    /// captures that dead pid as its IO target. Subsequent
-    /// `io:format(GroupLeader, "Processing data...~n", [])` at
-    /// `fprof.erl:3148` and similar calls block forever waiting for
-    /// an `io_reply` from our dead synthesised pid.
-    ///
-    /// Setting the peer-side `user` group pid as the default
-    /// `Gleader` makes fprof capture a real, responsive io server.
-    /// This matches the semantics `erpc:call` gets for free.
-    ///
-    /// If `whereis(user)` returns the atom `undefined` (e.g. an
-    /// embedded BEAM without the standard io stack) the default
-    /// remains `None` and the legacy `self_pid` behaviour applies;
-    /// the documented hang is unavoidable in that environment without
-    /// a real local io server.
-    ///
-    /// References: `rpc.erl:173-200` (rex worker `set_group_leader`),
-    /// `fprof.erl:1259`, `fprof.erl:3148`.
-    fn bootstrap_default_gleader(&mut self) -> Result<(), FprofLiveError> {
-        let env = RpcEnvelope {
-            module: wire::atom("erlang"),
-            function: wire::atom("whereis"),
-            args: Term::List {
-                elements: vec![Term::Atom(wire::atom("user"))],
-                tail: Box::new(Term::Nil),
-            },
-            label: "erlang:whereis(user)",
-        };
-        let reply = self.run_rpc(env, DEFAULT_RPC_TIMEOUT)?;
-        match reply {
-            Term::Pid(p) => {
-                self.rpc.set_default_gleader(Some(p));
-                Ok(())
-            }
-            Term::Atom(a) if a.as_str() == "undefined" => Ok(()),
-            other => Err(FprofLiveError::UnexpectedReply {
-                call: "erlang:whereis(user)",
-                term: Box::new(other),
-            }),
-        }
+        self.0.close();
     }
 
     /// Round-trip a zero-side-effect RPC (`erlang:node/0`) to verify the
@@ -197,7 +176,7 @@ impl<A: Adapter> FprofLive<A> {
             args: Term::Nil,
             label: "erlang:node/0",
         };
-        let reply = self.run_rpc(env, DEFAULT_RPC_TIMEOUT)?;
+        let reply = self.0.run_rpc(env)?;
         match reply {
             Term::Atom(a) => Ok(a),
             other => Err(FprofLiveError::UnexpectedReply {
@@ -247,8 +226,7 @@ impl<A: Adapter> FprofLive<A> {
                 "trace filename must not be empty",
             ));
         }
-        let env = encode_trace_start_call(filename, procs);
-        let reply = self.run_rpc(env, DEFAULT_RPC_TIMEOUT)?;
+        let reply = self.0.run_rpc(encode_trace_start_call(filename, procs))?;
         expect_ok(reply, "fprof:trace/1 start")
     }
 
@@ -259,8 +237,7 @@ impl<A: Adapter> FprofLive<A> {
     ///
     /// Reference: `fprof.erl` `trace/1` (line 882).
     pub fn trace_stop(&mut self) -> Result<(), FprofLiveError> {
-        let env = encode_trace_stop_call();
-        let reply = self.run_rpc(env, DEFAULT_RPC_TIMEOUT)?;
+        let reply = self.0.run_rpc(encode_trace_stop_call())?;
         expect_ok(reply, "fprof:trace/1 stop")
     }
 
@@ -277,8 +254,7 @@ impl<A: Adapter> FprofLive<A> {
     ///
     /// [`profile_file`]: FprofLive::profile_file
     pub fn profile(&mut self) -> Result<(), FprofLiveError> {
-        let env = encode_profile0_call();
-        let reply = self.run_rpc(env, DEFAULT_RPC_TIMEOUT)?;
+        let reply = self.0.run_rpc(encode_profile0_call())?;
         expect_ok(reply, "fprof:profile/0")
     }
 
@@ -297,8 +273,7 @@ impl<A: Adapter> FprofLive<A> {
                 "trace filename must not be empty",
             ));
         }
-        let env = encode_profile1_call(filename);
-        let reply = self.run_rpc(env, DEFAULT_RPC_TIMEOUT)?;
+        let reply = self.0.run_rpc(encode_profile1_call(filename))?;
         expect_ok(reply, "fprof:profile/1")
     }
 
@@ -354,18 +329,19 @@ impl<A: Adapter> FprofLive<A> {
         }
 
         // Step 1: trace start.
-        let start_env = encode_trace_start_call(filename, procs);
-        let start_reply = self.run_rpc(start_env, DEFAULT_RPC_TIMEOUT)?;
+        let start_reply = self.0.run_rpc(encode_trace_start_call(filename, procs))?;
         expect_ok(start_reply, "fprof:trace/1 start")?;
 
-        // Step 2: sleep remotely for the measurement window.
+        // Step 2: sleep remotely for the measurement window. The sleep leg
+        // needs a deadline that covers the window itself; pass it per-call.
         let duration_ms = duration_to_ms(duration);
-        let sleep_env = encode_sleep_call(duration_ms);
-        let sleep_result = self.run_rpc(sleep_env, sample_sleep_timeout(duration));
+        let sleep_result = self.0.run_rpc_with_timeout(
+            encode_sleep_call(duration_ms),
+            sample_sleep_timeout(duration),
+        );
 
         // Step 3: stop -- always attempted so tracing is cleared.
-        let stop_env = encode_trace_stop_call();
-        let stop_result = self.run_rpc(stop_env, DEFAULT_RPC_TIMEOUT);
+        let stop_result = self.0.run_rpc(encode_trace_stop_call());
 
         // If sleep failed, stop failure is secondary. Return the first error.
         if let Err(e) = sleep_result {
@@ -379,25 +355,8 @@ impl<A: Adapter> FprofLive<A> {
         }
 
         // Step 4: profile the trace file.
-        let profile_env = encode_profile1_call(filename);
-        let profile_reply = self.run_rpc(profile_env, DEFAULT_RPC_TIMEOUT)?;
+        let profile_reply = self.0.run_rpc(encode_profile1_call(filename))?;
         expect_ok(profile_reply, "fprof:profile/1")
-    }
-
-    // -------------------------------------------------------------------------
-    // Internal
-    // -------------------------------------------------------------------------
-
-    fn run_rpc(&mut self, env: RpcEnvelope, timeout: Duration) -> Result<Term, FprofLiveError> {
-        let RpcEnvelope {
-            module,
-            function,
-            args,
-            label,
-        } = env;
-        let (pending_id, msg) = self.rpc.call(module, function, args);
-        send_msg(&mut self.adapter, msg)?;
-        drive_pending(&mut self.adapter, &mut self.rpc, pending_id, label, timeout)
     }
 }
 
@@ -417,6 +376,42 @@ fn expect_ok(reply: Term, call: &'static str) -> Result<(), FprofLiveError> {
             term: Box::new(reply),
         }),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Connect-time gleader bootstrap
+// ---------------------------------------------------------------------------
+
+/// Run `erlang:whereis(user)` on the just-connected peer and, if it returns
+/// a pid, install that pid as the [`LiveClient`]'s default group leader.
+///
+/// Called once during `FprofLive::connect`: fprof's profile/analyse produce
+/// IO that must reach the peer-side `user` server, so the default group leader
+/// is bootstrapped here before any profiling RPC is issued.
+fn bootstrap_default_gleader<A: Adapter>(
+    inner: &mut LiveClient<A, FprofLiveError>,
+) -> Result<(), FprofLiveError> {
+    const WHEREIS_LABEL: &str = "erlang:whereis(user)";
+    let reply = inner.run_rpc(RpcEnvelope {
+        module: wire::atom("erlang"),
+        function: wire::atom("whereis"),
+        args: Term::List {
+            elements: vec![Term::Atom(wire::atom("user"))],
+            tail: Box::new(Term::Nil),
+        },
+        label: WHEREIS_LABEL,
+    })?;
+    match reply {
+        Term::Pid(p) => inner.set_default_gleader(Some(p)),
+        Term::Atom(a) if a.as_str() == "undefined" => {}
+        other => {
+            return Err(FprofLiveError::UnexpectedReply {
+                call: WHEREIS_LABEL,
+                term: Box::new(other),
+            });
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -445,28 +440,4 @@ pub fn duration_to_ms(d: Duration) -> u64 {
     } else {
         ms_u128 as u64
     }
-}
-
-// ---------------------------------------------------------------------------
-// Low-level transport helpers
-// ---------------------------------------------------------------------------
-
-fn send_msg<A: Adapter>(adapter: &mut A, msg: DistMessage) -> Result<(), FprofLiveError> {
-    adapter
-        .send(msg)
-        .map_err(|e| FprofLiveError::Adapter(Box::new(e)))
-}
-
-fn drive_pending<A: Adapter>(
-    adapter: &mut A,
-    rpc: &mut Rpc,
-    pending_id: PendingId,
-    label: &'static str,
-    total_timeout: Duration,
-) -> Result<Term, FprofLiveError> {
-    rizer_rpc_blocking::drive(adapter, rpc, pending_id, total_timeout).map_err(|e| match e {
-        rizer_rpc_blocking::DriveError::Timeout => FprofLiveError::RpcTimeout { call: label },
-        rizer_rpc_blocking::DriveError::NodeDown => FprofLiveError::NodeDown { call: label },
-        rizer_rpc_blocking::DriveError::Adapter(e) => FprofLiveError::Adapter(Box::new(e)),
-    })
 }
