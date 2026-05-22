@@ -2,7 +2,8 @@
 
 - **Tier:** 3 (depends on `rizer-types` + `rizer-symbols`)
 - **Phase:** 10 (analysis tier)
-- **Status:** anticipated (built after `rizer-types` is stable)
+- **Status:** building (vertical-slice pilot over `lists` + `maps`;
+  the full module set is the fan-out step -- see "Pilot status" below)
 - **Depends on:** `rizer-types` (tier 2, the lattice + `TypeCtx`),
   `rizer-symbols` (tier 1, `Mfa` / `Atom` / `ModuleRef`).
 
@@ -108,6 +109,36 @@ form was insufficient.
 - Overrides each cite their OTP source.
 - Scope doc matches the shipped surface; layer registered at tier 3;
   `just preflight` green.
+
+## Pilot status
+
+The crate currently ships a **vertical-slice pilot** that proves the
+full generation pipeline (`.beam` -> abstract code -> `rizer-spec`
+`SpecDb` -> `rizer-spec-lower` lattice types -> emitted builder source)
+on a small module set: **`lists`** and **`maps`**. Status stays
+`building`, not `ready` -- a two-module corpus is not "complete and fit
+for production use within its declared domain."
+
+What the pilot establishes and what remains:
+
+- The runtime API (`signature(&Mfa) -> Option<SigBuilder>`,
+  `build_signature`, the local `Signature` / `SigClause` types) is in
+  place and stable in shape.
+- `cargo xtask gen-types-stdlib` runs the whole pipeline against the
+  `mise.toml`-pinned OTP and emits committed builder source under
+  `src/generated/`. Adding a module to the pilot's module list and
+  rerunning is the fan-out mechanism.
+- **Fan-out (next step):** extend the generator's module list to the
+  full in-scope stdlib / kernel surface (`erlang`, `sets`, `string`,
+  `binary`, `io` / `io_lib`, `ets`, `file`, `inet`, `code`, the
+  `gen_*` callbacks, ...). The exact "complete" set is finalised against
+  the generated surface per the Open Question below.
+- **Hand-written argument-dependent overrides** (`erlang:element/2`,
+  `lists:keyfind/3`, `lists:nth/2` element-typing, ...) are **not** in
+  the pilot. The pilot proves the spec-derived path only; overrides are
+  a fan-out concern (and the subject of the "Argument-dependent
+  signatures" Open Question). A function whose `.beam` carries no
+  `-spec` resolves to `None` -- the corpus never invents a signature.
 
 ## Differential / correctness posture (ADR 0008)
 

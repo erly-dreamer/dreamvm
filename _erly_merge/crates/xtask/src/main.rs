@@ -977,6 +977,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-core-erlang", 3),
         ("rizer-crashdump", 3),
         ("rizer-trace-events", 3),
+        ("rizer-types-stdlib", 3),
         ("rizer-mnesia", 3),
         ("rizer-fprof", 3),
         ("rizer-eprof", 3),
