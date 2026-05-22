@@ -30,6 +30,3276 @@ fn tr(module: &str, name: &str, arity: u8) -> rizer_symbols::TypeRef {
 /// It is idempotent but O(corpus) -- do not call per lookup.
 pub(super) fn register(ctx: &rizer_types::TypeCtx) {
     ctx.define_body(
+        &tr("application", "application_opt", 0),
+        0,
+        ctx.union(vec![
+            ctx.tuple(vec![
+                ctx.atom_lit(a("description")),
+                ctx.proper_list(ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::Value(1114111),
+                })),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("vsn")),
+                ctx.proper_list(ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::Value(1114111),
+                })),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("id")),
+                ctx.proper_list(ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::Value(1114111),
+                })),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("modules")),
+                ctx.proper_list(ctx.atom_any()),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("registered")),
+                ctx.proper_list(ctx.atom_any()),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("applications")),
+                ctx.proper_list(ctx.atom_any()),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("included_applications")),
+                ctx.proper_list(ctx.atom_any()),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("env")),
+                ctx.proper_list(ctx.tuple(vec![ctx.atom_any(), ctx.any()])),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("start_phases")),
+                ctx.union(vec![
+                    ctx.atom_lit(a("undefined")),
+                    ctx.proper_list(ctx.tuple(vec![ctx.atom_any(), ctx.any()])),
+                ]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("maxT")),
+                ctx.union(vec![
+                    ctx.atom_lit(a("infinity")),
+                    ctx.int_range(IntRange {
+                        low: IntBound::Value(0),
+                        high: IntBound::PosInf,
+                    }),
+                ]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("maxP")),
+                ctx.union(vec![
+                    ctx.atom_lit(a("infinity")),
+                    ctx.int_range(IntRange {
+                        low: IntBound::Value(1),
+                        high: IntBound::PosInf,
+                    }),
+                ]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("mod")),
+                ctx.tuple(vec![ctx.atom_any(), ctx.any()]),
+            ]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("application", "application_spec", 0),
+        0,
+        ctx.tuple(vec![
+            ctx.atom_lit(a("application")),
+            ctx.atom_any(),
+            ctx.proper_list(ctx.user_type(tr("application", "application_opt", 0), vec![])),
+        ]),
+    );
+    ctx.define_body(
+        &tr("application", "restart_type", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("permanent")),
+            ctx.atom_lit(a("temporary")),
+            ctx.atom_lit(a("transient")),
+        ]),
+    );
+    ctx.define_body(
+        &tr("application", "start_type", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("normal")),
+            ctx.tuple(vec![ctx.atom_lit(a("takeover")), ctx.atom_any()]),
+            ctx.tuple(vec![ctx.atom_lit(a("failover")), ctx.atom_any()]),
+        ]),
+    );
+    ctx.define_body(&tr("application", "tuple_of", 1), 1, ctx.tuple_any());
+    ctx.define_body(
+        &tr("array", "array", 0),
+        0,
+        ctx.opaque(tr("array", "array", 1), vec![ctx.any()]),
+    );
+    ctx.define_body(
+        &tr("array", "array_indx", 0),
+        0,
+        ctx.int_range(IntRange {
+            low: IntBound::Value(0),
+            high: IntBound::PosInf,
+        }),
+    );
+    ctx.define_body(
+        &tr("array", "array_opt", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("fixed")),
+            ctx.int_range(IntRange {
+                low: IntBound::Value(0),
+                high: IntBound::PosInf,
+            }),
+            ctx.tuple(vec![ctx.atom_lit(a("default")), ctx.any()]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("fixed")),
+                ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("size")),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::PosInf,
+                }),
+            ]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("array", "array_opts", 0),
+        0,
+        ctx.union(vec![
+            ctx.proper_list(ctx.user_type(tr("array", "array_opt", 0), vec![])),
+            ctx.user_type(tr("array", "array_opt", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("array", "element_tuple", 1),
+        1,
+        ctx.union(vec![
+            ctx.tuple(vec![
+                ctx.param(0),
+                ctx.param(0),
+                ctx.param(0),
+                ctx.param(0),
+                ctx.param(0),
+                ctx.param(0),
+                ctx.param(0),
+                ctx.param(0),
+                ctx.param(0),
+                ctx.param(0),
+            ]),
+            ctx.tuple(vec![
+                ctx.user_type(tr("array", "element_tuple", 1), vec![ctx.param(0)]),
+                ctx.user_type(tr("array", "element_tuple", 1), vec![ctx.param(0)]),
+                ctx.user_type(tr("array", "element_tuple", 1), vec![ctx.param(0)]),
+                ctx.user_type(tr("array", "element_tuple", 1), vec![ctx.param(0)]),
+                ctx.user_type(tr("array", "element_tuple", 1), vec![ctx.param(0)]),
+                ctx.user_type(tr("array", "element_tuple", 1), vec![ctx.param(0)]),
+                ctx.user_type(tr("array", "element_tuple", 1), vec![ctx.param(0)]),
+                ctx.user_type(tr("array", "element_tuple", 1), vec![ctx.param(0)]),
+                ctx.user_type(tr("array", "element_tuple", 1), vec![ctx.param(0)]),
+                ctx.user_type(tr("array", "element_tuple", 1), vec![ctx.param(0)]),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::PosInf,
+                }),
+            ]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("array", "elements", 1),
+        1,
+        ctx.union(vec![
+            ctx.int_range(IntRange {
+                low: IntBound::Value(0),
+                high: IntBound::PosInf,
+            }),
+            ctx.empty_list(),
+            ctx.user_type(tr("array", "element_tuple", 1), vec![ctx.param(0)]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("array", "indx_pair", 1),
+        1,
+        ctx.tuple(vec![
+            ctx.user_type(tr("array", "array_indx", 0), vec![]),
+            ctx.param(0),
+        ]),
+    );
+    ctx.define_body(
+        &tr("array", "indx_pairs", 1),
+        1,
+        ctx.proper_list(ctx.user_type(tr("array", "indx_pair", 1), vec![ctx.param(0)])),
+    );
+    ctx.define_body(
+        &tr("base64", "base64_alphabet", 0),
+        0,
+        ctx.union(vec![
+            ctx.int_range(IntRange {
+                low: IntBound::Value(43),
+                high: IntBound::Value(43),
+            }),
+            ctx.int_range(IntRange {
+                low: IntBound::Value(45),
+                high: IntBound::Value(45),
+            }),
+            ctx.int_range(IntRange {
+                low: IntBound::Value(47),
+                high: IntBound::Value(47),
+            }),
+            ctx.int_range(IntRange {
+                low: IntBound::Value(48),
+                high: IntBound::Value(57),
+            }),
+            ctx.int_range(IntRange {
+                low: IntBound::Value(61),
+                high: IntBound::Value(61),
+            }),
+            ctx.int_range(IntRange {
+                low: IntBound::Value(65),
+                high: IntBound::Value(90),
+            }),
+            ctx.int_range(IntRange {
+                low: IntBound::Value(95),
+                high: IntBound::Value(95),
+            }),
+            ctx.int_range(IntRange {
+                low: IntBound::Value(97),
+                high: IntBound::Value(122),
+            }),
+        ]),
+    );
+    ctx.define_body(&tr("base64", "base64_binary", 0), 0, ctx.bitstring(8, 0));
+    ctx.define_body(
+        &tr("base64", "base64_mode", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("standard")),
+            ctx.atom_lit(a("urlsafe")),
+        ]),
+    );
+    ctx.define_body(
+        &tr("base64", "base64_string", 0),
+        0,
+        ctx.proper_list(ctx.user_type(tr("base64", "base64_alphabet", 0), vec![])),
+    );
+    ctx.define_body(
+        &tr("base64", "byte_string", 0),
+        0,
+        ctx.proper_list(ctx.int_range(IntRange {
+            low: IntBound::Value(0),
+            high: IntBound::Value(255),
+        })),
+    );
+    ctx.define_body(
+        &tr("base64", "decode_options", 0),
+        0,
+        ctx.map_with_shape(MapShape {
+            required: vec![],
+            optional: vec![
+                (
+                    ctx.atom_lit(a("padding")),
+                    ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
+                ),
+                (
+                    ctx.atom_lit(a("mode")),
+                    ctx.user_type(tr("base64", "base64_mode", 0), vec![]),
+                ),
+            ],
+            rest: None,
+        }),
+    );
+    ctx.define_body(
+        &tr("base64", "encode_options", 0),
+        0,
+        ctx.map_with_shape(MapShape {
+            required: vec![],
+            optional: vec![
+                (
+                    ctx.atom_lit(a("padding")),
+                    ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
+                ),
+                (
+                    ctx.atom_lit(a("mode")),
+                    ctx.user_type(tr("base64", "base64_mode", 0), vec![]),
+                ),
+            ],
+            rest: None,
+        }),
+    );
+    ctx.define_body(
+        &tr("binary", "part", 0),
+        0,
+        ctx.tuple(vec![
+            ctx.int_range(IntRange {
+                low: IntBound::Value(0),
+                high: IntBound::PosInf,
+            }),
+            ctx.int_range(IntRange {
+                low: IntBound::NegInf,
+                high: IntBound::PosInf,
+            }),
+        ]),
+    );
+    ctx.define_body(
+        &tr("calendar", "date", 0),
+        0,
+        ctx.tuple(vec![
+            ctx.user_type(tr("calendar", "year", 0), vec![]),
+            ctx.user_type(tr("calendar", "month", 0), vec![]),
+            ctx.user_type(tr("calendar", "day", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("calendar", "datetime", 0),
+        0,
+        ctx.tuple(vec![
+            ctx.user_type(tr("calendar", "date", 0), vec![]),
+            ctx.user_type(tr("calendar", "time", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("calendar", "datetime1970", 0),
+        0,
+        ctx.tuple(vec![
+            ctx.tuple(vec![
+                ctx.user_type(tr("calendar", "year1970", 0), vec![]),
+                ctx.user_type(tr("calendar", "month", 0), vec![]),
+                ctx.user_type(tr("calendar", "day", 0), vec![]),
+            ]),
+            ctx.user_type(tr("calendar", "time", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("calendar", "day", 0),
+        0,
+        ctx.int_range(IntRange {
+            low: IntBound::Value(1),
+            high: IntBound::Value(31),
+        }),
+    );
+    ctx.define_body(
+        &tr("calendar", "day_of_year", 0),
+        0,
+        ctx.int_range(IntRange {
+            low: IntBound::Value(0),
+            high: IntBound::Value(365),
+        }),
+    );
+    ctx.define_body(
+        &tr("calendar", "daynum", 0),
+        0,
+        ctx.int_range(IntRange {
+            low: IntBound::Value(1),
+            high: IntBound::Value(7),
+        }),
+    );
+    ctx.define_body(
+        &tr("calendar", "hour", 0),
+        0,
+        ctx.int_range(IntRange {
+            low: IntBound::Value(0),
+            high: IntBound::Value(23),
+        }),
+    );
+    ctx.define_body(
+        &tr("calendar", "ldom", 0),
+        0,
+        ctx.union(vec![
+            ctx.int_range(IntRange {
+                low: IntBound::Value(28),
+                high: IntBound::Value(28),
+            }),
+            ctx.int_range(IntRange {
+                low: IntBound::Value(29),
+                high: IntBound::Value(29),
+            }),
+            ctx.int_range(IntRange {
+                low: IntBound::Value(30),
+                high: IntBound::Value(30),
+            }),
+            ctx.int_range(IntRange {
+                low: IntBound::Value(31),
+                high: IntBound::Value(31),
+            }),
+        ]),
+    );
+    ctx.define_body(
+        &tr("calendar", "minute", 0),
+        0,
+        ctx.int_range(IntRange {
+            low: IntBound::Value(0),
+            high: IntBound::Value(59),
+        }),
+    );
+    ctx.define_body(
+        &tr("calendar", "month", 0),
+        0,
+        ctx.int_range(IntRange {
+            low: IntBound::Value(1),
+            high: IntBound::Value(12),
+        }),
+    );
+    ctx.define_body(
+        &tr("calendar", "offset", 0),
+        0,
+        ctx.union(vec![
+            ctx.int_range(IntRange {
+                low: IntBound::NegInf,
+                high: IntBound::PosInf,
+            }),
+            ctx.proper_list(ctx.int_range(IntRange {
+                low: IntBound::Value(0),
+                high: IntBound::Value(255),
+            })),
+        ]),
+    );
+    ctx.define_body(
+        &tr("calendar", "rfc3339_string", 0),
+        0,
+        ctx.union(vec![
+            ctx.bitstring(8, 0),
+            ctx.intersection(vec![
+                ctx.negation(ctx.empty_list()),
+                ctx.proper_list(ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::Value(255),
+                })),
+            ]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("calendar", "rfc3339_time_unit", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("microsecond")),
+            ctx.atom_lit(a("millisecond")),
+            ctx.atom_lit(a("nanosecond")),
+            ctx.atom_lit(a("native")),
+            ctx.atom_lit(a("second")),
+        ]),
+    );
+    ctx.define_body(
+        &tr("calendar", "second", 0),
+        0,
+        ctx.int_range(IntRange {
+            low: IntBound::Value(0),
+            high: IntBound::Value(59),
+        }),
+    );
+    ctx.define_body(
+        &tr("calendar", "secs_per_day", 0),
+        0,
+        ctx.int_range(IntRange {
+            low: IntBound::Value(0),
+            high: IntBound::Value(86399),
+        }),
+    );
+    ctx.define_body(
+        &tr("calendar", "time", 0),
+        0,
+        ctx.tuple(vec![
+            ctx.user_type(tr("calendar", "hour", 0), vec![]),
+            ctx.user_type(tr("calendar", "minute", 0), vec![]),
+            ctx.user_type(tr("calendar", "second", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("calendar", "weeknum", 0),
+        0,
+        ctx.int_range(IntRange {
+            low: IntBound::Value(1),
+            high: IntBound::Value(53),
+        }),
+    );
+    ctx.define_body(
+        &tr("calendar", "year", 0),
+        0,
+        ctx.int_range(IntRange {
+            low: IntBound::Value(0),
+            high: IntBound::PosInf,
+        }),
+    );
+    ctx.define_body(
+        &tr("calendar", "year1970", 0),
+        0,
+        ctx.int_range(IntRange {
+            low: IntBound::Value(1970),
+            high: IntBound::Value(10000),
+        }),
+    );
+    ctx.define_body(
+        &tr("calendar", "yearweeknum", 0),
+        0,
+        ctx.tuple(vec![
+            ctx.user_type(tr("calendar", "year", 0), vec![]),
+            ctx.user_type(tr("calendar", "weeknum", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("code", "add_path_ret", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("true")),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("error")),
+                ctx.atom_lit(a("bad_directory")),
+            ]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("code", "cache", 0),
+        0,
+        ctx.union(vec![ctx.atom_lit(a("cache")), ctx.atom_lit(a("nocache"))]),
+    );
+    ctx.define_body(
+        &tr("code", "coverage_mode", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("function")),
+            ctx.atom_lit(a("function_counters")),
+            ctx.atom_lit(a("line")),
+            ctx.atom_lit(a("line_counters")),
+            ctx.atom_lit(a("none")),
+        ]),
+    );
+    ctx.define_body(
+        &tr("code", "debug_frame", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("entry")),
+            ctx.atom_lit(a("none")),
+            ctx.int_range(IntRange {
+                low: IntBound::Value(0),
+                high: IntBound::PosInf,
+            }),
+        ]),
+    );
+    ctx.define_body(
+        &tr("code", "debug_info", 0),
+        0,
+        ctx.proper_list(ctx.tuple(vec![
+            ctx.user_type(tr("code", "debug_line", 0), vec![]),
+            ctx.tuple(vec![
+                ctx.user_type(tr("code", "debug_frame", 0), vec![]),
+                ctx.proper_list(ctx.user_type(tr("code", "debug_value", 0), vec![])),
+            ]),
+        ])),
+    );
+    ctx.define_body(
+        &tr("code", "debug_line", 0),
+        0,
+        ctx.int_range(IntRange {
+            low: IntBound::Value(1),
+            high: IntBound::PosInf,
+        }),
+    );
+    ctx.define_body(
+        &tr("code", "debug_name", 0),
+        0,
+        ctx.union(vec![
+            ctx.int_range(IntRange {
+                low: IntBound::Value(1),
+                high: IntBound::Value(255),
+            }),
+            ctx.bitstring(8, 0),
+        ]),
+    );
+    ctx.define_body(
+        &tr("code", "debug_source", 0),
+        0,
+        ctx.union(vec![
+            ctx.tuple(vec![
+                ctx.atom_lit(a("x")),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::PosInf,
+                }),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("y")),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::PosInf,
+                }),
+            ]),
+            ctx.tuple(vec![ctx.atom_lit(a("value")), ctx.any()]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("code", "debug_value", 0),
+        0,
+        ctx.tuple(vec![
+            ctx.user_type(tr("code", "debug_name", 0), vec![]),
+            ctx.user_type(tr("code", "debug_source", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("code", "load_error_rsn", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("badfile")),
+            ctx.atom_lit(a("nofile")),
+            ctx.atom_lit(a("not_purged")),
+            ctx.atom_lit(a("on_load_failure")),
+            ctx.atom_lit(a("sticky_directory")),
+        ]),
+    );
+    ctx.define_body(
+        &tr("code", "load_ret", 0),
+        0,
+        ctx.union(vec![
+            ctx.tuple(vec![
+                ctx.atom_lit(a("error")),
+                ctx.user_type(tr("code", "load_error_rsn", 0), vec![]),
+            ]),
+            ctx.tuple(vec![ctx.atom_lit(a("module")), ctx.atom_any()]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("code", "loaded_filename", 0),
+        0,
+        ctx.union(vec![
+            ctx.user_type(tr("code", "loaded_ret_atoms", 0), vec![]),
+            ctx.user_type(tr("file", "filename", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("code", "loaded_ret_atoms", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("cover_compiled")),
+            ctx.atom_lit(a("preloaded")),
+        ]),
+    );
+    ctx.define_body(
+        &tr("code", "module_status", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("loaded")),
+            ctx.atom_lit(a("modified")),
+            ctx.atom_lit(a("not_loaded")),
+            ctx.atom_lit(a("removed")),
+        ]),
+    );
+    ctx.define_body(
+        &tr("code", "par_fun_type", 0),
+        0,
+        ctx.function(
+            vec![ctx.union(vec![
+                ctx.atom_any(),
+                ctx.tuple(vec![
+                    ctx.atom_any(),
+                    ctx.user_type(tr("file", "filename", 0), vec![]),
+                    ctx.bitstring(8, 0),
+                ]),
+            ])],
+            ctx.union(vec![
+                ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.any()]),
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+            ]),
+        ),
+    );
+    ctx.define_body(
+        &tr("code", "replace_path_ret", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("true")),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("error")),
+                ctx.union(vec![
+                    ctx.atom_lit(a("bad_directory")),
+                    ctx.atom_lit(a("bad_name")),
+                    ctx.tuple(vec![ctx.atom_lit(a("badarg")), ctx.any()]),
+                ]),
+            ]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("code", "set_path_ret", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("true")),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("error")),
+                ctx.atom_lit(a("bad_directory")),
+            ]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("dict", "dict", 0),
+        0,
+        ctx.opaque(tr("dict", "dict", 2), vec![ctx.any(), ctx.any()]),
+    );
+    ctx.define_body(&tr("dict", "segs", 2), 2, ctx.tuple_any());
+    ctx.define_body(&tr("erl_anno", "anno_term", 0), 0, ctx.any());
+    ctx.define_body(
+        &tr("erl_anno", "annotation", 0),
+        0,
+        ctx.union(vec![
+            ctx.tuple(vec![
+                ctx.atom_lit(a("file")),
+                ctx.user_type(tr("erl_anno", "filename", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("generated")),
+                ctx.user_type(tr("erl_anno", "generated", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("location")),
+                ctx.user_type(tr("erl_anno", "location", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("end_location")),
+                ctx.user_type(tr("erl_anno", "location", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("record")),
+                ctx.user_type(tr("erl_anno", "record", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("text")),
+                ctx.proper_list(ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::Value(1114111),
+                })),
+            ]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("erl_anno", "column", 0),
+        0,
+        ctx.int_range(IntRange {
+            low: IntBound::Value(1),
+            high: IntBound::PosInf,
+        }),
+    );
+    ctx.define_body(
+        &tr("erl_anno", "filename", 0),
+        0,
+        ctx.user_type(tr("file", "filename_all", 0), vec![]),
+    );
+    ctx.define_body(
+        &tr("erl_anno", "generated", 0),
+        0,
+        ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
+    );
+    ctx.define_body(
+        &tr("erl_anno", "line", 0),
+        0,
+        ctx.int_range(IntRange {
+            low: IntBound::Value(0),
+            high: IntBound::PosInf,
+        }),
+    );
+    ctx.define_body(
+        &tr("erl_anno", "location", 0),
+        0,
+        ctx.union(vec![
+            ctx.tuple(vec![
+                ctx.user_type(tr("erl_anno", "line", 0), vec![]),
+                ctx.user_type(tr("erl_anno", "column", 0), vec![]),
+            ]),
+            ctx.user_type(tr("erl_anno", "line", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("erl_anno", "record", 0),
+        0,
+        ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
+    );
+    ctx.define_body(
+        &tr("erl_anno", "text", 0),
+        0,
+        ctx.proper_list(ctx.int_range(IntRange {
+            low: IntBound::Value(0),
+            high: IntBound::Value(1114111),
+        })),
+    );
+    ctx.define_body(
+        &tr("ets", "comp_match_spec", 0),
+        0,
+        ctx.opaque(tr("ets", "compiled_match_spec", 0), vec![]),
+    );
+    ctx.define_body(
+        &tr("ets", "continuation", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("$end_of_table")),
+            ctx.tuple(vec![
+                ctx.user_type(tr("ets", "table", 0), vec![]),
+                ctx.int_range(IntRange {
+                    low: IntBound::NegInf,
+                    high: IntBound::PosInf,
+                }),
+                ctx.int_range(IntRange {
+                    low: IntBound::NegInf,
+                    high: IntBound::PosInf,
+                }),
+                ctx.opaque(tr("ets", "compiled_match_spec", 0), vec![]),
+                ctx.proper_list(ctx.any()),
+                ctx.int_range(IntRange {
+                    low: IntBound::NegInf,
+                    high: IntBound::PosInf,
+                }),
+            ]),
+            ctx.tuple(vec![
+                ctx.user_type(tr("ets", "table", 0), vec![]),
+                ctx.any(),
+                ctx.any(),
+                ctx.int_range(IntRange {
+                    low: IntBound::NegInf,
+                    high: IntBound::PosInf,
+                }),
+                ctx.opaque(tr("ets", "compiled_match_spec", 0), vec![]),
+                ctx.proper_list(ctx.any()),
+                ctx.int_range(IntRange {
+                    low: IntBound::NegInf,
+                    high: IntBound::PosInf,
+                }),
+                ctx.int_range(IntRange {
+                    low: IntBound::NegInf,
+                    high: IntBound::PosInf,
+                }),
+            ]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("ets", "match_pattern", 0),
+        0,
+        ctx.union(vec![ctx.atom_any(), ctx.tuple_any()]),
+    );
+    ctx.define_body(
+        &tr("ets", "match_spec", 0),
+        0,
+        ctx.proper_list(ctx.tuple(vec![
+            ctx.user_type(tr("ets", "match_pattern", 0), vec![]),
+            ctx.proper_list(ctx.any()),
+            ctx.proper_list(ctx.any()),
+        ])),
+    );
+    ctx.define_body(
+        &tr("ets", "tab", 0),
+        0,
+        ctx.user_type(tr("ets", "table", 0), vec![]),
+    );
+    ctx.define_body(
+        &tr("ets", "table", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_any(),
+            ctx.opaque(tr("ets", "tid", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("ets", "table_access", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("private")),
+            ctx.atom_lit(a("protected")),
+            ctx.atom_lit(a("public")),
+        ]),
+    );
+    ctx.define_body(
+        &tr("ets", "table_type", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("bag")),
+            ctx.atom_lit(a("duplicate_bag")),
+            ctx.atom_lit(a("ordered_set")),
+            ctx.atom_lit(a("set")),
+        ]),
+    );
+    ctx.define_body(
+        &tr("file", "date_time", 0),
+        0,
+        ctx.user_type(tr("calendar", "datetime", 0), vec![]),
+    );
+    ctx.define_body(
+        &tr("file", "deep_list", 0),
+        0,
+        ctx.proper_list(ctx.union(vec![
+            ctx.atom_any(),
+            ctx.int_range(IntRange {
+                low: IntBound::Value(0),
+                high: IntBound::Value(1114111),
+            }),
+            ctx.user_type(tr("file", "deep_list", 0), vec![]),
+        ])),
+    );
+    ctx.define_body(&tr("file", "delete_option", 0), 0, ctx.atom_lit(a("raw")));
+    ctx.define_body(
+        &tr("file", "fd", 0),
+        0,
+        ctx.user_type(tr("file", "file_descriptor", 0), vec![]),
+    );
+    ctx.define_body(&tr("file", "file_descriptor", 0), 0, ctx.tuple_any());
+    ctx.define_body(&tr("file", "file_info", 0), 0, ctx.tuple_any());
+    ctx.define_body(
+        &tr("file", "file_info_option", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("raw")),
+            ctx.tuple(vec![ctx.atom_lit(a("time")), ctx.atom_lit(a("local"))]),
+            ctx.tuple(vec![ctx.atom_lit(a("time")), ctx.atom_lit(a("universal"))]),
+            ctx.tuple(vec![ctx.atom_lit(a("time")), ctx.atom_lit(a("posix"))]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("file", "filename", 0),
+        0,
+        ctx.proper_list(ctx.int_range(IntRange {
+            low: IntBound::Value(0),
+            high: IntBound::Value(1114111),
+        })),
+    );
+    ctx.define_body(
+        &tr("file", "filename_all", 0),
+        0,
+        ctx.union(vec![
+            ctx.bitstring(8, 0),
+            ctx.proper_list(ctx.int_range(IntRange {
+                low: IntBound::Value(0),
+                high: IntBound::Value(1114111),
+            })),
+        ]),
+    );
+    ctx.define_body(
+        &tr("file", "io_device", 0),
+        0,
+        ctx.union(vec![
+            ctx.user_type(tr("file", "fd", 0), vec![]),
+            ctx.user_type(tr("file", "io_server", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(&tr("file", "io_server", 0), 0, ctx.pid());
+    ctx.define_body(
+        &tr("file", "location", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("bof")),
+            ctx.atom_lit(a("cur")),
+            ctx.atom_lit(a("eof")),
+            ctx.int_range(IntRange {
+                low: IntBound::NegInf,
+                high: IntBound::PosInf,
+            }),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("bof")),
+                ctx.int_range(IntRange {
+                    low: IntBound::NegInf,
+                    high: IntBound::PosInf,
+                }),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("cur")),
+                ctx.int_range(IntRange {
+                    low: IntBound::NegInf,
+                    high: IntBound::PosInf,
+                }),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("eof")),
+                ctx.int_range(IntRange {
+                    low: IntBound::NegInf,
+                    high: IntBound::PosInf,
+                }),
+            ]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("file", "mode", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("append")),
+            ctx.atom_lit(a("binary")),
+            ctx.atom_lit(a("compressed")),
+            ctx.atom_lit(a("compressed_one")),
+            ctx.atom_lit(a("delayed_write")),
+            ctx.atom_lit(a("exclusive")),
+            ctx.atom_lit(a("raw")),
+            ctx.atom_lit(a("read")),
+            ctx.atom_lit(a("read_ahead")),
+            ctx.atom_lit(a("sync")),
+            ctx.atom_lit(a("write")),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("read_ahead")),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(1),
+                    high: IntBound::PosInf,
+                }),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("encoding")),
+                ctx.user_type(tr("unicode", "encoding", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("delayed_write")),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::PosInf,
+                }),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::PosInf,
+                }),
+            ]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("file", "name", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_any(),
+            ctx.proper_list(ctx.int_range(IntRange {
+                low: IntBound::Value(0),
+                high: IntBound::Value(1114111),
+            })),
+            ctx.user_type(tr("file", "deep_list", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("file", "name_all", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_any(),
+            ctx.bitstring(8, 0),
+            ctx.proper_list(ctx.int_range(IntRange {
+                low: IntBound::Value(0),
+                high: IntBound::Value(1114111),
+            })),
+            ctx.user_type(tr("file", "deep_list", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(&tr("file", "posix", 0), 0, ctx.atom_any());
+    ctx.define_body(
+        &tr("file", "posix_file_advise", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("dont_need")),
+            ctx.atom_lit(a("no_reuse")),
+            ctx.atom_lit(a("normal")),
+            ctx.atom_lit(a("random")),
+            ctx.atom_lit(a("sequential")),
+            ctx.atom_lit(a("will_need")),
+        ]),
+    );
+    ctx.define_body(
+        &tr("file", "read_file_option", 0),
+        0,
+        ctx.atom_lit(a("raw")),
+    );
+    ctx.define_body(
+        &tr("file", "sendfile_option", 0),
+        0,
+        ctx.union(vec![
+            ctx.tuple(vec![
+                ctx.atom_lit(a("chunk_size")),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::PosInf,
+                }),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("use_threads")),
+                ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
+            ]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("filename", "basedir_opts", 0),
+        0,
+        ctx.map_with_shape(MapShape {
+            required: vec![],
+            optional: vec![
+                (
+                    ctx.atom_lit(a("author")),
+                    ctx.union(vec![
+                        ctx.bitstring(8, 0),
+                        ctx.proper_list(ctx.int_range(IntRange {
+                            low: IntBound::Value(0),
+                            high: IntBound::Value(1114111),
+                        })),
+                    ]),
+                ),
+                (
+                    ctx.atom_lit(a("os")),
+                    ctx.union(vec![
+                        ctx.atom_lit(a("darwin")),
+                        ctx.atom_lit(a("linux")),
+                        ctx.atom_lit(a("windows")),
+                    ]),
+                ),
+                (
+                    ctx.atom_lit(a("version")),
+                    ctx.union(vec![
+                        ctx.bitstring(8, 0),
+                        ctx.proper_list(ctx.int_range(IntRange {
+                            low: IntBound::Value(0),
+                            high: IntBound::Value(1114111),
+                        })),
+                    ]),
+                ),
+            ],
+            rest: None,
+        }),
+    );
+    ctx.define_body(
+        &tr("filename", "basedir_path_type", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("user_cache")),
+            ctx.atom_lit(a("user_config")),
+            ctx.atom_lit(a("user_data")),
+            ctx.atom_lit(a("user_log")),
+        ]),
+    );
+    ctx.define_body(
+        &tr("filename", "basedir_paths_type", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("site_config")),
+            ctx.atom_lit(a("site_data")),
+        ]),
+    );
+    ctx.define_body(
+        &tr("gb_sets", "gb_set_node", 1),
+        1,
+        ctx.union(vec![
+            ctx.atom_lit(a("nil")),
+            ctx.tuple(vec![ctx.param(0), ctx.any(), ctx.any()]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("gb_sets", "iter", 0),
+        0,
+        ctx.opaque(tr("gb_sets", "iter", 1), vec![ctx.any()]),
+    );
+    ctx.define_body(
+        &tr("gb_sets", "set", 0),
+        0,
+        ctx.opaque(tr("gb_sets", "set", 1), vec![ctx.any()]),
+    );
+    ctx.define_body(
+        &tr("gb_trees", "gb_tree_node", 2),
+        2,
+        ctx.union(vec![
+            ctx.atom_lit(a("nil")),
+            ctx.tuple(vec![
+                ctx.param(0),
+                ctx.param(1),
+                ctx.user_type(
+                    tr("gb_trees", "gb_tree_node", 2),
+                    vec![ctx.param(0), ctx.param(1)],
+                ),
+                ctx.user_type(
+                    tr("gb_trees", "gb_tree_node", 2),
+                    vec![ctx.param(0), ctx.param(1)],
+                ),
+            ]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("gb_trees", "iter", 0),
+        0,
+        ctx.opaque(tr("gb_trees", "iter", 2), vec![ctx.any(), ctx.any()]),
+    );
+    ctx.define_body(
+        &tr("gb_trees", "tree", 0),
+        0,
+        ctx.opaque(tr("gb_trees", "tree", 2), vec![ctx.any(), ctx.any()]),
+    );
+    ctx.define_body(&tr("gen_event", "add_handler_ret", 0), 0, ctx.any());
+    ctx.define_body(
+        &tr("gen_event", "debug_flag", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("debug")),
+            ctx.atom_lit(a("log")),
+            ctx.atom_lit(a("statistics")),
+            ctx.atom_lit(a("trace")),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("logfile")),
+                ctx.proper_list(ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::Value(1114111),
+                })),
+            ]),
+        ]),
+    );
+    ctx.define_body(&tr("gen_event", "del_handler_ret", 0), 0, ctx.any());
+    ctx.define_body(
+        &tr("gen_event", "emgr_name", 0),
+        0,
+        ctx.union(vec![
+            ctx.tuple(vec![ctx.atom_lit(a("local")), ctx.atom_any()]),
+            ctx.tuple(vec![ctx.atom_lit(a("global")), ctx.any()]),
+            ctx.tuple(vec![ctx.atom_lit(a("via")), ctx.atom_any(), ctx.any()]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("gen_event", "emgr_ref", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_any(),
+            ctx.tuple(vec![ctx.atom_any(), ctx.atom_any()]),
+            ctx.tuple(vec![ctx.atom_lit(a("global")), ctx.any()]),
+            ctx.tuple(vec![ctx.atom_lit(a("via")), ctx.atom_any(), ctx.any()]),
+            ctx.pid(),
+        ]),
+    );
+    ctx.define_body(
+        &tr("gen_event", "format_status", 0),
+        0,
+        ctx.map_with_shape(MapShape {
+            required: vec![],
+            optional: vec![
+                (ctx.atom_lit(a("state")), ctx.any()),
+                (ctx.atom_lit(a("message")), ctx.any()),
+                (ctx.atom_lit(a("reason")), ctx.any()),
+                (
+                    ctx.atom_lit(a("log")),
+                    ctx.proper_list(ctx.user_type(tr("sys", "system_event", 0), vec![])),
+                ),
+            ],
+            rest: None,
+        }),
+    );
+    ctx.define_body(
+        &tr("gen_event", "handler", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_any(),
+            ctx.tuple(vec![ctx.atom_any(), ctx.any()]),
+        ]),
+    );
+    ctx.define_body(&tr("gen_event", "handler_args", 0), 0, ctx.any());
+    ctx.define_body(
+        &tr("gen_event", "options", 0),
+        0,
+        ctx.proper_list(ctx.union(vec![
+            ctx.tuple(vec![
+                ctx.atom_lit(a("timeout")),
+                ctx.union(vec![
+                    ctx.atom_lit(a("infinity")),
+                    ctx.int_range(IntRange {
+                        low: IntBound::Value(0),
+                        high: IntBound::PosInf,
+                    }),
+                ]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("debug")),
+                ctx.proper_list(ctx.user_type(tr("gen_event", "debug_flag", 0), vec![])),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("spawn_opt")),
+                ctx.proper_list(ctx.user_type(tr("proc_lib", "start_spawn_option", 0), vec![])),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("hibernate_after")),
+                ctx.union(vec![
+                    ctx.atom_lit(a("infinity")),
+                    ctx.int_range(IntRange {
+                        low: IntBound::Value(0),
+                        high: IntBound::PosInf,
+                    }),
+                ]),
+            ]),
+        ])),
+    );
+    ctx.define_body(
+        &tr("gen_event", "response_timeout", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("infinity")),
+            ctx.int_range(IntRange {
+                low: IntBound::Value(0),
+                high: IntBound::PosInf,
+            }),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("abs")),
+                ctx.int_range(IntRange {
+                    low: IntBound::NegInf,
+                    high: IntBound::PosInf,
+                }),
+            ]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("gen_event", "start_mon_ret", 0),
+        0,
+        ctx.union(vec![
+            ctx.tuple(vec![
+                ctx.atom_lit(a("ok")),
+                ctx.tuple(vec![ctx.pid(), ctx.reference()]),
+            ]),
+            ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("gen_event", "start_ret", 0),
+        0,
+        ctx.union(vec![
+            ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.pid()]),
+            ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("gen_server", "action", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("hibernate")),
+            ctx.atom_lit(a("infinity")),
+            ctx.int_range(IntRange {
+                low: IntBound::Value(0),
+                high: IntBound::PosInf,
+            }),
+            ctx.tuple(vec![ctx.atom_lit(a("continue")), ctx.any()]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("timeout")),
+                ctx.union(vec![
+                    ctx.atom_lit(a("infinity")),
+                    ctx.int_range(IntRange {
+                        low: IntBound::Value(0),
+                        high: IntBound::PosInf,
+                    }),
+                ]),
+                ctx.any(),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("hibernate")),
+                ctx.union(vec![
+                    ctx.atom_lit(a("infinity")),
+                    ctx.int_range(IntRange {
+                        low: IntBound::Value(0),
+                        high: IntBound::PosInf,
+                    }),
+                ]),
+                ctx.any(),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("timeout")),
+                ctx.union(vec![
+                    ctx.atom_lit(a("infinity")),
+                    ctx.int_range(IntRange {
+                        low: IntBound::Value(0),
+                        high: IntBound::PosInf,
+                    }),
+                ]),
+                ctx.any(),
+                ctx.union(vec![
+                    ctx.proper_list(ctx.user_type(tr("gen_server", "timeout_option", 0), vec![])),
+                    ctx.user_type(tr("gen_server", "timeout_option", 0), vec![]),
+                ]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("hibernate")),
+                ctx.union(vec![
+                    ctx.atom_lit(a("infinity")),
+                    ctx.int_range(IntRange {
+                        low: IntBound::Value(0),
+                        high: IntBound::PosInf,
+                    }),
+                ]),
+                ctx.any(),
+                ctx.union(vec![
+                    ctx.proper_list(ctx.user_type(tr("gen_server", "timeout_option", 0), vec![])),
+                    ctx.user_type(tr("gen_server", "timeout_option", 0), vec![]),
+                ]),
+            ]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("gen_server", "enter_loop_opt", 0),
+        0,
+        ctx.union(vec![
+            ctx.tuple(vec![
+                ctx.atom_lit(a("debug")),
+                ctx.proper_list(ctx.user_type(tr("sys", "debug_option", 0), vec![])),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("hibernate_after")),
+                ctx.union(vec![
+                    ctx.atom_lit(a("infinity")),
+                    ctx.int_range(IntRange {
+                        low: IntBound::Value(0),
+                        high: IntBound::PosInf,
+                    }),
+                ]),
+            ]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("gen_server", "format_status", 0),
+        0,
+        ctx.map_with_shape(MapShape {
+            required: vec![],
+            optional: vec![
+                (ctx.atom_lit(a("state")), ctx.any()),
+                (ctx.atom_lit(a("message")), ctx.any()),
+                (ctx.atom_lit(a("reason")), ctx.any()),
+                (
+                    ctx.atom_lit(a("log")),
+                    ctx.proper_list(ctx.user_type(tr("sys", "system_event", 0), vec![])),
+                ),
+            ],
+            rest: None,
+        }),
+    );
+    ctx.define_body(
+        &tr("gen_server", "from", 0),
+        0,
+        ctx.tuple(vec![
+            ctx.pid(),
+            ctx.opaque(tr("gen_server", "reply_tag", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("gen_server", "response_timeout", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("infinity")),
+            ctx.int_range(IntRange {
+                low: IntBound::Value(0),
+                high: IntBound::PosInf,
+            }),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("abs")),
+                ctx.int_range(IntRange {
+                    low: IntBound::NegInf,
+                    high: IntBound::PosInf,
+                }),
+            ]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("gen_server", "server_name", 0),
+        0,
+        ctx.union(vec![
+            ctx.tuple(vec![ctx.atom_lit(a("local")), ctx.atom_any()]),
+            ctx.tuple(vec![ctx.atom_lit(a("global")), ctx.any()]),
+            ctx.tuple(vec![ctx.atom_lit(a("via")), ctx.atom_any(), ctx.any()]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("gen_server", "server_ref", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_any(),
+            ctx.tuple(vec![ctx.atom_any(), ctx.atom_any()]),
+            ctx.tuple(vec![ctx.atom_lit(a("global")), ctx.any()]),
+            ctx.tuple(vec![ctx.atom_lit(a("via")), ctx.atom_any(), ctx.any()]),
+            ctx.pid(),
+        ]),
+    );
+    ctx.define_body(
+        &tr("gen_server", "start_mon_ret", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("ignore")),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("ok")),
+                ctx.tuple(vec![ctx.pid(), ctx.reference()]),
+            ]),
+            ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("gen_server", "start_opt", 0),
+        0,
+        ctx.union(vec![
+            ctx.tuple(vec![
+                ctx.atom_lit(a("timeout")),
+                ctx.union(vec![
+                    ctx.atom_lit(a("infinity")),
+                    ctx.int_range(IntRange {
+                        low: IntBound::Value(0),
+                        high: IntBound::PosInf,
+                    }),
+                ]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("spawn_opt")),
+                ctx.proper_list(ctx.user_type(tr("proc_lib", "start_spawn_option", 0), vec![])),
+            ]),
+            ctx.user_type(tr("gen_server", "enter_loop_opt", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("gen_server", "start_ret", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("ignore")),
+            ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.pid()]),
+            ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("gen_server", "timeout_option", 0),
+        0,
+        ctx.tuple(vec![
+            ctx.atom_lit(a("abs")),
+            ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("gen_statem", "action", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("pop_callback_module")),
+            ctx.atom_lit(a("postpone")),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("postpone")),
+                ctx.user_type(tr("gen_statem", "postpone", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("change_callback_module")),
+                ctx.atom_any(),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("push_callback_module")),
+                ctx.atom_any(),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("next_event")),
+                ctx.user_type(tr("gen_statem", "event_type", 0), vec![]),
+                ctx.user_type(tr("gen_statem", "event_content", 0), vec![]),
+            ]),
+            ctx.user_type(tr("gen_statem", "enter_action", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("gen_statem", "callback_mode", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("handle_event_function")),
+            ctx.atom_lit(a("state_functions")),
+        ]),
+    );
+    ctx.define_body(
+        &tr("gen_statem", "callback_mode_result", 0),
+        0,
+        ctx.union(vec![
+            ctx.proper_list(ctx.union(vec![
+                ctx.user_type(tr("gen_statem", "callback_mode", 0), vec![]),
+                ctx.user_type(tr("gen_statem", "state_enter", 0), vec![]),
+            ])),
+            ctx.user_type(tr("gen_statem", "callback_mode", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(&tr("gen_statem", "data", 0), 0, ctx.any());
+    ctx.define_body(
+        &tr("gen_statem", "enter_action", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("hibernate")),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("hibernate")),
+                ctx.user_type(tr("gen_statem", "hibernate", 0), vec![]),
+            ]),
+            ctx.user_type(tr("gen_statem", "reply_action", 0), vec![]),
+            ctx.user_type(tr("gen_statem", "timeout_action", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("gen_statem", "enter_loop_opt", 0),
+        0,
+        ctx.union(vec![
+            ctx.tuple(vec![
+                ctx.atom_lit(a("debug")),
+                ctx.proper_list(ctx.user_type(tr("sys", "debug_option", 0), vec![])),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("hibernate_after")),
+                ctx.union(vec![
+                    ctx.atom_lit(a("infinity")),
+                    ctx.int_range(IntRange {
+                        low: IntBound::Value(0),
+                        high: IntBound::PosInf,
+                    }),
+                ]),
+            ]),
+        ]),
+    );
+    ctx.define_body(&tr("gen_statem", "event_content", 0), 0, ctx.any());
+    ctx.define_body(
+        &tr("gen_statem", "event_handler_result", 1),
+        1,
+        ctx.user_type(
+            tr("gen_statem", "event_handler_result", 2),
+            vec![ctx.param(0), ctx.any()],
+        ),
+    );
+    ctx.define_body(
+        &tr("gen_statem", "event_handler_result", 2),
+        2,
+        ctx.union(vec![
+            ctx.tuple(vec![
+                ctx.atom_lit(a("next_state")),
+                ctx.param(0),
+                ctx.param(1),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("next_state")),
+                ctx.param(0),
+                ctx.param(1),
+                ctx.union(vec![
+                    ctx.proper_list(ctx.user_type(tr("gen_statem", "action", 0), vec![])),
+                    ctx.user_type(tr("gen_statem", "action", 0), vec![]),
+                ]),
+            ]),
+            ctx.user_type(
+                tr("gen_statem", "state_callback_result", 2),
+                vec![
+                    ctx.user_type(tr("gen_statem", "action", 0), vec![]),
+                    ctx.param(1),
+                ],
+            ),
+        ]),
+    );
+    ctx.define_body(
+        &tr("gen_statem", "event_timeout", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("infinity")),
+            ctx.int_range(IntRange {
+                low: IntBound::NegInf,
+                high: IntBound::PosInf,
+            }),
+            ctx.int_range(IntRange {
+                low: IntBound::Value(0),
+                high: IntBound::PosInf,
+            }),
+        ]),
+    );
+    ctx.define_body(
+        &tr("gen_statem", "event_type", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("internal")),
+            ctx.user_type(tr("gen_statem", "external_event_type", 0), vec![]),
+            ctx.user_type(tr("gen_statem", "timeout_event_type", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("gen_statem", "external_event_type", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("cast")),
+            ctx.atom_lit(a("info")),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("call")),
+                ctx.user_type(tr("gen_statem", "from", 0), vec![]),
+            ]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("gen_statem", "format_status", 0),
+        0,
+        ctx.map_with_shape(MapShape {
+            required: vec![],
+            optional: vec![
+                (
+                    ctx.atom_lit(a("state")),
+                    ctx.user_type(tr("gen_statem", "state", 0), vec![]),
+                ),
+                (
+                    ctx.atom_lit(a("data")),
+                    ctx.user_type(tr("gen_statem", "data", 0), vec![]),
+                ),
+                (ctx.atom_lit(a("reason")), ctx.any()),
+                (
+                    ctx.atom_lit(a("queue")),
+                    ctx.proper_list(ctx.tuple(vec![
+                        ctx.user_type(tr("gen_statem", "event_type", 0), vec![]),
+                        ctx.user_type(tr("gen_statem", "event_content", 0), vec![]),
+                    ])),
+                ),
+                (
+                    ctx.atom_lit(a("postponed")),
+                    ctx.proper_list(ctx.tuple(vec![
+                        ctx.user_type(tr("gen_statem", "event_type", 0), vec![]),
+                        ctx.user_type(tr("gen_statem", "event_content", 0), vec![]),
+                    ])),
+                ),
+                (
+                    ctx.atom_lit(a("timeouts")),
+                    ctx.proper_list(ctx.tuple(vec![
+                        ctx.user_type(tr("gen_statem", "timeout_event_type", 0), vec![]),
+                        ctx.user_type(tr("gen_statem", "event_content", 0), vec![]),
+                    ])),
+                ),
+                (
+                    ctx.atom_lit(a("log")),
+                    ctx.proper_list(ctx.user_type(tr("sys", "system_event", 0), vec![])),
+                ),
+            ],
+            rest: None,
+        }),
+    );
+    ctx.define_body(
+        &tr("gen_statem", "from", 0),
+        0,
+        ctx.tuple(vec![
+            ctx.pid(),
+            ctx.opaque(tr("gen_statem", "reply_tag", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("gen_statem", "generic_timeout", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("infinity")),
+            ctx.int_range(IntRange {
+                low: IntBound::NegInf,
+                high: IntBound::PosInf,
+            }),
+            ctx.int_range(IntRange {
+                low: IntBound::Value(0),
+                high: IntBound::PosInf,
+            }),
+        ]),
+    );
+    ctx.define_body(
+        &tr("gen_statem", "handle_event_fun", 0),
+        0,
+        ctx.function(
+            vec![
+                ctx.union(vec![
+                    ctx.atom_lit(a("enter")),
+                    ctx.user_type(tr("gen_statem", "event_type", 0), vec![]),
+                ]),
+                ctx.union(vec![
+                    ctx.user_type(tr("gen_statem", "event_content", 0), vec![]),
+                    ctx.user_type(tr("gen_statem", "state", 0), vec![]),
+                ]),
+                ctx.user_type(tr("gen_statem", "state", 0), vec![]),
+                ctx.user_type(tr("gen_statem", "data", 0), vec![]),
+            ],
+            ctx.any(),
+        ),
+    );
+    ctx.define_body(
+        &tr("gen_statem", "handle_event_result", 0),
+        0,
+        ctx.user_type(
+            tr("gen_statem", "event_handler_result", 1),
+            vec![ctx.user_type(tr("gen_statem", "state", 0), vec![])],
+        ),
+    );
+    ctx.define_body(
+        &tr("gen_statem", "hibernate", 0),
+        0,
+        ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
+    );
+    ctx.define_body(
+        &tr("gen_statem", "init_result", 1),
+        1,
+        ctx.user_type(
+            tr("gen_statem", "init_result", 2),
+            vec![ctx.param(0), ctx.any()],
+        ),
+    );
+    ctx.define_body(
+        &tr("gen_statem", "init_result", 2),
+        2,
+        ctx.union(vec![
+            ctx.atom_lit(a("ignore")),
+            ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+            ctx.tuple(vec![ctx.atom_lit(a("stop")), ctx.any()]),
+            ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.param(0), ctx.param(1)]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("ok")),
+                ctx.param(0),
+                ctx.param(1),
+                ctx.union(vec![
+                    ctx.proper_list(ctx.user_type(tr("gen_statem", "action", 0), vec![])),
+                    ctx.user_type(tr("gen_statem", "action", 0), vec![]),
+                ]),
+            ]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("gen_statem", "postpone", 0),
+        0,
+        ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
+    );
+    ctx.define_body(
+        &tr("gen_statem", "reply_action", 0),
+        0,
+        ctx.tuple(vec![
+            ctx.atom_lit(a("reply")),
+            ctx.user_type(tr("gen_statem", "from", 0), vec![]),
+            ctx.any(),
+        ]),
+    );
+    ctx.define_body(
+        &tr("gen_statem", "response_timeout", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("infinity")),
+            ctx.int_range(IntRange {
+                low: IntBound::Value(0),
+                high: IntBound::PosInf,
+            }),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("abs")),
+                ctx.int_range(IntRange {
+                    low: IntBound::NegInf,
+                    high: IntBound::PosInf,
+                }),
+            ]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("gen_statem", "server_name", 0),
+        0,
+        ctx.union(vec![
+            ctx.tuple(vec![ctx.atom_lit(a("local")), ctx.atom_any()]),
+            ctx.tuple(vec![ctx.atom_lit(a("global")), ctx.any()]),
+            ctx.tuple(vec![ctx.atom_lit(a("via")), ctx.atom_any(), ctx.any()]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("gen_statem", "server_ref", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_any(),
+            ctx.tuple(vec![ctx.atom_any(), ctx.atom_any()]),
+            ctx.tuple(vec![ctx.atom_lit(a("global")), ctx.any()]),
+            ctx.tuple(vec![ctx.atom_lit(a("via")), ctx.atom_any(), ctx.any()]),
+            ctx.pid(),
+        ]),
+    );
+    ctx.define_body(
+        &tr("gen_statem", "start_mon_ret", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("ignore")),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("ok")),
+                ctx.tuple(vec![ctx.pid(), ctx.reference()]),
+            ]),
+            ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("gen_statem", "start_opt", 0),
+        0,
+        ctx.union(vec![
+            ctx.tuple(vec![
+                ctx.atom_lit(a("timeout")),
+                ctx.union(vec![
+                    ctx.atom_lit(a("infinity")),
+                    ctx.int_range(IntRange {
+                        low: IntBound::Value(0),
+                        high: IntBound::PosInf,
+                    }),
+                ]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("spawn_opt")),
+                ctx.proper_list(ctx.user_type(tr("proc_lib", "start_spawn_option", 0), vec![])),
+            ]),
+            ctx.user_type(tr("gen_statem", "enter_loop_opt", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("gen_statem", "start_ret", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("ignore")),
+            ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.pid()]),
+            ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+        ]),
+    );
+    ctx.define_body(&tr("gen_statem", "state", 0), 0, ctx.any());
+    ctx.define_body(
+        &tr("gen_statem", "state_callback_result", 2),
+        2,
+        ctx.union(vec![
+            ctx.atom_lit(a("keep_state_and_data")),
+            ctx.atom_lit(a("repeat_state_and_data")),
+            ctx.atom_lit(a("stop")),
+            ctx.tuple(vec![ctx.atom_lit(a("stop")), ctx.any()]),
+            ctx.tuple(vec![ctx.atom_lit(a("keep_state")), ctx.param(1)]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("keep_state_and_data")),
+                ctx.union(vec![ctx.proper_list(ctx.param(0)), ctx.param(0)]),
+            ]),
+            ctx.tuple(vec![ctx.atom_lit(a("repeat_state")), ctx.param(1)]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("repeat_state_and_data")),
+                ctx.union(vec![ctx.proper_list(ctx.param(0)), ctx.param(0)]),
+            ]),
+            ctx.tuple(vec![ctx.atom_lit(a("stop")), ctx.any(), ctx.param(1)]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("keep_state")),
+                ctx.param(1),
+                ctx.union(vec![ctx.proper_list(ctx.param(0)), ctx.param(0)]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("repeat_state")),
+                ctx.param(1),
+                ctx.union(vec![ctx.proper_list(ctx.param(0)), ctx.param(0)]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("stop_and_reply")),
+                ctx.any(),
+                ctx.union(vec![
+                    ctx.proper_list(ctx.user_type(tr("gen_statem", "reply_action", 0), vec![])),
+                    ctx.user_type(tr("gen_statem", "reply_action", 0), vec![]),
+                ]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("stop_and_reply")),
+                ctx.any(),
+                ctx.union(vec![
+                    ctx.proper_list(ctx.user_type(tr("gen_statem", "reply_action", 0), vec![])),
+                    ctx.user_type(tr("gen_statem", "reply_action", 0), vec![]),
+                ]),
+                ctx.param(1),
+            ]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("gen_statem", "state_enter", 0),
+        0,
+        ctx.atom_lit(a("state_enter")),
+    );
+    ctx.define_body(
+        &tr("gen_statem", "state_enter_result", 1),
+        1,
+        ctx.user_type(
+            tr("gen_statem", "state_enter_result", 2),
+            vec![ctx.param(0), ctx.any()],
+        ),
+    );
+    ctx.define_body(
+        &tr("gen_statem", "state_enter_result", 2),
+        2,
+        ctx.union(vec![
+            ctx.tuple(vec![
+                ctx.atom_lit(a("next_state")),
+                ctx.param(0),
+                ctx.param(1),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("next_state")),
+                ctx.param(0),
+                ctx.param(1),
+                ctx.union(vec![
+                    ctx.proper_list(ctx.user_type(tr("gen_statem", "enter_action", 0), vec![])),
+                    ctx.user_type(tr("gen_statem", "enter_action", 0), vec![]),
+                ]),
+            ]),
+            ctx.user_type(
+                tr("gen_statem", "state_callback_result", 2),
+                vec![
+                    ctx.user_type(tr("gen_statem", "enter_action", 0), vec![]),
+                    ctx.param(1),
+                ],
+            ),
+        ]),
+    );
+    ctx.define_body(
+        &tr("gen_statem", "state_function_result", 0),
+        0,
+        ctx.user_type(
+            tr("gen_statem", "event_handler_result", 1),
+            vec![ctx.user_type(tr("gen_statem", "state_name", 0), vec![])],
+        ),
+    );
+    ctx.define_body(&tr("gen_statem", "state_name", 0), 0, ctx.atom_any());
+    ctx.define_body(
+        &tr("gen_statem", "state_timeout", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("infinity")),
+            ctx.int_range(IntRange {
+                low: IntBound::NegInf,
+                high: IntBound::PosInf,
+            }),
+            ctx.int_range(IntRange {
+                low: IntBound::Value(0),
+                high: IntBound::PosInf,
+            }),
+        ]),
+    );
+    ctx.define_body(
+        &tr("gen_statem", "timeout_action", 0),
+        0,
+        ctx.union(vec![
+            ctx.tuple(vec![
+                ctx.atom_lit(a("timeout")),
+                ctx.user_type(tr("gen_statem", "event_timeout", 0), vec![]),
+                ctx.user_type(tr("gen_statem", "event_content", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.tuple(vec![ctx.atom_lit(a("timeout")), ctx.any()]),
+                ctx.user_type(tr("gen_statem", "generic_timeout", 0), vec![]),
+                ctx.user_type(tr("gen_statem", "event_content", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("state_timeout")),
+                ctx.user_type(tr("gen_statem", "state_timeout", 0), vec![]),
+                ctx.user_type(tr("gen_statem", "event_content", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("timeout")),
+                ctx.user_type(tr("gen_statem", "event_timeout", 0), vec![]),
+                ctx.user_type(tr("gen_statem", "event_content", 0), vec![]),
+                ctx.union(vec![
+                    ctx.proper_list(ctx.user_type(tr("gen_statem", "timeout_option", 0), vec![])),
+                    ctx.user_type(tr("gen_statem", "timeout_option", 0), vec![]),
+                ]),
+            ]),
+            ctx.tuple(vec![
+                ctx.tuple(vec![ctx.atom_lit(a("timeout")), ctx.any()]),
+                ctx.user_type(tr("gen_statem", "generic_timeout", 0), vec![]),
+                ctx.user_type(tr("gen_statem", "event_content", 0), vec![]),
+                ctx.union(vec![
+                    ctx.proper_list(ctx.user_type(tr("gen_statem", "timeout_option", 0), vec![])),
+                    ctx.user_type(tr("gen_statem", "timeout_option", 0), vec![]),
+                ]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("state_timeout")),
+                ctx.user_type(tr("gen_statem", "state_timeout", 0), vec![]),
+                ctx.user_type(tr("gen_statem", "event_content", 0), vec![]),
+                ctx.union(vec![
+                    ctx.proper_list(ctx.user_type(tr("gen_statem", "timeout_option", 0), vec![])),
+                    ctx.user_type(tr("gen_statem", "timeout_option", 0), vec![]),
+                ]),
+            ]),
+            ctx.user_type(tr("gen_statem", "event_timeout", 0), vec![]),
+            ctx.user_type(tr("gen_statem", "timeout_cancel_action", 0), vec![]),
+            ctx.user_type(tr("gen_statem", "timeout_update_action", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("gen_statem", "timeout_cancel_action", 0),
+        0,
+        ctx.union(vec![
+            ctx.tuple(vec![ctx.atom_lit(a("timeout")), ctx.atom_lit(a("cancel"))]),
+            ctx.tuple(vec![
+                ctx.tuple(vec![ctx.atom_lit(a("timeout")), ctx.any()]),
+                ctx.atom_lit(a("cancel")),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("state_timeout")),
+                ctx.atom_lit(a("cancel")),
+            ]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("gen_statem", "timeout_event_type", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("state_timeout")),
+            ctx.atom_lit(a("timeout")),
+            ctx.tuple(vec![ctx.atom_lit(a("timeout")), ctx.any()]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("gen_statem", "timeout_option", 0),
+        0,
+        ctx.tuple(vec![
+            ctx.atom_lit(a("abs")),
+            ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("gen_statem", "timeout_update_action", 0),
+        0,
+        ctx.union(vec![
+            ctx.tuple(vec![
+                ctx.atom_lit(a("timeout")),
+                ctx.atom_lit(a("update")),
+                ctx.user_type(tr("gen_statem", "event_content", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.tuple(vec![ctx.atom_lit(a("timeout")), ctx.any()]),
+                ctx.atom_lit(a("update")),
+                ctx.user_type(tr("gen_statem", "event_content", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("state_timeout")),
+                ctx.atom_lit(a("update")),
+                ctx.user_type(tr("gen_statem", "event_content", 0), vec![]),
+            ]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("gen_statem", "transition_option", 0),
+        0,
+        ctx.union(vec![
+            ctx.user_type(tr("gen_statem", "event_timeout", 0), vec![]),
+            ctx.user_type(tr("gen_statem", "generic_timeout", 0), vec![]),
+            ctx.user_type(tr("gen_statem", "hibernate", 0), vec![]),
+            ctx.user_type(tr("gen_statem", "postpone", 0), vec![]),
+            ctx.user_type(tr("gen_statem", "state_timeout", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("inet", "address_family", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("inet")),
+            ctx.atom_lit(a("inet6")),
+            ctx.atom_lit(a("local")),
+        ]),
+    );
+    ctx.define_body(
+        &tr("inet", "ancillary_data", 0),
+        0,
+        ctx.proper_list(ctx.union(vec![
+            ctx.tuple(vec![
+                ctx.atom_lit(a("tos")),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::Value(255),
+                }),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("tclass")),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::Value(255),
+                }),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("ttl")),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::Value(255),
+                }),
+            ]),
+        ])),
+    );
+    ctx.define_body(
+        &tr("inet", "ether_address", 0),
+        0,
+        ctx.proper_list(ctx.int_range(IntRange {
+            low: IntBound::Value(0),
+            high: IntBound::Value(255),
+        })),
+    );
+    ctx.define_body(
+        &tr("inet", "family_address", 0),
+        0,
+        ctx.union(vec![
+            ctx.user_type(tr("inet", "inet6_address", 0), vec![]),
+            ctx.user_type(tr("inet", "inet_address", 0), vec![]),
+            ctx.user_type(tr("inet", "local_address", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("inet", "getifaddrs_ifopts", 0),
+        0,
+        ctx.proper_list(ctx.union(vec![
+            ctx.tuple(vec![
+                ctx.atom_lit(a("flags")),
+                ctx.proper_list(ctx.union(vec![
+                    ctx.atom_lit(a("broadcast")),
+                    ctx.atom_lit(a("loopback")),
+                    ctx.atom_lit(a("multicast")),
+                    ctx.atom_lit(a("pointtopoint")),
+                    ctx.atom_lit(a("running")),
+                    ctx.atom_lit(a("up")),
+                ])),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("addr")),
+                ctx.user_type(tr("inet", "ip_address", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("netmask")),
+                ctx.user_type(tr("inet", "ip_address", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("broadaddr")),
+                ctx.user_type(tr("inet", "ip_address", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("dstaddr")),
+                ctx.user_type(tr("inet", "ip_address", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("hwaddr")),
+                ctx.proper_list(ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::Value(255),
+                })),
+            ]),
+        ])),
+    );
+    ctx.define_body(&tr("inet", "hostent", 0), 0, ctx.tuple_any());
+    ctx.define_body(
+        &tr("inet", "hostname", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_any(),
+            ctx.proper_list(ctx.int_range(IntRange {
+                low: IntBound::Value(0),
+                high: IntBound::Value(1114111),
+            })),
+        ]),
+    );
+    ctx.define_body(
+        &tr("inet", "i_option", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("foreign_address")),
+            ctx.atom_lit(a("local_address")),
+            ctx.atom_lit(a("module")),
+            ctx.atom_lit(a("owner")),
+            ctx.atom_lit(a("port")),
+            ctx.atom_lit(a("recv")),
+            ctx.atom_lit(a("sent")),
+            ctx.atom_lit(a("state")),
+            ctx.atom_lit(a("type")),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("local_address")),
+                ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("foreign_address")),
+                ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
+            ]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("inet", "if_getopt", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("addr")),
+            ctx.atom_lit(a("broadaddr")),
+            ctx.atom_lit(a("dstaddr")),
+            ctx.atom_lit(a("flags")),
+            ctx.atom_lit(a("hwaddr")),
+            ctx.atom_lit(a("mtu")),
+            ctx.atom_lit(a("netmask")),
+        ]),
+    );
+    ctx.define_body(
+        &tr("inet", "if_getopt_result", 0),
+        0,
+        ctx.union(vec![
+            ctx.tuple(vec![
+                ctx.atom_lit(a("flags")),
+                ctx.proper_list(ctx.union(vec![
+                    ctx.atom_lit(a("broadcast")),
+                    ctx.atom_lit(a("down")),
+                    ctx.atom_lit(a("loopback")),
+                    ctx.atom_lit(a("multicast")),
+                    ctx.atom_lit(a("no_broadcast")),
+                    ctx.atom_lit(a("no_pointtopoint")),
+                    ctx.atom_lit(a("pointtopoint")),
+                    ctx.atom_lit(a("running")),
+                    ctx.atom_lit(a("up")),
+                ])),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("addr")),
+                ctx.user_type(tr("inet", "ip_address", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("netmask")),
+                ctx.user_type(tr("inet", "ip_address", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("broadaddr")),
+                ctx.user_type(tr("inet", "ip_address", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("dstaddr")),
+                ctx.user_type(tr("inet", "ip_address", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("hwaddr")),
+                ctx.user_type(tr("inet", "ether_address", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("mtu")),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::PosInf,
+                }),
+            ]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("inet", "if_setopt", 0),
+        0,
+        ctx.union(vec![
+            ctx.tuple(vec![
+                ctx.atom_lit(a("flags")),
+                ctx.proper_list(ctx.union(vec![
+                    ctx.atom_lit(a("broadcast")),
+                    ctx.atom_lit(a("down")),
+                    ctx.atom_lit(a("multicast")),
+                    ctx.atom_lit(a("no_broadcast")),
+                    ctx.atom_lit(a("no_pointtopoint")),
+                    ctx.atom_lit(a("pointtopoint")),
+                    ctx.atom_lit(a("running")),
+                    ctx.atom_lit(a("up")),
+                ])),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("addr")),
+                ctx.user_type(tr("inet", "ip_address", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("netmask")),
+                ctx.user_type(tr("inet", "ip_address", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("broadaddr")),
+                ctx.user_type(tr("inet", "ip_address", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("dstaddr")),
+                ctx.user_type(tr("inet", "ip_address", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("hwaddr")),
+                ctx.user_type(tr("inet", "ether_address", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("mtu")),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::PosInf,
+                }),
+            ]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("inet", "inet6_address", 0),
+        0,
+        ctx.tuple(vec![
+            ctx.atom_lit(a("inet6")),
+            ctx.tuple(vec![
+                ctx.union(vec![
+                    ctx.atom_lit(a("any")),
+                    ctx.atom_lit(a("loopback")),
+                    ctx.user_type(tr("inet", "ip6_address", 0), vec![]),
+                ]),
+                ctx.user_type(tr("inet", "port_number", 0), vec![]),
+            ]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("inet", "inet_address", 0),
+        0,
+        ctx.tuple(vec![
+            ctx.atom_lit(a("inet")),
+            ctx.tuple(vec![
+                ctx.union(vec![
+                    ctx.atom_lit(a("any")),
+                    ctx.atom_lit(a("loopback")),
+                    ctx.user_type(tr("inet", "ip4_address", 0), vec![]),
+                ]),
+                ctx.user_type(tr("inet", "port_number", 0), vec![]),
+            ]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("inet", "inet_backend", 0),
+        0,
+        ctx.tuple(vec![
+            ctx.atom_lit(a("inet_backend")),
+            ctx.union(vec![ctx.atom_lit(a("inet")), ctx.atom_lit(a("socket"))]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("inet", "ip4_address", 0),
+        0,
+        ctx.tuple(vec![
+            ctx.int_range(IntRange {
+                low: IntBound::Value(0),
+                high: IntBound::Value(255),
+            }),
+            ctx.int_range(IntRange {
+                low: IntBound::Value(0),
+                high: IntBound::Value(255),
+            }),
+            ctx.int_range(IntRange {
+                low: IntBound::Value(0),
+                high: IntBound::Value(255),
+            }),
+            ctx.int_range(IntRange {
+                low: IntBound::Value(0),
+                high: IntBound::Value(255),
+            }),
+        ]),
+    );
+    ctx.define_body(
+        &tr("inet", "ip6_address", 0),
+        0,
+        ctx.tuple(vec![
+            ctx.int_range(IntRange {
+                low: IntBound::Value(0),
+                high: IntBound::Value(65535),
+            }),
+            ctx.int_range(IntRange {
+                low: IntBound::Value(0),
+                high: IntBound::Value(65535),
+            }),
+            ctx.int_range(IntRange {
+                low: IntBound::Value(0),
+                high: IntBound::Value(65535),
+            }),
+            ctx.int_range(IntRange {
+                low: IntBound::Value(0),
+                high: IntBound::Value(65535),
+            }),
+            ctx.int_range(IntRange {
+                low: IntBound::Value(0),
+                high: IntBound::Value(65535),
+            }),
+            ctx.int_range(IntRange {
+                low: IntBound::Value(0),
+                high: IntBound::Value(65535),
+            }),
+            ctx.int_range(IntRange {
+                low: IntBound::Value(0),
+                high: IntBound::Value(65535),
+            }),
+            ctx.int_range(IntRange {
+                low: IntBound::Value(0),
+                high: IntBound::Value(65535),
+            }),
+        ]),
+    );
+    ctx.define_body(
+        &tr("inet", "ip_address", 0),
+        0,
+        ctx.union(vec![
+            ctx.user_type(tr("inet", "ip4_address", 0), vec![]),
+            ctx.user_type(tr("inet", "ip6_address", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("inet", "local_address", 0),
+        0,
+        ctx.tuple(vec![
+            ctx.atom_lit(a("local")),
+            ctx.union(vec![
+                ctx.bitstring(8, 0),
+                ctx.proper_list(ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::Value(1114111),
+                })),
+            ]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("inet", "module_socket", 0),
+        0,
+        ctx.tuple(vec![ctx.atom_lit(a("$inet")), ctx.atom_any(), ctx.any()]),
+    );
+    ctx.define_body(
+        &tr("inet", "port_number", 0),
+        0,
+        ctx.int_range(IntRange {
+            low: IntBound::Value(0),
+            high: IntBound::Value(65535),
+        }),
+    );
+    ctx.define_body(
+        &tr("inet", "posix", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("eaddrinuse")),
+            ctx.atom_lit(a("eaddrnotavail")),
+            ctx.atom_lit(a("eafnosupport")),
+            ctx.atom_lit(a("ealready")),
+            ctx.atom_lit(a("econnaborted")),
+            ctx.atom_lit(a("econnrefused")),
+            ctx.atom_lit(a("econnreset")),
+            ctx.atom_lit(a("edestaddrreq")),
+            ctx.atom_lit(a("ehostdown")),
+            ctx.atom_lit(a("ehostunreach")),
+            ctx.atom_lit(a("einprogress")),
+            ctx.atom_lit(a("eisconn")),
+            ctx.atom_lit(a("emsgsize")),
+            ctx.atom_lit(a("enetdown")),
+            ctx.atom_lit(a("enetunreach")),
+            ctx.atom_lit(a("enopkg")),
+            ctx.atom_lit(a("enoprotoopt")),
+            ctx.atom_lit(a("enotconn")),
+            ctx.atom_lit(a("enotsock")),
+            ctx.atom_lit(a("enotty")),
+            ctx.atom_lit(a("eproto")),
+            ctx.atom_lit(a("eprotonosupport")),
+            ctx.atom_lit(a("eprototype")),
+            ctx.atom_lit(a("esocktnosupport")),
+            ctx.atom_lit(a("etimedout")),
+            ctx.atom_lit(a("ewouldblock")),
+            ctx.atom_lit(a("exbadport")),
+            ctx.atom_lit(a("exbadseq")),
+            ctx.user_type(tr("file", "posix", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("inet", "returned_non_ip_address", 0),
+        0,
+        ctx.union(vec![
+            ctx.tuple(vec![ctx.atom_lit(a("undefined")), ctx.any()]),
+            ctx.tuple(vec![ctx.atom_lit(a("local")), ctx.bitstring(8, 0)]),
+            ctx.tuple(vec![ctx.atom_lit(a("unspec")), ctx.bitstring(0, 0)]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("inet", "socket", 0),
+        0,
+        ctx.union(vec![
+            ctx.port(),
+            ctx.user_type(tr("inet", "module_socket", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("inet", "socket_address", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("any")),
+            ctx.atom_lit(a("loopback")),
+            ctx.user_type(tr("inet", "ip_address", 0), vec![]),
+            ctx.user_type(tr("inet", "local_address", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("inet", "socket_getopt", 0),
+        0,
+        ctx.union(vec![
+            ctx.user_type(tr("gen_sctp", "option_name", 0), vec![]),
+            ctx.user_type(tr("gen_tcp", "option_name", 0), vec![]),
+            ctx.user_type(tr("gen_udp", "option_name", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("inet", "socket_optval", 0),
+        0,
+        ctx.union(vec![
+            ctx.user_type(tr("gen_sctp", "option_value", 0), vec![]),
+            ctx.user_type(tr("gen_tcp", "option", 0), vec![]),
+            ctx.user_type(tr("gen_tcp", "pktoptions_value", 0), vec![]),
+            ctx.user_type(tr("gen_udp", "option", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("inet", "socket_protocol", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("sctp")),
+            ctx.atom_lit(a("tcp")),
+            ctx.atom_lit(a("udp")),
+        ]),
+    );
+    ctx.define_body(
+        &tr("inet", "socket_setopt", 0),
+        0,
+        ctx.union(vec![
+            ctx.user_type(tr("gen_sctp", "option", 0), vec![]),
+            ctx.user_type(tr("gen_tcp", "option", 0), vec![]),
+            ctx.user_type(tr("gen_udp", "option", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("inet", "socket_type", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("dgram")),
+            ctx.atom_lit(a("seqpacket")),
+            ctx.atom_lit(a("stream")),
+        ]),
+    );
+    ctx.define_body(
+        &tr("inet", "stat_option", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("recv_avg")),
+            ctx.atom_lit(a("recv_cnt")),
+            ctx.atom_lit(a("recv_dvi")),
+            ctx.atom_lit(a("recv_max")),
+            ctx.atom_lit(a("recv_oct")),
+            ctx.atom_lit(a("send_avg")),
+            ctx.atom_lit(a("send_cnt")),
+            ctx.atom_lit(a("send_max")),
+            ctx.atom_lit(a("send_oct")),
+            ctx.atom_lit(a("send_pend")),
+        ]),
+    );
+    ctx.define_body(
+        &tr("io", "device", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_any(),
+            ctx.pid(),
+            ctx.user_type(tr("file", "io_server", 0), vec![]),
+            ctx.user_type(tr("io", "standard_error", 0), vec![]),
+            ctx.user_type(tr("io", "standard_io", 0), vec![]),
+            ctx.user_type(tr("io", "user", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("io", "encoding", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("latin1")),
+            ctx.atom_lit(a("unicode")),
+            ctx.atom_lit(a("utf16")),
+            ctx.atom_lit(a("utf32")),
+            ctx.atom_lit(a("utf8")),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("utf16")),
+                ctx.union(vec![ctx.atom_lit(a("big")), ctx.atom_lit(a("little"))]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("utf32")),
+                ctx.union(vec![ctx.atom_lit(a("big")), ctx.atom_lit(a("little"))]),
+            ]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("io", "expand_fun", 0),
+        0,
+        ctx.function(
+            vec![ctx.proper_list(ctx.int_range(IntRange {
+                low: IntBound::Value(0),
+                high: IntBound::Value(1114111),
+            }))],
+            ctx.tuple(vec![
+                ctx.union(vec![ctx.atom_lit(a("no")), ctx.atom_lit(a("yes"))]),
+                ctx.proper_list(ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::Value(1114111),
+                })),
+                ctx.proper_list(ctx.any()),
+            ]),
+        ),
+    );
+    ctx.define_body(
+        &tr("io", "format", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_any(),
+            ctx.bitstring(8, 0),
+            ctx.proper_list(ctx.int_range(IntRange {
+                low: IntBound::Value(0),
+                high: IntBound::Value(1114111),
+            })),
+        ]),
+    );
+    ctx.define_body(
+        &tr("io", "getopt", 0),
+        0,
+        ctx.union(vec![
+            ctx.tuple(vec![
+                ctx.union(vec![
+                    ctx.atom_lit(a("stderr")),
+                    ctx.atom_lit(a("stdin")),
+                    ctx.atom_lit(a("stdout")),
+                    ctx.atom_lit(a("terminal")),
+                ]),
+                ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
+            ]),
+            ctx.user_type(tr("io", "option", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("io", "option", 0),
+        0,
+        ctx.union(vec![
+            ctx.tuple(vec![ctx.atom_any(), ctx.any()]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("binary")),
+                ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("encoding")),
+                ctx.user_type(tr("io", "encoding", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("echo")),
+                ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("expand_fun")),
+                ctx.user_type(tr("io", "expand_fun", 0), vec![]),
+            ]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("io", "parse_form_ret", 0),
+        0,
+        ctx.union(vec![
+            ctx.tuple(vec![
+                ctx.atom_lit(a("eof")),
+                ctx.user_type(tr("erl_anno", "location", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("ok")),
+                ctx.user_type(tr("erl_parse", "abstract_form", 0), vec![]),
+                ctx.user_type(tr("erl_anno", "location", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("error")),
+                ctx.union(vec![
+                    ctx.user_type(tr("erl_parse", "error_info", 0), vec![]),
+                    ctx.user_type(tr("erl_scan", "error_info", 0), vec![]),
+                ]),
+                ctx.user_type(tr("erl_anno", "location", 0), vec![]),
+            ]),
+            ctx.user_type(tr("io", "server_no_data", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("io", "parse_ret", 0),
+        0,
+        ctx.union(vec![
+            ctx.tuple(vec![
+                ctx.atom_lit(a("eof")),
+                ctx.user_type(tr("erl_anno", "location", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("ok")),
+                ctx.proper_list(ctx.user_type(tr("erl_parse", "abstract_expr", 0), vec![])),
+                ctx.user_type(tr("erl_anno", "location", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("error")),
+                ctx.union(vec![
+                    ctx.user_type(tr("erl_parse", "error_info", 0), vec![]),
+                    ctx.user_type(tr("erl_scan", "error_info", 0), vec![]),
+                ]),
+                ctx.user_type(tr("erl_anno", "location", 0), vec![]),
+            ]),
+            ctx.user_type(tr("io", "server_no_data", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("io", "prompt", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_any(),
+            ctx.user_type(tr("unicode", "chardata", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("io", "server_no_data", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("eof")),
+            ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("io", "setopt", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("binary")),
+            ctx.atom_lit(a("list")),
+            ctx.user_type(tr("io", "option", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("io", "standard_error", 0),
+        0,
+        ctx.atom_lit(a("standard_error")),
+    );
+    ctx.define_body(
+        &tr("io", "standard_io", 0),
+        0,
+        ctx.atom_lit(a("standard_io")),
+    );
+    ctx.define_body(&tr("io", "user", 0), 0, ctx.atom_lit(a("user")));
+    ctx.define_body(
+        &tr("io_lib", "chars", 0),
+        0,
+        ctx.proper_list(ctx.union(vec![
+            ctx.int_range(IntRange {
+                low: IntBound::Value(0),
+                high: IntBound::Value(1114111),
+            }),
+            ctx.user_type(tr("io_lib", "chars", 0), vec![]),
+        ])),
+    );
+    ctx.define_body(
+        &tr("io_lib", "chars_limit", 0),
+        0,
+        ctx.int_range(IntRange {
+            low: IntBound::NegInf,
+            high: IntBound::PosInf,
+        }),
+    );
+    ctx.define_body(
+        &tr("io_lib", "depth", 0),
+        0,
+        ctx.union(vec![
+            ctx.int_range(IntRange {
+                low: IntBound::Value(-1),
+                high: IntBound::Value(-1),
+            }),
+            ctx.int_range(IntRange {
+                low: IntBound::Value(0),
+                high: IntBound::PosInf,
+            }),
+        ]),
+    );
+    ctx.define_body(
+        &tr("io_lib", "format_spec", 0),
+        0,
+        ctx.map_with_shape(MapShape {
+            required: vec![
+                (
+                    ctx.atom_lit(a("control_char")),
+                    ctx.int_range(IntRange {
+                        low: IntBound::Value(0),
+                        high: IntBound::Value(1114111),
+                    }),
+                ),
+                (ctx.atom_lit(a("args")), ctx.proper_list(ctx.any())),
+                (
+                    ctx.atom_lit(a("width")),
+                    ctx.union(vec![
+                        ctx.atom_lit(a("none")),
+                        ctx.int_range(IntRange {
+                            low: IntBound::NegInf,
+                            high: IntBound::PosInf,
+                        }),
+                    ]),
+                ),
+                (
+                    ctx.atom_lit(a("adjust")),
+                    ctx.union(vec![ctx.atom_lit(a("left")), ctx.atom_lit(a("right"))]),
+                ),
+                (
+                    ctx.atom_lit(a("precision")),
+                    ctx.union(vec![
+                        ctx.atom_lit(a("none")),
+                        ctx.int_range(IntRange {
+                            low: IntBound::NegInf,
+                            high: IntBound::PosInf,
+                        }),
+                    ]),
+                ),
+                (
+                    ctx.atom_lit(a("pad_char")),
+                    ctx.int_range(IntRange {
+                        low: IntBound::Value(0),
+                        high: IntBound::Value(1114111),
+                    }),
+                ),
+                (
+                    ctx.atom_lit(a("encoding")),
+                    ctx.union(vec![ctx.atom_lit(a("latin1")), ctx.atom_lit(a("unicode"))]),
+                ),
+                (
+                    ctx.atom_lit(a("strings")),
+                    ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
+                ),
+            ],
+            optional: vec![(
+                ctx.atom_lit(a("maps_order")),
+                ctx.user_type(tr("maps", "iterator_order", 0), vec![]),
+            )],
+            rest: None,
+        }),
+    );
+    ctx.define_body(
+        &tr("io_lib", "fread_error", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("atom")),
+            ctx.atom_lit(a("based")),
+            ctx.atom_lit(a("character")),
+            ctx.atom_lit(a("float")),
+            ctx.atom_lit(a("format")),
+            ctx.atom_lit(a("input")),
+            ctx.atom_lit(a("integer")),
+            ctx.atom_lit(a("string")),
+            ctx.atom_lit(a("unsigned")),
+        ]),
+    );
+    ctx.define_body(
+        &tr("io_lib", "fread_item", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_any(),
+            ctx.int_range(IntRange {
+                low: IntBound::NegInf,
+                high: IntBound::PosInf,
+            }),
+            ctx.float(),
+            ctx.proper_list(ctx.int_range(IntRange {
+                low: IntBound::Value(0),
+                high: IntBound::Value(1114111),
+            })),
+        ]),
+    );
+    ctx.define_body(
+        &tr("io_lib", "latin1_string", 0),
+        0,
+        ctx.proper_list(ctx.user_type(tr("unicode", "latin1_char", 0), vec![])),
+    );
+    ctx.define_body(
+        &tr("logger", "config_handler", 0),
+        0,
+        ctx.tuple(vec![
+            ctx.atom_lit(a("handler")),
+            ctx.user_type(tr("logger_handler", "id", 0), vec![]),
+            ctx.atom_any(),
+            ctx.user_type(tr("logger_handler", "config", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("logger", "config_logger", 0),
+        0,
+        ctx.proper_list(ctx.union(vec![
+            ctx.tuple(vec![
+                ctx.atom_lit(a("handler")),
+                ctx.atom_lit(a("default")),
+                ctx.atom_lit(a("undefined")),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("filters")),
+                ctx.union(vec![ctx.atom_lit(a("log")), ctx.atom_lit(a("stop"))]),
+                ctx.proper_list(ctx.tuple(vec![
+                    ctx.user_type(tr("logger", "filter_id", 0), vec![]),
+                    ctx.user_type(tr("logger", "filter", 0), vec![]),
+                ])),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("module_level")),
+                ctx.user_type(tr("logger", "level", 0), vec![]),
+                ctx.proper_list(ctx.atom_any()),
+            ]),
+            ctx.user_type(tr("logger", "config_handler", 0), vec![]),
+        ])),
+    );
+    ctx.define_body(
+        &tr("logger", "filter", 0),
+        0,
+        ctx.tuple(vec![
+            ctx.function(
+                vec![
+                    ctx.user_type(tr("logger", "log_event", 0), vec![]),
+                    ctx.user_type(tr("logger", "filter_arg", 0), vec![]),
+                ],
+                ctx.user_type(tr("logger", "filter_return", 0), vec![]),
+            ),
+            ctx.user_type(tr("logger", "filter_arg", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(&tr("logger", "filter_arg", 0), 0, ctx.any());
+    ctx.define_body(&tr("logger", "filter_id", 0), 0, ctx.atom_any());
+    ctx.define_body(
+        &tr("logger", "filter_return", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("ignore")),
+            ctx.atom_lit(a("stop")),
+            ctx.user_type(tr("logger", "log_event", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("logger", "formatter_config", 0),
+        0,
+        ctx.map_with_shape(MapShape {
+            required: vec![],
+            optional: vec![(ctx.atom_any(), ctx.any())],
+            rest: None,
+        }),
+    );
+    ctx.define_body(
+        &tr("logger", "handler_config", 0),
+        0,
+        ctx.user_type(tr("logger_handler", "config", 0), vec![]),
+    );
+    ctx.define_body(
+        &tr("logger", "handler_id", 0),
+        0,
+        ctx.user_type(tr("logger_handler", "id", 0), vec![]),
+    );
+    ctx.define_body(
+        &tr("logger", "level", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("alert")),
+            ctx.atom_lit(a("critical")),
+            ctx.atom_lit(a("debug")),
+            ctx.atom_lit(a("emergency")),
+            ctx.atom_lit(a("error")),
+            ctx.atom_lit(a("info")),
+            ctx.atom_lit(a("notice")),
+            ctx.atom_lit(a("warning")),
+        ]),
+    );
+    ctx.define_body(
+        &tr("logger", "location", 0),
+        0,
+        ctx.map_with_shape(MapShape {
+            required: vec![
+                (
+                    ctx.atom_lit(a("mfa")),
+                    ctx.tuple(vec![
+                        ctx.atom_any(),
+                        ctx.atom_any(),
+                        ctx.int_range(IntRange {
+                            low: IntBound::Value(0),
+                            high: IntBound::PosInf,
+                        }),
+                    ]),
+                ),
+                (
+                    ctx.atom_lit(a("file")),
+                    ctx.user_type(tr("file", "filename", 0), vec![]),
+                ),
+                (
+                    ctx.atom_lit(a("line")),
+                    ctx.int_range(IntRange {
+                        low: IntBound::Value(0),
+                        high: IntBound::PosInf,
+                    }),
+                ),
+            ],
+            optional: vec![],
+            rest: None,
+        }),
+    );
+    ctx.define_body(
+        &tr("logger", "log_event", 0),
+        0,
+        ctx.map_with_shape(MapShape {
+            required: vec![
+                (
+                    ctx.atom_lit(a("level")),
+                    ctx.user_type(tr("logger", "level", 0), vec![]),
+                ),
+                (
+                    ctx.atom_lit(a("msg")),
+                    ctx.union(vec![
+                        ctx.tuple(vec![
+                            ctx.atom_lit(a("string")),
+                            ctx.user_type(tr("unicode", "chardata", 0), vec![]),
+                        ]),
+                        ctx.tuple(vec![
+                            ctx.user_type(tr("io", "format", 0), vec![]),
+                            ctx.proper_list(ctx.any()),
+                        ]),
+                        ctx.tuple(vec![
+                            ctx.atom_lit(a("report")),
+                            ctx.user_type(tr("logger", "report", 0), vec![]),
+                        ]),
+                    ]),
+                ),
+                (
+                    ctx.atom_lit(a("meta")),
+                    ctx.user_type(tr("logger", "metadata", 0), vec![]),
+                ),
+            ],
+            optional: vec![],
+            rest: None,
+        }),
+    );
+    ctx.define_body(
+        &tr("logger", "metadata", 0),
+        0,
+        ctx.map_with_shape(MapShape {
+            required: vec![],
+            optional: vec![
+                (ctx.atom_lit(a("pid")), ctx.pid()),
+                (ctx.atom_lit(a("gl")), ctx.pid()),
+                (
+                    ctx.atom_lit(a("time")),
+                    ctx.user_type(tr("logger", "timestamp", 0), vec![]),
+                ),
+                (
+                    ctx.atom_lit(a("mfa")),
+                    ctx.tuple(vec![
+                        ctx.atom_any(),
+                        ctx.atom_any(),
+                        ctx.int_range(IntRange {
+                            low: IntBound::Value(0),
+                            high: IntBound::PosInf,
+                        }),
+                    ]),
+                ),
+                (
+                    ctx.atom_lit(a("file")),
+                    ctx.user_type(tr("file", "filename", 0), vec![]),
+                ),
+                (
+                    ctx.atom_lit(a("line")),
+                    ctx.int_range(IntRange {
+                        low: IntBound::Value(0),
+                        high: IntBound::PosInf,
+                    }),
+                ),
+                (ctx.atom_lit(a("domain")), ctx.proper_list(ctx.atom_any())),
+                (
+                    ctx.atom_lit(a("report_cb")),
+                    ctx.user_type(tr("logger", "report_cb", 0), vec![]),
+                ),
+                (ctx.atom_any(), ctx.any()),
+            ],
+            rest: None,
+        }),
+    );
+    ctx.define_body(
+        &tr("logger", "msg_fun", 0),
+        0,
+        ctx.function(
+            vec![ctx.any()],
+            ctx.union(vec![
+                ctx.tuple(vec![
+                    ctx.user_type(tr("logger", "msg_fun_return", 0), vec![]),
+                    ctx.user_type(tr("logger", "metadata", 0), vec![]),
+                ]),
+                ctx.user_type(tr("logger", "msg_fun_return", 0), vec![]),
+            ]),
+        ),
+    );
+    ctx.define_body(
+        &tr("logger", "msg_fun_return", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("ignore")),
+            ctx.tuple(vec![
+                ctx.user_type(tr("io", "format", 0), vec![]),
+                ctx.proper_list(ctx.any()),
+            ]),
+            ctx.user_type(tr("logger", "report", 0), vec![]),
+            ctx.user_type(tr("unicode", "chardata", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("logger", "olp_config", 0),
+        0,
+        ctx.user_type(tr("logger_handler", "olp_config", 0), vec![]),
+    );
+    ctx.define_body(
+        &tr("logger", "primary_config", 0),
+        0,
+        ctx.map_with_shape(MapShape {
+            required: vec![],
+            optional: vec![
+                (
+                    ctx.atom_lit(a("level")),
+                    ctx.union(vec![
+                        ctx.atom_lit(a("all")),
+                        ctx.atom_lit(a("none")),
+                        ctx.user_type(tr("logger", "level", 0), vec![]),
+                    ]),
+                ),
+                (
+                    ctx.atom_lit(a("metadata")),
+                    ctx.user_type(tr("logger", "metadata", 0), vec![]),
+                ),
+                (
+                    ctx.atom_lit(a("filter_default")),
+                    ctx.union(vec![ctx.atom_lit(a("log")), ctx.atom_lit(a("stop"))]),
+                ),
+                (
+                    ctx.atom_lit(a("filters")),
+                    ctx.proper_list(ctx.tuple(vec![
+                        ctx.user_type(tr("logger", "filter_id", 0), vec![]),
+                        ctx.user_type(tr("logger", "filter", 0), vec![]),
+                    ])),
+                ),
+            ],
+            rest: None,
+        }),
+    );
+    ctx.define_body(
+        &tr("logger", "report", 0),
+        0,
+        ctx.intersection(vec![
+            ctx.negation(ctx.empty_list()),
+            ctx.union(vec![
+                ctx.proper_list(ctx.tuple(vec![ctx.atom_any(), ctx.any()])),
+                ctx.map_with_shape(MapShape {
+                    required: vec![],
+                    optional: vec![],
+                    rest: Some((ctx.any(), ctx.any())),
+                }),
+            ]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("logger", "report_cb", 0),
+        0,
+        ctx.union(vec![
+            ctx.function(
+                vec![ctx.user_type(tr("logger", "report", 0), vec![])],
+                ctx.tuple(vec![
+                    ctx.user_type(tr("io", "format", 0), vec![]),
+                    ctx.proper_list(ctx.any()),
+                ]),
+            ),
+            ctx.function(
+                vec![
+                    ctx.user_type(tr("logger", "report", 0), vec![]),
+                    ctx.user_type(tr("logger", "report_cb_config", 0), vec![]),
+                ],
+                ctx.user_type(tr("unicode", "chardata", 0), vec![]),
+            ),
+        ]),
+    );
+    ctx.define_body(
+        &tr("logger", "report_cb_config", 0),
+        0,
+        ctx.map_with_shape(MapShape {
+            required: vec![
+                (
+                    ctx.atom_lit(a("depth")),
+                    ctx.union(vec![
+                        ctx.atom_lit(a("unlimited")),
+                        ctx.int_range(IntRange {
+                            low: IntBound::Value(1),
+                            high: IntBound::PosInf,
+                        }),
+                    ]),
+                ),
+                (
+                    ctx.atom_lit(a("chars_limit")),
+                    ctx.union(vec![
+                        ctx.atom_lit(a("unlimited")),
+                        ctx.int_range(IntRange {
+                            low: IntBound::Value(1),
+                            high: IntBound::PosInf,
+                        }),
+                    ]),
+                ),
+                (
+                    ctx.atom_lit(a("single_line")),
+                    ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
+                ),
+            ],
+            optional: vec![],
+            rest: None,
+        }),
+    );
+    ctx.define_body(
+        &tr("logger", "timestamp", 0),
+        0,
+        ctx.int_range(IntRange {
+            low: IntBound::NegInf,
+            high: IntBound::PosInf,
+        }),
+    );
+    ctx.define_body(
         &tr("maps", "iterator", 0),
         0,
         ctx.opaque(tr("maps", "iterator", 2), vec![ctx.any(), ctx.any()]),
@@ -52,4 +3322,909 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
             ),
         ]),
     );
+    ctx.define_body(
+        &tr("orddict", "orddict", 0),
+        0,
+        ctx.user_type(tr("orddict", "orddict", 2), vec![ctx.any(), ctx.any()]),
+    );
+    ctx.define_body(
+        &tr("orddict", "orddict", 2),
+        2,
+        ctx.proper_list(ctx.tuple(vec![ctx.param(0), ctx.param(1)])),
+    );
+    ctx.define_body(
+        &tr("ordsets", "ordset", 1),
+        1,
+        ctx.proper_list(ctx.param(0)),
+    );
+    ctx.define_body(
+        &tr("os", "env_var_name", 0),
+        0,
+        ctx.intersection(vec![
+            ctx.negation(ctx.empty_list()),
+            ctx.proper_list(ctx.int_range(IntRange {
+                low: IntBound::Value(0),
+                high: IntBound::Value(1114111),
+            })),
+        ]),
+    );
+    ctx.define_body(
+        &tr("os", "env_var_name_value", 0),
+        0,
+        ctx.intersection(vec![
+            ctx.negation(ctx.empty_list()),
+            ctx.proper_list(ctx.int_range(IntRange {
+                low: IntBound::Value(0),
+                high: IntBound::Value(1114111),
+            })),
+        ]),
+    );
+    ctx.define_body(
+        &tr("os", "env_var_value", 0),
+        0,
+        ctx.proper_list(ctx.int_range(IntRange {
+            low: IntBound::Value(0),
+            high: IntBound::Value(1114111),
+        })),
+    );
+    ctx.define_body(
+        &tr("os", "os_command", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_any(),
+            ctx.user_type(tr("io_lib", "chars", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("os", "os_command_opts", 0),
+        0,
+        ctx.map_with_shape(MapShape {
+            required: vec![],
+            optional: vec![
+                (
+                    ctx.atom_lit(a("max_size")),
+                    ctx.union(vec![
+                        ctx.atom_lit(a("infinity")),
+                        ctx.int_range(IntRange {
+                            low: IntBound::Value(0),
+                            high: IntBound::PosInf,
+                        }),
+                    ]),
+                ),
+                (
+                    ctx.atom_lit(a("exception_on_failure")),
+                    ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
+                ),
+            ],
+            rest: None,
+        }),
+    );
+    ctx.define_body(
+        &tr("proplists", "property", 0),
+        0,
+        ctx.union(vec![ctx.atom_any(), ctx.tuple_any()]),
+    );
+    ctx.define_body(
+        &tr("proplists", "proplist", 0),
+        0,
+        ctx.proper_list(ctx.user_type(tr("proplists", "property", 0), vec![])),
+    );
+    ctx.define_body(
+        &tr("queue", "queue", 0),
+        0,
+        ctx.opaque(tr("queue", "queue", 1), vec![ctx.any()]),
+    );
+    ctx.define_body(
+        &tr("rand", "alg", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_any(),
+            ctx.user_type(tr("rand", "builtin_alg", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("rand", "alg_handler", 0),
+        0,
+        ctx.map_with_shape(MapShape {
+            required: vec![
+                (
+                    ctx.atom_lit(a("type")),
+                    ctx.user_type(tr("rand", "alg", 0), vec![]),
+                ),
+                (
+                    ctx.atom_lit(a("next")),
+                    ctx.function(
+                        vec![ctx.user_type(tr("rand", "alg_state", 0), vec![])],
+                        ctx.tuple(vec![
+                            ctx.int_range(IntRange {
+                                low: IntBound::Value(0),
+                                high: IntBound::PosInf,
+                            }),
+                            ctx.user_type(tr("rand", "alg_state", 0), vec![]),
+                        ]),
+                    ),
+                ),
+            ],
+            optional: vec![
+                (
+                    ctx.atom_lit(a("bits")),
+                    ctx.int_range(IntRange {
+                        low: IntBound::Value(0),
+                        high: IntBound::PosInf,
+                    }),
+                ),
+                (
+                    ctx.atom_lit(a("weak_low_bits")),
+                    ctx.int_range(IntRange {
+                        low: IntBound::Value(0),
+                        high: IntBound::PosInf,
+                    }),
+                ),
+                (
+                    ctx.atom_lit(a("max")),
+                    ctx.int_range(IntRange {
+                        low: IntBound::Value(0),
+                        high: IntBound::PosInf,
+                    }),
+                ),
+                (
+                    ctx.atom_lit(a("uniform")),
+                    ctx.function(
+                        vec![ctx.user_type(tr("rand", "state", 0), vec![])],
+                        ctx.tuple(vec![
+                            ctx.float(),
+                            ctx.user_type(tr("rand", "state", 0), vec![]),
+                        ]),
+                    ),
+                ),
+                (
+                    ctx.atom_lit(a("uniform_n")),
+                    ctx.function(
+                        vec![
+                            ctx.int_range(IntRange {
+                                low: IntBound::Value(1),
+                                high: IntBound::PosInf,
+                            }),
+                            ctx.user_type(tr("rand", "state", 0), vec![]),
+                        ],
+                        ctx.tuple(vec![
+                            ctx.int_range(IntRange {
+                                low: IntBound::Value(1),
+                                high: IntBound::PosInf,
+                            }),
+                            ctx.user_type(tr("rand", "state", 0), vec![]),
+                        ]),
+                    ),
+                ),
+                (
+                    ctx.atom_lit(a("jump")),
+                    ctx.function(
+                        vec![ctx.user_type(tr("rand", "state", 0), vec![])],
+                        ctx.user_type(tr("rand", "state", 0), vec![]),
+                    ),
+                ),
+            ],
+            rest: None,
+        }),
+    );
+    ctx.define_body(&tr("rand", "alg_state", 0), 0, ctx.any());
+    ctx.define_body(
+        &tr("rand", "builtin_alg", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("dummy")),
+            ctx.atom_lit(a("exro928ss")),
+            ctx.atom_lit(a("exrop")),
+            ctx.atom_lit(a("exs1024")),
+            ctx.atom_lit(a("exs1024s")),
+            ctx.atom_lit(a("exs64")),
+            ctx.atom_lit(a("exsp")),
+            ctx.atom_lit(a("exsplus")),
+            ctx.atom_lit(a("exsss")),
+        ]),
+    );
+    ctx.define_body(
+        &tr("rand", "dummy_state", 0),
+        0,
+        ctx.user_type(tr("rand", "uint58", 0), vec![]),
+    );
+    ctx.define_body(
+        &tr("rand", "export_state", 0),
+        0,
+        ctx.tuple(vec![
+            ctx.user_type(tr("rand", "alg", 0), vec![]),
+            ctx.user_type(tr("rand", "alg_state", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("rand", "mwc59_state", 0),
+        0,
+        ctx.int_range(IntRange {
+            low: IntBound::Value(1),
+            high: IntBound::Value(574882961707499518),
+        }),
+    );
+    ctx.define_body(
+        &tr("rand", "seed", 0),
+        0,
+        ctx.union(vec![
+            ctx.int_range(IntRange {
+                low: IntBound::NegInf,
+                high: IntBound::PosInf,
+            }),
+            ctx.tuple(vec![
+                ctx.int_range(IntRange {
+                    low: IntBound::NegInf,
+                    high: IntBound::PosInf,
+                }),
+                ctx.int_range(IntRange {
+                    low: IntBound::NegInf,
+                    high: IntBound::PosInf,
+                }),
+                ctx.int_range(IntRange {
+                    low: IntBound::NegInf,
+                    high: IntBound::PosInf,
+                }),
+            ]),
+            ctx.proper_list(ctx.int_range(IntRange {
+                low: IntBound::NegInf,
+                high: IntBound::PosInf,
+            })),
+        ]),
+    );
+    ctx.define_body(
+        &tr("rand", "splitmix64_state", 0),
+        0,
+        ctx.user_type(tr("rand", "uint64", 0), vec![]),
+    );
+    ctx.define_body(
+        &tr("rand", "state", 0),
+        0,
+        ctx.tuple(vec![
+            ctx.user_type(tr("rand", "alg_handler", 0), vec![]),
+            ctx.user_type(tr("rand", "alg_state", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("rand", "uint58", 0),
+        0,
+        ctx.int_range(IntRange {
+            low: IntBound::Value(0),
+            high: IntBound::Value(288230376151711743),
+        }),
+    );
+    ctx.define_body(
+        &tr("rand", "uint64", 0),
+        0,
+        ctx.int_range(IntRange {
+            low: IntBound::Value(0),
+            high: IntBound::Value(18446744073709551615),
+        }),
+    );
+    ctx.define_body(
+        &tr("re", "capture", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("all")),
+            ctx.atom_lit(a("all_but_first")),
+            ctx.atom_lit(a("all_names")),
+            ctx.atom_lit(a("first")),
+            ctx.atom_lit(a("none")),
+            ctx.proper_list(ctx.union(vec![
+                ctx.atom_any(),
+                ctx.int_range(IntRange {
+                    low: IntBound::NegInf,
+                    high: IntBound::PosInf,
+                }),
+                ctx.proper_list(ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::Value(1114111),
+                })),
+            ])),
+        ]),
+    );
+    ctx.define_body(
+        &tr("re", "compile_option", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("anchored")),
+            ctx.atom_lit(a("bsr_anycrlf")),
+            ctx.atom_lit(a("bsr_unicode")),
+            ctx.atom_lit(a("caseless")),
+            ctx.atom_lit(a("dollar_endonly")),
+            ctx.atom_lit(a("dotall")),
+            ctx.atom_lit(a("dupnames")),
+            ctx.atom_lit(a("extended")),
+            ctx.atom_lit(a("firstline")),
+            ctx.atom_lit(a("multiline")),
+            ctx.atom_lit(a("never_utf")),
+            ctx.atom_lit(a("no_auto_capture")),
+            ctx.atom_lit(a("no_start_optimize")),
+            ctx.atom_lit(a("ucp")),
+            ctx.atom_lit(a("ungreedy")),
+            ctx.atom_lit(a("unicode")),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("newline")),
+                ctx.user_type(tr("re", "nl_spec", 0), vec![]),
+            ]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("re", "compile_options", 0),
+        0,
+        ctx.proper_list(ctx.user_type(tr("re", "compile_option", 0), vec![])),
+    );
+    ctx.define_body(
+        &tr("re", "exported", 0),
+        0,
+        ctx.tuple(vec![
+            ctx.atom_lit(a("re_exported_pattern")),
+            ctx.any(),
+            ctx.any(),
+            ctx.any(),
+            ctx.any(),
+        ]),
+    );
+    ctx.define_body(
+        &tr("re", "mp", 0),
+        0,
+        ctx.tuple(vec![
+            ctx.atom_lit(a("re_pattern")),
+            ctx.any(),
+            ctx.any(),
+            ctx.any(),
+            ctx.any(),
+        ]),
+    );
+    ctx.define_body(
+        &tr("re", "nl_spec", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("any")),
+            ctx.atom_lit(a("anycrlf")),
+            ctx.atom_lit(a("cr")),
+            ctx.atom_lit(a("crlf")),
+            ctx.atom_lit(a("lf")),
+            ctx.atom_lit(a("nul")),
+        ]),
+    );
+    ctx.define_body(
+        &tr("re", "option", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("anchored")),
+            ctx.atom_lit(a("global")),
+            ctx.atom_lit(a("notbol")),
+            ctx.atom_lit(a("notempty")),
+            ctx.atom_lit(a("notempty_atstart")),
+            ctx.atom_lit(a("noteol")),
+            ctx.atom_lit(a("report_errors")),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("offset")),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::PosInf,
+                }),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("match_limit")),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::PosInf,
+                }),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("match_limit_recursion")),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::PosInf,
+                }),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("capture")),
+                ctx.user_type(tr("re", "capture", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("capture")),
+                ctx.user_type(tr("re", "capture", 0), vec![]),
+                ctx.union(vec![
+                    ctx.atom_lit(a("binary")),
+                    ctx.atom_lit(a("index")),
+                    ctx.atom_lit(a("list")),
+                ]),
+            ]),
+            ctx.user_type(tr("re", "compile_option", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("re", "options", 0),
+        0,
+        ctx.proper_list(ctx.user_type(tr("re", "option", 0), vec![])),
+    );
+    ctx.define_body(
+        &tr("re", "replace_fun", 0),
+        0,
+        ctx.function(
+            vec![ctx.bitstring(8, 0), ctx.proper_list(ctx.bitstring(8, 0))],
+            ctx.union(vec![
+                ctx.user_type(tr("erlang", "iodata", 0), vec![]),
+                ctx.user_type(tr("unicode", "charlist", 0), vec![]),
+            ]),
+        ),
+    );
+    ctx.define_body(&tr("sets", "seg", 0), 0, ctx.tuple_any());
+    ctx.define_body(&tr("sets", "segs", 1), 1, ctx.tuple_any());
+    ctx.define_body(
+        &tr("sets", "set", 0),
+        0,
+        ctx.opaque(tr("sets", "set", 1), vec![ctx.any()]),
+    );
+    ctx.define_body(
+        &tr("string", "direction", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("leading")),
+            ctx.atom_lit(a("trailing")),
+        ]),
+    );
+    ctx.define_body(
+        &tr("string", "grapheme_cluster", 0),
+        0,
+        ctx.union(vec![
+            ctx.int_range(IntRange {
+                low: IntBound::Value(0),
+                high: IntBound::Value(1114111),
+            }),
+            ctx.proper_list(ctx.int_range(IntRange {
+                low: IntBound::Value(0),
+                high: IntBound::Value(1114111),
+            })),
+        ]),
+    );
+    ctx.define_body(
+        &tr("supervisor", "auto_shutdown", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("all_significant")),
+            ctx.atom_lit(a("any_significant")),
+            ctx.atom_lit(a("never")),
+        ]),
+    );
+    ctx.define_body(
+        &tr("supervisor", "call", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("count_children")),
+            ctx.atom_lit(a("which_children")),
+            ctx.tuple(vec![ctx.any(), ctx.any()]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("supervisor", "child", 0),
+        0,
+        ctx.union(vec![ctx.atom_lit(a("undefined")), ctx.pid()]),
+    );
+    ctx.define_body(&tr("supervisor", "child_id", 0), 0, ctx.any());
+    ctx.define_body(&tr("supervisor", "child_rec", 0), 0, ctx.tuple_any());
+    ctx.define_body(
+        &tr("supervisor", "child_spec", 0),
+        0,
+        ctx.union(vec![
+            ctx.tuple(vec![
+                ctx.user_type(tr("supervisor", "child_id", 0), vec![]),
+                ctx.user_type(tr("supervisor", "mfargs", 0), vec![]),
+                ctx.user_type(tr("supervisor", "restart", 0), vec![]),
+                ctx.user_type(tr("supervisor", "shutdown", 0), vec![]),
+                ctx.user_type(tr("supervisor", "worker", 0), vec![]),
+                ctx.user_type(tr("supervisor", "modules", 0), vec![]),
+            ]),
+            ctx.map_with_shape(MapShape {
+                required: vec![
+                    (
+                        ctx.atom_lit(a("id")),
+                        ctx.user_type(tr("supervisor", "child_id", 0), vec![]),
+                    ),
+                    (
+                        ctx.atom_lit(a("start")),
+                        ctx.user_type(tr("supervisor", "mfargs", 0), vec![]),
+                    ),
+                ],
+                optional: vec![
+                    (
+                        ctx.atom_lit(a("restart")),
+                        ctx.user_type(tr("supervisor", "restart", 0), vec![]),
+                    ),
+                    (
+                        ctx.atom_lit(a("significant")),
+                        ctx.user_type(tr("supervisor", "significant", 0), vec![]),
+                    ),
+                    (
+                        ctx.atom_lit(a("shutdown")),
+                        ctx.user_type(tr("supervisor", "shutdown", 0), vec![]),
+                    ),
+                    (
+                        ctx.atom_lit(a("type")),
+                        ctx.user_type(tr("supervisor", "worker", 0), vec![]),
+                    ),
+                    (
+                        ctx.atom_lit(a("modules")),
+                        ctx.user_type(tr("supervisor", "modules", 0), vec![]),
+                    ),
+                ],
+                rest: None,
+            }),
+        ]),
+    );
+    ctx.define_body(
+        &tr("supervisor", "children", 0),
+        0,
+        ctx.tuple(vec![
+            ctx.proper_list(ctx.user_type(tr("supervisor", "child_id", 0), vec![])),
+            ctx.map_with_shape(MapShape {
+                required: vec![],
+                optional: vec![(
+                    ctx.user_type(tr("supervisor", "child_id", 0), vec![]),
+                    ctx.user_type(tr("supervisor", "child_rec", 0), vec![]),
+                )],
+                rest: None,
+            }),
+        ]),
+    );
+    ctx.define_body(
+        &tr("supervisor", "init_sup_name", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("self")),
+            ctx.user_type(tr("supervisor", "sup_name", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("supervisor", "mfargs", 0),
+        0,
+        ctx.tuple(vec![
+            ctx.atom_any(),
+            ctx.atom_any(),
+            ctx.union(vec![
+                ctx.atom_lit(a("undefined")),
+                ctx.proper_list(ctx.any()),
+            ]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("supervisor", "modules", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("dynamic")),
+            ctx.proper_list(ctx.atom_any()),
+        ]),
+    );
+    ctx.define_body(
+        &tr("supervisor", "restart", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("permanent")),
+            ctx.atom_lit(a("temporary")),
+            ctx.atom_lit(a("transient")),
+        ]),
+    );
+    ctx.define_body(
+        &tr("supervisor", "shutdown", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("brutal_kill")),
+            ctx.atom_lit(a("infinity")),
+            ctx.int_range(IntRange {
+                low: IntBound::Value(0),
+                high: IntBound::PosInf,
+            }),
+        ]),
+    );
+    ctx.define_body(
+        &tr("supervisor", "significant", 0),
+        0,
+        ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
+    );
+    ctx.define_body(&tr("supervisor", "startchild_err", 0), 0, ctx.any());
+    ctx.define_body(
+        &tr("supervisor", "startchild_ret", 0),
+        0,
+        ctx.union(vec![
+            ctx.tuple(vec![
+                ctx.atom_lit(a("ok")),
+                ctx.user_type(tr("supervisor", "child", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("error")),
+                ctx.user_type(tr("supervisor", "startchild_err", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("ok")),
+                ctx.user_type(tr("supervisor", "child", 0), vec![]),
+                ctx.any(),
+            ]),
+        ]),
+    );
+    ctx.define_body(&tr("supervisor", "startlink_err", 0), 0, ctx.any());
+    ctx.define_body(
+        &tr("supervisor", "startlink_ret", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("ignore")),
+            ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.pid()]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("error")),
+                ctx.user_type(tr("supervisor", "startlink_err", 0), vec![]),
+            ]),
+        ]),
+    );
+    ctx.define_body(&tr("supervisor", "state", 0), 0, ctx.tuple_any());
+    ctx.define_body(
+        &tr("supervisor", "stop_rsn", 0),
+        0,
+        ctx.union(vec![
+            ctx.tuple(vec![ctx.atom_lit(a("shutdown")), ctx.any()]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("bad_return")),
+                ctx.tuple(vec![ctx.atom_any(), ctx.atom_lit(a("init")), ctx.any()]),
+            ]),
+            ctx.tuple(vec![ctx.atom_lit(a("bad_start_spec")), ctx.any()]),
+            ctx.tuple(vec![ctx.atom_lit(a("start_spec")), ctx.any()]),
+            ctx.tuple(vec![ctx.atom_lit(a("supervisor_data")), ctx.any()]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("supervisor", "strategy", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("one_for_all")),
+            ctx.atom_lit(a("one_for_one")),
+            ctx.atom_lit(a("rest_for_one")),
+            ctx.atom_lit(a("simple_one_for_one")),
+        ]),
+    );
+    ctx.define_body(
+        &tr("supervisor", "sup_flags", 0),
+        0,
+        ctx.union(vec![
+            ctx.tuple(vec![
+                ctx.user_type(tr("supervisor", "strategy", 0), vec![]),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::PosInf,
+                }),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(1),
+                    high: IntBound::PosInf,
+                }),
+            ]),
+            ctx.map_with_shape(MapShape {
+                required: vec![],
+                optional: vec![
+                    (
+                        ctx.atom_lit(a("strategy")),
+                        ctx.user_type(tr("supervisor", "strategy", 0), vec![]),
+                    ),
+                    (
+                        ctx.atom_lit(a("intensity")),
+                        ctx.int_range(IntRange {
+                            low: IntBound::Value(0),
+                            high: IntBound::PosInf,
+                        }),
+                    ),
+                    (
+                        ctx.atom_lit(a("period")),
+                        ctx.int_range(IntRange {
+                            low: IntBound::Value(1),
+                            high: IntBound::PosInf,
+                        }),
+                    ),
+                    (
+                        ctx.atom_lit(a("auto_shutdown")),
+                        ctx.user_type(tr("supervisor", "auto_shutdown", 0), vec![]),
+                    ),
+                    (
+                        ctx.atom_lit(a("hibernate_after")),
+                        ctx.union(vec![
+                            ctx.atom_lit(a("infinity")),
+                            ctx.int_range(IntRange {
+                                low: IntBound::Value(0),
+                                high: IntBound::PosInf,
+                            }),
+                        ]),
+                    ),
+                ],
+                rest: None,
+            }),
+        ]),
+    );
+    ctx.define_body(
+        &tr("supervisor", "sup_name", 0),
+        0,
+        ctx.union(vec![
+            ctx.tuple(vec![ctx.atom_lit(a("local")), ctx.atom_any()]),
+            ctx.tuple(vec![ctx.atom_lit(a("global")), ctx.any()]),
+            ctx.tuple(vec![ctx.atom_lit(a("via")), ctx.atom_any(), ctx.any()]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("supervisor", "sup_ref", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_any(),
+            ctx.tuple(vec![ctx.atom_any(), ctx.atom_any()]),
+            ctx.tuple(vec![ctx.atom_lit(a("global")), ctx.any()]),
+            ctx.tuple(vec![ctx.atom_lit(a("via")), ctx.atom_any(), ctx.any()]),
+            ctx.pid(),
+        ]),
+    );
+    ctx.define_body(
+        &tr("supervisor", "worker", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("supervisor")),
+            ctx.atom_lit(a("worker")),
+        ]),
+    );
+    ctx.define_body(
+        &tr("timer", "time", 0),
+        0,
+        ctx.int_range(IntRange {
+            low: IntBound::Value(0),
+            high: IntBound::PosInf,
+        }),
+    );
+    ctx.define_body(
+        &tr("timer", "type", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("instant")),
+            ctx.atom_lit(a("interval")),
+            ctx.atom_lit(a("once")),
+            ctx.atom_lit(a("send_local")),
+        ]),
+    );
+    ctx.define_body(
+        &tr("unicode", "chardata", 0),
+        0,
+        ctx.union(vec![
+            ctx.user_type(tr("unicode", "charlist", 0), vec![]),
+            ctx.user_type(tr("unicode", "unicode_binary", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("unicode", "charlist", 0),
+        0,
+        ctx.union(vec![
+            ctx.empty_list(),
+            ctx.cons(
+                ctx.union(vec![
+                    ctx.int_range(IntRange {
+                        low: IntBound::Value(0),
+                        high: IntBound::Value(1114111),
+                    }),
+                    ctx.user_type(tr("unicode", "charlist", 0), vec![]),
+                    ctx.user_type(tr("unicode", "unicode_binary", 0), vec![]),
+                ]),
+                ctx.union(vec![
+                    ctx.empty_list(),
+                    ctx.proper_list(ctx.union(vec![
+                        ctx.int_range(IntRange {
+                            low: IntBound::Value(0),
+                            high: IntBound::Value(1114111),
+                        }),
+                        ctx.user_type(tr("unicode", "charlist", 0), vec![]),
+                        ctx.user_type(tr("unicode", "unicode_binary", 0), vec![]),
+                    ])),
+                    ctx.user_type(tr("unicode", "unicode_binary", 0), vec![]),
+                ]),
+            ),
+        ]),
+    );
+    ctx.define_body(
+        &tr("unicode", "encoding", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("latin1")),
+            ctx.atom_lit(a("unicode")),
+            ctx.atom_lit(a("utf16")),
+            ctx.atom_lit(a("utf32")),
+            ctx.atom_lit(a("utf8")),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("utf16")),
+                ctx.user_type(tr("unicode", "endian", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("utf32")),
+                ctx.user_type(tr("unicode", "endian", 0), vec![]),
+            ]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("unicode", "endian", 0),
+        0,
+        ctx.union(vec![ctx.atom_lit(a("big")), ctx.atom_lit(a("little"))]),
+    );
+    ctx.define_body(
+        &tr("unicode", "external_chardata", 0),
+        0,
+        ctx.union(vec![
+            ctx.user_type(tr("unicode", "external_charlist", 0), vec![]),
+            ctx.user_type(tr("unicode", "external_unicode_binary", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("unicode", "external_charlist", 0),
+        0,
+        ctx.union(vec![
+            ctx.empty_list(),
+            ctx.cons(
+                ctx.union(vec![
+                    ctx.int_range(IntRange {
+                        low: IntBound::Value(0),
+                        high: IntBound::Value(1114111),
+                    }),
+                    ctx.user_type(tr("unicode", "external_charlist", 0), vec![]),
+                    ctx.user_type(tr("unicode", "external_unicode_binary", 0), vec![]),
+                ]),
+                ctx.union(vec![
+                    ctx.empty_list(),
+                    ctx.proper_list(ctx.union(vec![
+                        ctx.int_range(IntRange {
+                            low: IntBound::Value(0),
+                            high: IntBound::Value(1114111),
+                        }),
+                        ctx.user_type(tr("unicode", "external_charlist", 0), vec![]),
+                        ctx.user_type(tr("unicode", "external_unicode_binary", 0), vec![]),
+                    ])),
+                    ctx.user_type(tr("unicode", "external_unicode_binary", 0), vec![]),
+                ]),
+            ),
+        ]),
+    );
+    ctx.define_body(
+        &tr("unicode", "external_unicode_binary", 0),
+        0,
+        ctx.bitstring(8, 0),
+    );
+    ctx.define_body(&tr("unicode", "latin1_binary", 0), 0, ctx.bitstring(8, 0));
+    ctx.define_body(
+        &tr("unicode", "latin1_char", 0),
+        0,
+        ctx.int_range(IntRange {
+            low: IntBound::Value(0),
+            high: IntBound::Value(255),
+        }),
+    );
+    ctx.define_body(
+        &tr("unicode", "latin1_chardata", 0),
+        0,
+        ctx.union(vec![
+            ctx.user_type(tr("unicode", "latin1_binary", 0), vec![]),
+            ctx.user_type(tr("unicode", "latin1_charlist", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("unicode", "latin1_charlist", 0),
+        0,
+        ctx.union(vec![
+            ctx.empty_list(),
+            ctx.cons(
+                ctx.union(vec![
+                    ctx.user_type(tr("unicode", "latin1_binary", 0), vec![]),
+                    ctx.user_type(tr("unicode", "latin1_char", 0), vec![]),
+                    ctx.user_type(tr("unicode", "latin1_charlist", 0), vec![]),
+                ]),
+                ctx.union(vec![
+                    ctx.empty_list(),
+                    ctx.proper_list(ctx.union(vec![
+                        ctx.user_type(tr("unicode", "latin1_binary", 0), vec![]),
+                        ctx.user_type(tr("unicode", "latin1_char", 0), vec![]),
+                        ctx.user_type(tr("unicode", "latin1_charlist", 0), vec![]),
+                    ])),
+                    ctx.user_type(tr("unicode", "latin1_binary", 0), vec![]),
+                ]),
+            ),
+        ]),
+    );
+    ctx.define_body(&tr("unicode", "unicode_binary", 0), 0, ctx.bitstring(8, 0));
 }

@@ -1,9 +1,9 @@
-//! Lookup tests for the pilot stdlib corpus.
+//! Lookup tests for the stdlib + kernel corpus.
 //!
-//! These assert that a sample of well-known `lists` signatures resolve
-//! and build into the expected lattice shapes. The expected shapes are
-//! verified against the OTP `stdlib` source the corpus is generated from
-//! (`lib/stdlib/src/lists.erl`), not assumed.
+//! Covers well-known signatures across multiple modules, verified against
+//! the OTP source the corpus is generated from. Module sources checked:
+//! `lib/stdlib/src/{lists,string,binary,queue,calendar}.erl`,
+//! `lib/kernel/src/{os,gen_server}.erl`.
 //!
 //! A note on type variables: a `-spec` whose argument / return type is a
 //! `when`-constrained variable (`reverse(List1) -> List2 when List1 ::
@@ -14,9 +14,9 @@
 //! constraint stays a `Param`; the lattice exposes `substitute_params`
 //! for a consumer that wants to monomorphise it further.
 
-use rizer_symbols::{Atom, Mfa};
+use rizer_symbols::{Atom, Mfa, ModuleRef, TypeRef};
 use rizer_types::{IntBound, IntRange, Type, TypeCtx, is_subtype};
-use rizer_types_stdlib::{build_signature, signature};
+use rizer_types_stdlib::{build_signature, register_stdlib_types, signature};
 
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("test atom")
@@ -28,6 +28,11 @@ fn mfa(module: &str, function: &str, arity: u32) -> Mfa {
         function: atom(function),
         arity,
     }
+}
+
+/// Build a TypeRef for a known-good corpus type.
+fn tr(module: &str, name: &str, arity: u8) -> TypeRef {
+    TypeRef::new(ModuleRef::Erlang(atom(module)), atom(name), arity)
 }
 
 /// Build the single clause of a signature, asserting there is exactly
@@ -42,12 +47,21 @@ fn only_clause(ctx: &TypeCtx, m: &Mfa) -> rizer_types_stdlib::SigClause {
 
 #[test]
 fn known_signatures_resolve() {
+    // A sample across stdlib and kernel modules.
     for m in [
         mfa("lists", "reverse", 1),
         mfa("lists", "seq", 2),
         mfa("lists", "map", 2),
         mfa("lists", "all", 2),
         mfa("lists", "concat", 1),
+        // stdlib fan-out
+        mfa("string", "length", 1),
+        mfa("binary", "part", 2),
+        mfa("queue", "new", 0),
+        mfa("calendar", "day_of_the_week", 3),
+        // kernel
+        mfa("os", "getenv", 1),
+        mfa("gen_server", "call", 2),
     ] {
         assert!(signature(&m).is_some(), "{m} should resolve to a builder");
     }
@@ -55,12 +69,17 @@ fn known_signatures_resolve() {
 
 #[test]
 fn unknown_or_unspecced_signatures_resolve_to_none() {
-    // A module outside the pilot's coverage.
+    // erlang is preloaded -- not in the corpus.
     assert!(signature(&mfa("erlang", "abs", 1)).is_none());
-    // A function name that does not exist in lists.
+    // A function name that does not exist.
     assert!(signature(&mfa("lists", "definitely_not_a_function", 1)).is_none());
     // A real function at a wrong arity.
     assert!(signature(&mfa("lists", "reverse", 7)).is_none());
+    // A module not in the corpus.
+    assert!(signature(&mfa("qlc", "q", 1)).is_none());
+    // Correct module but arity off by one.
+    assert!(signature(&mfa("string", "length", 2)).is_none());
+    assert!(signature(&mfa("queue", "new", 1)).is_none());
 }
 
 // ---- Concrete return shapes (monomorphic specs) -----------------------
@@ -137,6 +156,197 @@ fn lists_reverse_carries_substituted_list_bound() {
     assert!(
         same(&ctx, arg, clause.ret),
         "arg and return share the element variable T -- same type"
+    );
+}
+
+// ---- Cross-module spot-checks (stdlib + kernel fan-out) ---------------
+
+#[test]
+fn string_length_returns_non_neg_integer() {
+    // -spec length(String :: unicode:chardata()) -> non_neg_integer().
+    // Verified against lib/stdlib/src/string.erl.
+    let ctx = TypeCtx::new();
+    register_stdlib_types(&ctx);
+    let clause = only_clause(&ctx, &mfa("string", "length", 1));
+    let nni = ctx.non_neg_integer();
+    assert!(
+        same(&ctx, clause.ret, nni),
+        "string:length/1 must return non_neg_integer()"
+    );
+    assert_eq!(clause.args.len(), 1, "string:length/1 is unary");
+}
+
+#[test]
+fn binary_part_arity_and_return() {
+    // -spec part(Subject :: binary(), PosLen :: binary:part()) -> binary().
+    // Verified against lib/stdlib/src/binary.erl: returns a fresh binary.
+    let ctx = TypeCtx::new();
+    register_stdlib_types(&ctx);
+    let clause = only_clause(&ctx, &mfa("binary", "part", 2));
+    assert_eq!(clause.args.len(), 2, "binary:part/2 is binary");
+    // Return is binary() == bitstring(8, 0).
+    let binary = ctx.binary();
+    assert!(
+        same(&ctx, clause.ret, binary),
+        "binary:part/2 must return binary()"
+    );
+}
+
+#[test]
+fn queue_new_returns_opaque_queue_of_none() {
+    // -spec new() -> queue(none()).
+    // Verified against lib/stdlib/src/queue.erl: returns the opaque queue/1
+    // type instantiated with none() (the empty queue has no elements).
+    // Opaques are nominal outside their defining module, so we check the
+    // exact emitted shape rather than structural subtyping.
+    let ctx = TypeCtx::new();
+    register_stdlib_types(&ctx);
+    let clause = only_clause(&ctx, &mfa("queue", "new", 0));
+    assert_eq!(clause.args.len(), 0, "queue:new/0 is nullary");
+    // Exact shape: opaque(queue::queue/1, [none()]).
+    let queue_none = ctx.opaque(tr("queue", "queue", 1), vec![ctx.none()]);
+    assert!(
+        same(&ctx, clause.ret, queue_none),
+        "queue:new/0 must return queue:queue(none()) (opaque, element is none)"
+    );
+}
+
+#[test]
+fn calendar_day_of_the_week_arity_3_returns_daynum() {
+    // -spec day_of_the_week(Year, Month, Day) -> daynum()
+    //     when Year :: year(), Month :: month(), Day :: day().
+    // daynum() = 1..7. Verified against lib/stdlib/src/calendar.erl.
+    let ctx = TypeCtx::new();
+    register_stdlib_types(&ctx);
+    let clause = only_clause(&ctx, &mfa("calendar", "day_of_the_week", 3));
+    assert_eq!(
+        clause.args.len(),
+        3,
+        "calendar:day_of_the_week/3 takes year, month, day"
+    );
+    // Return is user_type daynum(), which after registration resolves to 1..7.
+    // Assert it is a subtype of pos_integer() and subtype of 1..7.
+    let one_to_seven = ctx.int_range(IntRange {
+        low: IntBound::Value(1),
+        high: IntBound::Value(7),
+    });
+    let daynum = ctx.user_type(tr("calendar", "daynum", 0), vec![]);
+    assert!(
+        same(&ctx, clause.ret, daynum),
+        "calendar:day_of_the_week/3 must return calendar:daynum()"
+    );
+    // After register, daynum expands to 1..7, which is a subtype of 1..7.
+    assert!(
+        is_subtype(&ctx, clause.ret, one_to_seven),
+        "daynum() (1..7) must be a subtype of IntRange(1..7)"
+    );
+}
+
+#[test]
+fn os_getenv_1_returns_string_or_false() {
+    // -spec getenv(VarName) -> Value | false
+    //     when VarName :: env_var_name(), Value :: env_var_value().
+    // Verified against lib/kernel/src/os.erl. Return is a union including
+    // the atom `false`.
+    let ctx = TypeCtx::new();
+    register_stdlib_types(&ctx);
+    let clause = only_clause(&ctx, &mfa("os", "getenv", 1));
+    assert_eq!(clause.args.len(), 1, "os:getenv/1 is unary");
+    // The return includes false -- it must be a subtype of any() and
+    // the atom false must be a subtype of the return.
+    let false_atom = ctx.atom_lit(atom("false"));
+    assert!(
+        is_subtype(&ctx, false_atom, clause.ret),
+        "os:getenv/1 return must include the atom false"
+    );
+}
+
+#[test]
+fn gen_server_call_2_has_correct_arity() {
+    // -spec call(ServerRef :: server_ref(), Request :: term()) -> Reply.
+    // Verified against lib/stdlib/src/gen_server.erl. Two args, returns any().
+    let ctx = TypeCtx::new();
+    register_stdlib_types(&ctx);
+    let clause = only_clause(&ctx, &mfa("gen_server", "call", 2));
+    assert_eq!(
+        clause.args.len(),
+        2,
+        "gen_server:call/2 takes server_ref + request"
+    );
+    // Return is any() (Reply is unconstrained in the spec).
+    let any = ctx.any();
+    assert!(
+        same(&ctx, clause.ret, any),
+        "gen_server:call/2 must return any() (Reply is unconstrained)"
+    );
+}
+
+// ---- Cross-module transparent-type registration -----------------------
+//
+// The shared-ctx design registers all corpus bodies via register_stdlib_types.
+// file::date_time is defined as user_type(calendar::datetime, []) -- a
+// transparent alias that crosses from the `file` module into `calendar`.
+// This exercises the cross-module-within-corpus case the shared-ctx design
+// was built for.
+//
+// The observable correctness guarantee: after registration, any signature
+// builder that emits a `user_type(file::date_time)` node references a body
+// that itself chains to `calendar::datetime`. We verify this by:
+//   1. Checking that `file:change_time/2` resolves and its second argument
+//      is exactly `user_type(file::date_time, [])` -- cross-module reference
+//      emitted correctly in the builder.
+//   2. Checking that `calendar::datetime` (the target of the alias) is a
+//      subtype of `tuple_any()` -- body registration makes the alias
+//      structurally visible one level up.
+//   3. Checking that after registration `user_type(file::date_time)` is
+//      a subtype of `any()` (trivially) and that the registered body is
+//      the calendar reference: `file::date_time <: calendar::datetime`
+//      holds via one body-expansion step.
+
+#[test]
+fn cross_module_transparent_reference_registered() {
+    // file:change_time/2 takes (name_all(), date_time()) where date_time()
+    // is a transparent alias defined as calendar:datetime() in types.rs.
+    // Verify the builder emits the cross-module user_type reference correctly.
+    let ctx = TypeCtx::new();
+    register_stdlib_types(&ctx);
+
+    let sig = build_signature(&ctx, &mfa("file", "change_time", 2))
+        .expect("file:change_time/2 must resolve");
+    assert_eq!(sig.clauses.len(), 1);
+    let clause = sig.clauses.into_iter().next().unwrap();
+    assert_eq!(clause.args.len(), 2, "file:change_time/2 takes two args");
+
+    // The second arg is file:date_time/0 -- a transparent alias to
+    // calendar:datetime/0.  After registration, both have bodies, so the
+    // user_type node should be subtype-equal to itself (trivially) and the
+    // exact shape should match.
+    let expected_date_time = ctx.user_type(tr("file", "date_time", 0), vec![]);
+    assert!(
+        same(&ctx, clause.args[1], expected_date_time),
+        "file:change_time/2 second arg must be user_type(file::date_time, [])"
+    );
+
+    // calendar:datetime/0 is a tuple type. After registration, it must be
+    // a subtype of tuple_any() -- verifying its body was registered.
+    let calendar_datetime = ctx.user_type(tr("calendar", "datetime", 0), vec![]);
+    let tuple_any = ctx.tuple_any();
+    assert!(
+        is_subtype(&ctx, calendar_datetime, tuple_any),
+        "calendar:datetime/0 must be a subtype of tuple_any() after registration"
+    );
+
+    // file:date_time/0 body = user_type(calendar:datetime/0). After one level
+    // of expansion file:date_time <: calendar:datetime (the body IS exactly
+    // calendar:datetime). We verify by checking that user_type(file::date_time)
+    // is a subtype of user_type(calendar::datetime) -- one body-expansion step
+    // produces the LHS body = user_type(calendar::datetime) = RHS.
+    let file_date_time = ctx.user_type(tr("file", "date_time", 0), vec![]);
+    assert!(
+        is_subtype(&ctx, file_date_time, calendar_datetime),
+        "file:date_time/0 must be a subtype of calendar:datetime/0 \
+         (body of file:date_time is user_type(calendar:datetime), \
+         one expansion step produces the same type)"
     );
 }
 

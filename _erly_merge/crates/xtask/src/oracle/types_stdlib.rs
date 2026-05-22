@@ -53,7 +53,45 @@ use super::shared::xtask_dir;
 /// modules are reachable. The atom `erlang` is preloaded (returns `preloaded`
 /// from `code:which`); its BIF types come from `erl_bif_types.erl` and are a
 /// separate concern.
-const MODULES: &[&str] = &["lists", "maps"];
+///
+/// Sorted. Exclusions noted inline.
+const MODULES: &[&str] = &[
+    "application", // kernel
+    "array",       // stdlib
+    "base64",      // stdlib
+    "binary",      // stdlib
+    "calendar",    // stdlib
+    "code",        // kernel
+    "dict",        // stdlib
+    "erl_anno",    // stdlib
+    "ets",         // stdlib (actually in kernel, but resolvable via code:which)
+    "file",        // kernel
+    "filename",    // stdlib
+    "gb_sets",     // stdlib
+    "gb_trees",    // stdlib
+    "gen_event",   // stdlib
+    "gen_server",  // stdlib
+    "gen_statem",  // stdlib
+    "inet",        // kernel
+    "io",          // stdlib
+    "io_lib",      // stdlib
+    "lists",       // stdlib
+    "logger",      // kernel
+    "maps",        // stdlib
+    "math",        // stdlib
+    "orddict",     // stdlib
+    "ordsets",     // stdlib
+    "os",          // kernel
+    "proplists",   // stdlib
+    "queue",       // stdlib
+    "rand",        // stdlib
+    "re",          // stdlib
+    "sets",        // stdlib
+    "string",      // stdlib
+    "supervisor",  // stdlib
+    "timer",       // stdlib
+    "unicode",     // stdlib
+];
 
 // ---------------------------------------------------------------------------
 // Public entry points
@@ -393,13 +431,15 @@ fn render_mod_file(otp: &str) -> String {
     let _ = writeln!(out, "//!");
     let _ = writeln!(
         out,
-        "//! Coverage: `{modules}`. Functions without a `-spec` in their",
+        "//! Coverage: the OTP stdlib + kernel surface ({n} modules: `{modules}`).",
+        n = MODULES.len(),
         modules = MODULES.join("`, `")
     );
     let _ = writeln!(
         out,
-        "//! `.beam` are absent from the corpus and resolve to `None`."
+        "//! Functions without a `-spec` in their `.beam` are absent from the"
     );
+    let _ = writeln!(out, "//! corpus and resolve to `None`.");
     let _ = writeln!(out);
     let _ = writeln!(out, "use rizer_symbols::Mfa;");
     let _ = writeln!(out, "use rizer_types::TypeCtx;");

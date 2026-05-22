@@ -27,11 +27,16 @@
 //!
 //! # Coverage
 //!
-//! The corpus is still **building**: it currently covers `lists` and
-//! `maps`. Fan-out to the complete OTP / Elixir / Gleam stdlib surface is
-//! in progress (see `docs/crates/rizer-types-stdlib.md`). A function with
-//! no `-spec` in its `.beam` resolves to `None`; the corpus never invents
-//! a signature.
+//! The corpus covers the OTP stdlib + kernel surface a tool builder
+//! expects on day one: `application`, `array`, `base64`, `binary`,
+//! `calendar`, `code`, `dict`, `erl_anno`, `ets`, `file`, `filename`,
+//! `gb_sets`, `gb_trees`, `gen_event`, `gen_server`, `gen_statem`,
+//! `inet`, `io`, `io_lib`, `lists`, `logger`, `maps`, `math`, `orddict`,
+//! `ordsets`, `os`, `proplists`, `queue`, `rand`, `re`, `sets`, `string`,
+//! `supervisor`, `timer`, `unicode`. Functions with no `-spec` in their
+//! `.beam` resolve to `None`; the corpus never invents a signature.
+//! Elixir / Gleam stdlib coverage follows as the multi-language analysis
+//! story matures (see `docs/crates/rizer-types-stdlib.md`).
 //!
 //! # Type references
 //!
