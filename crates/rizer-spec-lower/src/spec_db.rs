@@ -8,20 +8,23 @@
 //!    is lowered with `A`, `B` bound to `Param(0)`, `Param(1)`.
 //! 2. Lower each `-spec` / `-callback` to a [`LoweredSpec`]: one
 //!    [`LoweredClause`] per `;`-separated clause, each carrying the
-//!    lowered argument types and return type. `when` constraints bind
-//!    their variables to `ParamId`s before the clause's fun is lowered.
+//!    lowered argument types and return type. A `when V :: Bound`
+//!    constraint declares the type of `V`; the bound is lowered and
+//!    substituted into the args / return so the constrained structure
+//!    survives. Free element variables inside a bound (e.g. `T` in
+//!    `A :: [T]`) stay `Param`s -- real parametric polymorphism.
 //!
 //! Local type references inside a body / spec resolve against the
 //! enclosing module: an unrecognised local `Call` lowers to a
 //! `user_type` -- or `opaque`, if the referenced declaration is
 //! `-opaque` -- over the module's own `TypeRef`, not to `any()`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use rizer_erl_ast::{FunctionType, TypeConstraint, TypeExpr};
+use rizer_erl_ast::{FunctionType, FunctionTypeShape, MapTypeEntry, TypeConstraint, TypeExpr};
 use rizer_spec::{SpecDb, TypeDeclKind};
 use rizer_symbols::{FunctionRef, TypeRef};
-use rizer_types::{Type, TypeCtx};
+use rizer_types::{ParamId, Type, TypeCtx};
 
 use crate::lower::{LocalScope, lower_type_expr_in};
 use crate::scope::TypeParamScope;
@@ -128,30 +131,100 @@ fn lower_clauses(ctx: &TypeCtx, clauses: &[FunctionType], local: &LocalScope) ->
     LoweredSpec { clauses }
 }
 
-/// Lower one `-spec` clause.
+/// Lower one `-spec` clause, applying any `when` constraint bounds.
 ///
-/// `when` constraints bind their variables to `ParamId`s in two passes:
-/// first every constraint variable name is bound (so a constraint can
-/// reference a variable bound by another constraint in the same `when`),
-/// then the fun's args / return are lowered against the complete scope. A
-/// reference to a constrained variable inside the args / return resolves
-/// to the same `Param` the constraint introduced, which is what a
-/// consumer materialising the signature substitutes against.
+/// A `when V :: B` constraint declares that the type of `V` is `B`; the
+/// bound is part of the signature, not just a name binding. Lowering
+/// proceeds in four steps:
+///
+/// 1. Bind every constraint variable name to a `ParamId`, and pre-bind
+///    every free type variable appearing inside a constraint bound (so a
+///    bound like `[T]` lowers `T` to a fresh `Param` rather than `any()`,
+///    and so a bound can reference a variable another constraint binds).
+/// 2. Lower each constraint bound `B` against that scope, recording
+///    `map[ParamId(V)] = lowered(B)`.
+/// 3. Lower the clause's args / return against the same scope (constrained
+///    variables resolve to their `Param`s).
+/// 4. Substitute the constraint bounds into the args / return, applied to
+///    a fixpoint so constraint chains (`A :: [B], B :: integer()`) fully
+///    resolve.
+///
+/// A free type variable inside a constraint bound (e.g. `T` in
+/// `A :: [T], B :: [T]`) is bound to its own `Param` and has no entry in
+/// `map`, so the substitution leaves it intact -- real parametric
+/// polymorphism. (A bare variable named in the args / return with no
+/// `when` constraint at all is unbound and lowers to `any()`, the
+/// lowerer's pre-existing treatment of a stray spec variable; the bug fix
+/// does not change that.)
 fn lower_clause(ctx: &TypeCtx, clause: &FunctionType, local: &LocalScope) -> LoweredClause {
+    // Pass 1a: bind each constrained variable name to a ParamId.
     let mut scope = TypeParamScope::new();
     for constraint in &clause.constraints {
         if let Some(name) = constraint_var_name(constraint) {
             scope.bind(name);
         }
     }
+    // Pass 1b: pre-bind free vars appearing inside constraint bounds (the
+    // lowerer maps an unbound var to `any()`; a bound's free vars must
+    // become fresh Params so structure like `[T]` survives).
+    for constraint in &clause.constraints {
+        if let Some(bound) = constraint_bound(constraint) {
+            bind_free_vars(bound, &mut scope);
+        }
+    }
 
-    let args = clause
+    // Pass 2: lower each bound and record the param -> bound mapping.
+    let mut map: HashMap<ParamId, Type> = HashMap::new();
+    for constraint in &clause.constraints {
+        if let (Some(name), Some(bound)) = (
+            constraint_var_name(constraint),
+            constraint_bound(constraint),
+        ) && let Some(id) = scope.lookup(name)
+        {
+            let bound_ty = lower_type_expr_in(ctx, bound, &scope, local);
+            map.insert(id, bound_ty);
+        }
+    }
+
+    // Pass 3: lower args / return against the complete scope.
+    let args: Vec<Type> = clause
         .args
         .iter()
         .map(|a| lower_type_expr_in(ctx, a, &scope, local))
         .collect();
     let ret = lower_type_expr_in(ctx, &clause.result, &scope, local);
+
+    // Pass 4: substitute bounds into args / return to a fixpoint. A single
+    // `substitute_params` does one simultaneous replacement; chains
+    // (`A :: [B], B :: integer()`) need iteration. Bounded by the number of
+    // constraints to avoid spinning on a pathological cycle.
+    let max_iters = clause.constraints.len() + 1;
+    let args = args
+        .into_iter()
+        .map(|a| substitute_to_fixpoint(ctx, a, &map, max_iters))
+        .collect();
+    let ret = substitute_to_fixpoint(ctx, ret, &map, max_iters);
     LoweredClause { args, ret }
+}
+
+/// Apply `substitute_params` repeatedly until the type stops changing or
+/// `max_iters` is reached. One pass does a single simultaneous
+/// substitution; constraint chains need to re-apply until the result is
+/// stable.
+fn substitute_to_fixpoint(
+    ctx: &TypeCtx,
+    mut t: Type,
+    map: &HashMap<ParamId, Type>,
+    max_iters: usize,
+) -> Type {
+    for _ in 0..max_iters {
+        let next = rizer_types::substitute_params(ctx, t, map);
+        if next == t {
+            break;
+        }
+        t = next;
+    }
+    t
 }
 
 /// The variable name on the LHS of a `when` constraint
@@ -164,6 +237,76 @@ fn constraint_var_name(constraint: &TypeConstraint) -> Option<&str> {
     }
 }
 
+/// The bound on the RHS of a `when` constraint (`V :: Bound` /
+/// `is_subtype(V, Bound)`). The second argument is the bound type.
+fn constraint_bound(constraint: &TypeConstraint) -> Option<&TypeExpr> {
+    constraint.args.get(1)
+}
+
+/// Bind every free type variable appearing in `expr` into `scope`. The
+/// lowerer maps an unbound `Var` to `any()`; pre-binding ensures a
+/// constraint bound's own type variables (e.g. `T` in `List1 :: [T]`)
+/// lower to fresh `Param`s and stay polymorphic. Already-bound names are
+/// left alone (`bind` reuses an existing id).
+fn bind_free_vars(expr: &TypeExpr, scope: &mut TypeParamScope) {
+    match expr {
+        TypeExpr::Var { name, .. } => {
+            if name.as_str() != "_" {
+                scope.bind(name.as_str());
+            }
+        }
+        TypeExpr::Atom { .. }
+        | TypeExpr::Integer { .. }
+        | TypeExpr::Char { .. }
+        | TypeExpr::BigInteger { .. } => {}
+        TypeExpr::Range { low, high, .. } => {
+            bind_free_vars(low, scope);
+            bind_free_vars(high, scope);
+        }
+        TypeExpr::Binary {
+            base_size, unit, ..
+        } => {
+            bind_free_vars(base_size, scope);
+            bind_free_vars(unit, scope);
+        }
+        TypeExpr::Union { variants, .. }
+        | TypeExpr::Tuple {
+            elements: variants, ..
+        } => {
+            for v in variants {
+                bind_free_vars(v, scope);
+            }
+        }
+        TypeExpr::Annotated { body, .. } => bind_free_vars(body, scope),
+        TypeExpr::Map { entries, .. }
+        | TypeExpr::Record {
+            field_overrides: entries,
+            ..
+        } => {
+            for MapTypeEntry { key, value, .. } in entries {
+                bind_free_vars(key, scope);
+                bind_free_vars(value, scope);
+            }
+        }
+        TypeExpr::List { element, .. } => bind_free_vars(element, scope),
+        TypeExpr::Call { args, .. } => {
+            for a in args {
+                bind_free_vars(a, scope);
+            }
+        }
+        TypeExpr::Fun { spec, .. } => match spec {
+            FunctionTypeShape::Any => {}
+            FunctionTypeShape::AnyArity { result } => bind_free_vars(result, scope),
+            FunctionTypeShape::Fixed { args, result } => {
+                for a in args {
+                    bind_free_vars(a, scope);
+                }
+                bind_free_vars(result, scope);
+            }
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,7 +315,7 @@ mod tests {
         Anno, Form, FunctionType, SpecTarget, TypeConstraint, TypeKind as AstTypeKind, TypeVar,
     };
     use rizer_symbols::{Atom, ModuleRef};
-    use rizer_types::{ParamId, is_subtype, is_subtype_in};
+    use rizer_types::{is_subtype, is_subtype_in};
 
     fn atom(s: &str) -> Atom {
         Atom::from_utf8(s.as_bytes()).expect("test atom")
@@ -224,6 +367,44 @@ mod tests {
     fn var(name: &str) -> TypeExpr {
         TypeExpr::Var {
             name: atom(name),
+            anno: Anno::default(),
+        }
+    }
+
+    fn proper_list(element: TypeExpr) -> TypeExpr {
+        TypeExpr::List {
+            element: Box::new(element),
+            list_kind: rizer_erl_ast::ListKind::Proper,
+            anno: Anno::default(),
+        }
+    }
+
+    /// A single-clause spec with `when` constraints.
+    fn spec_form_when(
+        name: &str,
+        args: Vec<TypeExpr>,
+        ret: TypeExpr,
+        constraints: Vec<TypeConstraint>,
+    ) -> Form {
+        Form::Spec {
+            target: SpecTarget::Local,
+            name: atom(name),
+            arity: args.len() as u32,
+            clauses: vec![FunctionType {
+                args,
+                result: ret,
+                constraints,
+                anno: Anno::default(),
+            }],
+            anno: Anno::default(),
+        }
+    }
+
+    /// A `V :: Bound` (`is_subtype`) constraint.
+    fn constraint(v: &str, bound: TypeExpr) -> TypeConstraint {
+        TypeConstraint {
+            name: atom("is_subtype"),
+            args: vec![var(v), bound],
             anno: Anno::default(),
         }
     }
@@ -313,39 +494,106 @@ mod tests {
     }
 
     #[test]
-    fn when_constraint_binds_var_to_param() {
-        use std::collections::HashMap;
-
+    fn when_constraint_substitutes_bound_into_signature() {
         let ctx = TypeCtx::new();
         // -spec h(T) -> T when T :: integer().
-        let db = build(vec![Form::Spec {
-            target: SpecTarget::Local,
-            name: atom("h"),
-            arity: 1,
-            clauses: vec![FunctionType {
-                args: vec![var("T")],
-                result: var("T"),
-                constraints: vec![TypeConstraint {
-                    name: atom("is_subtype"),
-                    args: vec![var("T"), builtin("integer")],
-                    anno: Anno::default(),
-                }],
-                anno: Anno::default(),
-            }],
-            anno: Anno::default(),
-        }]);
+        // The bound is substituted: arg and return both lower DIRECTLY to
+        // integer(), no manual substitute_params step.
+        let db = build(vec![spec_form_when(
+            "h",
+            vec![var("T")],
+            var("T"),
+            vec![constraint("T", builtin("integer"))],
+        )]);
         let lowered = lower_spec_db(&ctx, &db);
-        let spec = only_spec(&lowered, "h", 1);
-        let clause = &spec.clauses[0];
-        // The arg and return both reference the same Param(0) (the only
-        // constraint variable, bound first).
-        assert_eq!(clause.args[0], ctx.param(0));
-        assert_eq!(clause.ret, ctx.param(0));
-        // Substituting Param(0) -> integer() yields integer() for the arg.
-        let subst: HashMap<ParamId, Type> = [(ParamId(0), ctx.integer())].into_iter().collect();
-        let arg = rizer_types::substitute_params(&ctx, clause.args[0], &subst);
-        assert!(is_subtype(&ctx, arg, ctx.integer()));
-        assert!(is_subtype(&ctx, ctx.integer(), arg));
+        let clause = &only_spec(&lowered, "h", 1).clauses[0];
+
+        assert!(is_subtype(&ctx, clause.args[0], ctx.integer()));
+        assert!(is_subtype(&ctx, ctx.integer(), clause.args[0]));
+        assert!(is_subtype(&ctx, clause.ret, ctx.integer()));
+        assert!(is_subtype(&ctx, ctx.integer(), clause.ret));
+    }
+
+    #[test]
+    fn when_constraint_preserves_arg_return_linkage() {
+        let ctx = TypeCtx::new();
+        // reverse-shape: -spec h(A) -> B when A :: [T], B :: [T].
+        // The shared element variable T links arg and return: both are
+        // proper lists, and they are the SAME type (the linkage the bug
+        // dropped).
+        let db = build(vec![spec_form_when(
+            "h",
+            vec![var("A")],
+            var("B"),
+            vec![
+                constraint("A", proper_list(var("T"))),
+                constraint("B", proper_list(var("T"))),
+            ],
+        )]);
+        let lowered = lower_spec_db(&ctx, &db);
+        let clause = &only_spec(&lowered, "h", 1).clauses[0];
+
+        // Both are proper lists (subtype of list()).
+        let list_any = ctx.proper_list(ctx.any());
+        assert!(is_subtype(&ctx, clause.args[0], list_any), "arg is a list");
+        assert!(is_subtype(&ctx, clause.ret, list_any), "ret is a list");
+        // And they are the SAME type -- arg and ret share the element param.
+        assert_eq!(clause.args[0], clause.ret, "arg and ret must be linked");
+    }
+
+    #[test]
+    fn when_constraint_chain_resolves_to_fixpoint() {
+        let ctx = TypeCtx::new();
+        // chain: -spec h(A) -> A when A :: [B], B :: integer().
+        // A must resolve through B to [integer()].
+        let db = build(vec![spec_form_when(
+            "h",
+            vec![var("A")],
+            var("A"),
+            vec![
+                constraint("A", proper_list(var("B"))),
+                constraint("B", builtin("integer")),
+            ],
+        )]);
+        let lowered = lower_spec_db(&ctx, &db);
+        let clause = &only_spec(&lowered, "h", 1).clauses[0];
+
+        let expected = ctx.proper_list(ctx.integer());
+        assert!(
+            is_subtype(&ctx, clause.args[0], expected),
+            "arg <: [integer()]"
+        );
+        assert!(
+            is_subtype(&ctx, expected, clause.args[0]),
+            "[integer()] <: arg"
+        );
+    }
+
+    #[test]
+    fn free_element_var_inside_bound_stays_polymorphic() {
+        let ctx = TypeCtx::new();
+        // -spec id(X) -> X when X :: T.
+        // X is constrained to the bare element var T, which has no
+        // constraint of its own. The substitution must leave T as a Param
+        // (real parametric polymorphism), not collapse it to any(). Arg and
+        // ret therefore stay the same Param and stay linked.
+        let db = build(vec![spec_form_when(
+            "id",
+            vec![var("X")],
+            var("X"),
+            vec![constraint("X", var("T"))],
+        )]);
+        let lowered = lower_spec_db(&ctx, &db);
+        let clause = &only_spec(&lowered, "id", 1).clauses[0];
+
+        // T is the second variable bound in scope (X first, then the free T
+        // inside X's bound) -> Param(1).
+        assert_eq!(
+            clause.args[0],
+            ctx.param(1),
+            "free element var stays a Param"
+        );
+        assert_eq!(clause.ret, ctx.param(1), "ret stays the same Param");
     }
 
     // ---- Body resolution -------------------------------------------
