@@ -14,11 +14,20 @@
 //!      calls as Rust source
 //! ```
 //!
-//! Pilot module set: `lists`. Adding a module to [`MODULES`] and
-//! rerunning is the fan-out mechanism. The emitted code reconstructs each
-//! signature using nothing but the public `rizer-types` / `rizer-symbols`
-//! constructor surface, so the corpus stays free of a runtime dependency
-//! on the lowering pipeline.
+//! The generator lowers ALL modules into ONE shared `TypeCtx`, accumulates
+//! every transparent `LoweredTypeBody` into a global body registry, and
+//! emits the whole corpus in one pass:
+//!
+//! - `src/generated/<module>.rs` -- per-module signature builders + `lookup`.
+//! - `src/generated/types.rs` -- `pub(super) fn register(ctx)` that calls
+//!   `ctx.define_body` for every transparent local type in the corpus.
+//! - `src/generated/mod.rs` -- generated module decls, `signature` dispatch,
+//!   `build_signature`, and the public `register_stdlib_types` re-export.
+//!
+//! Adding a module to [`MODULES`] and rerunning is the fan-out mechanism.
+//! The emitted code reconstructs each signature using nothing but the
+//! public `rizer-types` / `rizer-symbols` constructor surface, so the
+//! corpus stays free of a runtime dependency on the lowering pipeline.
 //!
 //! The generator is also the regression gate: `gen-types-stdlib` is
 //! deterministic, so a regenerate-and-diff (CI or by inspection) catches
@@ -27,140 +36,128 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use rizer_beam_format::{DebugInfo, ParsedBeam};
-use rizer_spec_lower::lower_spec_db;
-use rizer_symbols::{Atom, ModuleRef};
+use rizer_spec_lower::{LoweredTypeBody, lower_spec_db};
+use rizer_symbols::{Atom, ModuleRef, TypeRef};
 use rizer_types::{AtomKind, IntBound, Type, TypeCtx, TypeKind};
 
 use super::shared::xtask_dir;
 
-/// Pilot module set. Each entry is a stdlib module whose exported
+/// Module set for the corpus. Each entry is a stdlib module whose exported
 /// `-spec`s become builder functions. Fan-out extends this list.
 const MODULES: &[&str] = &["lists"];
 
-/// Generate the stdlib corpus: for each module in [`MODULES`], read its
-/// `.beam`, lower its specs, and write `src/generated/<module>.rs`.
+// ---------------------------------------------------------------------------
+// Public entry points
+// ---------------------------------------------------------------------------
+
+/// Generate the stdlib corpus: lower all modules in [`MODULES`] into one
+/// shared `TypeCtx`, emit per-module files plus `types.rs` and `mod.rs`.
 pub fn gen_types_stdlib() -> Result<(), String> {
     let out_dir = corpus_generated_dir();
-    for module in MODULES {
-        let formatted = render_one(module)?;
-        let out_path = out_dir.join(format!("{module}.rs"));
-        fs::write(&out_path, formatted)
-            .map_err(|e| format!("writing {}: {e}", out_path.display()))?;
-        eprintln!("gen-types-stdlib: {module} -> {}", out_path.display());
-    }
-    Ok(())
-}
-
-/// Regression gate: re-render every module and byte-compare against the
-/// committed corpus. Fails if any differs, pointing at
-/// `gen-types-stdlib`. This is the corpus's equivalent of
-/// `check-companion-beams` -- the generator is deterministic, so a drift
-/// between committed source and the pinned OTP surfaces here.
-pub fn check_types_stdlib() -> Result<(), String> {
-    let out_dir = corpus_generated_dir();
-    for module in MODULES {
-        let fresh = render_one(module)?;
-        let committed_path = out_dir.join(format!("{module}.rs"));
-        let committed = fs::read_to_string(&committed_path)
-            .map_err(|e| format!("reading committed {}: {e}", committed_path.display()))?;
-        if fresh != committed {
-            return Err(format!(
-                "check-types-stdlib: {module} corpus differs from freshly \
-                 generated output -- run `cargo xtask gen-types-stdlib` and \
-                 commit the updated src/generated/{module}.rs"
-            ));
-        }
-        eprintln!("check-types-stdlib: {module} ok");
-    }
-    Ok(())
-}
-
-/// Render one module's corpus source: read its `.beam`, drive the
-/// pipeline, and run the result through rustfmt so it is fmt-clean and
-/// stable across runs. Shared by `gen` (writes it) and `check`
-/// (compares it).
-fn render_one(module: &str) -> Result<String, String> {
     let ebin = stdlib_ebin_dir()?;
     let otp = otp_provenance()?;
-    let beam_path = ebin.join(format!("{module}.beam"));
-    let bytes =
-        fs::read(&beam_path).map_err(|e| format!("reading {}: {e}", beam_path.display()))?;
-    let module_src = generate_module(module, &bytes, &otp)?;
-    rustfmt(&module_src)
+    let files = render_corpus(&ebin, &otp)?;
+    for (filename, content) in &files {
+        let out_path = out_dir.join(filename);
+        fs::write(&out_path, content)
+            .map_err(|e| format!("writing {}: {e}", out_path.display()))?;
+        eprintln!("gen-types-stdlib: {filename} -> {}", out_path.display());
+    }
+    Ok(())
 }
 
-/// Resolve the pinned OTP `stdlib`'s `ebin` directory by asking the
-/// mise-pinned `erl` itself (`code:lib_dir(stdlib, ebin)`). This mirrors
-/// how the companion-beams target reaches the pinned toolchain via
-/// `mise`, but resolves the runtime library path rather than compiling.
-fn stdlib_ebin_dir() -> Result<PathBuf, String> {
-    let out = Command::new("mise")
-        .args([
-            "x",
-            "--",
-            "erl",
-            "-noshell",
-            "-eval",
-            "io:format(\"~s~n\", [code:lib_dir(stdlib, ebin)]), halt(0).",
-        ])
-        .output()
-        .map_err(|e| format!("spawning mise/erl to locate stdlib ebin: {e}"))?;
-
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!(
-            "erl failed to resolve stdlib ebin (is the mise-pinned OTP installed? \
-             run `mise install`): {}",
-            stderr.trim()
-        ));
+/// Regression gate: re-render the whole corpus and byte-compare every file
+/// against the committed versions. Fails pointing at `gen-types-stdlib` on
+/// any drift. This is the corpus equivalent of `check-companion-beams`.
+pub fn check_types_stdlib() -> Result<(), String> {
+    let out_dir = corpus_generated_dir();
+    let ebin = stdlib_ebin_dir()?;
+    let otp = otp_provenance()?;
+    let files = render_corpus(&ebin, &otp)?;
+    for (filename, fresh) in &files {
+        let committed_path = out_dir.join(filename);
+        let committed = fs::read_to_string(&committed_path)
+            .map_err(|e| format!("reading committed {}: {e}", committed_path.display()))?;
+        if fresh != &committed {
+            return Err(format!(
+                "check-types-stdlib: {filename} differs from freshly generated \
+                 output -- run `cargo xtask gen-types-stdlib` and commit the \
+                 updated src/generated/{filename}"
+            ));
+        }
+        eprintln!("check-types-stdlib: {filename} ok");
     }
-
-    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if path.is_empty() {
-        return Err("erl returned an empty stdlib ebin path".to_string());
-    }
-    let dir = PathBuf::from(&path);
-    if !dir.is_dir() {
-        return Err(format!(
-            "resolved stdlib ebin {path:?} is not a directory; toolchain not reachable"
-        ));
-    }
-    Ok(dir)
+    Ok(())
 }
 
-/// The committed `src/generated/` directory of the corpus crate.
-fn corpus_generated_dir() -> PathBuf {
-    xtask_dir().join("../rizer-types-stdlib/src/generated")
+// ---------------------------------------------------------------------------
+// Corpus rendering (shared ctx, whole-corpus pass)
+// ---------------------------------------------------------------------------
+
+/// Per-module lowering result.
+struct ModuleData {
+    entries: BTreeMap<(String, u8), String>,
+    type_bodies: Vec<LoweredTypeBody>,
 }
 
-/// `OTP-NN` release string for the corpus provenance comment.
-fn otp_provenance() -> Result<String, String> {
-    let out = Command::new("mise")
-        .args([
-            "x",
-            "--",
-            "erl",
-            "-noshell",
-            "-eval",
-            "io:format(\"~s~n\", [erlang:system_info(otp_release)]), halt(0).",
-        ])
-        .output()
-        .map_err(|e| format!("spawning mise/erl for otp_release: {e}"))?;
-    if !out.status.success() {
-        return Err("erl failed to report otp_release".to_string());
+/// Lower all modules in [`MODULES`] into a single shared `TypeCtx`, collect
+/// the transparent body registry, and render every file in
+/// `src/generated/`. Returns `(relative_filename, formatted_content)` pairs.
+fn render_corpus(ebin: &Path, otp: &str) -> Result<Vec<(String, String)>, String> {
+    let ctx = TypeCtx::new();
+
+    let mut module_data: Vec<(&str, ModuleData)> = Vec::with_capacity(MODULES.len());
+
+    for &module in MODULES {
+        let beam_path = ebin.join(format!("{module}.beam"));
+        let bytes =
+            fs::read(&beam_path).map_err(|e| format!("reading {}: {e}", beam_path.display()))?;
+        let data = lower_module(module, &bytes, &ctx)?;
+        module_data.push((module, data));
     }
-    Ok(format!(
-        "OTP-{}",
-        String::from_utf8_lossy(&out.stdout).trim()
-    ))
+
+    // Accumulate global transparent body registry (BTreeMap for sorted order).
+    // Opaque bodies are excluded: D-OPAQUE-VIEW makes them nominal outside
+    // their defining module -- they must not have define_body called.
+    let mut body_registry: BTreeMap<TypeRef, &LoweredTypeBody> = BTreeMap::new();
+    for (_, data) in &module_data {
+        for tb in &data.type_bodies {
+            if !tb.opaque {
+                body_registry.insert(tb.type_ref.clone(), tb);
+            }
+        }
+    }
+
+    let mut files: Vec<(String, String)> = Vec::new();
+
+    // Per-module files.
+    for (module, data) in &module_data {
+        let src = render_module_file(module, otp, &data.entries);
+        let formatted = rustfmt(&src)?;
+        files.push((format!("{module}.rs"), formatted));
+    }
+
+    // types.rs: the shared body registry.
+    let types_src = render_types_file(otp, &body_registry, &ctx)?;
+    let types_formatted = rustfmt(&types_src)?;
+    files.push(("types.rs".to_string(), types_formatted));
+
+    // mod.rs: generated dispatch + register_stdlib_types.
+    let mod_src = render_mod_file(otp);
+    let mod_formatted = rustfmt(&mod_src)?;
+    files.push(("mod.rs".to_string(), mod_formatted));
+
+    Ok(files)
 }
 
-/// Drive the pipeline for one module and render its `<module>.rs`.
-fn generate_module(module: &str, beam: &[u8], otp: &str) -> Result<String, String> {
+/// Drive the pipeline for one module: parse its `.beam`, lower its specs
+/// into the shared `ctx` (registering bodies as a side effect), collect
+/// transparent type bodies, and emit signature builder strings.
+fn lower_module(module: &str, beam: &[u8], ctx: &TypeCtx) -> Result<ModuleData, String> {
     let parsed = ParsedBeam::parse(beam).map_err(|e| format!("parsing {module}.beam: {e:?}"))?;
     let dbgi = parsed
         .dbgi()
@@ -182,8 +179,10 @@ fn generate_module(module: &str, beam: &[u8], otp: &str) -> Result<String, Strin
     let spec_db = rizer_spec::from_forms(module_ref, &ast.forms)
         .map_err(|e| format!("from_forms {module}: {e:?}"))?;
 
-    let ctx = TypeCtx::new();
-    let lowered = lower_spec_db(&ctx, &spec_db);
+    // Lower into the SHARED ctx (registers this module's bodies as a side
+    // effect, so they are available to subsequent modules in the pass and
+    // to emit_type when walking the shared ctx).
+    let lowered = lower_spec_db(ctx, &spec_db);
 
     // Collect (name, arity) -> emitted builder body, sorted for
     // deterministic output. Only this module's own specs (remote -spec
@@ -198,16 +197,23 @@ fn generate_module(module: &str, beam: &[u8], otp: &str) -> Result<String, Strin
         }
         let name = fref.name().as_str().to_string();
         let arity = fref.arity();
-        let body = emit_signature(&ctx, spec)
+        let body = emit_signature(ctx, spec)
             .map_err(|e| format!("emitting {module}:{name}/{arity}: {e}"))?;
         entries.insert((name, arity), body);
     }
 
-    Ok(render_module_file(module, otp, &entries))
+    Ok(ModuleData {
+        entries,
+        type_bodies: lowered.type_bodies,
+    })
 }
 
-/// Render the full `<module>.rs` source: header, builder fns, and the
-/// `lookup` dispatch.
+// ---------------------------------------------------------------------------
+// File renderers
+// ---------------------------------------------------------------------------
+
+/// Render the full `<module>.rs` source: header, `a()`/`tr()` helpers,
+/// builder fns, and the `lookup` dispatch.
 fn render_module_file(module: &str, otp: &str, entries: &BTreeMap<(String, u8), String>) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "//! Generated `{module}` signature corpus.");
@@ -225,7 +231,7 @@ fn render_module_file(module: &str, otp: &str, entries: &BTreeMap<(String, u8), 
     // module may not exercise every constructor (e.g. a module with no
     // map signatures never names MapShape). Silence the resulting unused-
     // import / lint noise rather than computing a per-module import set.
-    let _ = writeln!(out, "#![allow(unused_imports)]");
+    let _ = writeln!(out, "#![allow(unused_imports, unused, dead_code)]");
     let _ = writeln!(out, "#![allow(clippy::all)]");
     let _ = writeln!(out);
     let _ = writeln!(out, "use rizer_symbols::Atom;");
@@ -239,14 +245,8 @@ fn render_module_file(module: &str, otp: &str, entries: &BTreeMap<(String, u8), 
         "use crate::signature::{{SigBuilder, SigClause, Signature}};"
     );
     let _ = writeln!(out);
-    let _ = writeln!(out, "/// Build an atom from a static, known-good name.");
-    let _ = writeln!(out, "fn a(name: &str) -> Atom {{");
-    let _ = writeln!(
-        out,
-        "    Atom::from_utf8(name.as_bytes()).expect(\"generated atom within length cap\")"
-    );
-    let _ = writeln!(out, "}}");
-    let _ = writeln!(out);
+    emit_atom_helper(&mut out);
+    emit_typeref_helper(&mut out);
 
     // Builder fns.
     for ((name, arity), body) in entries {
@@ -290,21 +290,269 @@ fn render_module_file(module: &str, otp: &str, entries: &BTreeMap<(String, u8), 
     out
 }
 
-/// A deterministic Rust identifier for a builder fn. Erlang names can
-/// contain characters illegal in Rust identifiers (`is_list?` etc.), so
-/// non-alphanumeric bytes are escaped to keep the identifier valid and
-/// collision-free; arity disambiguates same-named functions.
-fn builder_fn_name(name: &str, arity: u8) -> String {
-    let mut s = String::from("build_");
-    for ch in name.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '_' {
-            s.push(ch);
-        } else {
-            let _ = write!(s, "_x{:02x}", ch as u32);
-        }
+/// Render `types.rs`: the shared body registry.
+///
+/// Emits `pub(super) fn register(ctx: &TypeCtx)` that calls
+/// `ctx.define_body` for every transparent local type body across the whole
+/// corpus, in sorted (BTreeMap) order. Opaque bodies are omitted:
+/// D-OPAQUE-VIEW makes them nominal outside their defining module.
+fn render_types_file(
+    otp: &str,
+    registry: &BTreeMap<TypeRef, &LoweredTypeBody>,
+    ctx: &TypeCtx,
+) -> Result<String, String> {
+    let mut out = String::new();
+    let _ = writeln!(out, "//! Shared transparent type-body registry.");
+    let _ = writeln!(out, "//!");
+    let _ = writeln!(
+        out,
+        "//! GENERATED by `cargo xtask gen-types-stdlib` against {otp}'s `stdlib`."
+    );
+    let _ = writeln!(out, "//! Do not edit by hand; regenerate.");
+    let _ = writeln!(out, "//!");
+    let _ = writeln!(
+        out,
+        "//! [`register`] registers every transparent local `-type` body across"
+    );
+    let _ = writeln!(
+        out,
+        "//! the corpus into a caller-supplied [`TypeCtx`], so that `user_type`"
+    );
+    let _ = writeln!(
+        out,
+        "//! references inside signature builders resolve rather than dangling."
+    );
+    let _ = writeln!(
+        out,
+        "//! Opaque types are deliberately excluded (D-OPAQUE-VIEW: nominal"
+    );
+    let _ = writeln!(out, "//! outside the defining module).");
+    let _ = writeln!(out, "#![allow(unused_imports, unused, dead_code)]");
+    let _ = writeln!(out, "#![allow(clippy::all)]");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "use rizer_symbols::Atom;");
+    let _ = writeln!(
+        out,
+        "use rizer_types::{{IntBound, IntRange, MapShape, TypeCtx}};"
+    );
+    let _ = writeln!(out);
+    emit_atom_helper(&mut out);
+    emit_typeref_helper(&mut out);
+
+    let _ = writeln!(
+        out,
+        "/// Register every transparent stdlib type body into `ctx`."
+    );
+    let _ = writeln!(out, "///");
+    let _ = writeln!(
+        out,
+        "/// Call this **once** per ctx before resolving stdlib signatures."
+    );
+    let _ = writeln!(
+        out,
+        "/// It is idempotent but O(corpus) -- do not call per lookup."
+    );
+    let _ = writeln!(out, "pub(super) fn register(ctx: &rizer_types::TypeCtx) {{");
+
+    for (type_ref, tb) in registry {
+        let tr_expr = emit_type_ref(type_ref)?;
+        let body_expr = emit_type(ctx, tb.body)?;
+        let arity = tb.arity;
+        let _ = writeln!(
+            out,
+            "    ctx.define_body(&{tr_expr}, {arity}, {body_expr});"
+        );
     }
-    let _ = write!(s, "_{arity}");
-    s
+
+    let _ = writeln!(out, "}}");
+
+    Ok(out)
+}
+
+/// Render `mod.rs`: generated module decls, dispatch, and the public
+/// `register_stdlib_types` re-export.
+fn render_mod_file(otp: &str) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "//! Generated stdlib signature corpus.");
+    let _ = writeln!(out, "//!");
+    let _ = writeln!(
+        out,
+        "//! GENERATED by `cargo xtask gen-types-stdlib` against {otp}'s `stdlib`."
+    );
+    let _ = writeln!(
+        out,
+        "//! Do not edit by hand; regenerate. The regenerate-and-diff round-trip"
+    );
+    let _ = writeln!(
+        out,
+        "//! (`check-types-stdlib`) is the regression gate for the corpus."
+    );
+    let _ = writeln!(out, "//!");
+    let _ = writeln!(
+        out,
+        "//! Coverage: `{modules}`. Functions without a `-spec` in their",
+        modules = MODULES.join("`, `")
+    );
+    let _ = writeln!(
+        out,
+        "//! `.beam` are absent from the corpus and resolve to `None`."
+    );
+    let _ = writeln!(out);
+    let _ = writeln!(out, "use rizer_symbols::Mfa;");
+    let _ = writeln!(out, "use rizer_types::TypeCtx;");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "use crate::signature::{{SigBuilder, Signature}};");
+    let _ = writeln!(out);
+    // Module decls.
+    for module in MODULES {
+        let _ = writeln!(out, "mod {module};");
+    }
+    let _ = writeln!(out, "mod types;");
+    let _ = writeln!(out);
+
+    // signature()
+    let _ = writeln!(out, "/// Look up the signature builder for an [`Mfa`].");
+    let _ = writeln!(out, "///");
+    let _ = writeln!(
+        out,
+        "/// Returns the generated `fn(&TypeCtx) -> Signature` for the function, or"
+    );
+    let _ = writeln!(
+        out,
+        "/// `None` if the function is outside the corpus's coverage or had no"
+    );
+    let _ = writeln!(
+        out,
+        "/// `-spec` in its `.beam`. The caller runs the builder against its own"
+    );
+    let _ = writeln!(out, "/// [`TypeCtx`] to materialise the signature there.");
+    let _ = writeln!(out, "///");
+    let _ = writeln!(
+        out,
+        "/// **Precondition:** call [`register_stdlib_types`] once on the ctx before"
+    );
+    let _ = writeln!(
+        out,
+        "/// resolving signatures. The builders assume transparent type bodies are"
+    );
+    let _ = writeln!(out, "/// already registered.");
+    let _ = writeln!(out, "pub fn signature(mfa: &Mfa) -> Option<SigBuilder> {{");
+    let _ = writeln!(out, "    let module = mfa.module.as_str();");
+    let _ = writeln!(out, "    let name = mfa.function.as_str();");
+    let _ = writeln!(out, "    let arity = mfa.arity;");
+    let _ = writeln!(out, "    match module {{");
+    for module in MODULES {
+        let _ = writeln!(out, "        {module:?} => {module}::lookup(name, arity),");
+    }
+    let _ = writeln!(out, "        _ => None,");
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out);
+
+    // build_signature()
+    let _ = writeln!(
+        out,
+        "/// Convenience wrapper: look up and immediately build the signature into"
+    );
+    let _ = writeln!(out, "/// `ctx`. Returns `None` when [`signature`] does.");
+    let _ = writeln!(out, "///");
+    let _ = writeln!(
+        out,
+        "/// **Precondition:** call [`register_stdlib_types`] once on the ctx before"
+    );
+    let _ = writeln!(
+        out,
+        "/// resolving signatures. The builders assume transparent type bodies are"
+    );
+    let _ = writeln!(out, "/// already registered.");
+    let _ = writeln!(
+        out,
+        "pub fn build_signature(ctx: &TypeCtx, mfa: &Mfa) -> Option<Signature> {{"
+    );
+    let _ = writeln!(out, "    signature(mfa).map(|build| build(ctx))");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out);
+
+    // register_stdlib_types()
+    let _ = writeln!(
+        out,
+        "/// Register every transparent stdlib type body into `ctx`."
+    );
+    let _ = writeln!(out, "///");
+    let _ = writeln!(
+        out,
+        "/// **Call once** per ctx before resolving stdlib signatures."
+    );
+    let _ = writeln!(
+        out,
+        "/// This is idempotent but O(corpus size) -- do not call per lookup."
+    );
+    let _ = writeln!(
+        out,
+        "/// Signature builders assume the registry is present."
+    );
+    let _ = writeln!(out, "pub fn register_stdlib_types(ctx: &TypeCtx) {{");
+    let _ = writeln!(out, "    types::register(ctx)");
+    let _ = writeln!(out, "}}");
+
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Emitted file helpers
+// ---------------------------------------------------------------------------
+
+/// Write the `a()` atom helper into an output buffer.
+fn emit_atom_helper(out: &mut String) {
+    let _ = writeln!(out, "/// Build an atom from a static, known-good name.");
+    let _ = writeln!(out, "fn a(name: &str) -> Atom {{");
+    let _ = writeln!(
+        out,
+        "    Atom::from_utf8(name.as_bytes()).expect(\"generated atom within length cap\")"
+    );
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out);
+}
+
+/// Write the `tr()` TypeRef helper into an output buffer.
+fn emit_typeref_helper(out: &mut String) {
+    let _ = writeln!(
+        out,
+        "/// Build a [`rizer_symbols::TypeRef`] from static, known-good components."
+    );
+    let _ = writeln!(
+        out,
+        "fn tr(module: &str, name: &str, arity: u8) -> rizer_symbols::TypeRef {{"
+    );
+    let _ = writeln!(out, "    rizer_symbols::TypeRef::new(");
+    let _ = writeln!(out, "        rizer_symbols::ModuleRef::Erlang(a(module)),");
+    let _ = writeln!(out, "        a(name),");
+    let _ = writeln!(out, "        arity,");
+    let _ = writeln!(out, "    )");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out);
+}
+
+// ---------------------------------------------------------------------------
+// Type emission
+// ---------------------------------------------------------------------------
+
+/// Emit a `TypeRef` constructor expression: `tr("module", "name", ARITY)`.
+/// Returns `Err` for non-Erlang module refs (Elixir/Gleam are out of scope
+/// for the Erlang stdlib corpus; fail loud rather than approximate).
+fn emit_type_ref(r: &TypeRef) -> Result<String, String> {
+    match r.module() {
+        ModuleRef::Erlang(m) => Ok(format!(
+            "tr({:?}, {:?}, {})",
+            m.as_str(),
+            r.name().as_str(),
+            r.arity()
+        )),
+        other => Err(format!(
+            "emitter does not support non-Erlang TypeRef modules \
+             (got {other:?}); out of scope for the Erlang stdlib corpus"
+        )),
+    }
 }
 
 /// Emit the body of a builder fn: build each clause's args + ret, then
@@ -341,9 +589,12 @@ fn emit_signature(ctx: &TypeCtx, spec: &rizer_spec_lower::LoweredSpec) -> Result
 /// Walks `ctx.kind(t)` and matches every [`TypeKind`] / [`AtomKind`]
 /// variant. Any variant that cannot be reconstructed faithfully returns
 /// an `Err` rather than emitting a lossy approximation (per the
-/// no-fabrication discipline). The pilot's module set never produces the
-/// currently-unsupported variants; if fan-out hits one, the generator
-/// stops with a precise message rather than silently widening.
+/// no-fabrication discipline).
+///
+/// For `UserType` and `Opaque` nodes the emitter emits the reference
+/// constructor (`ctx.user_type` / `ctx.opaque`) without recursing into the
+/// body -- `ctx.kind` returns them as leaf variants, so the walk terminates
+/// naturally even for recursive types.
 fn emit_type(ctx: &TypeCtx, t: Type) -> Result<String, String> {
     Ok(match ctx.kind(t) {
         TypeKind::Any => "ctx.any()".to_string(),
@@ -412,25 +663,31 @@ fn emit_atom(ctx: &TypeCtx, atom: &AtomKind) -> Result<String, String> {
         // lattice models it as `ctx.param(idx)`; consumers substitute it
         // once concrete arguments are known. Faithfully reconstructible.
         AtomKind::Param(id) => format!("ctx.param({})", id.0),
-        // FloatLit, UserType, and Opaque are not reconstructible through
-        // the simple constructor surface emitted here (FloatLit has no
-        // `ctx.float_lit`; UserType/Opaque need TypeRef literals and a
-        // module-identity story). The pilot's module set does not produce
-        // them; fan-out that hits one must extend the emitter rather than
-        // approximate. Fail loud.
+        // Transparent user-type reference: emit the reference node. The body
+        // is not inlined here -- it is registered separately via
+        // `register_stdlib_types` in types.rs. The reference constructor
+        // terminates naturally (ctx.kind returns UserType as a leaf).
+        AtomKind::UserType(r, args) => {
+            let tr_expr = emit_type_ref(r)?;
+            let args_expr = emit_type_list(ctx, args)?;
+            format!("ctx.user_type({tr_expr}, vec![{args_expr}])")
+        }
+        // Opaque reference: emit nominally, no body (D-OPAQUE-VIEW).
+        // Outside the defining module an opaque is nominal; its body must
+        // not be consulted. The emitter's opaque arm only fires for a
+        // module's own local opaques (rizer-spec-lower renders remote opaque
+        // references as user_type). No define_body call is emitted.
+        AtomKind::Opaque(r, args) => {
+            let tr_expr = emit_type_ref(r)?;
+            let args_expr = emit_type_list(ctx, args)?;
+            format!("ctx.opaque({tr_expr}, vec![{args_expr}])")
+        }
+        // FloatLit has no ctx.float_lit constructor. The surveyed surface
+        // does not produce it; if fan-out hits one, extend the emitter rather
+        // than approximate. Fail loud.
         AtomKind::FloatLit(_) => {
             return Err("emitter does not yet support FloatLit (no \
                         ctx.float_lit constructor); extend the emitter"
-                .to_string());
-        }
-        AtomKind::UserType(_, _) => {
-            return Err("emitter does not yet support UserType references; \
-                        extend the emitter to reconstruct the TypeRef"
-                .to_string());
-        }
-        AtomKind::Opaque(_, _) => {
-            return Err("emitter does not yet support Opaque references; \
-                        extend the emitter to reconstruct the TypeRef"
                 .to_string());
         }
     })
@@ -470,6 +727,95 @@ fn emit_bound(bound: IntBound) -> String {
         IntBound::PosInf => "IntBound::PosInf".to_string(),
         IntBound::Value(n) => format!("IntBound::Value({n})"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Identifier / naming helpers
+// ---------------------------------------------------------------------------
+
+/// A deterministic Rust identifier for a builder fn. Erlang names can
+/// contain characters illegal in Rust identifiers (`is_list?` etc.), so
+/// non-alphanumeric bytes are escaped to keep the identifier valid and
+/// collision-free; arity disambiguates same-named functions.
+fn builder_fn_name(name: &str, arity: u8) -> String {
+    let mut s = String::from("build_");
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            s.push(ch);
+        } else {
+            let _ = write!(s, "_x{:02x}", ch as u32);
+        }
+    }
+    let _ = write!(s, "_{arity}");
+    s
+}
+
+// ---------------------------------------------------------------------------
+// OTP toolchain helpers
+// ---------------------------------------------------------------------------
+
+/// Resolve the pinned OTP `stdlib`'s `ebin` directory by asking the
+/// mise-pinned `erl` itself (`code:lib_dir(stdlib, ebin)`).
+fn stdlib_ebin_dir() -> Result<PathBuf, String> {
+    let out = Command::new("mise")
+        .args([
+            "x",
+            "--",
+            "erl",
+            "-noshell",
+            "-eval",
+            "io:format(\"~s~n\", [code:lib_dir(stdlib, ebin)]), halt(0).",
+        ])
+        .output()
+        .map_err(|e| format!("spawning mise/erl to locate stdlib ebin: {e}"))?;
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "erl failed to resolve stdlib ebin (is the mise-pinned OTP installed? \
+             run `mise install`): {}",
+            stderr.trim()
+        ));
+    }
+
+    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if path.is_empty() {
+        return Err("erl returned an empty stdlib ebin path".to_string());
+    }
+    let dir = PathBuf::from(&path);
+    if !dir.is_dir() {
+        return Err(format!(
+            "resolved stdlib ebin {path:?} is not a directory; toolchain not reachable"
+        ));
+    }
+    Ok(dir)
+}
+
+/// The committed `src/generated/` directory of the corpus crate.
+fn corpus_generated_dir() -> PathBuf {
+    xtask_dir().join("../rizer-types-stdlib/src/generated")
+}
+
+/// `OTP-NN` release string for the corpus provenance comment.
+fn otp_provenance() -> Result<String, String> {
+    let out = Command::new("mise")
+        .args([
+            "x",
+            "--",
+            "erl",
+            "-noshell",
+            "-eval",
+            "io:format(\"~s~n\", [erlang:system_info(otp_release)]), halt(0).",
+        ])
+        .output()
+        .map_err(|e| format!("spawning mise/erl for otp_release: {e}"))?;
+    if !out.status.success() {
+        return Err("erl failed to report otp_release".to_string());
+    }
+    Ok(format!(
+        "OTP-{}",
+        String::from_utf8_lossy(&out.stdout).trim()
+    ))
 }
 
 /// Build an `Atom` from a static module name.

@@ -39,5 +39,5 @@
 mod generated;
 mod signature;
 
-pub use generated::{build_signature, signature};
+pub use generated::{build_signature, register_stdlib_types, signature};
 pub use signature::{SigBuilder, SigClause, Signature};
