@@ -1483,6 +1483,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-cover-report"
+version = "0.0.0"
+dependencies = [
+ "rizer-cover",
+ "rizer-cover-live",
+ "rizer-symbols",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "rizer-cprof"
 version = "0.0.0"
 dependencies = [

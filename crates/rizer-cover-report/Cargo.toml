@@ -1,0 +1,21 @@
+[package]
+name = "rizer-cover-report"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Coverage report renderer: builds an input-agnostic model from rizer-cover / rizer-cover-live data and renders lcov, Cobertura XML, Coveralls JSON, and HTML summary."
+
+# Layer 8 per crates/xtask/src/main.rs::layer_map. Pure data-to-text;
+# no I/O, no async, no salsa. Depends on rizer-cover (tier 3) and
+# rizer-cover-live (tier 7) for their typed coverage outputs.
+# See docs/crates/rizer-cover-report.md for scope, format details,
+# test strategy, and the "Why no differential oracle (ADR 0008 N/A)"
+# note.
+
+[dependencies]
+rizer-cover = { path = "../rizer-cover" }
+rizer-cover-live = { path = "../rizer-cover-live" }
+rizer-symbols = { path = "../rizer-symbols" }
+serde = { workspace = true, features = ["derive"] }
+serde_json = "1"
