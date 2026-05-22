@@ -325,92 +325,102 @@ fn lower_local_call(
     }
 }
 
+/// The canonical set of `(name, arity)` pairs that `lower_builtin` recognises.
+///
+/// This is the single source of truth for the builtin-type set.
+/// `is_builtin_type` is derived from it; `lower_builtin`'s match arms must
+/// each correspond to an entry here. The pinning test
+/// `builtin_types_const_covers_lower_builtin` enforces that every entry
+/// actually fires a `lower_builtin` arm (catches drift in both directions).
+///
+/// Known gap: `record/0` is a predefined type per `erl_internal:is_type`
+/// and `erlang.erl` declares it self-referentially, but neither this list
+/// nor `lower_builtin` models it (no `-spec` in the corpus references bare
+/// `record()`; record *types* are written `#name{}`, which is a different
+/// form). If a referenced `record()` ever surfaces, add it here AND add a
+/// corresponding arm to `lower_builtin` -- an entry here without a
+/// `lower_builtin` arm would still produce a dangling nominal -- after
+/// deciding its lattice meaning against `erl_types` (likely `tuple()`).
+pub(crate) const BUILTIN_TYPES: &[(&str, usize)] = &[
+    // Universals.
+    ("any", 0),
+    ("term", 0),
+    ("none", 0),
+    ("no_return", 0),
+    ("dynamic", 0),
+    // Atoms.
+    ("atom", 0),
+    ("module", 0),
+    ("node", 0),
+    ("boolean", 0),
+    ("bool", 0),
+    // Numerics.
+    ("integer", 0),
+    ("non_neg_integer", 0),
+    ("pos_integer", 0),
+    ("neg_integer", 0),
+    ("char", 0),
+    ("byte", 0),
+    ("arity", 0),
+    ("float", 0),
+    ("number", 0),
+    // Bitstrings.
+    ("binary", 0),
+    ("nonempty_binary", 0),
+    ("bitstring", 0),
+    ("nonempty_bitstring", 0),
+    // Lists.
+    ("nil", 0),
+    ("string", 0),
+    ("nonempty_string", 0),
+    ("list", 0),
+    ("list", 1),
+    ("nonempty_list", 0),
+    ("nonempty_list", 1),
+    ("maybe_improper_list", 0),
+    ("maybe_improper_list", 2),
+    ("nonempty_improper_list", 2),
+    ("nonempty_maybe_improper_list", 0),
+    ("nonempty_maybe_improper_list", 2),
+    // Tuples.
+    ("tuple", 0),
+    // Functions.
+    ("function", 0),
+    ("fun", 0),
+    // Identifiers.
+    ("pid", 0),
+    ("port", 0),
+    ("reference", 0),
+    ("identifier", 0),
+    // Maps.
+    ("map", 0),
+    // Compound.
+    ("mfa", 0),
+    ("timeout", 0),
+    // erlang-prelude recursive aliases.
+    ("iolist", 0),
+    ("iodata", 0),
+];
+
 /// Return `true` when `name`/`arity` names a known built-in type.
 ///
 /// Used by `spec_db` to detect predefined-builtin self-ref markers:
 /// `-type atom() :: atom().` is a marker (builtin name, self-ref body),
-/// not a real local redefinition. This predicate must cover the **same
-/// set** of `(name, arity)` pairs that `lower_builtin` recognises;
-/// keep the two in sync when adding a new built-in.
+/// not a real local redefinition.
 ///
-/// Known gap: `record/0` is a predefined type per `erl_internal:is_type`
-/// and `erlang.erl` declares it self-referentially, but neither this
-/// predicate nor `lower_builtin` models it (no `-spec` in the corpus
-/// references bare `record()`; record *types* are written `#name{}`, which
-/// is a different form). If a referenced `record()` ever surfaces, add it
-/// to BOTH functions together -- detection without a `lower_builtin` arm
-/// would still produce a dangling nominal -- after deciding its lattice
-/// meaning against `erl_types` (likely `tuple()`).
+/// Derived from [`BUILTIN_TYPES`], which is the single source of truth for
+/// the builtin-type set. Add new built-ins there; this predicate follows.
 pub(crate) fn is_builtin_type(name: &str, arity: usize) -> bool {
-    matches!(
-        (name, arity),
-        // Universals.
-        ("any", 0)
-            | ("term", 0)
-            | ("none", 0)
-            | ("no_return", 0)
-            | ("dynamic", 0)
-            // Atoms.
-            | ("atom", 0)
-            | ("module", 0)
-            | ("node", 0)
-            | ("boolean", 0)
-            | ("bool", 0)
-            // Numerics.
-            | ("integer", 0)
-            | ("non_neg_integer", 0)
-            | ("pos_integer", 0)
-            | ("neg_integer", 0)
-            | ("char", 0)
-            | ("byte", 0)
-            | ("arity", 0)
-            | ("float", 0)
-            | ("number", 0)
-            // Bitstrings.
-            | ("binary", 0)
-            | ("nonempty_binary", 0)
-            | ("bitstring", 0)
-            | ("nonempty_bitstring", 0)
-            // Lists.
-            | ("nil", 0)
-            | ("string", 0)
-            | ("nonempty_string", 0)
-            | ("list", 0)
-            | ("list", 1)
-            | ("nonempty_list", 0)
-            | ("nonempty_list", 1)
-            | ("maybe_improper_list", 0)
-            | ("maybe_improper_list", 2)
-            | ("nonempty_improper_list", 2)
-            | ("nonempty_maybe_improper_list", 0)
-            | ("nonempty_maybe_improper_list", 2)
-            // Tuples.
-            | ("tuple", 0)
-            // Functions.
-            | ("function", 0)
-            | ("fun", 0)
-            // Identifiers.
-            | ("pid", 0)
-            | ("port", 0)
-            | ("reference", 0)
-            | ("identifier", 0)
-            // Maps.
-            | ("map", 0)
-            // Compound.
-            | ("mfa", 0)
-            | ("timeout", 0)
-            // erlang-prelude recursive aliases.
-            | ("iolist", 0)
-            | ("iodata", 0)
-    )
+    BUILTIN_TYPES.contains(&(name, arity))
 }
 
 /// Resolve a built-in type name at the given arity. Returns `None` when
 /// the name is not a known built-in (the caller decides whether that is
 /// a user type or a fall-through to `any()`).
 ///
-/// Must cover the same `(name, arity)` set as [`is_builtin_type`]; keep
-/// the two in sync when adding a new built-in.
+/// Every arm here must correspond to an entry in [`BUILTIN_TYPES`], which
+/// is the single source of truth for the builtin-type set. The pinning
+/// test `builtin_types_const_covers_lower_builtin` enforces this.
 fn lower_builtin(
     ctx: &TypeCtx,
     name: &str,
@@ -1100,5 +1110,33 @@ mod tests {
         assert!(same(&ctx, got, ctx.tuple_any()));
         let concrete = ctx.tuple(vec![ctx.atom_lit(atom("state")), ctx.integer()]);
         assert!(is_subtype(&ctx, concrete, got));
+    }
+
+    // ---- BUILTIN_TYPES const pins lower_builtin --------------------------
+
+    /// Every entry in `BUILTIN_TYPES` must fire a `lower_builtin` arm.
+    ///
+    /// For each `(name, arity)` pair, build `arity` dummy `any()` arg
+    /// `TypeExpr`s and assert that `lower_builtin` returns `Some`. Fails if
+    /// a const entry has no matching arm (catches drift in both directions).
+    #[test]
+    fn builtin_types_const_covers_lower_builtin() {
+        let ctx = TypeCtx::new();
+        let scope = empty_scope();
+        for &(name, arity) in BUILTIN_TYPES {
+            let args: Vec<TypeExpr> = (0..arity)
+                .map(|_| TypeExpr::Call {
+                    module: None,
+                    name: atom("any"),
+                    args: vec![],
+                    anno: Anno::default(),
+                })
+                .collect();
+            assert!(
+                lower_builtin(&ctx, name, &args, &scope, None).is_some(),
+                "BUILTIN_TYPES entry ({name:?}, {arity}) has no matching \
+                 lower_builtin arm -- add one or remove the const entry"
+            );
+        }
     }
 }
