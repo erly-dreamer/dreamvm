@@ -70,11 +70,35 @@ pub struct Local {
     pub label: u32,
 }
 
+/// Which source file a [`LineEntry`] refers to.
+///
+/// The BEAM `Line` chunk numbers files 0-based over the conceptual
+/// array `[primary-source | Fnames]` (see `beam_disasm`'s
+/// `array:from_list([Source] ++ Fnames)`). Index 0 is the module's own
+/// source file, whose name lives in the `CInf` chunk (the `source`
+/// compile-info key), *not* in the `Line` chunk -- so it cannot be
+/// named from `Line` bytes alone. Indices 1.. name the extra files in
+/// [`LineTable::files`] (e.g. `-include`d headers, `-file` directives).
+///
+/// This is why the type is a sum rather than a bare index: an ordinary
+/// single-file module's lines all reference index 0, emitted on the
+/// wire as a bare leading `tag_i` (and, when the file index returns to
+/// 0 after visiting another, as `tag_a(0)`). Both are well-formed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LineFile {
+    /// Wire index 0: the module's primary source. Resolve the name via
+    /// the `CInf` chunk's `source` key (`compile_info`).
+    Source,
+    /// Wire index 1..: the 0-based index into [`LineTable::files`]
+    /// (wire index minus one).
+    Named(u32),
+}
+
 /// One entry in the `Line` chunk's line-number table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LineEntry {
-    /// Index into [`LineTable::files`].
-    pub file_index: u32,
+    /// The source file this entry's line number belongs to.
+    pub file: LineFile,
     /// 1-based line number within that file.
     pub line: u32,
 }
@@ -91,7 +115,8 @@ pub struct LineTable {
     pub flags: u32,
     /// Number of bytecode instructions covered by the table.
     pub num_instr: u32,
-    /// Source file names referenced by [`LineEntry::file_index`].
+    /// Extra source file names ([`LineFile::Named`] entries; the module's
+    /// own source is [`LineFile::Source`] and not listed here).
     pub files: Vec<String>,
     /// One entry per covered instruction.
     pub entries: Vec<LineEntry>,
@@ -337,14 +362,22 @@ fn decode_beam_tag_value(data: &[u8], pos: usize) -> Option<(u8, u64, usize)> {
 ///
 /// ## Fname index convention
 ///
-/// The `Fnames` array on the wire is 0-indexed but represents filenames
-/// starting at OTP dict index 1 (index 0 is a "no file" sentinel that is
-/// dropped before writing, per `build_line_table`'s `[_|Fnames1]` strip).
-/// `tag_a` tokens in the stream carry 1-based dict indices, so wire value 1
-/// corresponds to `files[0]` in the decoded table. The decoder subtracts 1
-/// when writing `LineEntry::file_index` so callers index `files` directly.
-/// Wire value 0 (the sentinel) is rejected as `BeamError::UnexpectedTermShape`;
-/// it does not appear in correctly compiled BEAMs.
+/// Map a wire `tag_a` / running file index to a [`LineFile`].
+///
+/// Wire file indices are 0-based over `[primary-source | Fnames]`
+/// (OTP's `array:from_list([Source] ++ Fnames)`): 0 is the module's own
+/// source, 1.. are the entries in [`LineTable::files`]. `build_line_table`
+/// strips OTP dict index 0 from the *emitted* `Fnames` binary
+/// (`[_|Fnames1]`, `NumFnames0 - 1`), which is why `files` excludes the
+/// source -- but the wire indices still address the full source-included
+/// space, so wire 0 must resolve to the source, not be rejected.
+fn line_file(wire: u32) -> LineFile {
+    match wire {
+        0 => LineFile::Source,
+        n => LineFile::Named(n - 1),
+    }
+}
+
 pub(crate) fn decode_line(data: &[u8]) -> Result<LineTable, BeamError> {
     // Minimum header: 5 × u32 = 20 bytes.
     if data.len() < 20 {
@@ -376,8 +409,11 @@ pub(crate) fn decode_line(data: &[u8]) -> Result<LineTable, BeamError> {
     let cap = num_lines.min(data.len());
     let mut entries: Vec<LineEntry> = Vec::with_capacity(cap);
     let mut pos = 20usize;
-    // Wire fname index: 0 = sentinel (no file), 1+ = 1-based into Fnames array.
-    // We track the raw wire value and convert to 0-based when writing entries.
+    // Wire fname index, 0-based over `[primary-source | Fnames]`: 0 is the
+    // module's own source, 1.. are entries in `files`. Starts at 0 to match
+    // OTP's `decode_lines(N, 0, ...)`, so a stream that opens with a bare
+    // `tag_i` (the common single-file-module shape) is line numbers in the
+    // source. Converted to a `LineFile` via `line_file` when writing entries.
     let mut current_wire_file: u32 = 0;
 
     let mut items_read = 0usize;
@@ -392,20 +428,6 @@ pub(crate) fn decode_line(data: &[u8]) -> Result<LineTable, BeamError> {
 
         match tag {
             TAG_A => {
-                // Wire fname indices are 1-based; 0 is OTP's "no file" sentinel
-                // and is stripped by build_line_table before emission. A wire
-                // tag_a(0) is not produced by any well-formed BEAM; rejecting
-                // it outright is forensic-safer than storing u32::MAX and
-                // letting a callsite trip on `files[u32::MAX as usize]`.
-                if value == 0 {
-                    return Err(BeamError::UnexpectedTermShape {
-                        chunk: *b"Line",
-                        detail: format!(
-                            "Line stream: tag_a(0) sentinel encountered at offset {pos}; \
-                             well-formed BEAMs use 1-based fname indices"
-                        ),
-                    });
-                }
                 if value > u32::MAX as u64 {
                     return Err(BeamError::UnexpectedTermShape {
                         chunk: *b"Line",
@@ -414,9 +436,10 @@ pub(crate) fn decode_line(data: &[u8]) -> Result<LineTable, BeamError> {
                         ),
                     });
                 }
-                // Wire fname indices are 1-based; valid range is 1..=num_fnames.
-                // An index beyond num_fnames would produce an out-of-range
-                // file_index that callers indexing `files` would panic on.
+                // Wire fname indices are 0-based over `[source | Fnames]`, so
+                // the valid range is 0..=num_fnames (0 = source, num_fnames =
+                // the last `files` entry). An index beyond that would produce
+                // a `Named` index past the end of `files`.
                 let wire_fname = value as u32;
                 if wire_fname as usize > num_fnames {
                     return Err(BeamError::LineFileIndexOutOfRange {
@@ -452,10 +475,8 @@ pub(crate) fn decode_line(data: &[u8]) -> Result<LineTable, BeamError> {
                         ),
                     });
                 }
-                // Wire fname index already validated >= 1; subtract for 0-based.
-                let file_index = current_wire_file - 1;
                 entries.push(LineEntry {
-                    file_index,
+                    file: line_file(current_wire_file),
                     line: value2 as u32,
                 });
                 pos = next_pos2;
@@ -469,22 +490,11 @@ pub(crate) fn decode_line(data: &[u8]) -> Result<LineTable, BeamError> {
                         ),
                     });
                 }
-                // current_wire_file == 0 is the initial "no file yet" state;
-                // emitting an entry before any tag_a means the BEAM is
-                // malformed (encode_line_items never starts with tag_i unless
-                // file_index 0 was already current, which only happens when
-                // the prior entry set it -- impossible at item 0).
-                if current_wire_file == 0 {
-                    return Err(BeamError::UnexpectedTermShape {
-                        chunk: *b"Line",
-                        detail: format!(
-                            "Line stream: tag_i at offset {pos} before any tag_a set the file index"
-                        ),
-                    });
-                }
-                let file_index = current_wire_file - 1;
+                // A `tag_i` with `current_wire_file == 0` is the common case:
+                // line numbers in the module's own source (wire index 0).
+                // OTP opens every single-file module's stream this way.
                 entries.push(LineEntry {
-                    file_index,
+                    file: line_file(current_wire_file),
                     line: value as u32,
                 });
                 pos = next_pos;

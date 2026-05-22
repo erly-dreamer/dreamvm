@@ -111,10 +111,11 @@ pub enum BeamError {
     UnsupportedLineTableVersion(u32),
     /// A `tag_a` file-index in the Line chunk's item stream referenced a
     /// filename slot beyond the declared `num_fnames`. Wire indices are
-    /// 1-based; valid range is `1..=num_fnames`. Callers indexing the
-    /// `files` vector by `entry.file_index` would otherwise panic.
+    /// 0-based over `[source | Fnames]`; valid range is `0..=num_fnames`
+    /// (0 is the module source). A value past that would index `files`
+    /// (via [`crate::LineFile::Named`]) out of bounds.
     LineFileIndexOutOfRange {
-        /// Wire `tag_a` value that was out of range (1-based).
+        /// Wire `tag_a` value that was out of range.
         wire_index: u32,
         /// Number of filenames declared in the Line chunk header.
         num_fnames: u32,

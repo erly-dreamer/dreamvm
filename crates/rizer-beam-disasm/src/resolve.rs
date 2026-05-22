@@ -8,7 +8,7 @@
 //! verified against `beam_disasm.erl`'s `resolve_inst` clauses; the
 //! cited line numbers are for the OTP checkout under `~/github`.
 
-use rizer_beam_format::{Import, LineTable, ParsedBeam};
+use rizer_beam_format::{Import, LineFile, LineTable, ParsedBeam};
 use rizer_symbols::Atom;
 
 use crate::decode::{Function, FunctionChunk, Instruction, RawInstruction, SourceLocation};
@@ -21,6 +21,11 @@ pub(crate) struct FunctionTable<'a> {
     pub(crate) strt: &'a [u8],
     pub(crate) lambdas: &'a [Lambda],
     pub(crate) lines: Option<&'a LineTable>,
+    /// The module's own source path, from the `CInf` chunk's `source`
+    /// key. Used to name [`LineFile::Source`] entries (wire index 0),
+    /// which the `Line` chunk itself cannot name. `None` when `CInf` is
+    /// absent or carries no `source`.
+    pub(crate) source: Option<&'a str>,
 }
 
 /// Decode the `FunT` (lambda) chunk and resolve each entry's name atom
@@ -142,7 +147,7 @@ fn resolve_instruction(
         // location; otherwise array index Index-1.
         "line" => {
             if let Some(Operand::U(index)) = args.first() {
-                location = resolve_location(*index, table.lines);
+                location = resolve_location(*index, table.lines, table.source);
             }
         }
         _ => {}
@@ -233,16 +238,28 @@ fn upgrade_lambda(
 
 /// Resolve a `line` index against the `Line` table. Index 0 is the
 /// "no location" sentinel; otherwise `entries[index - 1]` gives the
-/// `(file_index, line)` pair (mirroring `array:get(Index-1, Array)`).
-fn resolve_location(index: u64, lines: Option<&LineTable>) -> Option<SourceLocation> {
+/// entry (mirroring `array:get(Index-1, Array)`). The entry's file is
+/// either the module's own source ([`LineFile::Source`], named via the
+/// `CInf` `source` we were handed) or a [`LineFile::Named`] index into
+/// the `Line` chunk's own `files`. If the source name is unavailable
+/// for a `Source` entry, the line number is still returned with an
+/// empty file string rather than dropping the location.
+fn resolve_location(
+    index: u64,
+    lines: Option<&LineTable>,
+    source: Option<&str>,
+) -> Option<SourceLocation> {
     if index == 0 {
         return None;
     }
     let table = lines?;
     let entry = table.entries.get((index - 1) as usize)?;
-    let file = table.files.get(entry.file_index as usize)?;
+    let file = match &entry.file {
+        LineFile::Source => source.unwrap_or("").to_string(),
+        LineFile::Named(i) => table.files.get(*i as usize)?.clone(),
+    };
     Some(SourceLocation {
-        file: file.clone(),
+        file,
         line: entry.line,
     })
 }

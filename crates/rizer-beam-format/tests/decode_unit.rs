@@ -4,7 +4,7 @@
 //! `build_beam` helper, and asserts the specific error variant via pattern
 //! matching. One per error path; mirrors the rizer-etf decode_unit.rs style.
 
-use rizer_beam_format::{BeamError, DebugInfo, ParsedBeam};
+use rizer_beam_format::{BeamError, DebugInfo, LineFile, ParsedBeam};
 
 // ---------------------------------------------------------------------------
 // BEAM builder helper
@@ -1188,15 +1188,18 @@ fn encode_tag_byte(tag: u8, value: u32) -> Vec<u8> {
     }
 }
 
-/// Build a Line chunk payload from structured inputs.
+/// Build a Line chunk payload from structured inputs, mirroring OTP's
+/// `encode_line_items(Lines, 0)` exactly.
 ///
-/// `line_items` is a slice of `(file_index, line_number)` pairs where
-/// `file_index` is 0-based (an index into `fnames`). The encoder adds 1
-/// when emitting the wire `tag_a` value to match OTP's 1-based fname-dict
-/// convention (`build_line_table` strips the sentinel at index 0 and the
-/// remaining filenames start at wire index 1).
+/// `line_items` is a slice of `(wire_file, line_number)` pairs. `wire_file`
+/// is the 0-based index over `[source | fnames]`: 0 is the module's own
+/// source, 1.. index into `fnames`. A `tag_a` is emitted only when the file
+/// index changes from the previous (the running index starts at 0, the
+/// source), so a leading `(0, _)` item emits a bare `tag_i` -- the shape
+/// every single-file module actually has on the wire.
 ///
-/// `fnames` is the list of source file name strings.
+/// `fnames` is the list of *extra* source file name strings (the module's
+/// own source is wire index 0 and is not in this list).
 fn build_line_chunk(
     ver: u32,
     bits: u32,
@@ -1207,18 +1210,16 @@ fn build_line_chunk(
     let num_lines = line_items.len() as u32;
     let num_fnames = fnames.len() as u32;
 
-    // Encode the line-item stream.
-    // Wire fname indices are 1-based (OTP convention); add 1 to the logical
-    // 0-based file_index before emitting tag_a.
+    // Encode the line-item stream. OTP's PrevFnameIndex starts at 0 (the
+    // source); tag_a is emitted only on a file-index change.
     let mut stream: Vec<u8> = Vec::new();
-    let mut prev_file: Option<u32> = None;
-    for &(file_idx, line) in line_items {
-        let wire_fname = file_idx + 1; // 0-based -> 1-based
-        if prev_file != Some(file_idx) {
-            stream.extend(encode_tag_byte(2 /* tag_a */, wire_fname));
+    let mut prev_file: u32 = 0;
+    for &(wire_file, line) in line_items {
+        if wire_file != prev_file {
+            stream.extend(encode_tag_byte(2 /* tag_a */, wire_file));
         }
         stream.extend(encode_tag_byte(1 /* tag_i */, line));
-        prev_file = Some(file_idx);
+        prev_file = wire_file;
     }
 
     // Encode fnames.
@@ -1267,14 +1268,11 @@ fn parse_line_absent() {
 
 #[test]
 fn parse_line_minimal() {
-    // One entry (file_index=0, line=1). Single tag_i(1) in the stream.
-    // One fname "test.erl".
-    //
-    // Because file_index starts at 0 and the initial prev_file is also 0,
-    // the first entry still emits a tag_a(0) per the encoder logic
-    // (prev_file is None at the start). That's fine -- the decoder will
-    // consume it and push file_index=0.
-    let payload = build_line_chunk(0, 0, 5, &[(0, 1)], &["test.erl"]);
+    // One entry in the module's own source (wire index 0). The running
+    // file index starts at 0, so this emits a bare tag_i(1) with no
+    // preceding tag_a -- the exact shape an ordinary single-file module
+    // produces. No extra fnames (the source is not in `files`).
+    let payload = build_line_chunk(0, 0, 5, &[(0, 1)], &[]);
     let beam = beam_with_line(&payload);
     let parsed = ParsedBeam::parse(&beam).expect("should parse");
     let table = parsed
@@ -1284,17 +1282,17 @@ fn parse_line_minimal() {
 
     assert_eq!(table.version, 0);
     assert_eq!(table.entries.len(), 1);
-    assert_eq!(table.files.len(), 1);
-    assert_eq!(table.files[0], "test.erl");
-    assert_eq!(table.entries[0].file_index, 0);
+    assert_eq!(table.files.len(), 0);
+    assert_eq!(table.entries[0].file, LineFile::Source);
     assert_eq!(table.entries[0].line, 1);
 }
 
 #[test]
 fn parse_line_file_index_change() {
-    // Two entries: (0, 1) then (1, 2). The second entry changes file_index,
-    // so the stream contains: tag_a(0), tag_i(1), tag_a(1), tag_i(2).
-    let payload = build_line_chunk(0, 0, 10, &[(0, 1), (1, 2)], &["a.erl", "b.erl"]);
+    // Two entries: source line 1, then a line in an included file. The
+    // second entry changes the file index from 0 to 1, so the stream is:
+    // tag_i(1) [source], tag_a(1), tag_i(2) [files[0]].
+    let payload = build_line_chunk(0, 0, 10, &[(0, 1), (1, 2)], &["b.hrl"]);
     let beam = beam_with_line(&payload);
     let parsed = ParsedBeam::parse(&beam).expect("should parse");
     let table = parsed
@@ -1303,17 +1301,17 @@ fn parse_line_file_index_change() {
         .expect("Line chunk should decode");
 
     assert_eq!(table.entries.len(), 2);
-    assert_eq!(table.files.len(), 2);
-    assert_eq!(table.entries[0].file_index, 0);
+    assert_eq!(table.files.len(), 1);
+    assert_eq!(table.entries[0].file, LineFile::Source);
     assert_eq!(table.entries[0].line, 1);
-    assert_eq!(table.entries[1].file_index, 1);
+    assert_eq!(table.entries[1].file, LineFile::Named(0));
     assert_eq!(table.entries[1].line, 2);
 }
 
 #[test]
 fn parse_line_2byte_form() {
     // Line number 42 forces the 2-byte form (16 <= 42 < 0x800).
-    let payload = build_line_chunk(0, 0, 10, &[(0, 42)], &["src.erl"]);
+    let payload = build_line_chunk(0, 0, 10, &[(0, 42)], &[]);
     let beam = beam_with_line(&payload);
     let parsed = ParsedBeam::parse(&beam).expect("should parse");
     let table = parsed
@@ -1329,7 +1327,7 @@ fn parse_line_2byte_form() {
 fn parse_line_2byte_high() {
     // Line number 2047 = 0x7FF is the highest value in the 2-byte form
     // (16 <= 2047 < 0x800). Verify the decoder handles the boundary.
-    let payload = build_line_chunk(0, 0, 10, &[(0, 2047)], &["boundary.erl"]);
+    let payload = build_line_chunk(0, 0, 10, &[(0, 2047)], &[]);
     let beam = beam_with_line(&payload);
     let parsed = ParsedBeam::parse(&beam).expect("should parse");
     let table = parsed
@@ -1466,35 +1464,32 @@ fn parse_line_fname_invalid_utf8() {
 }
 
 #[test]
-fn parse_line_tag_a_zero_rejected() {
-    // Wire tag_a(0) is OTP's "no file" sentinel and is stripped by
-    // build_line_table before emission. A wire tag_a(0) in a real stream
-    // would yield u32::MAX after the 1-based-to-0-based conversion --
-    // forensic-unsafe. Decoder rejects it outright.
-    let mut payload: Vec<u8> = Vec::new();
-    payload.extend_from_slice(&0u32.to_be_bytes()); // ver
-    payload.extend_from_slice(&0u32.to_be_bytes()); // bits
-    payload.extend_from_slice(&0u32.to_be_bytes()); // num_instr
-    payload.extend_from_slice(&1u32.to_be_bytes()); // num_lines = 1
-    payload.extend_from_slice(&0u32.to_be_bytes()); // num_fnames = 0
-    // Stream: tag_a(0), tag_i(1).
-    payload.extend(encode_tag_byte(2 /* tag_a */, 0));
-    payload.extend(encode_tag_byte(1 /* tag_i */, 1));
-
+fn parse_line_tag_a_zero_is_source() {
+    // Wire tag_a(0) is NOT a sentinel: it sets the running file index back
+    // to the module's own source (index 0 over `[source | fnames]`). OTP
+    // emits it when a module's lines leave an included file and return to
+    // the source. Stream: tag_a(1), tag_i(1) [files[0]], then
+    // tag_a(0), tag_i(2) [back to source].
+    let payload = build_line_chunk(0, 0, 10, &[(1, 1), (0, 2)], &["inc.hrl"]);
     let beam = beam_with_line(&payload);
     let parsed = ParsedBeam::parse(&beam).expect("should parse");
-    let result = parsed.lines().expect("Line chunk should be present");
-    assert!(
-        matches!(result, Err(BeamError::UnexpectedTermShape { chunk, .. }) if &chunk == b"Line"),
-        "expected UnexpectedTermShape for wire tag_a(0), got {result:?}"
-    );
+    let table = parsed
+        .lines()
+        .expect("Line chunk should be present")
+        .expect("Line chunk should decode");
+
+    assert_eq!(table.entries.len(), 2);
+    assert_eq!(table.entries[0].file, LineFile::Named(0));
+    assert_eq!(table.entries[1].file, LineFile::Source);
+    assert_eq!(table.entries[1].line, 2);
 }
 
 #[test]
-fn parse_line_tag_i_before_tag_a() {
-    // OTP's encode_line_items always emits tag_a before the first tag_i
-    // (initial PrevFname is 0, real entries have F >= 1, so the first
-    // entry's tag_a fires). A bare tag_i with no prior tag_a is malformed.
+fn parse_line_leading_tag_i_is_source() {
+    // Regression test for the inverted-file-index bug: an ordinary
+    // single-file module opens its Line stream with a bare tag_i (the
+    // running index starts at 0 = source), with no preceding tag_a. This
+    // must decode to a `Source` entry, not be rejected as malformed.
     let mut payload: Vec<u8> = Vec::new();
     payload.extend_from_slice(&0u32.to_be_bytes()); // ver
     payload.extend_from_slice(&0u32.to_be_bytes()); // bits
@@ -1506,11 +1501,14 @@ fn parse_line_tag_i_before_tag_a() {
 
     let beam = beam_with_line(&payload);
     let parsed = ParsedBeam::parse(&beam).expect("should parse");
-    let result = parsed.lines().expect("Line chunk should be present");
-    assert!(
-        matches!(result, Err(BeamError::UnexpectedTermShape { chunk, .. }) if &chunk == b"Line"),
-        "expected UnexpectedTermShape for tag_i before tag_a, got {result:?}"
-    );
+    let table = parsed
+        .lines()
+        .expect("Line chunk should be present")
+        .expect("Line chunk should decode");
+
+    assert_eq!(table.entries.len(), 1);
+    assert_eq!(table.entries[0].file, LineFile::Source);
+    assert_eq!(table.entries[0].line, 5);
 }
 
 #[test]
@@ -1551,7 +1549,7 @@ fn parse_line_value_exceeds_u32() {
 fn parse_line_nbyte_form() {
     // Line number 100000 forces the N-byte form (>= 0x800). Verify the
     // helper builds it correctly and the decoder reads it back.
-    let payload = build_line_chunk(0, 0, 1, &[(0, 100000)], &["big.erl"]);
+    let payload = build_line_chunk(0, 0, 1, &[(0, 100000)], &[]);
     let beam = beam_with_line(&payload);
     let parsed = ParsedBeam::parse(&beam).expect("should parse");
     let table = parsed
@@ -1561,16 +1559,16 @@ fn parse_line_nbyte_form() {
 
     assert_eq!(table.entries.len(), 1);
     assert_eq!(table.entries[0].line, 100000);
-    assert_eq!(table.entries[0].file_index, 0);
+    assert_eq!(table.entries[0].file, LineFile::Source);
 }
 
 #[test]
 fn parse_line_tag_a_fname_index_out_of_range() {
-    // Header declares num_fnames=2, but the stream contains tag_a(5)
-    // (wire value 5 = 1-based, so 0-based file_index 4) which is beyond
-    // the declared fname table.  The decoder must return a typed error
-    // rather than storing an out-of-range file_index that callers would
-    // panic on when indexing `files`.
+    // Header declares num_fnames=2, so valid wire indices are 0..=2
+    // (0 = source, 1..=2 = files). The stream contains tag_a(5), beyond
+    // the declared fname table. The decoder must return a typed error
+    // rather than emitting a `Named` index that callers would panic on
+    // when indexing `files`.
     let mut payload: Vec<u8> = Vec::new();
     payload.extend_from_slice(&0u32.to_be_bytes()); // ver
     payload.extend_from_slice(&0u32.to_be_bytes()); // bits

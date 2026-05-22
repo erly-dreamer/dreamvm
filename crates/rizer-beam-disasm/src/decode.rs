@@ -136,11 +136,13 @@ pub fn disassemble(beam: &ParsedBeam) -> Result<Disassembly, DisasmError> {
         None => None,
     };
 
+    let source = cinf_source(beam);
     let table = FunctionTable {
         imports: &imports,
         strt,
         lambdas: &lambdas,
         lines: lines.as_ref(),
+        source: source.as_deref(),
     };
 
     let functions = chunks
@@ -154,6 +156,49 @@ pub fn disassemble(beam: &ParsedBeam) -> Result<Disassembly, DisasmError> {
         opcode_max,
         functions,
     })
+}
+
+/// Extract the module's own source path from the `CInf` chunk's
+/// `source` compile-info key -- the same value `beam_disasm` uses to
+/// name line locations in the module source. `CInf` is
+/// `term_to_binary([{version,_},{options,_} | CompileInfo])`, a proplist
+/// of `{atom, value}` tuples. Returns `None` when `CInf` is absent,
+/// fails to decode, or has no `source` entry. Used only to name
+/// [`rizer_beam_format::LineFile::Source`] line entries.
+fn cinf_source(beam: &ParsedBeam) -> Option<String> {
+    let info = beam.compile_info()?.ok()?;
+    let Term::List { elements, .. } = info else {
+        return None;
+    };
+    elements.into_iter().find_map(|item| match item {
+        Term::Tuple(kv) => match kv.as_slice() {
+            [Term::Atom(key), value] if key.as_str() == "source" => term_to_string(value),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+/// Convert an Erlang string term -- a proper list of character codes,
+/// or a binary -- to a Rust `String`. `None` for any other shape.
+fn term_to_string(term: &Term) -> Option<String> {
+    match term {
+        Term::List { elements, tail } if matches!(**tail, Term::Nil) => {
+            let mut bytes = Vec::with_capacity(elements.len());
+            for e in elements {
+                let b = match e {
+                    Term::SmallInteger(b) => *b,
+                    Term::Integer(i) if (0..=255).contains(i) => *i as u8,
+                    _ => return None,
+                };
+                bytes.push(b);
+            }
+            String::from_utf8(bytes).ok()
+        }
+        Term::Binary(bytes) => String::from_utf8(bytes.clone()).ok(),
+        Term::Nil => Some(String::new()),
+        _ => None,
+    }
 }
 
 fn be_u32(bytes: &[u8], offset: usize) -> u32 {

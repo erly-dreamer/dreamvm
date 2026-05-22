@@ -18,7 +18,7 @@
 //! The fixtures are embedded with `include_bytes!` rather than opened at
 //! runtime so tests stay sans-io and work in any working directory.
 
-use rizer_beam_format::{DebugInfo, Export, ParsedBeam};
+use rizer_beam_format::{DebugInfo, Export, LineFile, ParsedBeam};
 
 const TEST_SIMPLE: &[u8] = include_bytes!("../../rizer-symbols/tests/fixtures/test_simple.beam");
 
@@ -409,20 +409,20 @@ fn test_simple_line_decodes_successfully() {
         "expected at least one line entry in test_simple.beam, got 0"
     );
 
-    // Source file names are present.
-    assert!(
-        !table.files.is_empty(),
-        "expected at least one fname in test_simple.beam"
-    );
-
-    // Every line entry's file_index must be in-bounds.
+    // Every line entry must resolve. The module's own source is wire index
+    // 0: depending on whether the compiler placed the source in the fname
+    // dict, it surfaces either as `LineFile::Source` (when `files` is empty
+    // / num_fnames=0) or as a `Named` index into `files` (a path duplicated
+    // from CInf). Both are valid real-.beam shapes; the only invariant is
+    // that every `Named` index is in bounds (`Source` always resolves).
     for (i, entry) in table.entries.iter().enumerate() {
-        assert!(
-            (entry.file_index as usize) < table.files.len(),
-            "line entry {i}: file_index {} out of bounds (files.len() = {})",
-            entry.file_index,
-            table.files.len()
-        );
+        if let LineFile::Named(idx) = entry.file {
+            assert!(
+                (idx as usize) < table.files.len(),
+                "line entry {i}: Named({idx}) out of bounds (files.len() = {})",
+                table.files.len()
+            );
+        }
     }
 
     // Line numbers are 1-based; 0 would indicate a missing/invalid entry.
