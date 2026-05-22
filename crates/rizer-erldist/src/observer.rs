@@ -39,4 +39,22 @@ pub trait TrafficObserver: Send + Sync {
     /// (length prefix included); `message` is the control message that was
     /// encoded.
     fn on_outbound(&self, bytes: &[u8], message: &DistMessage);
+
+    /// An outbound keepalive tick was emitted (`Connection::send_tick`).
+    ///
+    /// A tick carries no control message, so it has its own method rather than
+    /// an awkward `Option<&DistMessage>` on [`Self::on_outbound`]. Inbound
+    /// ticks arrive through [`Self::on_inbound`] as [`DistEvent::Tick`]; this
+    /// is the outbound counterpart, so a conversation recorder observing both
+    /// directions captures a complete trace. Default: ignore.
+    ///
+    /// `bytes` is the 4 zero bytes of the tick frame.
+    fn on_outbound_tick(&self, bytes: &[u8]) {
+        let _ = bytes;
+    }
 }
+
+// NB: a frame rejected for exceeding `MAX_FRAME_LEN` is *not* delivered to the
+// observer -- only the 4-byte length prefix has been read at that point, so
+// there is no frame body to hand over. A recorder reasoning "I see every
+// BadFrame" should know this one decode-error shape is the exception.

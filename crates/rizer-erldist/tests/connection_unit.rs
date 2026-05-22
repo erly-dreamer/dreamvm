@@ -3789,6 +3789,7 @@ mod traffic_observer {
     struct Recorder {
         inbound: Mutex<Vec<(Vec<u8>, String)>>,
         outbound: Mutex<Vec<(Vec<u8>, DistMessage)>>,
+        outbound_ticks: Mutex<Vec<Vec<u8>>>,
     }
 
     impl TrafficObserver for Recorder {
@@ -3803,6 +3804,9 @@ mod traffic_observer {
                 .lock()
                 .unwrap()
                 .push((bytes.to_vec(), message.clone()));
+        }
+        fn on_outbound_tick(&self, bytes: &[u8]) {
+            self.outbound_ticks.lock().unwrap().push(bytes.to_vec());
         }
     }
 
@@ -3886,6 +3890,39 @@ mod traffic_observer {
         let mut consumer = no_cache_connection();
         let events = consumer.feed_bytes(&frame);
         assert!(matches!(msg_of(&events[0]), DistMessage::Link { .. }));
+    }
+
+    #[test]
+    fn observes_inbound_bad_frame() {
+        // A control tuple with an unknown op decodes to a BadFrame event; the
+        // observer must see it (with the frame bytes) before the connection
+        // fails. Op 5 ("was here, can be reused") is a BadOp.
+        let bad = make_frame(&Term::Tuple(vec![Term::SmallInteger(5)]), None);
+        let rec = Arc::new(Recorder::default());
+        let mut conn = no_cache_connection();
+        conn.set_traffic_observer(rec.clone());
+        let events = conn.feed_bytes(&bad);
+        assert!(matches!(events[0], DistEvent::BadFrame { .. }));
+        let inbound = rec.inbound.lock().unwrap();
+        assert_eq!(inbound.len(), 1, "the bad frame must be observed");
+        assert_eq!(inbound[0].0, bad, "observed bytes equal the full frame");
+        assert!(
+            inbound[0].1.contains("BadFrame"),
+            "observed event is the BadFrame, got {}",
+            inbound[0].1
+        );
+    }
+
+    #[test]
+    fn observes_outbound_tick() {
+        let rec = Arc::new(Recorder::default());
+        let mut conn = no_cache_connection();
+        conn.set_traffic_observer(rec.clone());
+        let tick = conn.send_tick();
+        assert_eq!(tick, vec![0, 0, 0, 0]);
+        let ticks = rec.outbound_ticks.lock().unwrap();
+        assert_eq!(ticks.len(), 1, "the outbound tick must be observed");
+        assert_eq!(ticks[0], vec![0, 0, 0, 0]);
     }
 
     #[test]

@@ -1085,6 +1085,45 @@ fn initiator_missing_mandatory_flag_handshake23() {
 }
 
 #[test]
+fn initiator_rejects_peer_missing_legacy_mandatory_flags() {
+    // All NAMED mandatory flags present, but the legacy MANDATORY_25 bits
+    // (EXTENDED_REFERENCES, FUN_TAGS, ...) are absent and the digest shorthand
+    // is not set. This is the unnamed-only-missing case: no per-flag
+    // MissingMandatoryFlag event fires, but the handshake still fails with a
+    // terminal Closed event carrying MandatoryFlagsMissing.
+    let (mut hs, _) = Handshake::with_initiate_challenge(
+        local_identity("local@host", 1, HandshakeRole::Initiator),
+        node("peer@host"),
+        "cookie",
+        1,
+        42,
+    );
+    hs.feed_bytes(&build_status(b"ok"));
+
+    // default() carries the named mandatory flags but not the legacy bits;
+    // clearing the digest leaves the legacy bits genuinely absent.
+    let flags = DFlags::default().clear(DFlag::Mandatory25Digest).bits();
+    let events = hs.feed_bytes(&build_send_challenge(flags, 99, 7, "peer@host"));
+
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, HandshakeEvent::MissingMandatoryFlag { .. })),
+        "no named flag is missing, so no MissingMandatoryFlag event: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, HandshakeEvent::Closed { .. })),
+        "expected a terminal Closed event; got {events:?}"
+    );
+    assert!(matches!(
+        hs.state(),
+        HandshakeState::Failed(DistError::MandatoryFlagsMissing { .. })
+    ));
+}
+
+#[test]
 fn acceptor_missing_mandatory_flag_unlink_id() {
     // Peer flags lack DFLAG_UNLINK_ID; should produce MissingMandatoryFlag.
     let local = local_identity("acceptor@host", 3, HandshakeRole::Acceptor);

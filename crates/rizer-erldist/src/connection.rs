@@ -457,7 +457,11 @@ impl Connection {
     /// `dist_util.erl`). The adapter's timer wheel calls this on its
     /// tick interval; the state machine itself owns no clock.
     pub fn send_tick(&mut self) -> Vec<u8> {
-        vec![0u8, 0, 0, 0]
+        let frame = vec![0u8, 0, 0, 0];
+        if let Some(obs) = &self.observer {
+            obs.on_outbound_tick(&frame);
+        }
+        frame
     }
 
     /// Returns `true` if the connection has transitioned to a failed

@@ -107,10 +107,12 @@ pub enum DFlag {
     /// `dist.h`: `DFLAG_MANDATORY_25_DIGEST = 0x4000000`
     Mandatory25Digest,
 
-    /// Peer requests a dynamic node name from the acceptor (`'named:'`
-    /// status branch). v0.1 supports parsing the acceptor-side response;
-    /// we do not *initiate* this flag. See Open question 5 in the scope
-    /// doc.
+    /// Requests a dynamic node name from the acceptor (`'named:'` status
+    /// branch). Set this flag (on an `undefined@host` identity) to initiate a
+    /// dynamic-name handshake: [`crate::Handshake::initiate`] then sends a
+    /// host-only `send_name` and adopts the acceptor-assigned name + creation
+    /// when the `'named:'` status arrives. Not set in [`DFlags::default`];
+    /// opt in per connection.
     ///
     /// `dist.h`: `DFLAG_NAME_ME = 0x2_0000_0000` (bit 33)
     NameMe,
@@ -145,9 +147,11 @@ pub enum DFlag {
 
     /// Peer supports the `ALTACT_SIG_SEND` signal family (op 37, OTP 28+).
     ///
-    /// Named here so peers that set this flag can be observed by tool
-    /// builders inspecting capability negotiation; the op is deferred in
-    /// v0.1 and surfaces as `DistEvent::UnsupportedOp`.
+    /// Set in [`DFlags::default`] (it is part of OTP's `DFLAG_DIST_HOPEFULLY`
+    /// / `DFLAG_DIST_DEFAULT`). When negotiated, op 37 decodes to
+    /// [`crate::DistMessage::AltactSigSend`] and a modern peer delivers
+    /// alias-targeted and priority signals (e.g. `gen_server:call` replies)
+    /// via this op rather than `ALIAS_SEND`.
     ///
     /// `dist.h`: `DFLAG_ALTACT_SIG = 0x20 << 32` (bit 37)
     AltactSig,
