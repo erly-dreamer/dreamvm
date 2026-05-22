@@ -720,3 +720,51 @@ fn start_child_unexpected_shape_is_error() {
         "expected UnexpectedReply, got {err:?}"
     );
 }
+
+#[test]
+fn start_child_ok_three_tuple_undefined_is_started_with_info_none() {
+    // {ok, undefined, Info} -- modelled (ignore-with-info); child is None.
+    let info = atom_term("extra");
+    let reply = Term::Tuple(vec![atom_term("ok"), atom_term("undefined"), info.clone()]);
+    let result = parse_start_child_reply(reply, START_CHILD).expect("ok");
+    match result {
+        StartChildResult::StartedWithInfo {
+            child: None,
+            info: i,
+        } => assert_eq!(i, info),
+        other => panic!("expected StartedWithInfo {{ child: None }}, got {other:?}"),
+    }
+}
+
+#[test]
+fn start_child_error_already_started_undefined_is_child_none() {
+    // {error, {already_started, undefined}} -- closed child slot, undefined.
+    let inner = Term::Tuple(vec![atom_term("already_started"), atom_term("undefined")]);
+    let reply = Term::Tuple(vec![atom_term("error"), inner]);
+    let result = parse_start_child_reply(reply, START_CHILD).expect("ok");
+    assert!(
+        matches!(result, StartChildResult::AlreadyStarted { child: None }),
+        "expected AlreadyStarted {{ child: None }}, got {result:?}"
+    );
+}
+
+#[test]
+fn start_child_unrecognised_child_slot_is_unexpected_reply() {
+    // The Child slot is OTP-closed (pid | undefined). An integer there is a
+    // wire shape with no contract -- UnexpectedReply, NOT a coerced child:None.
+    let reply = Term::Tuple(vec![atom_term("ok"), Term::SmallInteger(7)]);
+    let err = parse_start_child_reply(reply, START_CHILD).unwrap_err();
+    assert!(
+        matches!(err, SupervisorError::UnexpectedReply { .. }),
+        "expected UnexpectedReply for a non-pid/non-undefined child, got {err:?}"
+    );
+
+    // Same closed-slot rule inside {error, {already_started, _}}.
+    let inner = Term::Tuple(vec![atom_term("already_started"), Term::SmallInteger(9)]);
+    let reply = Term::Tuple(vec![atom_term("error"), inner]);
+    let err = parse_start_child_reply(reply, START_CHILD).unwrap_err();
+    assert!(
+        matches!(err, SupervisorError::UnexpectedReply { .. }),
+        "expected UnexpectedReply for a bad already_started child, got {err:?}"
+    );
+}

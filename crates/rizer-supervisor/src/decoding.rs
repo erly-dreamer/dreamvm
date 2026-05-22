@@ -331,64 +331,72 @@ pub fn parse_start_child_reply(
     term: Term,
     call: &'static str,
 ) -> Result<StartChildResult, SupervisorError> {
+    let unexpected = || SupervisorError::UnexpectedReply {
+        call,
+        term: Box::new(term.clone()),
+    };
     match &term {
         Term::Tuple(fields) if fields.len() == 2 => match &fields[0] {
             Term::Atom(a) if a.as_str() == "ok" => Ok(StartChildResult::Started {
-                child: decode_child_pid_or_undefined(&fields[1]),
+                child: decode_child_pid_or_undefined(&fields[1]).ok_or_else(unexpected)?,
             }),
-            Term::Atom(a) if a.as_str() == "error" => Ok(decode_start_child_error(&fields[1])),
-            _ => Err(SupervisorError::UnexpectedReply {
-                call,
-                term: Box::new(term),
-            }),
+            Term::Atom(a) if a.as_str() == "error" => decode_start_child_error(&fields[1], call),
+            _ => Err(unexpected()),
         },
         Term::Tuple(fields) if fields.len() == 3 => match &fields[0] {
             Term::Atom(a) if a.as_str() == "ok" => Ok(StartChildResult::StartedWithInfo {
-                child: decode_child_pid_or_undefined(&fields[1]),
+                child: decode_child_pid_or_undefined(&fields[1]).ok_or_else(unexpected)?,
                 info: fields[2].clone(),
             }),
-            _ => Err(SupervisorError::UnexpectedReply {
-                call,
-                term: Box::new(term),
-            }),
+            _ => Err(unexpected()),
         },
-        _ => Err(SupervisorError::UnexpectedReply {
-            call,
-            term: Box::new(term),
-        }),
+        _ => Err(unexpected()),
     }
 }
 
-/// Decode a `Child` field from a `start_child` reply: `pid()` -> `Some(Pid)`,
-/// `undefined` atom -> `None`. Any other value is treated as `None` to remain
-/// forward-compatible -- a new OTP shape would be exotic, but the caller sees
-/// `Started { child: None }` rather than an error on unrecognised variants
-/// only where the outer context is already `ok`.
-fn decode_child_pid_or_undefined(t: &Term) -> Option<Pid> {
+/// Decode a `Child` field from a `start_child` reply.
+///
+/// OTP's `startchild_ret()` makes the `Child` slot a closed type: `pid()` or
+/// the atom `undefined` (the ignore case), nothing else. So `pid() ->
+/// Some(Some(Pid))`, `undefined -> Some(None)`, and ANY other term ->
+/// `None` -- a wire shape with no OTP contract, which the caller must surface
+/// as `UnexpectedReply` rather than fabricate an ignore-case `child: None`
+/// (resilience: no coercion at a format boundary).
+fn decode_child_pid_or_undefined(t: &Term) -> Option<Option<Pid>> {
     match t {
-        Term::Pid(p) => Some(p.clone()),
-        Term::Atom(a) if a.as_str() == "undefined" => None,
-        // Any other term in the Child slot of {ok, Child} is an unusual OTP
-        // extension; treat as None (ignored child, forward-compat).
+        Term::Pid(p) => Some(Some(p.clone())),
+        Term::Atom(a) if a.as_str() == "undefined" => Some(None),
         _ => None,
     }
 }
 
 /// Decode the error payload from `{error, Reason}` in a `start_child` reply.
-fn decode_start_child_error(reason: &Term) -> StartChildResult {
+fn decode_start_child_error(
+    reason: &Term,
+    call: &'static str,
+) -> Result<StartChildResult, SupervisorError> {
     match reason {
-        Term::Atom(a) if a.as_str() == "already_present" => StartChildResult::AlreadyPresent,
+        Term::Atom(a) if a.as_str() == "already_present" => Ok(StartChildResult::AlreadyPresent),
         Term::Tuple(fields) if fields.len() == 2 => match &fields[0] {
-            Term::Atom(a) if a.as_str() == "already_started" => StartChildResult::AlreadyStarted {
-                child: decode_child_pid_or_undefined(&fields[1]),
-            },
-            _ => StartChildResult::StartError {
+            // `{already_started, Child}` -- Child is the same closed pid|undefined
+            // slot, so an unrecognised term there is UnexpectedReply, not a
+            // coerced `child: None`.
+            Term::Atom(a) if a.as_str() == "already_started" => {
+                let child = decode_child_pid_or_undefined(&fields[1]).ok_or_else(|| {
+                    SupervisorError::UnexpectedReply {
+                        call,
+                        term: Box::new(reason.clone()),
+                    }
+                })?;
+                Ok(StartChildResult::AlreadyStarted { child })
+            }
+            _ => Ok(StartChildResult::StartError {
                 reason: reason.clone(),
-            },
+            }),
         },
-        _ => StartChildResult::StartError {
+        _ => Ok(StartChildResult::StartError {
             reason: reason.clone(),
-        },
+        }),
     }
 }
 

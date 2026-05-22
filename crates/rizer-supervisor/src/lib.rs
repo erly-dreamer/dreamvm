@@ -1,11 +1,17 @@
-//! Sans-io codec for the OTP `supervisor` query surface.
+//! Sans-io codec for the OTP `supervisor` BIF surface.
 //!
-//! Covers the query-only BIFs:
+//! Query BIFs:
 //! - `supervisor:which_children/1` -- list of all child specs and current
 //!   process state for a given supervisor.
 //! - `supervisor:count_children/1` -- four-counter summary of child specs
 //!   and process states.
 //! - `supervisor:get_childspec/2` -- retrieve a single child spec by id.
+//! - `supervisor:get_callback_module/1` -- the supervisor's callback module.
+//!
+//! Mutating BIFs:
+//! - `supervisor:start_child/2` -- add (and start) a child.
+//! - `supervisor:restart_child/2`, `terminate_child/2`, `delete_child/2` --
+//!   restart, stop, and remove a child by id.
 //!
 //! This crate owns the wire encoders, reply decoders, typed reply shapes,
 //! and the codec error type. Pure functions over `rizer_etf::Term`; no I/O,
