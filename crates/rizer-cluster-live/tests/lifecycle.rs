@@ -290,3 +290,18 @@ fn session_cluster_error_maps_to_cluster_cluster() {
         "expected Cluster(Cluster(InvalidArgument)), got {live_err:?}"
     );
 }
+
+/// `SessionError::BadRpc(_)` maps to `ClusterLiveError::Cluster(BadRpc(_))`.
+#[test]
+fn session_bad_rpc_maps_to_cluster_bad_rpc() {
+    use rizer_cluster::SessionError;
+    use rizer_cluster_live::error::map_session_error;
+
+    let inner: SessionError<rizer_erldist_blocking::DistBlockingError> =
+        SessionError::BadRpc(atom_term("undef"));
+    let live_err = map_session_error(inner, "process_list");
+    assert!(
+        matches!(live_err, ClusterLiveError::Cluster(SessionError::BadRpc(_))),
+        "expected Cluster(BadRpc), got {live_err:?}"
+    );
+}

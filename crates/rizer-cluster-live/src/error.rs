@@ -26,9 +26,8 @@
 //! method. Because `Session::drive` does not carry an envelope label, the call
 //! name is threaded from each `ClusterLive` method.
 
-use rizer_cluster::{ClusterError, ReplyParseError, SessionError};
+use rizer_cluster::SessionError;
 use rizer_erldist_blocking::DistBlockingError;
-use rizer_etf::Term;
 
 /// Errors returned by [`crate::ClusterLive`] methods.
 ///
@@ -114,9 +113,12 @@ where
     }
 }
 
-// These trait aliases are unused but confirm the type relationships.
-const _: () = {
-    fn _check_cluster_error_send(_: ClusterError) {}
-    fn _check_reply_parse_error_send(_: ReplyParseError) {}
-    fn _check_term_send(_: Term) {}
+// Compile-time guarantee that the error type is `Send + Sync + 'static`, so
+// it threads cleanly through thread-pool / multi-node call sites. This
+// transitively requires the inner `ClusterError` / `ReplyParseError` / `Term`
+// (and the boxed adapter error) to be `Send + Sync` too. Type-checked only;
+// never run.
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync + 'static>() {}
+    assert_send_sync::<ClusterLiveError>();
 };

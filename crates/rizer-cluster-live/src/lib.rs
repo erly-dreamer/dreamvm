@@ -37,7 +37,7 @@ mod client;
 pub mod error;
 
 pub use client::{ClusterLive, DEFAULT_TIMEOUT};
-pub use error::{ClusterLiveError, map_session_error};
+pub use error::ClusterLiveError;
 
 // Re-export the Adapter trait (canonical from rizer-erldist) so consumers
 // parameterised on `ClusterLive<A>` can name the bound without an extra dep.

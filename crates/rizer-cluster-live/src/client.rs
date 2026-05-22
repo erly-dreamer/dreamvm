@@ -249,10 +249,9 @@ where
     ///
     /// Returns `Ok(None)` if the table does not exist.
     ///
-    /// Note: `ets_fixed` and `ets_fixation` are present in
-    /// `rizer-cluster::Session` but were not listed in the scope doc's 23-verb
-    /// set. They are included here because they exist on the actual `Session`
-    /// surface; see the build report for the discrepancy note.
+    /// Included for parity with the actual `Session` surface: `ets_fixed` /
+    /// `ets_fixation` post-date the scope doc's enumerated verb list (the doc
+    /// count is updated to 25 to match).
     pub fn ets_fixed(&mut self, table: ets::EtsTableId) -> Result<Option<bool>, ClusterLiveError> {
         let mut session = Session::new(&mut self.rpc, &mut self.adapter);
         session
