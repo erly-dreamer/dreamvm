@@ -34,21 +34,14 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Two wishlist items remain (#19, #21), each needing a fresh design pass.**
-Earlier this campaign: the rizer-erldist honesty chunk, rizer-rpc-live (base +
-17-crate migration), rizer-childspec, `supervisor:start_child/2`, and the
-encode-direction differential oracle (#18). The remaining two are independent.
+**One wishlist item remains (#21).** Earlier this campaign: the rizer-erldist
+honesty chunk, rizer-rpc-live (base + 17-crate migration), rizer-childspec,
+`supervisor:start_child/2`, the encode-direction differential oracle (#18), and
+the anchor-backed safe-destructive-verb primitive (#19 -- `Anchor::dismiss`).
 
-**Next (any order):**
+**Next:**
 
-1. **Anchor-backed safe-destructive-verb wrapper** (#19) -- the destructive
-   verbs (`suspend`, `terminate_child`, `purge`, now also `start_child`'s
-   inverse) have no dead-man's-switch: if the caller dies mid-op the peer stays
-   half-mutated. `rizer-anchor`'s linked-anchor pattern is the missing piece.
-   Design pass: does it live on `rizer-anchor` or a sibling crate; what's the
-   API (tie a destructive op to an anchor so caller-death triggers
-   revert/cleanup). Read `rizer-anchor`'s API first.
-2. **Wire hcr-safety child-spec-module finding** (#21) -- rizer-childspec now
+1. **Wire hcr-safety child-spec-module finding** (#21) -- rizer-childspec now
    gives the finding a home, but the wiring is its own hcr-safety buildout:
    hcr-safety must ingest the project's SUPERVISOR modules' cerl (a project-wide
    input it does not currently take -- it diffs one module's old/new BEAM), plus
@@ -58,6 +51,20 @@ encode-direction differential oracle (#18). The remaining two are independent.
 Excluded by the maintainer this session: the OTP-29 adoption pass.
 
 ## Last completed
+
+**Anchor-backed safe-destructive-verb primitive: `Anchor::dismiss` (#19).**
+Resolved rizer-anchor Open Q4. The dead-man's-switch primitive already existed
+(`Anchor` + `CleanupAction::Apply` reverts run on `{nodedown,_}`); the missing
+piece was a way to terminate the anchor WITHOUT running its actions -- the
+graceful-completion path for asymmetric destructive verbs (e.g.
+`supervisor:start_child`: success keeps the child, caller-death reverts). Added
+the native `dismiss_anchor` companion protocol op (vsn 3->4, beams regenerated
+for OTP 26/27/28), `Anchor::dismiss(self, timeout)` mirroring `cleanup_now`, and
+a "Recipe: anchor-guarded destructive verbs" documenting both the symmetric
+(`suspend`->`resume`, use `cleanup_now`) and asymmetric (use `dismiss`) patterns.
+Symmetric verbs need no new code -- `cleanup_now` already runs the revert.
+Mock + realotp tests (realotp proves dismiss leaves the action un-run). No new
+crate (the primitive belongs on rizer-anchor; a wrapper crate would overlap).
 
 **Encode-direction differential oracle (rizer-erldist + rizer-rpc) (#18).**
 Closed the ADR-0008 decode-only gap. erldist: `erldist_encoder_matches_otp_wire_bytes`
@@ -81,9 +88,8 @@ rizer-childspec (static supervisor child-spec extractor over cerl), rizer-rpc-li
 
 ## Up next
 
-The two remaining wishlist items are in *Now* (anchor-verb wrapper #19,
-hcr-safety child-spec wiring #21), each scoped for a fresh design pass.
-Nothing else is queued ahead of them.
+The one remaining wishlist item is in *Now* (hcr-safety child-spec wiring
+#21). Nothing else is queued ahead of it.
 
 ### Other active threads (parked behind the buildout)
 
