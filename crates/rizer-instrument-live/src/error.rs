@@ -79,6 +79,21 @@ pub enum InstrumentLiveError {
     },
 }
 
+impl rizer_rpc_live::LiveError for InstrumentLiveError {
+    fn from_connect(err: DistBlockingError) -> Self {
+        Self::Connect(err)
+    }
+    fn from_adapter(err: Box<dyn StdError + Send + Sync>) -> Self {
+        Self::Adapter(err)
+    }
+    fn from_rpc_timeout(call: &'static str) -> Self {
+        Self::RpcTimeout { call }
+    }
+    fn from_node_down(call: &'static str) -> Self {
+        Self::NodeDown { call }
+    }
+}
+
 impl From<SpawnNotNegotiated> for InstrumentLiveError {
     fn from(e: SpawnNotNegotiated) -> Self {
         InstrumentLiveError::SpawnNotNegotiated(e)

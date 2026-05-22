@@ -2,57 +2,44 @@
 
 use std::time::Duration;
 
-use rizer_erldist::{DistMessage, HandshakeIdentity, PeerInfo};
-use rizer_erldist_blocking::{ConnectOptions, DistConnection};
+use rizer_erldist::HandshakeIdentity;
+use rizer_erldist::PeerInfo;
+use rizer_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use rizer_etf::Term;
 use rizer_instrument::{Allocations, Carriers, parse_allocations_term, parse_carriers_term};
-use rizer_rpc::{LocalCaller, PendingId, Rpc};
+use rizer_rpc::Rpc;
+use rizer_rpc_live::LiveClient;
 use rizer_symbols::NodeName;
 
 use crate::error::InstrumentLiveError;
 use crate::options::{
-    AllocationsOptions, CarriersOptions, RpcEnvelope, encode_allocations_call, encode_carriers_call,
+    AllocationsOptions, CarriersOptions, encode_allocations_call, encode_carriers_call,
 };
-use rizer_erldist_blocking::Adapter;
-
-const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A live connection to a remote BEAM node that snapshots allocator
 /// instrumentation via `instrument:allocations/1` and
 /// `instrument:carriers/1`.
 ///
-/// Generic over the control-plane adapter so tests can substitute a
-/// recording mock; production code uses the default
-/// [`DistConnection`] adapter via [`InstrumentLive::connect`].
-pub struct InstrumentLive<A: Adapter = DistConnection> {
-    adapter: A,
-    rpc: Rpc,
-    peer_info: PeerInfo,
-}
+/// A thin newtype over the shared [`LiveClient`] (which owns the adapter,
+/// the RPC correlation state machine, and the per-call timeout); this type
+/// adds the typed instrument query surface. Generic over the control-plane
+/// adapter so tests can substitute a recording mock; production code uses the
+/// default [`DistConnection`] adapter via [`InstrumentLive::connect`].
+pub struct InstrumentLive<A: Adapter = DistConnection>(LiveClient<A, InstrumentLiveError>);
 
 impl InstrumentLive<DistConnection> {
     /// Connect to a remote BEAM node and prepare for snapshots.
     ///
     /// Performs the full EPMD lookup + dist handshake via
     /// [`rizer_erldist_blocking::connect`], then synthesises the local
-    /// caller identity for the [`Rpc`] state machine.
+    /// caller identity for the RPC state machine.
     pub fn connect(
         local: &HandshakeIdentity,
         peer: &NodeName,
         cookie: &str,
         options: &ConnectOptions,
     ) -> Result<Self, InstrumentLiveError> {
-        let conn = rizer_erldist_blocking::connect(local, peer, cookie, options)
-            .map_err(InstrumentLiveError::Connect)?;
-        let peer_info = conn.peer().clone();
-        let lc = LocalCaller::try_from(local)
-            .expect("caller-supplied HandshakeIdentity must carry non-zero creation for distribution-tier RPC");
-        let rpc = Rpc::new(lc, false);
-        Ok(Self {
-            adapter: conn,
-            rpc,
-            peer_info,
-        })
+        LiveClient::connect(local, peer, cookie, options).map(Self)
     }
 }
 
@@ -64,16 +51,25 @@ impl<A: Adapter> InstrumentLive<A> {
     /// [`InstrumentLive::connect`].
     #[doc(hidden)]
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
-        Self {
-            adapter,
-            rpc,
-            peer_info,
-        }
+        Self(LiveClient::with_adapter(adapter, rpc, peer_info))
+    }
+
+    /// The per-call RPC timeout (the round-trip deadline each query waits
+    /// for a reply before returning [`InstrumentLiveError::RpcTimeout`]).
+    /// Defaults to 5s.
+    pub fn rpc_timeout(&self) -> Duration {
+        self.0.rpc_timeout()
+    }
+
+    /// Set the per-call RPC timeout. Tool builders tune this to their
+    /// deployment. Applies to every subsequent query on this client.
+    pub fn set_rpc_timeout(&mut self, timeout: Duration) {
+        self.0.set_rpc_timeout(timeout);
     }
 
     /// The validated identity of the remote peer.
     pub fn peer(&self) -> &PeerInfo {
-        &self.peer_info
+        self.0.peer()
     }
 
     /// Explicit close. Equivalent to letting `InstrumentLive` drop --
@@ -84,7 +80,7 @@ impl<A: Adapter> InstrumentLive<A> {
     /// needs them, drop the wrapper, recover the adapter (out of scope
     /// for v0.1; see Open Questions), and call its own close.
     pub fn close(self) {
-        drop(self);
+        self.0.close();
     }
 
     /// Snapshot `instrument:allocations/1` per `opts`.
@@ -96,8 +92,7 @@ impl<A: Adapter> InstrumentLive<A> {
         &mut self,
         opts: &AllocationsOptions,
     ) -> Result<Allocations, InstrumentLiveError> {
-        let env = encode_allocations_call(opts);
-        let reply = self.run_rpc(env)?;
+        let reply = self.0.run_rpc(encode_allocations_call(opts))?;
         check_not_enabled_or_unexpected(&reply, "instrument:allocations")?;
         parse_allocations_term(reply).map_err(|source| InstrumentLiveError::Decode {
             call: "instrument:allocations",
@@ -111,26 +106,12 @@ impl<A: Adapter> InstrumentLive<A> {
     /// produces from a saved ETF blob. Surfaces the `{error, not_enabled}`
     /// signal as [`InstrumentLiveError::NotEnabled`].
     pub fn carriers(&mut self, opts: &CarriersOptions) -> Result<Carriers, InstrumentLiveError> {
-        let env = encode_carriers_call(opts);
-        let reply = self.run_rpc(env)?;
+        let reply = self.0.run_rpc(encode_carriers_call(opts))?;
         check_not_enabled_or_unexpected(&reply, "instrument:carriers")?;
         parse_carriers_term(reply).map_err(|source| InstrumentLiveError::Decode {
             call: "instrument:carriers",
             source,
         })
-    }
-
-    /// Drive one RPC round-trip through the adapter.
-    fn run_rpc(&mut self, env: RpcEnvelope) -> Result<Term, InstrumentLiveError> {
-        let RpcEnvelope {
-            module,
-            function,
-            args,
-            label,
-        } = env;
-        let (pending_id, msg) = self.rpc.call(module, function, args);
-        send_msg(&mut self.adapter, msg)?;
-        drive_pending(&mut self.adapter, &mut self.rpc, pending_id, label)
     }
 }
 
@@ -177,29 +158,6 @@ fn check_not_enabled_or_unexpected(
             term: Box::new(term.clone()),
         }),
     }
-}
-
-// ---------------------------------------------------------------------------
-// Internal helpers
-// ---------------------------------------------------------------------------
-
-fn send_msg<A: Adapter>(adapter: &mut A, msg: DistMessage) -> Result<(), InstrumentLiveError> {
-    adapter
-        .send(msg)
-        .map_err(|e| InstrumentLiveError::Adapter(Box::new(e)))
-}
-
-fn drive_pending<A: Adapter>(
-    adapter: &mut A,
-    rpc: &mut Rpc,
-    pending_id: PendingId,
-    label: &'static str,
-) -> Result<Term, InstrumentLiveError> {
-    rizer_rpc_blocking::drive(adapter, rpc, pending_id, DEFAULT_RPC_TIMEOUT).map_err(|e| match e {
-        rizer_rpc_blocking::DriveError::Timeout => InstrumentLiveError::RpcTimeout { call: label },
-        rizer_rpc_blocking::DriveError::NodeDown => InstrumentLiveError::NodeDown { call: label },
-        rizer_rpc_blocking::DriveError::Adapter(e) => InstrumentLiveError::Adapter(Box::new(e)),
-    })
 }
 
 #[cfg(test)]

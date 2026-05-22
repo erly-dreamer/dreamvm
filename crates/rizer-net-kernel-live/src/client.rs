@@ -2,36 +2,32 @@
 
 use std::time::Duration;
 
-use rizer_erldist::{DistMessage, HandshakeIdentity, PeerInfo};
+use rizer_erldist::HandshakeIdentity;
+use rizer_erldist::PeerInfo;
 use rizer_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
-use rizer_etf::Term;
 use rizer_net_kernel::{
-    RpcEnvelope, encode_get_net_ticktime_call, encode_get_state_call, encode_nodename_call,
+    encode_get_net_ticktime_call, encode_get_state_call, encode_nodename_call,
     parse_get_net_ticktime_reply, parse_get_state_reply, parse_nodename_reply,
 };
-use rizer_rpc::{LocalCaller, PendingId, Rpc};
+use rizer_rpc::Rpc;
+use rizer_rpc_live::LiveClient;
 use rizer_symbols::{Atom, NodeName};
 
 use crate::error::NetKernelLiveError;
 
 pub(crate) use rizer_net_kernel::{DistState, NetTicktime};
 
-pub(crate) const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
-
 /// A live connection to a remote BEAM node for querying `net_kernel` state.
 ///
 /// Wraps `net_kernel:nodename/0`, `net_kernel:get_state/0`, and
 /// `net_kernel:get_net_ticktime/0` via the BEAM distribution protocol.
 ///
-/// Generic over the control-plane adapter so tests can substitute a
-/// recording mock; production code uses the default [`DistConnection`]
-/// adapter via [`NetKernelLive::connect`].
-pub struct NetKernelLive<A: Adapter = DistConnection> {
-    adapter: A,
-    rpc: Rpc,
-    peer_info: PeerInfo,
-    rpc_timeout: Duration,
-}
+/// A thin newtype over the shared [`LiveClient`] (which owns the adapter,
+/// the RPC correlation state machine, and the per-call timeout); this type
+/// adds the typed `net_kernel` query surface. Generic over the control-plane
+/// adapter so tests can substitute a recording mock; production code uses the
+/// default [`DistConnection`] adapter via [`NetKernelLive::connect`].
+pub struct NetKernelLive<A: Adapter = DistConnection>(LiveClient<A, NetKernelLiveError>);
 
 impl NetKernelLive<DistConnection> {
     /// Connect to a remote BEAM node and prepare for `net_kernel` queries.
@@ -45,18 +41,7 @@ impl NetKernelLive<DistConnection> {
         cookie: &str,
         options: &ConnectOptions,
     ) -> Result<Self, NetKernelLiveError> {
-        let conn = rizer_erldist_blocking::connect(local, peer, cookie, options)
-            .map_err(NetKernelLiveError::Connect)?;
-        let peer_info = conn.peer().clone();
-        let lc = LocalCaller::try_from(local)
-            .expect("caller-supplied HandshakeIdentity must carry non-zero creation for distribution-tier RPC");
-        let rpc = Rpc::new(lc, false);
-        Ok(Self {
-            adapter: conn,
-            rpc,
-            peer_info,
-            rpc_timeout: DEFAULT_RPC_TIMEOUT,
-        })
+        LiveClient::connect(local, peer, cookie, options).map(Self)
     }
 }
 
@@ -68,37 +53,32 @@ impl<A: Adapter> NetKernelLive<A> {
     /// [`NetKernelLive::connect`].
     #[doc(hidden)]
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
-        Self {
-            adapter,
-            rpc,
-            peer_info,
-            rpc_timeout: DEFAULT_RPC_TIMEOUT,
-        }
+        Self(LiveClient::with_adapter(adapter, rpc, peer_info))
     }
 
     /// The per-call RPC timeout (the round-trip deadline each query waits
     /// for a reply before returning [`NetKernelLiveError::RpcTimeout`]).
-    /// Defaults to [`DEFAULT_RPC_TIMEOUT`] (5s).
+    /// Defaults to 5s.
     pub fn rpc_timeout(&self) -> Duration {
-        self.rpc_timeout
+        self.0.rpc_timeout()
     }
 
     /// Set the per-call RPC timeout. Tool builders tune this to their
     /// deployment: a short timeout for interactive use, a longer one for
     /// slow operations. Applies to every subsequent query on this client.
     pub fn set_rpc_timeout(&mut self, timeout: Duration) {
-        self.rpc_timeout = timeout;
+        self.0.set_rpc_timeout(timeout);
     }
 
     /// The validated identity of the remote peer.
     pub fn peer(&self) -> &PeerInfo {
-        &self.peer_info
+        self.0.peer()
     }
 
     /// Explicit close. Equivalent to letting `NetKernelLive` drop;
     /// surfaced for symmetry with `rizer-erldist-blocking::DistConnection`.
     pub fn close(self) {
-        drop(self);
+        self.0.close();
     }
 
     // ----- nodename -----
@@ -112,8 +92,7 @@ impl<A: Adapter> NetKernelLive<A> {
     /// Reference: `lib/kernel/src/net_kernel.erl::nodename/0` line 282;
     /// `handle_call(nodename, ...)` lines 1242-1243.
     pub fn nodename(&mut self) -> Result<Atom, NetKernelLiveError> {
-        let env = encode_nodename_call();
-        let reply = self.run_rpc(env)?;
+        let reply = self.0.run_rpc(encode_nodename_call())?;
         parse_nodename_reply(reply, "net_kernel:nodename").map_err(Into::into)
     }
 
@@ -127,8 +106,7 @@ impl<A: Adapter> NetKernelLive<A> {
     /// Reference: `lib/kernel/src/net_kernel.erl::get_state/0` lines 328-339;
     /// spec lines 324-327.
     pub fn get_state(&mut self) -> Result<DistState, NetKernelLiveError> {
-        let env = encode_get_state_call();
-        let reply = self.run_rpc(env)?;
+        let reply = self.0.run_rpc(encode_get_state_call())?;
         parse_get_state_reply(reply, "net_kernel:get_state").map_err(Into::into)
     }
 
@@ -143,53 +121,7 @@ impl<A: Adapter> NetKernelLive<A> {
     /// Reference: `lib/kernel/src/net_kernel.erl::get_net_ticktime/0`
     /// lines 465-466; spec lines 462-464.
     pub fn get_net_ticktime(&mut self) -> Result<NetTicktime, NetKernelLiveError> {
-        let env = encode_get_net_ticktime_call();
-        let reply = self.run_rpc(env)?;
+        let reply = self.0.run_rpc(encode_get_net_ticktime_call())?;
         parse_get_net_ticktime_reply(reply, "net_kernel:get_net_ticktime").map_err(Into::into)
     }
-
-    // ----- internal -----
-
-    /// Drive one RPC round-trip through the adapter.
-    fn run_rpc(&mut self, env: RpcEnvelope) -> Result<Term, NetKernelLiveError> {
-        let RpcEnvelope {
-            module,
-            function,
-            args,
-            label,
-        } = env;
-        let (pending_id, msg) = self.rpc.call(module, function, args);
-        send_msg(&mut self.adapter, msg)?;
-        drive_pending(
-            &mut self.adapter,
-            &mut self.rpc,
-            pending_id,
-            label,
-            self.rpc_timeout,
-        )
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Internal helpers
-// ---------------------------------------------------------------------------
-
-fn send_msg<A: Adapter>(adapter: &mut A, msg: DistMessage) -> Result<(), NetKernelLiveError> {
-    adapter
-        .send(msg)
-        .map_err(|e| NetKernelLiveError::Adapter(Box::new(e)))
-}
-
-fn drive_pending<A: Adapter>(
-    adapter: &mut A,
-    rpc: &mut Rpc,
-    pending_id: PendingId,
-    label: &'static str,
-    rpc_timeout: Duration,
-) -> Result<Term, NetKernelLiveError> {
-    rizer_rpc_blocking::drive(adapter, rpc, pending_id, rpc_timeout).map_err(|e| match e {
-        rizer_rpc_blocking::DriveError::Timeout => NetKernelLiveError::RpcTimeout { call: label },
-        rizer_rpc_blocking::DriveError::NodeDown => NetKernelLiveError::NodeDown { call: label },
-        rizer_rpc_blocking::DriveError::Adapter(e) => NetKernelLiveError::Adapter(Box::new(e)),
-    })
 }
