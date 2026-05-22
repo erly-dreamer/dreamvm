@@ -166,10 +166,16 @@ design contract.
 - **The analysis substrate** (`docs/design/04-analysis-substrate.md`).
   The reusable, generic type-analysis machinery rizer hosts, in
   dependency order: `rizer-types` (the set-theoretic BDD lattice,
-  **ready (v0.1)** -- ADR 0027), `rizer-types-stdlib` (OTP-faithful
-  signature corpus, **next** -- built now that the lattice is stable),
-  then -- shaped
-  now, built when a concrete consumer is in view -- a faithful unified
+  **ready (v0.1)** -- ADR 0027), `rizer-spec-lower` (the spec->lattice
+  lowering bridge, **ready (v0.1)**), `rizer-types-stdlib` (OTP-faithful
+  signature corpus, **building** -- `lists` pilot landed; fanning out to
+  the full surface). The stdlib fan-out also drives two lower-tier fixes
+  surfaced by a candidate-surface sweep: `rizer-spec` accepting the `_`
+  anonymous wildcard type variable (blocks ~10 stdlib modules today), and
+  a disposition for binary compile-time integer expressions in type
+  positions in `rizer-erl-ast` (`rand`'s `1 bsl N` range bounds). Then --
+  shaped now, built when a concrete consumer is in view -- a faithful
+  unified
   IR (`rizer-ir`), a call graph over that IR (generalizing the current
   Core-Erlang `rizer-callgraph`), and signature inference. The line is
   fact-computing substrate (rizer / future `erly-*`) vs analysis policy

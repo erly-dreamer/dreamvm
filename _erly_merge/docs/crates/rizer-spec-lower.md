@@ -63,8 +63,32 @@ pub fn lower_type_expr(ctx: &TypeCtx, expr: &TypeExpr, scope: &TypeParamScope) -
 /// `LoweredSpec`. Returns the per-`FunctionRef` lowered specs.
 pub fn lower_spec_db(ctx: &TypeCtx, specs: &SpecDb) -> LoweredSpecs;
 
+pub struct LoweredSpecs {
+    pub specs: BTreeMap<FunctionRef, LoweredSpec>,
+    pub callbacks: BTreeMap<FunctionRef, LoweredSpec>,
+    /// The lowered local `-type` / `-opaque` bodies, in declaration
+    /// order. `lower_spec_db` registers these into the ctx body table
+    /// for resolution; it also surfaces them here so a consumer that
+    /// re-emits the lowered types into a *different* ctx (the stdlib
+    /// corpus generator) can reconstruct the body registrations. Opaque
+    /// bodies are flagged so the consumer can honour D-OPAQUE-VIEW (emit
+    /// opaque references nominally, without re-registering the body).
+    pub type_bodies: Vec<LoweredTypeBody>,
+}
+pub struct LoweredTypeBody {
+    pub type_ref: TypeRef,
+    pub arity: usize,
+    pub body: Type,
+    pub opaque: bool,
+}
+
 pub struct TypeParamScope { /* name -> ParamId bindings */ }
 ```
+
+The `type_bodies` field is an additive surface for re-emitting consumers;
+the lattice itself still resolves references through the ctx body table
+that `lower_spec_db` populates as a side effect, so consumers that lower
+and use types in the *same* ctx ignore it.
 
 ### Type-form coverage
 

@@ -60,6 +60,56 @@ projection, and `TypeDescr`'s only other prospective consumer (a
 primed-signature cache) is speculative. Add it when that consumer is real
 (per `rizer-types.md`'s deferral), not for the stdlib corpus.
 
+### Type-reference emission (resolved)
+
+A lowered signature does not always reduce to concrete leaves: a spec can
+reference a named `-type` (transparent alias) or `-opaque` declaration,
+which `rizer-spec-lower` lowers to a *reference node* -- `ctx.user_type(r,
+args)` or `ctx.opaque(r, args)` over a `rizer_symbols::TypeRef` -- with the
+body registered in the lowering `TypeCtx`'s body table for lazy
+resolution. The corpus consumer runs builders against *its own* ctx, which
+has no such bodies, so the emitter must reproduce both the reference and
+(for transparent aliases) the body. An empirical sweep of the candidate
+stdlib surface (~22 modules, ~800 spec clauses) settles the design:
+
+- **Opaque references emit nominally, with no body.** Outside the defining
+  module an `-opaque` is nominal (D-OPAQUE-VIEW); its body must *not* be
+  consulted. So `Opaque(r, args)` emits `ctx.opaque(<TypeRef>, vec![..])`
+  and no `define_*_body` call. This is faithful, not lossy -- and it is
+  the entire fix for the `maps` blocker, since `maps:iterator/2` is a local
+  opaque. The sweep confirms `rizer-spec-lower` already renders *remote*
+  opaque references as `user_type` (opacity is local-only), so the
+  emitter's opaque arm only ever fires for a module's own opaques; there
+  are zero remote opaque references across the surveyed surface.
+
+- **Transparent references emit a `user_type` node plus a shared body
+  registration.** `UserType(r, args)` emits `ctx.user_type(<TypeRef>,
+  vec![..])`. To keep the alias from dangling in the consumer's ctx, the
+  corpus also ships a generated `register_stdlib_types(ctx)` that
+  registers every transparent local `-type` body across the *whole*
+  corpus via `ctx.define_body`. Because `TypeRef` is module-qualified and
+  the generator lowers all corpus modules into one shared `TypeCtx`, both
+  same-module and cross-module-within-the-corpus transparent references
+  resolve against the same registry; recursion terminates via the
+  lattice's existing expand limits (the same mechanism `lower_spec_db`
+  relies on). The consumer calls `register_stdlib_types` once after
+  creating its ctx; builders assume the registry is present (the hot path
+  does not re-register per lookup).
+
+- **References to types outside the corpus stay nominal (bounded).** A
+  transparent reference to a module the corpus does not cover (e.g.
+  `qlc:query_handle/0`, `erl_parse:error_info/0`, or `erlang`'s preloaded
+  types, which are not in the `stdlib` ebin) has no body to register, so
+  it remains an unresolved `user_type` node -- nominal to the consumer.
+  This is the declared module-set boundary, not a costume: covering it
+  means pulling those modules into the corpus, which is the fan-out lever
+  itself. The bound shrinks as the corpus grows.
+
+The shared-ctx generation means `gen-types-stdlib` lowers the full module
+set in one pass and emits per-module signature files plus one shared
+`generated/types.rs` (the body registry); `check-types-stdlib` re-renders
+the whole set and diffs each file.
+
 ### Generation (no fabrication)
 
 The corpus is **generated, never transcribed from memory**. A new
@@ -106,6 +156,11 @@ form was insufficient.
 - The lookup surface resolves the in-scope module set's exported
   functions to lattice signatures, verified against the generating BEAM
   metadata (not assumed).
+- `register_stdlib_types(ctx)` registers every transparent local `-type`
+  body across the corpus, so a transparent reference inside any covered
+  signature resolves rather than dangling; a test asserts a referencing
+  signature sees through its alias after registration. Opaque references
+  stay nominal by construction.
 - Overrides each cite their OTP source.
 - Scope doc matches the shipped surface; layer registered at tier 3;
   `just preflight` green.
@@ -128,21 +183,40 @@ What the pilot establishes and what remains:
   `mise.toml`-pinned OTP and emits committed builder source under
   `src/generated/`. Adding a module to the pilot's module list and
   rerunning is the fan-out mechanism.
-- **Emitter type-reference support (fan-out prerequisite).** The
-  `Type -> Rust source` emitter currently fails loud on `Opaque` /
-  `UserType` references. Fan-out past `lists` needs the emitter to
-  (a) emit opaque references as nominal `ctx.opaque(TypeRef, args)`
-  (the body is not needed by external consumers -- opaques are nominal
-  outside their defining module), and (b) handle transparent user-type
-  aliases faithfully -- either resolve/inline them at generation time,
-  or emit `define_body` registrations -- so a referenced alias is not
-  left dangling. `maps` was deferred from the pilot precisely because
-  `maps:filter/2` references the opaque `maps:iterator/2`.
+- **Emitter type-reference support (fan-out prerequisite -- design
+  resolved, see "Type-reference emission" above).** The `Type -> Rust
+  source` emitter currently fails loud on `Opaque` / `UserType`
+  references. The resolved design: opaque refs emit nominally
+  (`ctx.opaque`, no body); transparent refs emit `ctx.user_type` plus a
+  shared `register_stdlib_types(ctx)` body registry generated from a
+  whole-corpus single-`TypeCtx` lowering pass; out-of-corpus refs stay
+  nominal. `maps` was deferred from the pilot because `maps:filter/2`
+  references `maps:iterator/2` -- now known to be a *local opaque*, so
+  the opaque-nominal arm alone unblocks it.
+- **Foundation-bug prerequisites (surfaced by the candidate-surface
+  sweep).** Two lower-tier bugs block ~half the candidate modules and
+  must land before the corpus can claim the surface:
+  - `rizer-spec::from_forms` rejects the anonymous wildcard type
+    variable `_` with `UnboundTypeVar { name: "_" }`, blocking `sets`,
+    `ets`, `dict`, `orddict`, `queue`, `gb_trees`, `gb_sets`, `re`,
+    `supervisor`, `beam_lib`. In Erlang `_` in a type position is the
+    anonymous variable (`≈ any()`, each occurrence independent), never
+    "unbound"; the fix is local to `first_unbound_var`. (`rizer-spec-lower`
+    already lowers `_ -> any()`.)
+  - `rizer-erl-ast::parse_forms` reports `UnknownTypeTag { tag: "-" }`
+    on `rand`, which uses binary compile-time integer expressions
+    (`1 bsl 58` range bounds). This is the *already-documented*
+    out-of-scope case (only unary-minus integers are folded today), so
+    its disposition is: implement a small const-folder for binary
+    integer ops in type positions, or formally classify `rand` as
+    deferred-with-engineering-reason and exclude it. Decided when fanned
+    out.
 - **Fan-out (next step):** extend the generator's module list to the
-  full in-scope stdlib / kernel surface (`erlang`, `maps`, `sets`,
-  `string`, `binary`, `io` / `io_lib`, `ets`, `file`, `inet`, `code`,
-  the `gen_*` callbacks, ...). The exact "complete" set is finalised
-  against the generated surface per the Open Question below.
+  full in-scope stdlib / kernel surface (`maps`, `sets`, `string`,
+  `binary`, `io` / `io_lib`, `ets`, the `gen_*` callbacks, ...; `erlang`
+  is preloaded and not in the `stdlib` ebin -- its resolution is its own
+  item). The exact "complete" set is finalised against the generated
+  surface per the Open Question below.
 - **Hand-written argument-dependent overrides** (`erlang:element/2`,
   `lists:keyfind/3`, `lists:nth/2` element-typing, ...) are **not** in
   the pilot. The pilot proves the spec-derived path only; overrides are

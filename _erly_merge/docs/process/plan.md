@@ -47,21 +47,34 @@ vertical pilot** (status `building`) that proves the full pipeline
 (`.beam` -> Dbgi -> forms -> `SpecDb` -> `rizer-spec-lower` -> emitted
 builder source). See Last completed.
 
-**Now: `rizer-types-stdlib` fan-out.** Two concrete prerequisites before
-the corpus is `complete`:
-1. **Emitter type-reference support** (the gating item). The `Type ->
-   Rust source` emitter (`xtask::oracle::types_stdlib::emit_type`) fails
-   loud on `Opaque` / `UserType`. Fan-out past `lists` needs it to (a)
-   emit opaque refs as nominal `ctx.opaque(TypeRef, args)` (body not
-   needed externally; opaques are nominal outside their module) and (b)
-   handle transparent user-type aliases faithfully -- resolve/inline at
-   generation time or emit `define_body` registrations -- so a referenced
-   alias is never left dangling. `maps` was dropped from the pilot
-   precisely because `maps:filter/2` references opaque `maps:iterator/2`.
-2. **Module-set fan-out + argument-dependent overrides.** Once the emitter
-   handles type refs, extend `MODULES` to the full stdlib/kernel surface
-   and add the hand-written overrides (citing `erl_bif_types.erl`) for
-   argument-dependent BIFs. Then flip to `ready`.
+**Now: `rizer-types-stdlib` fan-out.** A candidate-surface sweep (~22
+modules, ~800 clauses) resolved the design and surfaced two foundation
+bugs. Sequenced work (single stream; design detail in the scope doc's
+"Type-reference emission (resolved)" section):
+
+1. **Bug A -- `rizer-spec` `_` wildcard.** `from_forms` rejects the
+   anonymous type variable `_` (`UnboundTypeVar { name: "_" }`), blocking
+   ~10 stdlib modules (sets, ets, dict, orddict, queue, gb_trees, gb_sets,
+   re, supervisor, beam_lib). `_` is the Erlang anonymous wildcard (each
+   occurrence independent, `≈ any()`), never unbound; fix is local to
+   `first_unbound_var` (lowering already maps `_ -> any()`). Failing test
+   first.
+2. **Bug B -- `rizer-erl-ast` binary integer ops in type positions.**
+   `rand` hits `UnknownTypeTag { tag: "-" }` from `1 bsl N`-style range
+   bounds. This is the *documented* out-of-scope case (only unary-minus is
+   folded). Disposition: implement a small const-folder for binary integer
+   ops in type positions, or formally classify `rand` deferred-with-reason
+   and exclude. Confirm `rand`'s form, then decide.
+3. **`rizer-spec-lower` body exposure.** Add `type_bodies:
+   Vec<LoweredTypeBody>` to `LoweredSpecs` (additive) so the generator can
+   re-emit transparent local `-type` bodies into the consumer's ctx.
+4. **Emitter type-reference support + fan-out.** Opaque refs emit nominal
+   (`ctx.opaque`, no body -- D-OPAQUE-VIEW; unblocks `maps`, whose
+   `iterator/2` is a local opaque); transparent refs emit `ctx.user_type`
+   plus a generated whole-corpus `register_stdlib_types(ctx)` body
+   registry (single shared `TypeCtx` lowering pass). Then extend `MODULES`
+   to the full surface and add hand-written argument-dependent overrides
+   (citing `erl_bif_types.erl`). Flip to `ready`.
 
 After stdlib, the tier above is **shaped-now, built-at-wiring** (roadmap +
 design doc 04): a faithful unified IR (`rizer-ir`), an IR-callgraph
