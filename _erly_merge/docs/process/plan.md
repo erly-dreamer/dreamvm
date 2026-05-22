@@ -34,38 +34,21 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**The big campaign items are DONE; three wishlist items remain, each needing a
-fresh design pass (scoped below).** This session completed, in order: the
-rizer-erldist honesty chunk, rizer-rpc-live (base + 17-crate migration),
-rizer-childspec, and `supervisor:start_child/2` -- all reviewed and
-preflight-green (git log). The remaining three are deliberately handed off
-rather than rushed at the tail of a long session; each is independent.
+**Two wishlist items remain (#19, #21), each needing a fresh design pass.**
+Earlier this campaign: the rizer-erldist honesty chunk, rizer-rpc-live (base +
+17-crate migration), rizer-childspec, `supervisor:start_child/2`, and the
+encode-direction differential oracle (#18). The remaining two are independent.
 
-**Next (any order; #18 is the most principled, #19/#21 are independent):**
+**Next (any order):**
 
-1. **Encode-direction differential oracle (rizer-erldist + rizer-rpc)** (#18) --
-   the deepest. The ADR-0008 audit found these are the only live-encoder crates
-   whose oracle is decode-direction-only. Re-encode the term OTP emitted and
-   byte-compare; needs shared encode-side identity canonicalisation
-   (creation/challenge/atom-cache for erldist -- extend
-   `crates/xtask/src/oracle/erldist_canon.rs`; Pid/Ref for rpc). The atom-cache
-   `'D'`-path byte-match is the hard part (matching OTP's slot-assignment +
-   header layout); the `'p'` pass-through path is more tractable -- consider
-   scoping v0.1 to `'p'` and deferring `'D'` with a named reason. ALSO closes
-   the op-37 (`ALTACT_SIG_SEND`) oracle scenario: drive OTP to emit op 37 via a
-   `$gen_call` with an alias `From` (the erldist oracle probe is a hand-coded
-   escript acceptor -- inducing this is non-trivial). **PM must own the
-   differential debugging** (the iterative debug-against-OTP loop exhausts
-   subagents -- see [[feedback_pm_diagnose_iterative_debug_exhaustion]]).
-   Recorded as erldist Open Q10/Q11 + rpc Open Q5.
-2. **Anchor-backed safe-destructive-verb wrapper** (#19) -- the destructive
+1. **Anchor-backed safe-destructive-verb wrapper** (#19) -- the destructive
    verbs (`suspend`, `terminate_child`, `purge`, now also `start_child`'s
    inverse) have no dead-man's-switch: if the caller dies mid-op the peer stays
    half-mutated. `rizer-anchor`'s linked-anchor pattern is the missing piece.
    Design pass: does it live on `rizer-anchor` or a sibling crate; what's the
    API (tie a destructive op to an anchor so caller-death triggers
    revert/cleanup). Read `rizer-anchor`'s API first.
-3. **Wire hcr-safety child-spec-module finding** (#21) -- rizer-childspec now
+2. **Wire hcr-safety child-spec-module finding** (#21) -- rizer-childspec now
    gives the finding a home, but the wiring is its own hcr-safety buildout:
    hcr-safety must ingest the project's SUPERVISOR modules' cerl (a project-wide
    input it does not currently take -- it diffs one module's old/new BEAM), plus
@@ -76,27 +59,31 @@ Excluded by the maintainer this session: the OTP-29 adoption pass.
 
 ## Last completed
 
-**`supervisor:start_child/2` (codec + live verb).** The last un-shipped
-supervisor mutating verb, completing the rizer-supervisor declared domain.
-`rizer-supervisor`: `encode_start_child_call` + `parse_start_child_reply` + a
-typed `StartChildResult` covering all five OTP reply shapes (`{ok, Child}` /
-`{ok, Child, Info}` / `{error, already_present}` / `{error, {already_started,
-Child}}` / `{error, Reason}`, `Child` an `Option<Pid>` for the `undefined`/ignore
-case). `rizer-supervisor-live`: the `start_child` verb over the shared
-`LiveClient`. v0.1 takes the child spec / extra-args as a raw `Term` (the typed
-ChildSpec-builder is the remaining consumer-gated refinement). Realotp test ran
-+ passed against a live node (`Started` + `AlreadyStarted`). +7 codec unit
-tests, +1 realotp.
+**Encode-direction differential oracle (rizer-erldist + rizer-rpc) (#18).**
+Closed the ADR-0008 decode-only gap. erldist: `erldist_encoder_matches_otp_wire_bytes`
+re-encodes each post-handshake `'p'` frame OTP emitted and byte-compares against
+OTP's bytes (byte-faithful across RegSend / MonitorP / SpawnRequest; `'D'`
+atom-cache path deferred -- run-dependent slot assignment). rpc:
+`our_rpc_envelope_matches_otp_wire_bytes` canonicalises Pid/Ref identities and
+byte-compares `Rpc::call`/`cast`/`server_call`/`erpc_call` envelopes through the
+same encoder. The byte-compare surfaced and handled three findings: rizer-rpc
+emits a 3-word ordinary alias ref where OTP's `gen_server:call` uses a 5-word
+pid-reference (documented + pinned, deferred fidelity gap -- functionally
+correct as caller; rpc Open Q6); GL-defaults-to-self is by-design; and a
+server_call test-input bug the loose structural assertion masked (fixed). op-37
+committed-fixture scenario deferred with engineering reason (decode + encode
+already live-validated via rizer-node realotp; erldist Open Q11). Also did the
+flagged handshake double-`DistError` dedup (-147 lines, fail_closed helper).
 
-The prior completions (git log): rizer-childspec (static supervisor child-spec
-extractor over Core Erlang, ADR-0010 oracle-inherited, 22 tests),
-rizer-rpc-live (base + 17-crate migration), the rizer-erldist honesty chunk.
+The prior completions (git log): `supervisor:start_child/2` (codec + live verb),
+rizer-childspec (static supervisor child-spec extractor over cerl), rizer-rpc-live
+(base + 17-crate migration), the rizer-erldist honesty chunk.
 
 ## Up next
 
-The three handed-off wishlist items are in *Now* (encode-direction oracle #18,
-anchor-verb wrapper #19, hcr-safety child-spec wiring #21), each scoped for a
-fresh design pass. Nothing else is queued ahead of them.
+The two remaining wishlist items are in *Now* (anchor-verb wrapper #19,
+hcr-safety child-spec wiring #21), each scoped for a fresh design pass.
+Nothing else is queued ahead of them.
 
 ### Other active threads (parked behind the buildout)
 
@@ -110,10 +97,11 @@ fresh design pass. Nothing else is queued ahead of them.
   real blockers: `-live` async loop (`rizer-erldist-tokio`), tls-blocking
   native-certs (CI-matrix), epmd-blocking auto-reconnect (creation drift).
   (Encode-direction oracle #18, the rizer-erldist honesty chunk, and the
-  rizer-rpc-live base are all resolved -- #18's authoritative scope is in *Now*;
-  the other two are done. The erldist FRAGMENTS deferral + the typed-TraceToken
-  out-of-domain note live in the erldist scope-doc Open questions; the
-  encode-side canon detail in erldist Open Q10 + rpc Open Q5.)
+  rizer-rpc-live base are all resolved/done. The erldist FRAGMENTS deferral +
+  the typed-TraceToken out-of-domain note live in the erldist scope-doc Open
+  questions; the encode oracle's `'p'`-resolved / `'D'`-deferred state in
+  erldist Open Q10, the op-37 fixture deferral in Q11, and the rpc alias-ref
+  fidelity gap in rpc Open Q6.)
 - **OTP-`inet_tls` inbound differential test (rizer-node).** Deferred:
   the TLS-accept path is proven by a real rizer-TLS-client loopback test
   and the TLS/dist protocol is OTP-validated in `rizer-erldist-tls-blocking`,
