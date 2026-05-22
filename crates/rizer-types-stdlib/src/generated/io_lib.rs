@@ -127,6 +127,14 @@ fn build_bwrite_2(ctx: &TypeCtx) -> Signature {
                 ctx.any(),
                 ctx.proper_list(ctx.union(vec![
                     ctx.tuple(vec![
+                        ctx.atom_lit(a("chars_limit")),
+                        ctx.user_type(tr("io_lib", "chars_limit", 0), vec![]),
+                    ]),
+                    ctx.tuple(vec![
+                        ctx.atom_lit(a("depth")),
+                        ctx.user_type(tr("io_lib", "depth", 0), vec![]),
+                    ]),
+                    ctx.tuple(vec![
                         ctx.atom_lit(a("encoding")),
                         ctx.union(vec![
                             ctx.atom_lit(a("latin1")),
@@ -137,14 +145,6 @@ fn build_bwrite_2(ctx: &TypeCtx) -> Signature {
                     ctx.tuple(vec![
                         ctx.atom_lit(a("maps_order")),
                         ctx.user_type(tr("maps", "iterator_order", 0), vec![]),
-                    ]),
-                    ctx.tuple(vec![
-                        ctx.atom_lit(a("chars_limit")),
-                        ctx.user_type(tr("io_lib", "chars_limit", 0), vec![]),
-                    ]),
-                    ctx.tuple(vec![
-                        ctx.atom_lit(a("depth")),
-                        ctx.user_type(tr("io_lib", "depth", 0), vec![]),
                     ]),
                 ])),
             ],
@@ -166,11 +166,11 @@ fn build_bwrite_string_3(ctx: &TypeCtx) -> Signature {
                     })),
                 ]),
                 ctx.union(vec![
+                    ctx.empty_list(),
                     ctx.int_range(IntRange {
                         low: IntBound::NegInf,
                         high: IntBound::PosInf,
                     }),
-                    ctx.empty_list(),
                 ]),
                 ctx.union(vec![ctx.atom_lit(a("latin1")), ctx.atom_lit(a("unicode"))]),
             ],
@@ -295,14 +295,6 @@ fn build_fread_2(ctx: &TypeCtx) -> Signature {
                     ]),
                 ]),
                 ctx.tuple(vec![
-                    ctx.atom_lit(a("ok")),
-                    ctx.proper_list(ctx.user_type(tr("io_lib", "fread_item", 0), vec![])),
-                    ctx.proper_list(ctx.int_range(IntRange {
-                        low: IntBound::Value(0),
-                        high: IntBound::Value(1114111),
-                    })),
-                ]),
-                ctx.tuple(vec![
                     ctx.atom_lit(a("more")),
                     ctx.proper_list(ctx.int_range(IntRange {
                         low: IntBound::Value(0),
@@ -313,6 +305,14 @@ fn build_fread_2(ctx: &TypeCtx) -> Signature {
                         high: IntBound::PosInf,
                     }),
                     ctx.user_type(tr("io_lib", "chars", 0), vec![]),
+                ]),
+                ctx.tuple(vec![
+                    ctx.atom_lit(a("ok")),
+                    ctx.proper_list(ctx.user_type(tr("io_lib", "fread_item", 0), vec![])),
+                    ctx.proper_list(ctx.int_range(IntRange {
+                        low: IntBound::Value(0),
+                        high: IntBound::Value(1114111),
+                    })),
                 ]),
             ]),
         }],
@@ -342,17 +342,9 @@ fn build_fread_3(ctx: &TypeCtx) -> Signature {
             ],
             ret: ctx.union(vec![
                 ctx.tuple(vec![
-                    ctx.atom_lit(a("more")),
-                    ctx.opaque(tr("io_lib", "continuation", 0), vec![]),
-                ]),
-                ctx.tuple(vec![
                     ctx.atom_lit(a("done")),
                     ctx.union(vec![
                         ctx.atom_lit(a("eof")),
-                        ctx.tuple(vec![
-                            ctx.atom_lit(a("ok")),
-                            ctx.proper_list(ctx.user_type(tr("io_lib", "fread_item", 0), vec![])),
-                        ]),
                         ctx.tuple(vec![
                             ctx.atom_lit(a("error")),
                             ctx.tuple(vec![
@@ -360,11 +352,19 @@ fn build_fread_3(ctx: &TypeCtx) -> Signature {
                                 ctx.user_type(tr("io_lib", "fread_error", 0), vec![]),
                             ]),
                         ]),
+                        ctx.tuple(vec![
+                            ctx.atom_lit(a("ok")),
+                            ctx.proper_list(ctx.user_type(tr("io_lib", "fread_item", 0), vec![])),
+                        ]),
                     ]),
                     ctx.proper_list(ctx.int_range(IntRange {
                         low: IntBound::Value(0),
                         high: IntBound::Value(1114111),
                     })),
+                ]),
+                ctx.tuple(vec![
+                    ctx.atom_lit(a("more")),
+                    ctx.opaque(tr("io_lib", "continuation", 0), vec![]),
                 ]),
             ]),
         }],
@@ -591,6 +591,14 @@ fn build_write_2(ctx: &TypeCtx) -> Signature {
                     ctx.any(),
                     ctx.proper_list(ctx.union(vec![
                         ctx.tuple(vec![
+                            ctx.atom_lit(a("chars_limit")),
+                            ctx.user_type(tr("io_lib", "chars_limit", 0), vec![]),
+                        ]),
+                        ctx.tuple(vec![
+                            ctx.atom_lit(a("depth")),
+                            ctx.user_type(tr("io_lib", "depth", 0), vec![]),
+                        ]),
+                        ctx.tuple(vec![
                             ctx.atom_lit(a("encoding")),
                             ctx.union(vec![
                                 ctx.atom_lit(a("latin1")),
@@ -601,14 +609,6 @@ fn build_write_2(ctx: &TypeCtx) -> Signature {
                         ctx.tuple(vec![
                             ctx.atom_lit(a("maps_order")),
                             ctx.user_type(tr("maps", "iterator_order", 0), vec![]),
-                        ]),
-                        ctx.tuple(vec![
-                            ctx.atom_lit(a("chars_limit")),
-                            ctx.user_type(tr("io_lib", "chars_limit", 0), vec![]),
-                        ]),
-                        ctx.tuple(vec![
-                            ctx.atom_lit(a("depth")),
-                            ctx.user_type(tr("io_lib", "depth", 0), vec![]),
                         ]),
                     ])),
                 ],
@@ -844,11 +844,11 @@ fn build_write_string_bin_3(ctx: &TypeCtx) -> Signature {
                     })),
                 ]),
                 ctx.union(vec![
+                    ctx.empty_list(),
                     ctx.int_range(IntRange {
                         low: IntBound::NegInf,
                         high: IntBound::PosInf,
                     }),
-                    ctx.empty_list(),
                 ]),
                 ctx.union(vec![ctx.atom_lit(a("latin1")), ctx.atom_lit(a("unicode"))]),
             ],

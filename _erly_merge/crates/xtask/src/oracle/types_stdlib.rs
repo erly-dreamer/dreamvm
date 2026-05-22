@@ -646,12 +646,22 @@ fn emit_type(ctx: &TypeCtx, t: Type) -> Result<String, String> {
         TypeKind::Any => "ctx.any()".to_string(),
         TypeKind::None => "ctx.none()".to_string(),
         TypeKind::Union(parts) => {
-            let inner = emit_type_list(ctx, &parts)?;
-            format!("ctx.union(vec![{inner}])")
+            // Unions are sets -- sort members for stable, canonical output.
+            let mut members = parts
+                .iter()
+                .map(|&p| emit_type(ctx, p))
+                .collect::<Result<Vec<_>, _>>()?;
+            members.sort_unstable();
+            format!("ctx.union(vec![{}])", members.join(", "))
         }
         TypeKind::Intersection(parts) => {
-            let inner = emit_type_list(ctx, &parts)?;
-            format!("ctx.intersection(vec![{inner}])")
+            // Intersections are sets -- sort members for stable, canonical output.
+            let mut members = parts
+                .iter()
+                .map(|&p| emit_type(ctx, p))
+                .collect::<Result<Vec<_>, _>>()?;
+            members.sort_unstable();
+            format!("ctx.intersection(vec![{}])", members.join(", "))
         }
         TypeKind::Negation(inner) => {
             format!("ctx.negation({})", emit_type(ctx, inner)?)
@@ -740,9 +750,12 @@ fn emit_atom(ctx: &TypeCtx, atom: &AtomKind) -> Result<String, String> {
 }
 
 /// Emit a `MapShape` literal and wrap it in `ctx.map_with_shape`.
+///
+/// Map entries are unordered -- sort required and optional entry strings
+/// for canonical, stable output across shared-ctx arena interning orders.
 fn emit_map(ctx: &TypeCtx, shape: &rizer_types::MapShape) -> Result<String, String> {
-    let required = emit_pairs(ctx, &shape.required)?;
-    let optional = emit_pairs(ctx, &shape.optional)?;
+    let required = emit_pairs_sorted(ctx, &shape.required)?;
+    let optional = emit_pairs_sorted(ctx, &shape.optional)?;
     let rest = match &shape.rest {
         None => "None".to_string(),
         Some((k, v)) => format!("Some(({}, {}))", emit_type(ctx, *k)?, emit_type(ctx, *v)?),
@@ -753,8 +766,12 @@ fn emit_map(ctx: &TypeCtx, shape: &rizer_types::MapShape) -> Result<String, Stri
     ))
 }
 
-/// Emit a list of `(key, value)` type pairs.
-fn emit_pairs(ctx: &TypeCtx, pairs: &[(Type, Type)]) -> Result<String, String> {
+/// Emit a list of `(key, value)` type pairs sorted by their string form.
+///
+/// Used for map required/optional entries, which are semantically unordered.
+/// Sorting keeps the emitted corpus stable across shared-ctx arena interning
+/// orders (adding a module can change interning order and reshuffle entries).
+fn emit_pairs_sorted(ctx: &TypeCtx, pairs: &[(Type, Type)]) -> Result<String, String> {
     let mut pieces = Vec::with_capacity(pairs.len());
     for (k, v) in pairs {
         pieces.push(format!(
@@ -763,6 +780,7 @@ fn emit_pairs(ctx: &TypeCtx, pairs: &[(Type, Type)]) -> Result<String, String> {
             emit_type(ctx, *v)?
         ));
     }
+    pieces.sort_unstable();
     Ok(pieces.join(", "))
 }
 

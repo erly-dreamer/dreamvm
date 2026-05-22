@@ -27,6 +27,7 @@ fn build_columns_0(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![],
             ret: ctx.union(vec![
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.atom_lit(a("enotsup"))]),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.int_range(IntRange {
@@ -34,7 +35,6 @@ fn build_columns_0(ctx: &TypeCtx) -> Signature {
                         high: IntBound::PosInf,
                     }),
                 ]),
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.atom_lit(a("enotsup"))]),
             ]),
         }],
     }
@@ -46,6 +46,7 @@ fn build_columns_1(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![ctx.user_type(tr("io", "device", 0), vec![])],
             ret: ctx.union(vec![
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.atom_lit(a("enotsup"))]),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.int_range(IntRange {
@@ -53,7 +54,6 @@ fn build_columns_1(ctx: &TypeCtx) -> Signature {
                         high: IntBound::PosInf,
                     }),
                 ]),
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.atom_lit(a("enotsup"))]),
             ]),
         }],
     }
@@ -106,8 +106,8 @@ fn build_fread_2(ctx: &TypeCtx) -> Signature {
             ],
             ret: ctx.union(vec![
                 ctx.atom_lit(a("eof")),
-                ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.proper_list(ctx.any())]),
                 ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+                ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.proper_list(ctx.any())]),
             ]),
         }],
     }
@@ -123,7 +123,6 @@ fn build_fread_3(ctx: &TypeCtx) -> Signature {
                 ctx.user_type(tr("io", "format", 0), vec![]),
             ],
             ret: ctx.union(vec![
-                ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.proper_list(ctx.any())]),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("error")),
                     ctx.tuple(vec![
@@ -131,6 +130,7 @@ fn build_fread_3(ctx: &TypeCtx) -> Signature {
                         ctx.user_type(tr("io_lib", "fread_error", 0), vec![]),
                     ]),
                 ]),
+                ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.proper_list(ctx.any())]),
                 ctx.user_type(tr("io", "server_no_data", 0), vec![]),
             ]),
         }],
@@ -281,8 +281,8 @@ fn build_getopts_0(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![],
             ret: ctx.union(vec![
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
                 ctx.proper_list(ctx.user_type(tr("io", "getopt", 0), vec![])),
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
             ]),
         }],
     }
@@ -294,8 +294,8 @@ fn build_getopts_1(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![ctx.user_type(tr("io", "device", 0), vec![])],
             ret: ctx.union(vec![
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
                 ctx.proper_list(ctx.user_type(tr("io", "getopt", 0), vec![])),
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
             ]),
         }],
     }
@@ -464,7 +464,6 @@ fn build_read_1(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![ctx.user_type(tr("io", "prompt", 0), vec![])],
             ret: ctx.union(vec![
-                ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.any()]),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("error")),
                     ctx.union(vec![
@@ -472,6 +471,7 @@ fn build_read_1(ctx: &TypeCtx) -> Signature {
                         ctx.user_type(tr("erl_scan", "error_info", 0), vec![]),
                     ]),
                 ]),
+                ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.any()]),
                 ctx.user_type(tr("io", "server_no_data", 0), vec![]),
             ]),
         }],
@@ -487,7 +487,6 @@ fn build_read_2(ctx: &TypeCtx) -> Signature {
                 ctx.user_type(tr("io", "prompt", 0), vec![]),
             ],
             ret: ctx.union(vec![
-                ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.any()]),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("error")),
                     ctx.union(vec![
@@ -495,6 +494,7 @@ fn build_read_2(ctx: &TypeCtx) -> Signature {
                         ctx.user_type(tr("erl_scan", "error_info", 0), vec![]),
                     ]),
                 ]),
+                ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.any()]),
                 ctx.user_type(tr("io", "server_no_data", 0), vec![]),
             ]),
         }],
@@ -516,16 +516,16 @@ fn build_read_3(ctx: &TypeCtx) -> Signature {
                     ctx.user_type(tr("erl_anno", "location", 0), vec![]),
                 ]),
                 ctx.tuple(vec![
-                    ctx.atom_lit(a("ok")),
-                    ctx.any(),
-                    ctx.user_type(tr("erl_anno", "location", 0), vec![]),
-                ]),
-                ctx.tuple(vec![
                     ctx.atom_lit(a("error")),
                     ctx.union(vec![
                         ctx.user_type(tr("erl_parse", "error_info", 0), vec![]),
                         ctx.user_type(tr("erl_scan", "error_info", 0), vec![]),
                     ]),
+                    ctx.user_type(tr("erl_anno", "location", 0), vec![]),
+                ]),
+                ctx.tuple(vec![
+                    ctx.atom_lit(a("ok")),
+                    ctx.any(),
                     ctx.user_type(tr("erl_anno", "location", 0), vec![]),
                 ]),
                 ctx.user_type(tr("io", "server_no_data", 0), vec![]),
@@ -550,16 +550,16 @@ fn build_read_4(ctx: &TypeCtx) -> Signature {
                     ctx.user_type(tr("erl_anno", "location", 0), vec![]),
                 ]),
                 ctx.tuple(vec![
-                    ctx.atom_lit(a("ok")),
-                    ctx.any(),
-                    ctx.user_type(tr("erl_anno", "location", 0), vec![]),
-                ]),
-                ctx.tuple(vec![
                     ctx.atom_lit(a("error")),
                     ctx.union(vec![
                         ctx.user_type(tr("erl_parse", "error_info", 0), vec![]),
                         ctx.user_type(tr("erl_scan", "error_info", 0), vec![]),
                     ]),
+                    ctx.user_type(tr("erl_anno", "location", 0), vec![]),
+                ]),
+                ctx.tuple(vec![
+                    ctx.atom_lit(a("ok")),
+                    ctx.any(),
                     ctx.user_type(tr("erl_anno", "location", 0), vec![]),
                 ]),
                 ctx.user_type(tr("io", "server_no_data", 0), vec![]),
@@ -574,6 +574,7 @@ fn build_rows_0(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![],
             ret: ctx.union(vec![
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.atom_lit(a("enotsup"))]),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.int_range(IntRange {
@@ -581,7 +582,6 @@ fn build_rows_0(ctx: &TypeCtx) -> Signature {
                         high: IntBound::PosInf,
                     }),
                 ]),
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.atom_lit(a("enotsup"))]),
             ]),
         }],
     }
@@ -593,6 +593,7 @@ fn build_rows_1(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![ctx.user_type(tr("io", "device", 0), vec![])],
             ret: ctx.union(vec![
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.atom_lit(a("enotsup"))]),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.int_range(IntRange {
@@ -600,7 +601,6 @@ fn build_rows_1(ctx: &TypeCtx) -> Signature {
                         high: IntBound::PosInf,
                     }),
                 ]),
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.atom_lit(a("enotsup"))]),
             ]),
         }],
     }

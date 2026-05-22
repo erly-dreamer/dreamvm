@@ -80,11 +80,11 @@ fn build_file2tab_1(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![ctx.user_type(tr("file", "name", 0), vec![])],
             ret: ctx.union(vec![
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.user_type(tr("ets", "table", 0), vec![]),
                 ]),
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
             ]),
         }],
     }
@@ -102,11 +102,11 @@ fn build_file2tab_2(ctx: &TypeCtx) -> Signature {
                 ])),
             ],
             ret: ctx.union(vec![
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.user_type(tr("ets", "table", 0), vec![]),
                 ]),
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
             ]),
         }],
     }
@@ -265,30 +265,6 @@ fn build_info_1(ctx: &TypeCtx) -> Signature {
                 ctx.atom_lit(a("undefined")),
                 ctx.proper_list(ctx.union(vec![
                     ctx.tuple(vec![
-                        ctx.atom_lit(a("id")),
-                        ctx.opaque(tr("ets", "tid", 0), vec![]),
-                    ]),
-                    ctx.tuple(vec![
-                        ctx.atom_lit(a("size")),
-                        ctx.int_range(IntRange {
-                            low: IntBound::Value(0),
-                            high: IntBound::PosInf,
-                        }),
-                    ]),
-                    ctx.tuple(vec![ctx.atom_lit(a("name")), ctx.atom_any()]),
-                    ctx.tuple(vec![
-                        ctx.atom_lit(a("type")),
-                        ctx.user_type(tr("ets", "table_type", 0), vec![]),
-                    ]),
-                    ctx.tuple(vec![ctx.atom_lit(a("node")), ctx.atom_any()]),
-                    ctx.tuple(vec![
-                        ctx.atom_lit(a("memory")),
-                        ctx.int_range(IntRange {
-                            low: IntBound::Value(0),
-                            high: IntBound::PosInf,
-                        }),
-                    ]),
-                    ctx.tuple(vec![
                         ctx.atom_lit(a("compressed")),
                         ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
                     ]),
@@ -301,6 +277,10 @@ fn build_info_1(ctx: &TypeCtx) -> Signature {
                         ctx.union(vec![ctx.atom_lit(a("none")), ctx.pid()]),
                     ]),
                     ctx.tuple(vec![
+                        ctx.atom_lit(a("id")),
+                        ctx.opaque(tr("ets", "tid", 0), vec![]),
+                    ]),
+                    ctx.tuple(vec![
                         ctx.atom_lit(a("keypos")),
                         ctx.int_range(IntRange {
                             low: IntBound::Value(1),
@@ -308,13 +288,37 @@ fn build_info_1(ctx: &TypeCtx) -> Signature {
                         }),
                     ]),
                     ctx.tuple(vec![
+                        ctx.atom_lit(a("memory")),
+                        ctx.int_range(IntRange {
+                            low: IntBound::Value(0),
+                            high: IntBound::PosInf,
+                        }),
+                    ]),
+                    ctx.tuple(vec![ctx.atom_lit(a("name")), ctx.atom_any()]),
+                    ctx.tuple(vec![
                         ctx.atom_lit(a("named_table")),
                         ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
                     ]),
+                    ctx.tuple(vec![ctx.atom_lit(a("node")), ctx.atom_any()]),
                     ctx.tuple(vec![ctx.atom_lit(a("owner")), ctx.pid()]),
                     ctx.tuple(vec![
                         ctx.atom_lit(a("protection")),
                         ctx.user_type(tr("ets", "table_access", 0), vec![]),
+                    ]),
+                    ctx.tuple(vec![
+                        ctx.atom_lit(a("read_concurrency")),
+                        ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
+                    ]),
+                    ctx.tuple(vec![
+                        ctx.atom_lit(a("size")),
+                        ctx.int_range(IntRange {
+                            low: IntBound::Value(0),
+                            high: IntBound::PosInf,
+                        }),
+                    ]),
+                    ctx.tuple(vec![
+                        ctx.atom_lit(a("type")),
+                        ctx.user_type(tr("ets", "table_type", 0), vec![]),
                     ]),
                     ctx.tuple(vec![
                         ctx.atom_lit(a("write_concurrency")),
@@ -323,10 +327,6 @@ fn build_info_1(ctx: &TypeCtx) -> Signature {
                             ctx.atom_lit(a("false")),
                             ctx.atom_lit(a("true")),
                         ]),
-                    ]),
-                    ctx.tuple(vec![
-                        ctx.atom_lit(a("read_concurrency")),
-                        ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
                     ]),
                 ])),
             ]),
@@ -390,7 +390,7 @@ fn build_insert_2(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![
                 ctx.user_type(tr("ets", "table", 0), vec![]),
-                ctx.union(vec![ctx.tuple_any(), ctx.proper_list(ctx.tuple_any())]),
+                ctx.union(vec![ctx.proper_list(ctx.tuple_any()), ctx.tuple_any()]),
             ],
             ret: ctx.atom_lit(a("true")),
         }],
@@ -403,7 +403,7 @@ fn build_insert_new_2(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![
                 ctx.user_type(tr("ets", "table", 0), vec![]),
-                ctx.union(vec![ctx.tuple_any(), ctx.proper_list(ctx.tuple_any())]),
+                ctx.union(vec![ctx.proper_list(ctx.tuple_any()), ctx.tuple_any()]),
             ],
             ret: ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
         }],
@@ -701,9 +701,15 @@ fn build_new_2(ctx: &TypeCtx) -> Signature {
             args: vec![
                 ctx.atom_any(),
                 ctx.proper_list(ctx.union(vec![
+                    ctx.atom_lit(a("compressed")),
                     ctx.atom_lit(a("named_table")),
-                    ctx.tuple(vec![ctx.atom_lit(a("heir")), ctx.pid()]),
+                    ctx.tuple(vec![
+                        ctx.atom_lit(a("decentralized_counters")),
+                        ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
+                    ]),
                     ctx.tuple(vec![ctx.atom_lit(a("heir")), ctx.atom_lit(a("none"))]),
+                    ctx.tuple(vec![ctx.atom_lit(a("heir")), ctx.pid(), ctx.any()]),
+                    ctx.tuple(vec![ctx.atom_lit(a("heir")), ctx.pid()]),
                     ctx.tuple(vec![
                         ctx.atom_lit(a("keypos")),
                         ctx.int_range(IntRange {
@@ -711,10 +717,8 @@ fn build_new_2(ctx: &TypeCtx) -> Signature {
                             high: IntBound::PosInf,
                         }),
                     ]),
-                    ctx.tuple(vec![ctx.atom_lit(a("heir")), ctx.pid(), ctx.any()]),
-                    ctx.atom_lit(a("compressed")),
                     ctx.tuple(vec![
-                        ctx.atom_lit(a("decentralized_counters")),
+                        ctx.atom_lit(a("read_concurrency")),
                         ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
                     ]),
                     ctx.tuple(vec![
@@ -724,10 +728,6 @@ fn build_new_2(ctx: &TypeCtx) -> Signature {
                             ctx.atom_lit(a("false")),
                             ctx.atom_lit(a("true")),
                         ]),
-                    ]),
-                    ctx.tuple(vec![
-                        ctx.atom_lit(a("read_concurrency")),
-                        ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
                     ]),
                     ctx.user_type(tr("ets", "table_access", 0), vec![]),
                     ctx.user_type(tr("ets", "table_type", 0), vec![]),
@@ -980,13 +980,13 @@ fn build_setopts_2(ctx: &TypeCtx) -> Signature {
                 ctx.user_type(tr("ets", "table", 0), vec![]),
                 ctx.union(vec![
                     ctx.proper_list(ctx.union(vec![
-                        ctx.tuple(vec![ctx.atom_lit(a("heir")), ctx.pid()]),
                         ctx.tuple(vec![ctx.atom_lit(a("heir")), ctx.atom_lit(a("none"))]),
                         ctx.tuple(vec![ctx.atom_lit(a("heir")), ctx.pid(), ctx.any()]),
+                        ctx.tuple(vec![ctx.atom_lit(a("heir")), ctx.pid()]),
                     ])),
-                    ctx.tuple(vec![ctx.atom_lit(a("heir")), ctx.pid()]),
                     ctx.tuple(vec![ctx.atom_lit(a("heir")), ctx.atom_lit(a("none"))]),
                     ctx.tuple(vec![ctx.atom_lit(a("heir")), ctx.pid(), ctx.any()]),
+                    ctx.tuple(vec![ctx.atom_lit(a("heir")), ctx.pid()]),
                 ]),
             ],
             ret: ctx.atom_lit(a("true")),
@@ -1074,9 +1074,37 @@ fn build_tabfile_info_1(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![ctx.user_type(tr("file", "name", 0), vec![])],
             ret: ctx.union(vec![
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.proper_list(ctx.union(vec![
+                        ctx.tuple(vec![
+                            ctx.atom_lit(a("extended_info")),
+                            ctx.proper_list(ctx.union(vec![
+                                ctx.atom_lit(a("md5sum")),
+                                ctx.atom_lit(a("object_count")),
+                            ])),
+                        ]),
+                        ctx.tuple(vec![
+                            ctx.atom_lit(a("keypos")),
+                            ctx.int_range(IntRange {
+                                low: IntBound::Value(0),
+                                high: IntBound::PosInf,
+                            }),
+                        ]),
+                        ctx.tuple(vec![ctx.atom_lit(a("name")), ctx.atom_any()]),
+                        ctx.tuple(vec![
+                            ctx.atom_lit(a("named_table")),
+                            ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
+                        ]),
+                        ctx.tuple(vec![
+                            ctx.atom_lit(a("protection")),
+                            ctx.union(vec![
+                                ctx.atom_lit(a("private")),
+                                ctx.atom_lit(a("protected")),
+                                ctx.atom_lit(a("public")),
+                            ]),
+                        ]),
                         ctx.tuple(vec![
                             ctx.atom_lit(a("size")),
                             ctx.int_range(IntRange {
@@ -1084,7 +1112,6 @@ fn build_tabfile_info_1(ctx: &TypeCtx) -> Signature {
                                 high: IntBound::PosInf,
                             }),
                         ]),
-                        ctx.tuple(vec![ctx.atom_lit(a("name")), ctx.atom_any()]),
                         ctx.tuple(vec![
                             ctx.atom_lit(a("type")),
                             ctx.union(vec![
@@ -1107,35 +1134,8 @@ fn build_tabfile_info_1(ctx: &TypeCtx) -> Signature {
                                 }),
                             ]),
                         ]),
-                        ctx.tuple(vec![
-                            ctx.atom_lit(a("keypos")),
-                            ctx.int_range(IntRange {
-                                low: IntBound::Value(0),
-                                high: IntBound::PosInf,
-                            }),
-                        ]),
-                        ctx.tuple(vec![
-                            ctx.atom_lit(a("named_table")),
-                            ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
-                        ]),
-                        ctx.tuple(vec![
-                            ctx.atom_lit(a("protection")),
-                            ctx.union(vec![
-                                ctx.atom_lit(a("private")),
-                                ctx.atom_lit(a("protected")),
-                                ctx.atom_lit(a("public")),
-                            ]),
-                        ]),
-                        ctx.tuple(vec![
-                            ctx.atom_lit(a("extended_info")),
-                            ctx.proper_list(ctx.union(vec![
-                                ctx.atom_lit(a("md5sum")),
-                                ctx.atom_lit(a("object_count")),
-                            ])),
-                        ]),
                     ])),
                 ]),
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
             ]),
         }],
     }
@@ -1230,7 +1230,6 @@ fn build_test_ms_2(ctx: &TypeCtx) -> Signature {
                 ctx.user_type(tr("ets", "match_spec", 0), vec![]),
             ],
             ret: ctx.union(vec![
-                ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.any()]),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("error")),
                     ctx.proper_list(ctx.tuple(vec![
@@ -1241,6 +1240,7 @@ fn build_test_ms_2(ctx: &TypeCtx) -> Signature {
                         })),
                     ])),
                 ]),
+                ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.any()]),
             ]),
         }],
     }
@@ -1267,6 +1267,10 @@ fn build_update_counter_3(ctx: &TypeCtx) -> Signature {
                 ctx.user_type(tr("ets", "table", 0), vec![]),
                 ctx.any(),
                 ctx.union(vec![
+                    ctx.int_range(IntRange {
+                        low: IntBound::NegInf,
+                        high: IntBound::PosInf,
+                    }),
                     ctx.proper_list(ctx.union(vec![
                         ctx.tuple(vec![
                             ctx.int_range(IntRange {
@@ -1277,6 +1281,14 @@ fn build_update_counter_3(ctx: &TypeCtx) -> Signature {
                                 low: IntBound::NegInf,
                                 high: IntBound::PosInf,
                             }),
+                            ctx.int_range(IntRange {
+                                low: IntBound::NegInf,
+                                high: IntBound::PosInf,
+                            }),
+                            ctx.int_range(IntRange {
+                                low: IntBound::NegInf,
+                                high: IntBound::PosInf,
+                            }),
                         ]),
                         ctx.tuple(vec![
                             ctx.int_range(IntRange {
@@ -1287,21 +1299,17 @@ fn build_update_counter_3(ctx: &TypeCtx) -> Signature {
                                 low: IntBound::NegInf,
                                 high: IntBound::PosInf,
                             }),
-                            ctx.int_range(IntRange {
-                                low: IntBound::NegInf,
-                                high: IntBound::PosInf,
-                            }),
-                            ctx.int_range(IntRange {
-                                low: IntBound::NegInf,
-                                high: IntBound::PosInf,
-                            }),
                         ]),
                     ])),
-                    ctx.int_range(IntRange {
-                        low: IntBound::NegInf,
-                        high: IntBound::PosInf,
-                    }),
                     ctx.tuple(vec![
+                        ctx.int_range(IntRange {
+                            low: IntBound::NegInf,
+                            high: IntBound::PosInf,
+                        }),
+                        ctx.int_range(IntRange {
+                            low: IntBound::NegInf,
+                            high: IntBound::PosInf,
+                        }),
                         ctx.int_range(IntRange {
                             low: IntBound::NegInf,
                             high: IntBound::PosInf,
@@ -1312,14 +1320,6 @@ fn build_update_counter_3(ctx: &TypeCtx) -> Signature {
                         }),
                     ]),
                     ctx.tuple(vec![
-                        ctx.int_range(IntRange {
-                            low: IntBound::NegInf,
-                            high: IntBound::PosInf,
-                        }),
-                        ctx.int_range(IntRange {
-                            low: IntBound::NegInf,
-                            high: IntBound::PosInf,
-                        }),
                         ctx.int_range(IntRange {
                             low: IntBound::NegInf,
                             high: IntBound::PosInf,
@@ -1332,14 +1332,14 @@ fn build_update_counter_3(ctx: &TypeCtx) -> Signature {
                 ]),
             ],
             ret: ctx.union(vec![
-                ctx.proper_list(ctx.int_range(IntRange {
-                    low: IntBound::NegInf,
-                    high: IntBound::PosInf,
-                })),
                 ctx.int_range(IntRange {
                     low: IntBound::NegInf,
                     high: IntBound::PosInf,
                 }),
+                ctx.proper_list(ctx.int_range(IntRange {
+                    low: IntBound::NegInf,
+                    high: IntBound::PosInf,
+                })),
             ]),
         }],
     }
@@ -1353,6 +1353,10 @@ fn build_update_counter_4(ctx: &TypeCtx) -> Signature {
                 ctx.user_type(tr("ets", "table", 0), vec![]),
                 ctx.any(),
                 ctx.union(vec![
+                    ctx.int_range(IntRange {
+                        low: IntBound::NegInf,
+                        high: IntBound::PosInf,
+                    }),
                     ctx.proper_list(ctx.union(vec![
                         ctx.tuple(vec![
                             ctx.int_range(IntRange {
@@ -1363,6 +1367,14 @@ fn build_update_counter_4(ctx: &TypeCtx) -> Signature {
                                 low: IntBound::NegInf,
                                 high: IntBound::PosInf,
                             }),
+                            ctx.int_range(IntRange {
+                                low: IntBound::NegInf,
+                                high: IntBound::PosInf,
+                            }),
+                            ctx.int_range(IntRange {
+                                low: IntBound::NegInf,
+                                high: IntBound::PosInf,
+                            }),
                         ]),
                         ctx.tuple(vec![
                             ctx.int_range(IntRange {
@@ -1373,21 +1385,17 @@ fn build_update_counter_4(ctx: &TypeCtx) -> Signature {
                                 low: IntBound::NegInf,
                                 high: IntBound::PosInf,
                             }),
-                            ctx.int_range(IntRange {
-                                low: IntBound::NegInf,
-                                high: IntBound::PosInf,
-                            }),
-                            ctx.int_range(IntRange {
-                                low: IntBound::NegInf,
-                                high: IntBound::PosInf,
-                            }),
                         ]),
                     ])),
-                    ctx.int_range(IntRange {
-                        low: IntBound::NegInf,
-                        high: IntBound::PosInf,
-                    }),
                     ctx.tuple(vec![
+                        ctx.int_range(IntRange {
+                            low: IntBound::NegInf,
+                            high: IntBound::PosInf,
+                        }),
+                        ctx.int_range(IntRange {
+                            low: IntBound::NegInf,
+                            high: IntBound::PosInf,
+                        }),
                         ctx.int_range(IntRange {
                             low: IntBound::NegInf,
                             high: IntBound::PosInf,
@@ -1398,14 +1406,6 @@ fn build_update_counter_4(ctx: &TypeCtx) -> Signature {
                         }),
                     ]),
                     ctx.tuple(vec![
-                        ctx.int_range(IntRange {
-                            low: IntBound::NegInf,
-                            high: IntBound::PosInf,
-                        }),
-                        ctx.int_range(IntRange {
-                            low: IntBound::NegInf,
-                            high: IntBound::PosInf,
-                        }),
                         ctx.int_range(IntRange {
                             low: IntBound::NegInf,
                             high: IntBound::PosInf,
@@ -1419,14 +1419,14 @@ fn build_update_counter_4(ctx: &TypeCtx) -> Signature {
                 ctx.tuple_any(),
             ],
             ret: ctx.union(vec![
-                ctx.proper_list(ctx.int_range(IntRange {
-                    low: IntBound::NegInf,
-                    high: IntBound::PosInf,
-                })),
                 ctx.int_range(IntRange {
                     low: IntBound::NegInf,
                     high: IntBound::PosInf,
                 }),
+                ctx.proper_list(ctx.int_range(IntRange {
+                    low: IntBound::NegInf,
+                    high: IntBound::PosInf,
+                })),
             ]),
         }],
     }
@@ -1440,13 +1440,6 @@ fn build_update_element_3(ctx: &TypeCtx) -> Signature {
                 ctx.user_type(tr("ets", "table", 0), vec![]),
                 ctx.any(),
                 ctx.union(vec![
-                    ctx.tuple(vec![
-                        ctx.int_range(IntRange {
-                            low: IntBound::Value(1),
-                            high: IntBound::PosInf,
-                        }),
-                        ctx.any(),
-                    ]),
                     ctx.proper_list(ctx.tuple(vec![
                         ctx.int_range(IntRange {
                             low: IntBound::Value(1),
@@ -1454,6 +1447,13 @@ fn build_update_element_3(ctx: &TypeCtx) -> Signature {
                         }),
                         ctx.any(),
                     ])),
+                    ctx.tuple(vec![
+                        ctx.int_range(IntRange {
+                            low: IntBound::Value(1),
+                            high: IntBound::PosInf,
+                        }),
+                        ctx.any(),
+                    ]),
                 ]),
             ],
             ret: ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
@@ -1469,13 +1469,6 @@ fn build_update_element_4(ctx: &TypeCtx) -> Signature {
                 ctx.user_type(tr("ets", "table", 0), vec![]),
                 ctx.any(),
                 ctx.union(vec![
-                    ctx.tuple(vec![
-                        ctx.int_range(IntRange {
-                            low: IntBound::Value(1),
-                            high: IntBound::PosInf,
-                        }),
-                        ctx.any(),
-                    ]),
                     ctx.proper_list(ctx.tuple(vec![
                         ctx.int_range(IntRange {
                             low: IntBound::Value(1),
@@ -1483,6 +1476,13 @@ fn build_update_element_4(ctx: &TypeCtx) -> Signature {
                         }),
                         ctx.any(),
                     ])),
+                    ctx.tuple(vec![
+                        ctx.int_range(IntRange {
+                            low: IntBound::Value(1),
+                            high: IntBound::PosInf,
+                        }),
+                        ctx.any(),
+                    ]),
                 ]),
                 ctx.tuple_any(),
             ],

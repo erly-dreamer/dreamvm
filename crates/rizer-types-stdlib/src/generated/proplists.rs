@@ -173,15 +173,15 @@ fn build_normalize_2(ctx: &TypeCtx) -> Signature {
                         ctx.proper_list(ctx.tuple(vec![ctx.param(7), ctx.param(7)])),
                     ]),
                     ctx.tuple(vec![
-                        ctx.atom_lit(a("negations")),
-                        ctx.proper_list(ctx.tuple(vec![ctx.param(7), ctx.param(7)])),
-                    ]),
-                    ctx.tuple(vec![
                         ctx.atom_lit(a("expand")),
                         ctx.proper_list(ctx.tuple(vec![
                             ctx.user_type(tr("proplists", "property", 0), vec![]),
                             ctx.proper_list(ctx.any()),
                         ])),
+                    ]),
+                    ctx.tuple(vec![
+                        ctx.atom_lit(a("negations")),
+                        ctx.proper_list(ctx.tuple(vec![ctx.param(7), ctx.param(7)])),
                     ]),
                 ])),
             ],
@@ -257,8 +257,8 @@ fn build_to_map_1(ctx: &TypeCtx) -> Signature {
             ret: ctx.map_with_shape(MapShape {
                 required: vec![],
                 optional: vec![
-                    (ctx.atom_any(), ctx.atom_lit(a("true"))),
                     (ctx.any(), ctx.any()),
+                    (ctx.atom_any(), ctx.atom_lit(a("true"))),
                 ],
                 rest: None,
             }),
@@ -278,15 +278,15 @@ fn build_to_map_2(ctx: &TypeCtx) -> Signature {
                         ctx.proper_list(ctx.tuple(vec![ctx.param(7), ctx.param(7)])),
                     ]),
                     ctx.tuple(vec![
-                        ctx.atom_lit(a("negations")),
-                        ctx.proper_list(ctx.tuple(vec![ctx.param(7), ctx.param(7)])),
-                    ]),
-                    ctx.tuple(vec![
                         ctx.atom_lit(a("expand")),
                         ctx.proper_list(ctx.tuple(vec![
                             ctx.user_type(tr("proplists", "property", 0), vec![]),
                             ctx.proper_list(ctx.any()),
                         ])),
+                    ]),
+                    ctx.tuple(vec![
+                        ctx.atom_lit(a("negations")),
+                        ctx.proper_list(ctx.tuple(vec![ctx.param(7), ctx.param(7)])),
                     ]),
                 ])),
             ],

@@ -165,6 +165,10 @@ fn build_characters_to_list_1(ctx: &TypeCtx) -> Signature {
                 ctx.user_type(tr("unicode", "latin1_chardata", 0), vec![]),
             ])],
             ret: ctx.union(vec![
+                ctx.proper_list(ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::Value(1114111),
+                })),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("error")),
                     ctx.proper_list(ctx.int_range(IntRange {
@@ -185,10 +189,6 @@ fn build_characters_to_list_1(ctx: &TypeCtx) -> Signature {
                     })),
                     ctx.bitstring(8, 0),
                 ]),
-                ctx.proper_list(ctx.int_range(IntRange {
-                    low: IntBound::Value(0),
-                    high: IntBound::Value(1114111),
-                })),
             ]),
         }],
     }
@@ -207,6 +207,10 @@ fn build_characters_to_list_2(ctx: &TypeCtx) -> Signature {
                 ctx.user_type(tr("unicode", "encoding", 0), vec![]),
             ],
             ret: ctx.union(vec![
+                ctx.proper_list(ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::Value(1114111),
+                })),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("error")),
                     ctx.proper_list(ctx.int_range(IntRange {
@@ -227,10 +231,6 @@ fn build_characters_to_list_2(ctx: &TypeCtx) -> Signature {
                     })),
                     ctx.bitstring(8, 0),
                 ]),
-                ctx.proper_list(ctx.int_range(IntRange {
-                    low: IntBound::Value(0),
-                    high: IntBound::Value(1114111),
-                })),
             ]),
         }],
     }
@@ -259,6 +259,10 @@ fn build_characters_to_nfc_list_1(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![ctx.user_type(tr("unicode", "chardata", 0), vec![])],
             ret: ctx.union(vec![
+                ctx.proper_list(ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::Value(1114111),
+                })),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("error")),
                     ctx.proper_list(ctx.int_range(IntRange {
@@ -267,10 +271,6 @@ fn build_characters_to_nfc_list_1(ctx: &TypeCtx) -> Signature {
                     })),
                     ctx.user_type(tr("unicode", "chardata", 0), vec![]),
                 ]),
-                ctx.proper_list(ctx.int_range(IntRange {
-                    low: IntBound::Value(0),
-                    high: IntBound::Value(1114111),
-                })),
             ]),
         }],
     }
@@ -299,6 +299,10 @@ fn build_characters_to_nfd_list_1(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![ctx.user_type(tr("unicode", "chardata", 0), vec![])],
             ret: ctx.union(vec![
+                ctx.proper_list(ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::Value(1114111),
+                })),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("error")),
                     ctx.proper_list(ctx.int_range(IntRange {
@@ -307,10 +311,6 @@ fn build_characters_to_nfd_list_1(ctx: &TypeCtx) -> Signature {
                     })),
                     ctx.user_type(tr("unicode", "chardata", 0), vec![]),
                 ]),
-                ctx.proper_list(ctx.int_range(IntRange {
-                    low: IntBound::Value(0),
-                    high: IntBound::Value(1114111),
-                })),
             ]),
         }],
     }
@@ -339,6 +339,10 @@ fn build_characters_to_nfkc_list_1(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![ctx.user_type(tr("unicode", "chardata", 0), vec![])],
             ret: ctx.union(vec![
+                ctx.proper_list(ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::Value(1114111),
+                })),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("error")),
                     ctx.proper_list(ctx.int_range(IntRange {
@@ -347,10 +351,6 @@ fn build_characters_to_nfkc_list_1(ctx: &TypeCtx) -> Signature {
                     })),
                     ctx.user_type(tr("unicode", "chardata", 0), vec![]),
                 ]),
-                ctx.proper_list(ctx.int_range(IntRange {
-                    low: IntBound::Value(0),
-                    high: IntBound::Value(1114111),
-                })),
             ]),
         }],
     }
@@ -379,6 +379,10 @@ fn build_characters_to_nfkd_list_1(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![ctx.user_type(tr("unicode", "chardata", 0), vec![])],
             ret: ctx.union(vec![
+                ctx.proper_list(ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::Value(1114111),
+                })),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("error")),
                     ctx.proper_list(ctx.int_range(IntRange {
@@ -387,10 +391,6 @@ fn build_characters_to_nfkd_list_1(ctx: &TypeCtx) -> Signature {
                     })),
                     ctx.user_type(tr("unicode", "chardata", 0), vec![]),
                 ]),
-                ctx.proper_list(ctx.int_range(IntRange {
-                    low: IntBound::Value(0),
-                    high: IntBound::Value(1114111),
-                })),
             ]),
         }],
     }

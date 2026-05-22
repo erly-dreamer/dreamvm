@@ -451,18 +451,18 @@ fn build_list_to_float_1(ctx: &TypeCtx) -> Signature {
             }))],
             ret: ctx.union(vec![
                 ctx.tuple(vec![
-                    ctx.float(),
-                    ctx.proper_list(ctx.int_range(IntRange {
-                        low: IntBound::Value(0),
-                        high: IntBound::Value(1114111),
-                    })),
-                ]),
-                ctx.tuple(vec![
                     ctx.atom_lit(a("error")),
                     ctx.union(vec![
                         ctx.atom_lit(a("no_float")),
                         ctx.atom_lit(a("not_a_list")),
                     ]),
+                ]),
+                ctx.tuple(vec![
+                    ctx.float(),
+                    ctx.proper_list(ctx.int_range(IntRange {
+                        low: IntBound::Value(0),
+                        high: IntBound::Value(1114111),
+                    })),
                 ]),
             ]),
         }],
@@ -479,6 +479,13 @@ fn build_list_to_integer_1(ctx: &TypeCtx) -> Signature {
             }))],
             ret: ctx.union(vec![
                 ctx.tuple(vec![
+                    ctx.atom_lit(a("error")),
+                    ctx.union(vec![
+                        ctx.atom_lit(a("no_integer")),
+                        ctx.atom_lit(a("not_a_list")),
+                    ]),
+                ]),
+                ctx.tuple(vec![
                     ctx.int_range(IntRange {
                         low: IntBound::NegInf,
                         high: IntBound::PosInf,
@@ -487,13 +494,6 @@ fn build_list_to_integer_1(ctx: &TypeCtx) -> Signature {
                         low: IntBound::Value(0),
                         high: IntBound::Value(1114111),
                     })),
-                ]),
-                ctx.tuple(vec![
-                    ctx.atom_lit(a("error")),
-                    ctx.union(vec![
-                        ctx.atom_lit(a("no_integer")),
-                        ctx.atom_lit(a("not_a_list")),
-                    ]),
                 ]),
             ]),
         }],
@@ -516,11 +516,6 @@ fn build_next_codepoint_1(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![ctx.user_type(tr("unicode", "chardata", 0), vec![])],
             ret: ctx.union(vec![
-                ctx.tuple(vec![
-                    ctx.atom_lit(a("error")),
-                    ctx.user_type(tr("unicode", "chardata", 0), vec![]),
-                ]),
-                ctx.empty_list(),
                 ctx.cons(
                     ctx.int_range(IntRange {
                         low: IntBound::Value(0),
@@ -535,6 +530,11 @@ fn build_next_codepoint_1(ctx: &TypeCtx) -> Signature {
                         ctx.user_type(tr("unicode", "chardata", 0), vec![]),
                     ]),
                 ),
+                ctx.empty_list(),
+                ctx.tuple(vec![
+                    ctx.atom_lit(a("error")),
+                    ctx.user_type(tr("unicode", "chardata", 0), vec![]),
+                ]),
             ]),
         }],
     }
@@ -546,11 +546,6 @@ fn build_next_grapheme_1(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![ctx.user_type(tr("unicode", "chardata", 0), vec![])],
             ret: ctx.union(vec![
-                ctx.tuple(vec![
-                    ctx.atom_lit(a("error")),
-                    ctx.user_type(tr("unicode", "chardata", 0), vec![]),
-                ]),
-                ctx.empty_list(),
                 ctx.cons(
                     ctx.user_type(tr("string", "grapheme_cluster", 0), vec![]),
                     ctx.union(vec![
@@ -559,6 +554,11 @@ fn build_next_grapheme_1(ctx: &TypeCtx) -> Signature {
                         ctx.user_type(tr("unicode", "chardata", 0), vec![]),
                     ]),
                 ),
+                ctx.empty_list(),
+                ctx.tuple(vec![
+                    ctx.atom_lit(a("error")),
+                    ctx.user_type(tr("unicode", "chardata", 0), vec![]),
+                ]),
             ]),
         }],
     }
@@ -1179,12 +1179,12 @@ fn build_to_float_1(ctx: &TypeCtx) -> Signature {
             args: vec![ctx.user_type(tr("unicode", "chardata", 0), vec![])],
             ret: ctx.union(vec![
                 ctx.tuple(vec![
-                    ctx.float(),
-                    ctx.user_type(tr("unicode", "chardata", 0), vec![]),
-                ]),
-                ctx.tuple(vec![
                     ctx.atom_lit(a("error")),
                     ctx.union(vec![ctx.atom_lit(a("badarg")), ctx.atom_lit(a("no_float"))]),
+                ]),
+                ctx.tuple(vec![
+                    ctx.float(),
+                    ctx.user_type(tr("unicode", "chardata", 0), vec![]),
                 ]),
             ]),
         }],
@@ -1208,18 +1208,18 @@ fn build_to_integer_1(ctx: &TypeCtx) -> Signature {
             args: vec![ctx.user_type(tr("unicode", "chardata", 0), vec![])],
             ret: ctx.union(vec![
                 ctx.tuple(vec![
-                    ctx.int_range(IntRange {
-                        low: IntBound::NegInf,
-                        high: IntBound::PosInf,
-                    }),
-                    ctx.user_type(tr("unicode", "chardata", 0), vec![]),
-                ]),
-                ctx.tuple(vec![
                     ctx.atom_lit(a("error")),
                     ctx.union(vec![
                         ctx.atom_lit(a("badarg")),
                         ctx.atom_lit(a("no_integer")),
                     ]),
+                ]),
+                ctx.tuple(vec![
+                    ctx.int_range(IntRange {
+                        low: IntBound::NegInf,
+                        high: IntBound::PosInf,
+                    }),
+                    ctx.user_type(tr("unicode", "chardata", 0), vec![]),
                 ]),
             ]),
         }],

@@ -307,6 +307,10 @@ fn build_version_0(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![],
             ret: ctx.union(vec![
+                ctx.proper_list(ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::Value(1114111),
+                })),
                 ctx.tuple(vec![
                     ctx.int_range(IntRange {
                         low: IntBound::Value(0),
@@ -321,10 +325,6 @@ fn build_version_0(ctx: &TypeCtx) -> Signature {
                         high: IntBound::PosInf,
                     }),
                 ]),
-                ctx.proper_list(ctx.int_range(IntRange {
-                    low: IntBound::Value(0),
-                    high: IntBound::Value(1114111),
-                })),
             ]),
         }],
     }

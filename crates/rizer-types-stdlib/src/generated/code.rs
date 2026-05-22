@@ -194,12 +194,12 @@ fn build_atomic_load_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![ctx.proper_list(ctx.union(vec![
+                ctx.atom_any(),
                 ctx.tuple(vec![
                     ctx.atom_any(),
                     ctx.user_type(tr("file", "filename", 0), vec![]),
                     ctx.bitstring(8, 0),
                 ]),
-                ctx.atom_any(),
             ]))],
             ret: ctx.union(vec![
                 ctx.atom_lit(a("ok")),
@@ -426,13 +426,6 @@ fn build_get_coverage_2(ctx: &TypeCtx) -> Signature {
             ],
             ret: ctx.proper_list(ctx.tuple(vec![
                 ctx.union(vec![
-                    ctx.tuple(vec![
-                        ctx.atom_any(),
-                        ctx.int_range(IntRange {
-                            low: IntBound::Value(0),
-                            high: IntBound::Value(255),
-                        }),
-                    ]),
                     ctx.int_range(IntRange {
                         low: IntBound::Value(0),
                         high: IntBound::PosInf,
@@ -441,6 +434,13 @@ fn build_get_coverage_2(ctx: &TypeCtx) -> Signature {
                         low: IntBound::Value(1),
                         high: IntBound::PosInf,
                     }),
+                    ctx.tuple(vec![
+                        ctx.atom_any(),
+                        ctx.int_range(IntRange {
+                            low: IntBound::Value(0),
+                            high: IntBound::Value(255),
+                        }),
+                    ]),
                 ]),
                 ctx.union(vec![
                     ctx.atom_lit(a("false")),
@@ -491,7 +491,6 @@ fn build_get_doc_1(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![ctx.atom_any()],
             ret: ctx.union(vec![
-                ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.tuple_any()]),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("error")),
                     ctx.union(vec![
@@ -500,6 +499,7 @@ fn build_get_doc_1(ctx: &TypeCtx) -> Signature {
                         ctx.user_type(tr("file", "posix", 0), vec![]),
                     ]),
                 ]),
+                ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.tuple_any()]),
             ]),
         }],
     }
@@ -733,18 +733,14 @@ fn build_prepare_loading_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![ctx.proper_list(ctx.union(vec![
+                ctx.atom_any(),
                 ctx.tuple(vec![
                     ctx.atom_any(),
                     ctx.user_type(tr("file", "filename", 0), vec![]),
                     ctx.bitstring(8, 0),
                 ]),
-                ctx.atom_any(),
             ]))],
             ret: ctx.union(vec![
-                ctx.tuple(vec![
-                    ctx.atom_lit(a("ok")),
-                    ctx.opaque(tr("code", "prepared_code", 0), vec![]),
-                ]),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("error")),
                     ctx.proper_list(ctx.tuple(vec![
@@ -756,6 +752,10 @@ fn build_prepare_loading_1(ctx: &TypeCtx) -> Signature {
                             ctx.atom_lit(a("on_load_not_allowed")),
                         ]),
                     ])),
+                ]),
+                ctx.tuple(vec![
+                    ctx.atom_lit(a("ok")),
+                    ctx.opaque(tr("code", "prepared_code", 0), vec![]),
                 ]),
             ]),
         }],
@@ -772,8 +772,8 @@ fn build_prepare_loading_3(ctx: &TypeCtx) -> Signature {
                 ctx.bitstring(8, 0),
             ],
             ret: ctx.union(vec![
-                ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.any()]),
                 ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+                ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.any()]),
             ]),
         }],
     }

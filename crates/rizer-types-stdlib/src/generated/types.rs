@@ -34,6 +34,10 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         0,
         ctx.union(vec![
             ctx.tuple(vec![
+                ctx.atom_lit(a("applications")),
+                ctx.proper_list(ctx.atom_any()),
+            ]),
+            ctx.tuple(vec![
                 ctx.atom_lit(a("description")),
                 ctx.proper_list(ctx.int_range(IntRange {
                     low: IntBound::Value(0),
@@ -41,11 +45,8 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                 })),
             ]),
             ctx.tuple(vec![
-                ctx.atom_lit(a("vsn")),
-                ctx.proper_list(ctx.int_range(IntRange {
-                    low: IntBound::Value(0),
-                    high: IntBound::Value(1114111),
-                })),
+                ctx.atom_lit(a("env")),
+                ctx.proper_list(ctx.tuple(vec![ctx.atom_any(), ctx.any()])),
             ]),
             ctx.tuple(vec![
                 ctx.atom_lit(a("id")),
@@ -55,30 +56,17 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                 })),
             ]),
             ctx.tuple(vec![
-                ctx.atom_lit(a("modules")),
-                ctx.proper_list(ctx.atom_any()),
-            ]),
-            ctx.tuple(vec![
-                ctx.atom_lit(a("registered")),
-                ctx.proper_list(ctx.atom_any()),
-            ]),
-            ctx.tuple(vec![
-                ctx.atom_lit(a("applications")),
-                ctx.proper_list(ctx.atom_any()),
-            ]),
-            ctx.tuple(vec![
                 ctx.atom_lit(a("included_applications")),
                 ctx.proper_list(ctx.atom_any()),
             ]),
             ctx.tuple(vec![
-                ctx.atom_lit(a("env")),
-                ctx.proper_list(ctx.tuple(vec![ctx.atom_any(), ctx.any()])),
-            ]),
-            ctx.tuple(vec![
-                ctx.atom_lit(a("start_phases")),
+                ctx.atom_lit(a("maxP")),
                 ctx.union(vec![
-                    ctx.atom_lit(a("undefined")),
-                    ctx.proper_list(ctx.tuple(vec![ctx.atom_any(), ctx.any()])),
+                    ctx.atom_lit(a("infinity")),
+                    ctx.int_range(IntRange {
+                        low: IntBound::Value(1),
+                        high: IntBound::PosInf,
+                    }),
                 ]),
             ]),
             ctx.tuple(vec![
@@ -92,18 +80,30 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                 ]),
             ]),
             ctx.tuple(vec![
-                ctx.atom_lit(a("maxP")),
+                ctx.atom_lit(a("mod")),
+                ctx.tuple(vec![ctx.atom_any(), ctx.any()]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("modules")),
+                ctx.proper_list(ctx.atom_any()),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("registered")),
+                ctx.proper_list(ctx.atom_any()),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("start_phases")),
                 ctx.union(vec![
-                    ctx.atom_lit(a("infinity")),
-                    ctx.int_range(IntRange {
-                        low: IntBound::Value(1),
-                        high: IntBound::PosInf,
-                    }),
+                    ctx.atom_lit(a("undefined")),
+                    ctx.proper_list(ctx.tuple(vec![ctx.atom_any(), ctx.any()])),
                 ]),
             ]),
             ctx.tuple(vec![
-                ctx.atom_lit(a("mod")),
-                ctx.tuple(vec![ctx.atom_any(), ctx.any()]),
+                ctx.atom_lit(a("vsn")),
+                ctx.proper_list(ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::Value(1114111),
+                })),
             ]),
         ]),
     );
@@ -130,8 +130,8 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         0,
         ctx.union(vec![
             ctx.atom_lit(a("normal")),
-            ctx.tuple(vec![ctx.atom_lit(a("takeover")), ctx.atom_any()]),
             ctx.tuple(vec![ctx.atom_lit(a("failover")), ctx.atom_any()]),
+            ctx.tuple(vec![ctx.atom_lit(a("takeover")), ctx.atom_any()]),
         ]),
     );
     ctx.define_body(&tr("application", "tuple_of", 1), 1, ctx.tuple_any());
@@ -217,11 +217,11 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         &tr("array", "elements", 1),
         1,
         ctx.union(vec![
+            ctx.empty_list(),
             ctx.int_range(IntRange {
                 low: IntBound::Value(0),
                 high: IntBound::PosInf,
             }),
-            ctx.empty_list(),
             ctx.user_type(tr("array", "element_tuple", 1), vec![ctx.param(0)]),
         ]),
     );
@@ -305,12 +305,12 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
             required: vec![],
             optional: vec![
                 (
-                    ctx.atom_lit(a("padding")),
-                    ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
-                ),
-                (
                     ctx.atom_lit(a("mode")),
                     ctx.user_type(tr("base64", "base64_mode", 0), vec![]),
+                ),
+                (
+                    ctx.atom_lit(a("padding")),
+                    ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
                 ),
             ],
             rest: None,
@@ -323,12 +323,12 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
             required: vec![],
             optional: vec![
                 (
-                    ctx.atom_lit(a("padding")),
-                    ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
-                ),
-                (
                     ctx.atom_lit(a("mode")),
                     ctx.user_type(tr("base64", "base64_mode", 0), vec![]),
+                ),
+                (
+                    ctx.atom_lit(a("padding")),
+                    ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
                 ),
             ],
             rest: None,
@@ -605,17 +605,18 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         &tr("code", "debug_name", 0),
         0,
         ctx.union(vec![
+            ctx.bitstring(8, 0),
             ctx.int_range(IntRange {
                 low: IntBound::Value(1),
                 high: IntBound::Value(255),
             }),
-            ctx.bitstring(8, 0),
         ]),
     );
     ctx.define_body(
         &tr("code", "debug_source", 0),
         0,
         ctx.union(vec![
+            ctx.tuple(vec![ctx.atom_lit(a("value")), ctx.any()]),
             ctx.tuple(vec![
                 ctx.atom_lit(a("x")),
                 ctx.int_range(IntRange {
@@ -630,7 +631,6 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                     high: IntBound::PosInf,
                 }),
             ]),
-            ctx.tuple(vec![ctx.atom_lit(a("value")), ctx.any()]),
         ]),
     );
     ctx.define_body(
@@ -702,8 +702,8 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                 ]),
             ])],
             ctx.union(vec![
-                ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.any()]),
                 ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+                ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.any()]),
             ]),
         ),
     );
@@ -745,6 +745,10 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         0,
         ctx.union(vec![
             ctx.tuple(vec![
+                ctx.atom_lit(a("end_location")),
+                ctx.user_type(tr("erl_anno", "location", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
                 ctx.atom_lit(a("file")),
                 ctx.user_type(tr("erl_anno", "filename", 0), vec![]),
             ]),
@@ -754,10 +758,6 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
             ]),
             ctx.tuple(vec![
                 ctx.atom_lit(a("location")),
-                ctx.user_type(tr("erl_anno", "location", 0), vec![]),
-            ]),
-            ctx.tuple(vec![
-                ctx.atom_lit(a("end_location")),
                 ctx.user_type(tr("erl_anno", "location", 0), vec![]),
             ]),
             ctx.tuple(vec![
@@ -829,7 +829,6 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         &tr("erlang", "bitstring_list", 0),
         0,
         ctx.union(vec![
-            ctx.empty_list(),
             ctx.cons(
                 ctx.union(vec![
                     ctx.user_type(tr("erlang", "bitstring", 0), vec![]),
@@ -846,6 +845,7 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                     ctx.user_type(tr("erlang", "bitstring", 0), vec![]),
                 ]),
             ),
+            ctx.empty_list(),
         ]),
     );
     ctx.define_body(
@@ -924,6 +924,13 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         0,
         ctx.proper_list(ctx.union(vec![
             ctx.tuple(vec![
+                ctx.atom_lit(a("fullsweep_after")),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::PosInf,
+                }),
+            ]),
+            ctx.tuple(vec![
                 ctx.atom_lit(a("max_heap_size")),
                 ctx.int_range(IntRange {
                     low: IntBound::Value(0),
@@ -939,13 +946,6 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
             ]),
             ctx.tuple(vec![
                 ctx.atom_lit(a("min_heap_size")),
-                ctx.int_range(IntRange {
-                    low: IntBound::Value(0),
-                    high: IntBound::PosInf,
-                }),
-            ]),
-            ctx.tuple(vec![
-                ctx.atom_lit(a("fullsweep_after")),
                 ctx.int_range(IntRange {
                     low: IntBound::Value(0),
                     high: IntBound::PosInf,
@@ -991,7 +991,6 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         &tr("erlang", "iolist", 0),
         0,
         ctx.union(vec![
-            ctx.empty_list(),
             ctx.cons(
                 ctx.union(vec![
                     ctx.user_type(tr("erlang", "binary", 0), vec![]),
@@ -1008,6 +1007,7 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                     ctx.user_type(tr("erlang", "binary", 0), vec![]),
                 ]),
             ),
+            ctx.empty_list(),
         ]),
     );
     ctx.define_body(
@@ -1021,11 +1021,11 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         ctx.union(vec![
             ctx.tuple(vec![
                 ctx.user_type(tr("erlang", "level_tag", 0), vec![]),
+                ctx.user_type(tr("erlang", "info_list", 0), vec![]),
                 ctx.user_type(tr("erlang", "sub_level", 0), vec![]),
             ]),
             ctx.tuple(vec![
                 ctx.user_type(tr("erlang", "level_tag", 0), vec![]),
-                ctx.user_type(tr("erlang", "info_list", 0), vec![]),
                 ctx.user_type(tr("erlang", "sub_level", 0), vec![]),
             ]),
         ]),
@@ -1069,23 +1069,23 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                 required: vec![],
                 optional: vec![
                     (
-                        ctx.atom_lit(a("size")),
-                        ctx.int_range(IntRange {
-                            low: IntBound::Value(0),
-                            high: IntBound::PosInf,
-                        }),
-                    ),
-                    (
-                        ctx.atom_lit(a("kill")),
-                        ctx.user_type(tr("erlang", "boolean", 0), vec![]),
-                    ),
-                    (
                         ctx.atom_lit(a("error_logger")),
                         ctx.user_type(tr("erlang", "boolean", 0), vec![]),
                     ),
                     (
                         ctx.atom_lit(a("include_shared_binaries")),
                         ctx.user_type(tr("erlang", "boolean", 0), vec![]),
+                    ),
+                    (
+                        ctx.atom_lit(a("kill")),
+                        ctx.user_type(tr("erlang", "boolean", 0), vec![]),
+                    ),
+                    (
+                        ctx.atom_lit(a("size")),
+                        ctx.int_range(IntRange {
+                            low: IntBound::Value(0),
+                            high: IntBound::PosInf,
+                        }),
                     ),
                 ],
                 rest: None,
@@ -1095,7 +1095,7 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
     ctx.define_body(
         &tr("erlang", "maybe_improper_list", 0),
         0,
-        ctx.union(vec![ctx.empty_list(), ctx.cons(ctx.any(), ctx.any())]),
+        ctx.union(vec![ctx.cons(ctx.any(), ctx.any()), ctx.empty_list()]),
     );
     ctx.define_body(
         &tr("erlang", "memory_type", 0),
@@ -1224,11 +1224,11 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         &tr("erlang", "number", 0),
         0,
         ctx.union(vec![
+            ctx.float(),
             ctx.int_range(IntRange {
                 low: IntBound::NegInf,
                 high: IntBound::PosInf,
             }),
-            ctx.float(),
         ]),
     );
     ctx.define_body(
@@ -1257,6 +1257,14 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         0,
         ctx.union(vec![
             ctx.tuple(vec![
+                ctx.atom_lit(a("async_dist")),
+                ctx.user_type(tr("erlang", "boolean", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("backtrace")),
+                ctx.user_type(tr("erlang", "binary", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
                 ctx.atom_lit(a("binary")),
                 ctx.proper_list(ctx.tuple(vec![
                     ctx.int_range(IntRange {
@@ -1272,36 +1280,6 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                         high: IntBound::PosInf,
                     }),
                 ])),
-            ]),
-            ctx.tuple(vec![
-                ctx.atom_lit(a("max_heap_size")),
-                ctx.user_type(tr("erlang", "max_heap_size", 0), vec![]),
-            ]),
-            ctx.tuple(vec![
-                ctx.atom_lit(a("min_bin_vheap_size")),
-                ctx.int_range(IntRange {
-                    low: IntBound::Value(0),
-                    high: IntBound::PosInf,
-                }),
-            ]),
-            ctx.tuple(vec![
-                ctx.atom_lit(a("min_heap_size")),
-                ctx.int_range(IntRange {
-                    low: IntBound::Value(0),
-                    high: IntBound::PosInf,
-                }),
-            ]),
-            ctx.tuple(vec![
-                ctx.atom_lit(a("priority")),
-                ctx.user_type(tr("erlang", "priority_level", 0), vec![]),
-            ]),
-            ctx.tuple(vec![
-                ctx.atom_lit(a("async_dist")),
-                ctx.user_type(tr("erlang", "boolean", 0), vec![]),
-            ]),
-            ctx.tuple(vec![
-                ctx.atom_lit(a("backtrace")),
-                ctx.user_type(tr("erlang", "binary", 0), vec![]),
             ]),
             ctx.tuple(vec![
                 ctx.atom_lit(a("catchlevel")),
@@ -1335,15 +1313,15 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                     }),
                     ctx.proper_list(ctx.union(vec![
                         ctx.tuple(vec![
+                            ctx.atom_lit(a("file")),
+                            ctx.user_type(tr("erlang", "string", 0), vec![]),
+                        ]),
+                        ctx.tuple(vec![
                             ctx.atom_lit(a("line")),
                             ctx.int_range(IntRange {
                                 low: IntBound::Value(1),
                                 high: IntBound::PosInf,
                             }),
-                        ]),
-                        ctx.tuple(vec![
-                            ctx.atom_lit(a("file")),
-                            ctx.user_type(tr("erlang", "string", 0), vec![]),
                         ]),
                     ])),
                 ]),
@@ -1358,13 +1336,6 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                     ctx.user_type(tr("erlang", "term", 0), vec![]),
                     ctx.user_type(tr("erlang", "term", 0), vec![]),
                 ])),
-            ]),
-            ctx.tuple(vec![
-                ctx.tuple(vec![
-                    ctx.atom_lit(a("dictionary")),
-                    ctx.user_type(tr("erlang", "term", 0), vec![]),
-                ]),
-                ctx.user_type(tr("erlang", "term", 0), vec![]),
             ]),
             ctx.tuple(vec![
                 ctx.atom_lit(a("error_handler")),
@@ -1403,10 +1374,6 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                 ctx.user_type(tr("erlang", "mfa", 0), vec![]),
             ]),
             ctx.tuple(vec![
-                ctx.atom_lit(a("links")),
-                ctx.proper_list(ctx.union(vec![ctx.pid(), ctx.port()])),
-            ]),
-            ctx.tuple(vec![
                 ctx.atom_lit(a("label")),
                 ctx.user_type(tr("erlang", "term", 0), vec![]),
             ]),
@@ -1418,11 +1385,23 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                 ]),
             ]),
             ctx.tuple(vec![
+                ctx.atom_lit(a("links")),
+                ctx.proper_list(ctx.union(vec![ctx.pid(), ctx.port()])),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("max_heap_size")),
+                ctx.user_type(tr("erlang", "max_heap_size", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
                 ctx.atom_lit(a("memory")),
                 ctx.int_range(IntRange {
                     low: IntBound::Value(0),
                     high: IntBound::PosInf,
                 }),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("message_queue_data")),
+                ctx.user_type(tr("erlang", "message_queue_data", 0), vec![]),
             ]),
             ctx.tuple(vec![
                 ctx.atom_lit(a("message_queue_len")),
@@ -1436,11 +1415,25 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                 ctx.proper_list(ctx.user_type(tr("erlang", "term", 0), vec![])),
             ]),
             ctx.tuple(vec![
+                ctx.atom_lit(a("min_bin_vheap_size")),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::PosInf,
+                }),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("min_heap_size")),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::PosInf,
+                }),
+            ]),
+            ctx.tuple(vec![
                 ctx.atom_lit(a("monitored_by")),
                 ctx.proper_list(ctx.union(vec![
+                    ctx.opaque(tr("erlang", "nif_resource", 0), vec![]),
                     ctx.pid(),
                     ctx.port(),
-                    ctx.opaque(tr("erlang", "nif_resource", 0), vec![]),
                 ])),
             ]),
             ctx.tuple(vec![
@@ -1448,22 +1441,22 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                 ctx.proper_list(ctx.tuple(vec![
                     ctx.union(vec![ctx.atom_lit(a("port")), ctx.atom_lit(a("process"))]),
                     ctx.union(vec![
+                        ctx.pid(),
+                        ctx.port(),
                         ctx.tuple(vec![
                             ctx.atom_any(),
                             ctx.user_type(tr("erlang", "node", 0), vec![]),
                         ]),
-                        ctx.pid(),
-                        ctx.port(),
                     ]),
                 ])),
             ]),
             ctx.tuple(vec![
-                ctx.atom_lit(a("message_queue_data")),
-                ctx.user_type(tr("erlang", "message_queue_data", 0), vec![]),
-            ]),
-            ctx.tuple(vec![
                 ctx.atom_lit(a("parent")),
                 ctx.union(vec![ctx.atom_lit(a("undefined")), ctx.pid()]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("priority")),
+                ctx.user_type(tr("erlang", "priority_level", 0), vec![]),
             ]),
             ctx.tuple(vec![
                 ctx.atom_lit(a("priority_messages")),
@@ -1537,6 +1530,13 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                 ctx.atom_lit(a("trap_exit")),
                 ctx.user_type(tr("erlang", "boolean", 0), vec![]),
             ]),
+            ctx.tuple(vec![
+                ctx.tuple(vec![
+                    ctx.atom_lit(a("dictionary")),
+                    ctx.user_type(tr("erlang", "term", 0), vec![]),
+                ]),
+                ctx.user_type(tr("erlang", "term", 0), vec![]),
+            ]),
         ]),
     );
     ctx.define_body(
@@ -1600,19 +1600,24 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         0,
         ctx.union(vec![
             ctx.atom_any(),
+            ctx.pid(),
+            ctx.port(),
+            ctx.reference(),
             ctx.tuple(vec![
                 ctx.atom_any(),
                 ctx.user_type(tr("erlang", "node", 0), vec![]),
             ]),
-            ctx.pid(),
-            ctx.port(),
-            ctx.reference(),
         ]),
     );
     ctx.define_body(
         &tr("erlang", "seq_trace_info_returns", 0),
         0,
         ctx.union(vec![
+            ctx.empty_list(),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("label")),
+                ctx.user_type(tr("erlang", "term", 0), vec![]),
+            ]),
             ctx.tuple(vec![
                 ctx.atom_lit(a("serial")),
                 ctx.tuple(vec![
@@ -1627,10 +1632,6 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                 ]),
             ]),
             ctx.tuple(vec![
-                ctx.atom_lit(a("label")),
-                ctx.user_type(tr("erlang", "term", 0), vec![]),
-            ]),
-            ctx.tuple(vec![
                 ctx.union(vec![
                     ctx.atom_lit(a("monotonic_timestamp")),
                     ctx.atom_lit(a("print")),
@@ -1641,7 +1642,6 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                 ]),
                 ctx.user_type(tr("erlang", "boolean", 0), vec![]),
             ]),
-            ctx.empty_list(),
         ]),
     );
     ctx.define_body(
@@ -1651,8 +1651,27 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
             ctx.atom_lit(a("link")),
             ctx.atom_lit(a("monitor")),
             ctx.tuple(vec![
+                ctx.atom_lit(a("async_dist")),
+                ctx.user_type(tr("erlang", "boolean", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("fullsweep_after")),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::PosInf,
+                }),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("link")),
+                ctx.proper_list(ctx.user_type(tr("erlang", "link_option", 0), vec![])),
+            ]),
+            ctx.tuple(vec![
                 ctx.atom_lit(a("max_heap_size")),
                 ctx.user_type(tr("erlang", "max_heap_size", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("message_queue_data")),
+                ctx.user_type(tr("erlang", "message_queue_data", 0), vec![]),
             ]),
             ctx.tuple(vec![
                 ctx.atom_lit(a("min_bin_vheap_size")),
@@ -1669,31 +1688,12 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                 }),
             ]),
             ctx.tuple(vec![
-                ctx.atom_lit(a("fullsweep_after")),
-                ctx.int_range(IntRange {
-                    low: IntBound::Value(0),
-                    high: IntBound::PosInf,
-                }),
+                ctx.atom_lit(a("monitor")),
+                ctx.proper_list(ctx.user_type(tr("erlang", "monitor_option", 0), vec![])),
             ]),
             ctx.tuple(vec![
                 ctx.atom_lit(a("priority")),
                 ctx.user_type(tr("erlang", "priority_level", 0), vec![]),
-            ]),
-            ctx.tuple(vec![
-                ctx.atom_lit(a("async_dist")),
-                ctx.user_type(tr("erlang", "boolean", 0), vec![]),
-            ]),
-            ctx.tuple(vec![
-                ctx.atom_lit(a("message_queue_data")),
-                ctx.user_type(tr("erlang", "message_queue_data", 0), vec![]),
-            ]),
-            ctx.tuple(vec![
-                ctx.atom_lit(a("link")),
-                ctx.proper_list(ctx.user_type(tr("erlang", "link_option", 0), vec![])),
-            ]),
-            ctx.tuple(vec![
-                ctx.atom_lit(a("monitor")),
-                ctx.proper_list(ctx.user_type(tr("erlang", "monitor_option", 0), vec![])),
             ]),
         ]),
     );
@@ -1712,15 +1712,15 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
             ]),
             ctx.proper_list(ctx.union(vec![
                 ctx.tuple(vec![
+                    ctx.atom_lit(a("file")),
+                    ctx.user_type(tr("erlang", "string", 0), vec![]),
+                ]),
+                ctx.tuple(vec![
                     ctx.atom_lit(a("line")),
                     ctx.int_range(IntRange {
                         low: IntBound::Value(1),
                         high: IntBound::PosInf,
                     }),
-                ]),
-                ctx.tuple(vec![
-                    ctx.atom_lit(a("file")),
-                    ctx.user_type(tr("erlang", "string", 0), vec![]),
                 ]),
             ])),
         ]),
@@ -1763,10 +1763,21 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                 ctx.user_type(tr("erlang", "term", 0), vec![]),
             ]),
             ctx.tuple(vec![
-                ctx.atom_lit(a("line")),
-                ctx.int_range(IntRange {
-                    low: IntBound::Value(1),
-                    high: IntBound::PosInf,
+                ctx.atom_lit(a("error_info")),
+                ctx.map_with_shape(MapShape {
+                    required: vec![],
+                    optional: vec![
+                        (
+                            ctx.atom_lit(a("cause")),
+                            ctx.user_type(tr("erlang", "term", 0), vec![]),
+                        ),
+                        (ctx.atom_lit(a("function")), ctx.atom_any()),
+                        (
+                            ctx.atom_lit(a("module")),
+                            ctx.user_type(tr("erlang", "module", 0), vec![]),
+                        ),
+                    ],
+                    rest: None,
                 }),
             ]),
             ctx.tuple(vec![
@@ -1774,21 +1785,10 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                 ctx.user_type(tr("unicode", "chardata", 0), vec![]),
             ]),
             ctx.tuple(vec![
-                ctx.atom_lit(a("error_info")),
-                ctx.map_with_shape(MapShape {
-                    required: vec![],
-                    optional: vec![
-                        (
-                            ctx.atom_lit(a("module")),
-                            ctx.user_type(tr("erlang", "module", 0), vec![]),
-                        ),
-                        (ctx.atom_lit(a("function")), ctx.atom_any()),
-                        (
-                            ctx.atom_lit(a("cause")),
-                            ctx.user_type(tr("erlang", "term", 0), vec![]),
-                        ),
-                    ],
-                    rest: None,
+                ctx.atom_lit(a("line")),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(1),
+                    high: IntBound::PosInf,
                 }),
             ]),
         ]),
@@ -1802,6 +1802,7 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         &tr("erlang", "sub_level", 0),
         0,
         ctx.union(vec![
+            ctx.proper_list(ctx.user_type(tr("erlang", "level_entry", 0), vec![])),
             ctx.tuple(vec![
                 ctx.atom_lit(a("logical")),
                 ctx.int_range(IntRange {
@@ -1809,7 +1810,6 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                     high: IntBound::PosInf,
                 }),
             ]),
-            ctx.proper_list(ctx.user_type(tr("erlang", "level_entry", 0), vec![])),
         ]),
     );
     ctx.define_body(
@@ -1818,6 +1818,13 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         ctx.union(vec![
             ctx.atom_lit(a("busy_dist_port")),
             ctx.atom_lit(a("busy_port")),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("large_heap")),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::PosInf,
+                }),
+            ]),
             ctx.tuple(vec![
                 ctx.atom_lit(a("long_gc")),
                 ctx.int_range(IntRange {
@@ -1840,13 +1847,6 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
             ]),
             ctx.tuple(vec![
                 ctx.atom_lit(a("long_schedule")),
-                ctx.int_range(IntRange {
-                    low: IntBound::Value(0),
-                    high: IntBound::PosInf,
-                }),
-            ]),
-            ctx.tuple(vec![
-                ctx.atom_lit(a("large_heap")),
                 ctx.int_range(IntRange {
                     low: IntBound::Value(0),
                     high: IntBound::PosInf,
@@ -1976,12 +1976,14 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         0,
         ctx.union(vec![
             ctx.tuple(vec![
-                ctx.atom_lit(a("traced")),
+                ctx.atom_lit(a("call_count")),
                 ctx.union(vec![
-                    ctx.atom_lit(a("false")),
-                    ctx.atom_lit(a("global")),
-                    ctx.atom_lit(a("local")),
                     ctx.atom_lit(a("undefined")),
+                    ctx.int_range(IntRange {
+                        low: IntBound::Value(0),
+                        high: IntBound::PosInf,
+                    }),
+                    ctx.user_type(tr("erlang", "boolean", 0), vec![]),
                 ]),
             ]),
             ctx.tuple(vec![
@@ -2003,6 +2005,11 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                 ]),
             ]),
             ctx.tuple(vec![
+                ctx.atom_lit(a("meta")),
+                ctx.user_type(tr("erlang", "module", 0), vec![]),
+                ctx.user_type(tr("erlang", "term", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
                 ctx.atom_lit(a("meta_match_spec")),
                 ctx.union(vec![
                     ctx.atom_lit(a("false")),
@@ -2011,14 +2018,12 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                 ]),
             ]),
             ctx.tuple(vec![
-                ctx.atom_lit(a("call_count")),
+                ctx.atom_lit(a("traced")),
                 ctx.union(vec![
+                    ctx.atom_lit(a("false")),
+                    ctx.atom_lit(a("global")),
+                    ctx.atom_lit(a("local")),
                     ctx.atom_lit(a("undefined")),
-                    ctx.int_range(IntRange {
-                        low: IntBound::Value(0),
-                        high: IntBound::PosInf,
-                    }),
-                    ctx.user_type(tr("erlang", "boolean", 0), vec![]),
                 ]),
             ]),
             ctx.tuple(vec![
@@ -2046,11 +2051,6 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                     ctx.user_type(tr("erlang", "boolean", 0), vec![]),
                 ]),
             ]),
-            ctx.tuple(vec![
-                ctx.atom_lit(a("meta")),
-                ctx.user_type(tr("erlang", "module", 0), vec![]),
-                ctx.user_type(tr("erlang", "term", 0), vec![]),
-            ]),
         ]),
     );
     ctx.define_body(
@@ -2069,12 +2069,12 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                 ]),
             ]),
             ctx.tuple(vec![
-                ctx.atom_lit(a("tracer")),
-                ctx.union(vec![ctx.empty_list(), ctx.pid(), ctx.port()]),
-            ]),
-            ctx.tuple(vec![
                 ctx.atom_lit(a("flags")),
                 ctx.proper_list(ctx.user_type(tr("erlang", "trace_info_flag", 0), vec![])),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("tracer")),
+                ctx.union(vec![ctx.empty_list(), ctx.pid(), ctx.port()]),
             ]),
             ctx.tuple(vec![
                 ctx.atom_lit(a("tracer")),
@@ -2145,16 +2145,18 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
             ctx.atom_lit(a("$end_of_table")),
             ctx.tuple(vec![
                 ctx.user_type(tr("ets", "table", 0), vec![]),
-                ctx.int_range(IntRange {
-                    low: IntBound::NegInf,
-                    high: IntBound::PosInf,
-                }),
+                ctx.any(),
+                ctx.any(),
                 ctx.int_range(IntRange {
                     low: IntBound::NegInf,
                     high: IntBound::PosInf,
                 }),
                 ctx.opaque(tr("ets", "compiled_match_spec", 0), vec![]),
                 ctx.proper_list(ctx.any()),
+                ctx.int_range(IntRange {
+                    low: IntBound::NegInf,
+                    high: IntBound::PosInf,
+                }),
                 ctx.int_range(IntRange {
                     low: IntBound::NegInf,
                     high: IntBound::PosInf,
@@ -2162,18 +2164,16 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
             ]),
             ctx.tuple(vec![
                 ctx.user_type(tr("ets", "table", 0), vec![]),
-                ctx.any(),
-                ctx.any(),
+                ctx.int_range(IntRange {
+                    low: IntBound::NegInf,
+                    high: IntBound::PosInf,
+                }),
                 ctx.int_range(IntRange {
                     low: IntBound::NegInf,
                     high: IntBound::PosInf,
                 }),
                 ctx.opaque(tr("ets", "compiled_match_spec", 0), vec![]),
                 ctx.proper_list(ctx.any()),
-                ctx.int_range(IntRange {
-                    low: IntBound::NegInf,
-                    high: IntBound::PosInf,
-                }),
                 ctx.int_range(IntRange {
                     low: IntBound::NegInf,
                     high: IntBound::PosInf,
@@ -2258,8 +2258,8 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         ctx.union(vec![
             ctx.atom_lit(a("raw")),
             ctx.tuple(vec![ctx.atom_lit(a("time")), ctx.atom_lit(a("local"))]),
-            ctx.tuple(vec![ctx.atom_lit(a("time")), ctx.atom_lit(a("universal"))]),
             ctx.tuple(vec![ctx.atom_lit(a("time")), ctx.atom_lit(a("posix"))]),
+            ctx.tuple(vec![ctx.atom_lit(a("time")), ctx.atom_lit(a("universal"))]),
         ]),
     );
     ctx.define_body(
@@ -2302,13 +2302,6 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                 high: IntBound::PosInf,
             }),
             ctx.tuple(vec![
-                ctx.atom_lit(a("eof")),
-                ctx.int_range(IntRange {
-                    low: IntBound::NegInf,
-                    high: IntBound::PosInf,
-                }),
-            ]),
-            ctx.tuple(vec![
                 ctx.atom_lit(a("bof")),
                 ctx.int_range(IntRange {
                     low: IntBound::NegInf,
@@ -2317,6 +2310,13 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
             ]),
             ctx.tuple(vec![
                 ctx.atom_lit(a("cur")),
+                ctx.int_range(IntRange {
+                    low: IntBound::NegInf,
+                    high: IntBound::PosInf,
+                }),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("eof")),
                 ctx.int_range(IntRange {
                     low: IntBound::NegInf,
                     high: IntBound::PosInf,
@@ -2340,9 +2340,13 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
             ctx.atom_lit(a("sync")),
             ctx.atom_lit(a("write")),
             ctx.tuple(vec![
-                ctx.atom_lit(a("read_ahead")),
+                ctx.atom_lit(a("delayed_write")),
                 ctx.int_range(IntRange {
-                    low: IntBound::Value(1),
+                    low: IntBound::Value(0),
+                    high: IntBound::PosInf,
+                }),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
                     high: IntBound::PosInf,
                 }),
             ]),
@@ -2351,13 +2355,9 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                 ctx.user_type(tr("unicode", "encoding", 0), vec![]),
             ]),
             ctx.tuple(vec![
-                ctx.atom_lit(a("delayed_write")),
+                ctx.atom_lit(a("read_ahead")),
                 ctx.int_range(IntRange {
-                    low: IntBound::Value(0),
-                    high: IntBound::PosInf,
-                }),
-                ctx.int_range(IntRange {
-                    low: IntBound::Value(0),
+                    low: IntBound::Value(1),
                     high: IntBound::PosInf,
                 }),
             ]),
@@ -2549,8 +2549,8 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         &tr("gen_event", "emgr_name", 0),
         0,
         ctx.union(vec![
-            ctx.tuple(vec![ctx.atom_lit(a("local")), ctx.atom_any()]),
             ctx.tuple(vec![ctx.atom_lit(a("global")), ctx.any()]),
+            ctx.tuple(vec![ctx.atom_lit(a("local")), ctx.atom_any()]),
             ctx.tuple(vec![ctx.atom_lit(a("via")), ctx.atom_any(), ctx.any()]),
         ]),
     );
@@ -2559,10 +2559,10 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         0,
         ctx.union(vec![
             ctx.atom_any(),
+            ctx.pid(),
             ctx.tuple(vec![ctx.atom_any(), ctx.atom_any()]),
             ctx.tuple(vec![ctx.atom_lit(a("global")), ctx.any()]),
             ctx.tuple(vec![ctx.atom_lit(a("via")), ctx.atom_any(), ctx.any()]),
-            ctx.pid(),
         ]),
     );
     ctx.define_body(
@@ -2571,13 +2571,13 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         ctx.map_with_shape(MapShape {
             required: vec![],
             optional: vec![
-                (ctx.atom_lit(a("state")), ctx.any()),
-                (ctx.atom_lit(a("message")), ctx.any()),
-                (ctx.atom_lit(a("reason")), ctx.any()),
                 (
                     ctx.atom_lit(a("log")),
                     ctx.proper_list(ctx.user_type(tr("sys", "system_event", 0), vec![])),
                 ),
+                (ctx.atom_lit(a("message")), ctx.any()),
+                (ctx.atom_lit(a("reason")), ctx.any()),
+                (ctx.atom_lit(a("state")), ctx.any()),
             ],
             rest: None,
         }),
@@ -2596,7 +2596,11 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         0,
         ctx.proper_list(ctx.union(vec![
             ctx.tuple(vec![
-                ctx.atom_lit(a("timeout")),
+                ctx.atom_lit(a("debug")),
+                ctx.proper_list(ctx.user_type(tr("gen_event", "debug_flag", 0), vec![])),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("hibernate_after")),
                 ctx.union(vec![
                     ctx.atom_lit(a("infinity")),
                     ctx.int_range(IntRange {
@@ -2606,15 +2610,11 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                 ]),
             ]),
             ctx.tuple(vec![
-                ctx.atom_lit(a("debug")),
-                ctx.proper_list(ctx.user_type(tr("gen_event", "debug_flag", 0), vec![])),
-            ]),
-            ctx.tuple(vec![
                 ctx.atom_lit(a("spawn_opt")),
                 ctx.proper_list(ctx.user_type(tr("proc_lib", "start_spawn_option", 0), vec![])),
             ]),
             ctx.tuple(vec![
-                ctx.atom_lit(a("hibernate_after")),
+                ctx.atom_lit(a("timeout")),
                 ctx.union(vec![
                     ctx.atom_lit(a("infinity")),
                     ctx.int_range(IntRange {
@@ -2647,19 +2647,19 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         &tr("gen_event", "start_mon_ret", 0),
         0,
         ctx.union(vec![
+            ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
             ctx.tuple(vec![
                 ctx.atom_lit(a("ok")),
                 ctx.tuple(vec![ctx.pid(), ctx.reference()]),
             ]),
-            ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
         ]),
     );
     ctx.define_body(
         &tr("gen_event", "start_ret", 0),
         0,
         ctx.union(vec![
-            ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.pid()]),
             ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+            ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.pid()]),
         ]),
     );
     ctx.define_body(
@@ -2674,7 +2674,7 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
             }),
             ctx.tuple(vec![ctx.atom_lit(a("continue")), ctx.any()]),
             ctx.tuple(vec![
-                ctx.atom_lit(a("timeout")),
+                ctx.atom_lit(a("hibernate")),
                 ctx.union(vec![
                     ctx.atom_lit(a("infinity")),
                     ctx.int_range(IntRange {
@@ -2683,6 +2683,10 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                     }),
                 ]),
                 ctx.any(),
+                ctx.union(vec![
+                    ctx.proper_list(ctx.user_type(tr("gen_server", "timeout_option", 0), vec![])),
+                    ctx.user_type(tr("gen_server", "timeout_option", 0), vec![]),
+                ]),
             ]),
             ctx.tuple(vec![
                 ctx.atom_lit(a("hibernate")),
@@ -2711,7 +2715,7 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                 ]),
             ]),
             ctx.tuple(vec![
-                ctx.atom_lit(a("hibernate")),
+                ctx.atom_lit(a("timeout")),
                 ctx.union(vec![
                     ctx.atom_lit(a("infinity")),
                     ctx.int_range(IntRange {
@@ -2720,10 +2724,6 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                     }),
                 ]),
                 ctx.any(),
-                ctx.union(vec![
-                    ctx.proper_list(ctx.user_type(tr("gen_server", "timeout_option", 0), vec![])),
-                    ctx.user_type(tr("gen_server", "timeout_option", 0), vec![]),
-                ]),
             ]),
         ]),
     );
@@ -2753,13 +2753,13 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         ctx.map_with_shape(MapShape {
             required: vec![],
             optional: vec![
-                (ctx.atom_lit(a("state")), ctx.any()),
-                (ctx.atom_lit(a("message")), ctx.any()),
-                (ctx.atom_lit(a("reason")), ctx.any()),
                 (
                     ctx.atom_lit(a("log")),
                     ctx.proper_list(ctx.user_type(tr("sys", "system_event", 0), vec![])),
                 ),
+                (ctx.atom_lit(a("message")), ctx.any()),
+                (ctx.atom_lit(a("reason")), ctx.any()),
+                (ctx.atom_lit(a("state")), ctx.any()),
             ],
             rest: None,
         }),
@@ -2794,8 +2794,8 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         &tr("gen_server", "server_name", 0),
         0,
         ctx.union(vec![
-            ctx.tuple(vec![ctx.atom_lit(a("local")), ctx.atom_any()]),
             ctx.tuple(vec![ctx.atom_lit(a("global")), ctx.any()]),
+            ctx.tuple(vec![ctx.atom_lit(a("local")), ctx.atom_any()]),
             ctx.tuple(vec![ctx.atom_lit(a("via")), ctx.atom_any(), ctx.any()]),
         ]),
     );
@@ -2804,10 +2804,10 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         0,
         ctx.union(vec![
             ctx.atom_any(),
+            ctx.pid(),
             ctx.tuple(vec![ctx.atom_any(), ctx.atom_any()]),
             ctx.tuple(vec![ctx.atom_lit(a("global")), ctx.any()]),
             ctx.tuple(vec![ctx.atom_lit(a("via")), ctx.atom_any(), ctx.any()]),
-            ctx.pid(),
         ]),
     );
     ctx.define_body(
@@ -2815,17 +2815,21 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         0,
         ctx.union(vec![
             ctx.atom_lit(a("ignore")),
+            ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
             ctx.tuple(vec![
                 ctx.atom_lit(a("ok")),
                 ctx.tuple(vec![ctx.pid(), ctx.reference()]),
             ]),
-            ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
         ]),
     );
     ctx.define_body(
         &tr("gen_server", "start_opt", 0),
         0,
         ctx.union(vec![
+            ctx.tuple(vec![
+                ctx.atom_lit(a("spawn_opt")),
+                ctx.proper_list(ctx.user_type(tr("proc_lib", "start_spawn_option", 0), vec![])),
+            ]),
             ctx.tuple(vec![
                 ctx.atom_lit(a("timeout")),
                 ctx.union(vec![
@@ -2836,10 +2840,6 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                     }),
                 ]),
             ]),
-            ctx.tuple(vec![
-                ctx.atom_lit(a("spawn_opt")),
-                ctx.proper_list(ctx.user_type(tr("proc_lib", "start_spawn_option", 0), vec![])),
-            ]),
             ctx.user_type(tr("gen_server", "enter_loop_opt", 0), vec![]),
         ]),
     );
@@ -2848,8 +2848,8 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         0,
         ctx.union(vec![
             ctx.atom_lit(a("ignore")),
-            ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.pid()]),
             ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+            ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.pid()]),
         ]),
     );
     ctx.define_body(
@@ -2867,21 +2867,21 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
             ctx.atom_lit(a("pop_callback_module")),
             ctx.atom_lit(a("postpone")),
             ctx.tuple(vec![
-                ctx.atom_lit(a("postpone")),
-                ctx.user_type(tr("gen_statem", "postpone", 0), vec![]),
-            ]),
-            ctx.tuple(vec![
                 ctx.atom_lit(a("change_callback_module")),
-                ctx.atom_any(),
-            ]),
-            ctx.tuple(vec![
-                ctx.atom_lit(a("push_callback_module")),
                 ctx.atom_any(),
             ]),
             ctx.tuple(vec![
                 ctx.atom_lit(a("next_event")),
                 ctx.user_type(tr("gen_statem", "event_type", 0), vec![]),
                 ctx.user_type(tr("gen_statem", "event_content", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("postpone")),
+                ctx.user_type(tr("gen_statem", "postpone", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("push_callback_module")),
+                ctx.atom_any(),
             ]),
             ctx.user_type(tr("gen_statem", "enter_action", 0), vec![]),
         ]),
@@ -2956,15 +2956,15 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                 ctx.atom_lit(a("next_state")),
                 ctx.param(0),
                 ctx.param(1),
+                ctx.union(vec![
+                    ctx.proper_list(ctx.user_type(tr("gen_statem", "action", 0), vec![])),
+                    ctx.user_type(tr("gen_statem", "action", 0), vec![]),
+                ]),
             ]),
             ctx.tuple(vec![
                 ctx.atom_lit(a("next_state")),
                 ctx.param(0),
                 ctx.param(1),
-                ctx.union(vec![
-                    ctx.proper_list(ctx.user_type(tr("gen_statem", "action", 0), vec![])),
-                    ctx.user_type(tr("gen_statem", "action", 0), vec![]),
-                ]),
             ]),
             ctx.user_type(
                 tr("gen_statem", "state_callback_result", 2),
@@ -3018,20 +3018,12 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
             required: vec![],
             optional: vec![
                 (
-                    ctx.atom_lit(a("state")),
-                    ctx.user_type(tr("gen_statem", "state", 0), vec![]),
-                ),
-                (
                     ctx.atom_lit(a("data")),
                     ctx.user_type(tr("gen_statem", "data", 0), vec![]),
                 ),
-                (ctx.atom_lit(a("reason")), ctx.any()),
                 (
-                    ctx.atom_lit(a("queue")),
-                    ctx.proper_list(ctx.tuple(vec![
-                        ctx.user_type(tr("gen_statem", "event_type", 0), vec![]),
-                        ctx.user_type(tr("gen_statem", "event_content", 0), vec![]),
-                    ])),
+                    ctx.atom_lit(a("log")),
+                    ctx.proper_list(ctx.user_type(tr("sys", "system_event", 0), vec![])),
                 ),
                 (
                     ctx.atom_lit(a("postponed")),
@@ -3041,15 +3033,23 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                     ])),
                 ),
                 (
+                    ctx.atom_lit(a("queue")),
+                    ctx.proper_list(ctx.tuple(vec![
+                        ctx.user_type(tr("gen_statem", "event_type", 0), vec![]),
+                        ctx.user_type(tr("gen_statem", "event_content", 0), vec![]),
+                    ])),
+                ),
+                (ctx.atom_lit(a("reason")), ctx.any()),
+                (
+                    ctx.atom_lit(a("state")),
+                    ctx.user_type(tr("gen_statem", "state", 0), vec![]),
+                ),
+                (
                     ctx.atom_lit(a("timeouts")),
                     ctx.proper_list(ctx.tuple(vec![
                         ctx.user_type(tr("gen_statem", "timeout_event_type", 0), vec![]),
                         ctx.user_type(tr("gen_statem", "event_content", 0), vec![]),
                     ])),
-                ),
-                (
-                    ctx.atom_lit(a("log")),
-                    ctx.proper_list(ctx.user_type(tr("sys", "system_event", 0), vec![])),
                 ),
             ],
             rest: None,
@@ -3124,8 +3124,6 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         ctx.union(vec![
             ctx.atom_lit(a("ignore")),
             ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
-            ctx.tuple(vec![ctx.atom_lit(a("stop")), ctx.any()]),
-            ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.param(0), ctx.param(1)]),
             ctx.tuple(vec![
                 ctx.atom_lit(a("ok")),
                 ctx.param(0),
@@ -3135,6 +3133,8 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                     ctx.user_type(tr("gen_statem", "action", 0), vec![]),
                 ]),
             ]),
+            ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.param(0), ctx.param(1)]),
+            ctx.tuple(vec![ctx.atom_lit(a("stop")), ctx.any()]),
         ]),
     );
     ctx.define_body(
@@ -3173,8 +3173,8 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         &tr("gen_statem", "server_name", 0),
         0,
         ctx.union(vec![
-            ctx.tuple(vec![ctx.atom_lit(a("local")), ctx.atom_any()]),
             ctx.tuple(vec![ctx.atom_lit(a("global")), ctx.any()]),
+            ctx.tuple(vec![ctx.atom_lit(a("local")), ctx.atom_any()]),
             ctx.tuple(vec![ctx.atom_lit(a("via")), ctx.atom_any(), ctx.any()]),
         ]),
     );
@@ -3183,10 +3183,10 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         0,
         ctx.union(vec![
             ctx.atom_any(),
+            ctx.pid(),
             ctx.tuple(vec![ctx.atom_any(), ctx.atom_any()]),
             ctx.tuple(vec![ctx.atom_lit(a("global")), ctx.any()]),
             ctx.tuple(vec![ctx.atom_lit(a("via")), ctx.atom_any(), ctx.any()]),
-            ctx.pid(),
         ]),
     );
     ctx.define_body(
@@ -3194,17 +3194,21 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         0,
         ctx.union(vec![
             ctx.atom_lit(a("ignore")),
+            ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
             ctx.tuple(vec![
                 ctx.atom_lit(a("ok")),
                 ctx.tuple(vec![ctx.pid(), ctx.reference()]),
             ]),
-            ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
         ]),
     );
     ctx.define_body(
         &tr("gen_statem", "start_opt", 0),
         0,
         ctx.union(vec![
+            ctx.tuple(vec![
+                ctx.atom_lit(a("spawn_opt")),
+                ctx.proper_list(ctx.user_type(tr("proc_lib", "start_spawn_option", 0), vec![])),
+            ]),
             ctx.tuple(vec![
                 ctx.atom_lit(a("timeout")),
                 ctx.union(vec![
@@ -3215,10 +3219,6 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                     }),
                 ]),
             ]),
-            ctx.tuple(vec![
-                ctx.atom_lit(a("spawn_opt")),
-                ctx.proper_list(ctx.user_type(tr("proc_lib", "start_spawn_option", 0), vec![])),
-            ]),
             ctx.user_type(tr("gen_statem", "enter_loop_opt", 0), vec![]),
         ]),
     );
@@ -3227,8 +3227,8 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         0,
         ctx.union(vec![
             ctx.atom_lit(a("ignore")),
-            ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.pid()]),
             ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+            ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.pid()]),
         ]),
     );
     ctx.define_body(&tr("gen_statem", "state", 0), 0, ctx.any());
@@ -3239,36 +3239,28 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
             ctx.atom_lit(a("keep_state_and_data")),
             ctx.atom_lit(a("repeat_state_and_data")),
             ctx.atom_lit(a("stop")),
-            ctx.tuple(vec![ctx.atom_lit(a("stop")), ctx.any()]),
-            ctx.tuple(vec![ctx.atom_lit(a("keep_state")), ctx.param(1)]),
-            ctx.tuple(vec![
-                ctx.atom_lit(a("keep_state_and_data")),
-                ctx.union(vec![ctx.proper_list(ctx.param(0)), ctx.param(0)]),
-            ]),
-            ctx.tuple(vec![ctx.atom_lit(a("repeat_state")), ctx.param(1)]),
-            ctx.tuple(vec![
-                ctx.atom_lit(a("repeat_state_and_data")),
-                ctx.union(vec![ctx.proper_list(ctx.param(0)), ctx.param(0)]),
-            ]),
-            ctx.tuple(vec![ctx.atom_lit(a("stop")), ctx.any(), ctx.param(1)]),
             ctx.tuple(vec![
                 ctx.atom_lit(a("keep_state")),
                 ctx.param(1),
-                ctx.union(vec![ctx.proper_list(ctx.param(0)), ctx.param(0)]),
+                ctx.union(vec![ctx.param(0), ctx.proper_list(ctx.param(0))]),
+            ]),
+            ctx.tuple(vec![ctx.atom_lit(a("keep_state")), ctx.param(1)]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("keep_state_and_data")),
+                ctx.union(vec![ctx.param(0), ctx.proper_list(ctx.param(0))]),
             ]),
             ctx.tuple(vec![
                 ctx.atom_lit(a("repeat_state")),
                 ctx.param(1),
-                ctx.union(vec![ctx.proper_list(ctx.param(0)), ctx.param(0)]),
+                ctx.union(vec![ctx.param(0), ctx.proper_list(ctx.param(0))]),
             ]),
+            ctx.tuple(vec![ctx.atom_lit(a("repeat_state")), ctx.param(1)]),
             ctx.tuple(vec![
-                ctx.atom_lit(a("stop_and_reply")),
-                ctx.any(),
-                ctx.union(vec![
-                    ctx.proper_list(ctx.user_type(tr("gen_statem", "reply_action", 0), vec![])),
-                    ctx.user_type(tr("gen_statem", "reply_action", 0), vec![]),
-                ]),
+                ctx.atom_lit(a("repeat_state_and_data")),
+                ctx.union(vec![ctx.param(0), ctx.proper_list(ctx.param(0))]),
             ]),
+            ctx.tuple(vec![ctx.atom_lit(a("stop")), ctx.any(), ctx.param(1)]),
+            ctx.tuple(vec![ctx.atom_lit(a("stop")), ctx.any()]),
             ctx.tuple(vec![
                 ctx.atom_lit(a("stop_and_reply")),
                 ctx.any(),
@@ -3277,6 +3269,14 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                     ctx.user_type(tr("gen_statem", "reply_action", 0), vec![]),
                 ]),
                 ctx.param(1),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("stop_and_reply")),
+                ctx.any(),
+                ctx.union(vec![
+                    ctx.proper_list(ctx.user_type(tr("gen_statem", "reply_action", 0), vec![])),
+                    ctx.user_type(tr("gen_statem", "reply_action", 0), vec![]),
+                ]),
             ]),
         ]),
     );
@@ -3301,15 +3301,15 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                 ctx.atom_lit(a("next_state")),
                 ctx.param(0),
                 ctx.param(1),
+                ctx.union(vec![
+                    ctx.proper_list(ctx.user_type(tr("gen_statem", "enter_action", 0), vec![])),
+                    ctx.user_type(tr("gen_statem", "enter_action", 0), vec![]),
+                ]),
             ]),
             ctx.tuple(vec![
                 ctx.atom_lit(a("next_state")),
                 ctx.param(0),
                 ctx.param(1),
-                ctx.union(vec![
-                    ctx.proper_list(ctx.user_type(tr("gen_statem", "enter_action", 0), vec![])),
-                    ctx.user_type(tr("gen_statem", "enter_action", 0), vec![]),
-                ]),
             ]),
             ctx.user_type(
                 tr("gen_statem", "state_callback_result", 2),
@@ -3349,14 +3349,13 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         0,
         ctx.union(vec![
             ctx.tuple(vec![
-                ctx.atom_lit(a("timeout")),
-                ctx.user_type(tr("gen_statem", "event_timeout", 0), vec![]),
+                ctx.atom_lit(a("state_timeout")),
+                ctx.user_type(tr("gen_statem", "state_timeout", 0), vec![]),
                 ctx.user_type(tr("gen_statem", "event_content", 0), vec![]),
-            ]),
-            ctx.tuple(vec![
-                ctx.tuple(vec![ctx.atom_lit(a("timeout")), ctx.any()]),
-                ctx.user_type(tr("gen_statem", "generic_timeout", 0), vec![]),
-                ctx.user_type(tr("gen_statem", "event_content", 0), vec![]),
+                ctx.union(vec![
+                    ctx.proper_list(ctx.user_type(tr("gen_statem", "timeout_option", 0), vec![])),
+                    ctx.user_type(tr("gen_statem", "timeout_option", 0), vec![]),
+                ]),
             ]),
             ctx.tuple(vec![
                 ctx.atom_lit(a("state_timeout")),
@@ -3373,6 +3372,11 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                 ]),
             ]),
             ctx.tuple(vec![
+                ctx.atom_lit(a("timeout")),
+                ctx.user_type(tr("gen_statem", "event_timeout", 0), vec![]),
+                ctx.user_type(tr("gen_statem", "event_content", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
                 ctx.tuple(vec![ctx.atom_lit(a("timeout")), ctx.any()]),
                 ctx.user_type(tr("gen_statem", "generic_timeout", 0), vec![]),
                 ctx.user_type(tr("gen_statem", "event_content", 0), vec![]),
@@ -3382,13 +3386,9 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                 ]),
             ]),
             ctx.tuple(vec![
-                ctx.atom_lit(a("state_timeout")),
-                ctx.user_type(tr("gen_statem", "state_timeout", 0), vec![]),
+                ctx.tuple(vec![ctx.atom_lit(a("timeout")), ctx.any()]),
+                ctx.user_type(tr("gen_statem", "generic_timeout", 0), vec![]),
                 ctx.user_type(tr("gen_statem", "event_content", 0), vec![]),
-                ctx.union(vec![
-                    ctx.proper_list(ctx.user_type(tr("gen_statem", "timeout_option", 0), vec![])),
-                    ctx.user_type(tr("gen_statem", "timeout_option", 0), vec![]),
-                ]),
             ]),
             ctx.user_type(tr("gen_statem", "event_timeout", 0), vec![]),
             ctx.user_type(tr("gen_statem", "timeout_cancel_action", 0), vec![]),
@@ -3399,13 +3399,13 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         &tr("gen_statem", "timeout_cancel_action", 0),
         0,
         ctx.union(vec![
+            ctx.tuple(vec![
+                ctx.atom_lit(a("state_timeout")),
+                ctx.atom_lit(a("cancel")),
+            ]),
             ctx.tuple(vec![ctx.atom_lit(a("timeout")), ctx.atom_lit(a("cancel"))]),
             ctx.tuple(vec![
                 ctx.tuple(vec![ctx.atom_lit(a("timeout")), ctx.any()]),
-                ctx.atom_lit(a("cancel")),
-            ]),
-            ctx.tuple(vec![
-                ctx.atom_lit(a("state_timeout")),
                 ctx.atom_lit(a("cancel")),
             ]),
         ]),
@@ -3432,17 +3432,17 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         0,
         ctx.union(vec![
             ctx.tuple(vec![
+                ctx.atom_lit(a("state_timeout")),
+                ctx.atom_lit(a("update")),
+                ctx.user_type(tr("gen_statem", "event_content", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
                 ctx.atom_lit(a("timeout")),
                 ctx.atom_lit(a("update")),
                 ctx.user_type(tr("gen_statem", "event_content", 0), vec![]),
             ]),
             ctx.tuple(vec![
                 ctx.tuple(vec![ctx.atom_lit(a("timeout")), ctx.any()]),
-                ctx.atom_lit(a("update")),
-                ctx.user_type(tr("gen_statem", "event_content", 0), vec![]),
-            ]),
-            ctx.tuple(vec![
-                ctx.atom_lit(a("state_timeout")),
                 ctx.atom_lit(a("update")),
                 ctx.user_type(tr("gen_statem", "event_content", 0), vec![]),
             ]),
@@ -3473,14 +3473,14 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         0,
         ctx.proper_list(ctx.union(vec![
             ctx.tuple(vec![
-                ctx.atom_lit(a("tos")),
+                ctx.atom_lit(a("tclass")),
                 ctx.int_range(IntRange {
                     low: IntBound::Value(0),
                     high: IntBound::Value(255),
                 }),
             ]),
             ctx.tuple(vec![
-                ctx.atom_lit(a("tclass")),
+                ctx.atom_lit(a("tos")),
                 ctx.int_range(IntRange {
                     low: IntBound::Value(0),
                     high: IntBound::Value(255),
@@ -3517,22 +3517,7 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         0,
         ctx.proper_list(ctx.union(vec![
             ctx.tuple(vec![
-                ctx.atom_lit(a("flags")),
-                ctx.proper_list(ctx.union(vec![
-                    ctx.atom_lit(a("broadcast")),
-                    ctx.atom_lit(a("loopback")),
-                    ctx.atom_lit(a("multicast")),
-                    ctx.atom_lit(a("pointtopoint")),
-                    ctx.atom_lit(a("running")),
-                    ctx.atom_lit(a("up")),
-                ])),
-            ]),
-            ctx.tuple(vec![
                 ctx.atom_lit(a("addr")),
-                ctx.user_type(tr("inet", "ip_address", 0), vec![]),
-            ]),
-            ctx.tuple(vec![
-                ctx.atom_lit(a("netmask")),
                 ctx.user_type(tr("inet", "ip_address", 0), vec![]),
             ]),
             ctx.tuple(vec![
@@ -3544,11 +3529,26 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                 ctx.user_type(tr("inet", "ip_address", 0), vec![]),
             ]),
             ctx.tuple(vec![
+                ctx.atom_lit(a("flags")),
+                ctx.proper_list(ctx.union(vec![
+                    ctx.atom_lit(a("broadcast")),
+                    ctx.atom_lit(a("loopback")),
+                    ctx.atom_lit(a("multicast")),
+                    ctx.atom_lit(a("pointtopoint")),
+                    ctx.atom_lit(a("running")),
+                    ctx.atom_lit(a("up")),
+                ])),
+            ]),
+            ctx.tuple(vec![
                 ctx.atom_lit(a("hwaddr")),
                 ctx.proper_list(ctx.int_range(IntRange {
                     low: IntBound::Value(0),
                     high: IntBound::Value(255),
                 })),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("netmask")),
+                ctx.user_type(tr("inet", "ip_address", 0), vec![]),
             ]),
         ])),
     );
@@ -3578,11 +3578,11 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
             ctx.atom_lit(a("state")),
             ctx.atom_lit(a("type")),
             ctx.tuple(vec![
-                ctx.atom_lit(a("local_address")),
+                ctx.atom_lit(a("foreign_address")),
                 ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
             ]),
             ctx.tuple(vec![
-                ctx.atom_lit(a("foreign_address")),
+                ctx.atom_lit(a("local_address")),
                 ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
             ]),
         ]),
@@ -3605,6 +3605,18 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         0,
         ctx.union(vec![
             ctx.tuple(vec![
+                ctx.atom_lit(a("addr")),
+                ctx.user_type(tr("inet", "ip_address", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("broadaddr")),
+                ctx.user_type(tr("inet", "ip_address", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("dstaddr")),
+                ctx.user_type(tr("inet", "ip_address", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
                 ctx.atom_lit(a("flags")),
                 ctx.proper_list(ctx.union(vec![
                     ctx.atom_lit(a("broadcast")),
@@ -3619,22 +3631,6 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                 ])),
             ]),
             ctx.tuple(vec![
-                ctx.atom_lit(a("addr")),
-                ctx.user_type(tr("inet", "ip_address", 0), vec![]),
-            ]),
-            ctx.tuple(vec![
-                ctx.atom_lit(a("netmask")),
-                ctx.user_type(tr("inet", "ip_address", 0), vec![]),
-            ]),
-            ctx.tuple(vec![
-                ctx.atom_lit(a("broadaddr")),
-                ctx.user_type(tr("inet", "ip_address", 0), vec![]),
-            ]),
-            ctx.tuple(vec![
-                ctx.atom_lit(a("dstaddr")),
-                ctx.user_type(tr("inet", "ip_address", 0), vec![]),
-            ]),
-            ctx.tuple(vec![
                 ctx.atom_lit(a("hwaddr")),
                 ctx.user_type(tr("inet", "ether_address", 0), vec![]),
             ]),
@@ -3645,12 +3641,28 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                     high: IntBound::PosInf,
                 }),
             ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("netmask")),
+                ctx.user_type(tr("inet", "ip_address", 0), vec![]),
+            ]),
         ]),
     );
     ctx.define_body(
         &tr("inet", "if_setopt", 0),
         0,
         ctx.union(vec![
+            ctx.tuple(vec![
+                ctx.atom_lit(a("addr")),
+                ctx.user_type(tr("inet", "ip_address", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("broadaddr")),
+                ctx.user_type(tr("inet", "ip_address", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("dstaddr")),
+                ctx.user_type(tr("inet", "ip_address", 0), vec![]),
+            ]),
             ctx.tuple(vec![
                 ctx.atom_lit(a("flags")),
                 ctx.proper_list(ctx.union(vec![
@@ -3665,22 +3677,6 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                 ])),
             ]),
             ctx.tuple(vec![
-                ctx.atom_lit(a("addr")),
-                ctx.user_type(tr("inet", "ip_address", 0), vec![]),
-            ]),
-            ctx.tuple(vec![
-                ctx.atom_lit(a("netmask")),
-                ctx.user_type(tr("inet", "ip_address", 0), vec![]),
-            ]),
-            ctx.tuple(vec![
-                ctx.atom_lit(a("broadaddr")),
-                ctx.user_type(tr("inet", "ip_address", 0), vec![]),
-            ]),
-            ctx.tuple(vec![
-                ctx.atom_lit(a("dstaddr")),
-                ctx.user_type(tr("inet", "ip_address", 0), vec![]),
-            ]),
-            ctx.tuple(vec![
                 ctx.atom_lit(a("hwaddr")),
                 ctx.user_type(tr("inet", "ether_address", 0), vec![]),
             ]),
@@ -3690,6 +3686,10 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                     low: IntBound::Value(0),
                     high: IntBound::PosInf,
                 }),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("netmask")),
+                ctx.user_type(tr("inet", "ip_address", 0), vec![]),
             ]),
         ]),
     );
@@ -3865,8 +3865,8 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         &tr("inet", "returned_non_ip_address", 0),
         0,
         ctx.union(vec![
-            ctx.tuple(vec![ctx.atom_lit(a("undefined")), ctx.any()]),
             ctx.tuple(vec![ctx.atom_lit(a("local")), ctx.bitstring(8, 0)]),
+            ctx.tuple(vec![ctx.atom_lit(a("undefined")), ctx.any()]),
             ctx.tuple(vec![ctx.atom_lit(a("unspec")), ctx.bitstring(0, 0)]),
         ]),
     );
@@ -4037,12 +4037,12 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                 ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
             ]),
             ctx.tuple(vec![
-                ctx.atom_lit(a("encoding")),
-                ctx.user_type(tr("io", "encoding", 0), vec![]),
-            ]),
-            ctx.tuple(vec![
                 ctx.atom_lit(a("echo")),
                 ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("encoding")),
+                ctx.user_type(tr("io", "encoding", 0), vec![]),
             ]),
             ctx.tuple(vec![
                 ctx.atom_lit(a("expand_fun")),
@@ -4059,16 +4059,16 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                 ctx.user_type(tr("erl_anno", "location", 0), vec![]),
             ]),
             ctx.tuple(vec![
-                ctx.atom_lit(a("ok")),
-                ctx.user_type(tr("erl_parse", "abstract_form", 0), vec![]),
-                ctx.user_type(tr("erl_anno", "location", 0), vec![]),
-            ]),
-            ctx.tuple(vec![
                 ctx.atom_lit(a("error")),
                 ctx.union(vec![
                     ctx.user_type(tr("erl_parse", "error_info", 0), vec![]),
                     ctx.user_type(tr("erl_scan", "error_info", 0), vec![]),
                 ]),
+                ctx.user_type(tr("erl_anno", "location", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("ok")),
+                ctx.user_type(tr("erl_parse", "abstract_form", 0), vec![]),
                 ctx.user_type(tr("erl_anno", "location", 0), vec![]),
             ]),
             ctx.user_type(tr("io", "server_no_data", 0), vec![]),
@@ -4083,16 +4083,16 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                 ctx.user_type(tr("erl_anno", "location", 0), vec![]),
             ]),
             ctx.tuple(vec![
-                ctx.atom_lit(a("ok")),
-                ctx.proper_list(ctx.user_type(tr("erl_parse", "abstract_expr", 0), vec![])),
-                ctx.user_type(tr("erl_anno", "location", 0), vec![]),
-            ]),
-            ctx.tuple(vec![
                 ctx.atom_lit(a("error")),
                 ctx.union(vec![
                     ctx.user_type(tr("erl_parse", "error_info", 0), vec![]),
                     ctx.user_type(tr("erl_scan", "error_info", 0), vec![]),
                 ]),
+                ctx.user_type(tr("erl_anno", "location", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("ok")),
+                ctx.proper_list(ctx.user_type(tr("erl_parse", "abstract_expr", 0), vec![])),
                 ctx.user_type(tr("erl_anno", "location", 0), vec![]),
             ]),
             ctx.user_type(tr("io", "server_no_data", 0), vec![]),
@@ -4173,26 +4173,27 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         ctx.map_with_shape(MapShape {
             required: vec![
                 (
+                    ctx.atom_lit(a("adjust")),
+                    ctx.union(vec![ctx.atom_lit(a("left")), ctx.atom_lit(a("right"))]),
+                ),
+                (ctx.atom_lit(a("args")), ctx.proper_list(ctx.any())),
+                (
                     ctx.atom_lit(a("control_char")),
                     ctx.int_range(IntRange {
                         low: IntBound::Value(0),
                         high: IntBound::Value(1114111),
                     }),
                 ),
-                (ctx.atom_lit(a("args")), ctx.proper_list(ctx.any())),
                 (
-                    ctx.atom_lit(a("width")),
-                    ctx.union(vec![
-                        ctx.atom_lit(a("none")),
-                        ctx.int_range(IntRange {
-                            low: IntBound::NegInf,
-                            high: IntBound::PosInf,
-                        }),
-                    ]),
+                    ctx.atom_lit(a("encoding")),
+                    ctx.union(vec![ctx.atom_lit(a("latin1")), ctx.atom_lit(a("unicode"))]),
                 ),
                 (
-                    ctx.atom_lit(a("adjust")),
-                    ctx.union(vec![ctx.atom_lit(a("left")), ctx.atom_lit(a("right"))]),
+                    ctx.atom_lit(a("pad_char")),
+                    ctx.int_range(IntRange {
+                        low: IntBound::Value(0),
+                        high: IntBound::Value(1114111),
+                    }),
                 ),
                 (
                     ctx.atom_lit(a("precision")),
@@ -4205,19 +4206,18 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                     ]),
                 ),
                 (
-                    ctx.atom_lit(a("pad_char")),
-                    ctx.int_range(IntRange {
-                        low: IntBound::Value(0),
-                        high: IntBound::Value(1114111),
-                    }),
-                ),
-                (
-                    ctx.atom_lit(a("encoding")),
-                    ctx.union(vec![ctx.atom_lit(a("latin1")), ctx.atom_lit(a("unicode"))]),
-                ),
-                (
                     ctx.atom_lit(a("strings")),
                     ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
+                ),
+                (
+                    ctx.atom_lit(a("width")),
+                    ctx.union(vec![
+                        ctx.atom_lit(a("none")),
+                        ctx.int_range(IntRange {
+                            low: IntBound::NegInf,
+                            high: IntBound::PosInf,
+                        }),
+                    ]),
                 ),
             ],
             optional: vec![(
@@ -4247,11 +4247,11 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         0,
         ctx.union(vec![
             ctx.atom_any(),
+            ctx.float(),
             ctx.int_range(IntRange {
                 low: IntBound::NegInf,
                 high: IntBound::PosInf,
             }),
-            ctx.float(),
             ctx.proper_list(ctx.int_range(IntRange {
                 low: IntBound::Value(0),
                 high: IntBound::Value(1114111),
@@ -4278,17 +4278,17 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         0,
         ctx.proper_list(ctx.union(vec![
             ctx.tuple(vec![
-                ctx.atom_lit(a("handler")),
-                ctx.atom_lit(a("default")),
-                ctx.atom_lit(a("undefined")),
-            ]),
-            ctx.tuple(vec![
                 ctx.atom_lit(a("filters")),
                 ctx.union(vec![ctx.atom_lit(a("log")), ctx.atom_lit(a("stop"))]),
                 ctx.proper_list(ctx.tuple(vec![
                     ctx.user_type(tr("logger", "filter_id", 0), vec![]),
                     ctx.user_type(tr("logger", "filter", 0), vec![]),
                 ])),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("handler")),
+                ctx.atom_lit(a("default")),
+                ctx.atom_lit(a("undefined")),
             ]),
             ctx.tuple(vec![
                 ctx.atom_lit(a("module_level")),
@@ -4362,17 +4362,6 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         ctx.map_with_shape(MapShape {
             required: vec![
                 (
-                    ctx.atom_lit(a("mfa")),
-                    ctx.tuple(vec![
-                        ctx.atom_any(),
-                        ctx.atom_any(),
-                        ctx.int_range(IntRange {
-                            low: IntBound::Value(0),
-                            high: IntBound::PosInf,
-                        }),
-                    ]),
-                ),
-                (
                     ctx.atom_lit(a("file")),
                     ctx.user_type(tr("file", "filename", 0), vec![]),
                 ),
@@ -4382,6 +4371,17 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                         low: IntBound::Value(0),
                         high: IntBound::PosInf,
                     }),
+                ),
+                (
+                    ctx.atom_lit(a("mfa")),
+                    ctx.tuple(vec![
+                        ctx.atom_any(),
+                        ctx.atom_any(),
+                        ctx.int_range(IntRange {
+                            low: IntBound::Value(0),
+                            high: IntBound::PosInf,
+                        }),
+                    ]),
                 ),
             ],
             optional: vec![],
@@ -4398,8 +4398,16 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                     ctx.user_type(tr("logger", "level", 0), vec![]),
                 ),
                 (
+                    ctx.atom_lit(a("meta")),
+                    ctx.user_type(tr("logger", "metadata", 0), vec![]),
+                ),
+                (
                     ctx.atom_lit(a("msg")),
                     ctx.union(vec![
+                        ctx.tuple(vec![
+                            ctx.atom_lit(a("report")),
+                            ctx.user_type(tr("logger", "report", 0), vec![]),
+                        ]),
                         ctx.tuple(vec![
                             ctx.atom_lit(a("string")),
                             ctx.user_type(tr("unicode", "chardata", 0), vec![]),
@@ -4408,15 +4416,7 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                             ctx.user_type(tr("io", "format", 0), vec![]),
                             ctx.proper_list(ctx.any()),
                         ]),
-                        ctx.tuple(vec![
-                            ctx.atom_lit(a("report")),
-                            ctx.user_type(tr("logger", "report", 0), vec![]),
-                        ]),
                     ]),
-                ),
-                (
-                    ctx.atom_lit(a("meta")),
-                    ctx.user_type(tr("logger", "metadata", 0), vec![]),
                 ),
             ],
             optional: vec![],
@@ -4429,11 +4429,19 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         ctx.map_with_shape(MapShape {
             required: vec![],
             optional: vec![
-                (ctx.atom_lit(a("pid")), ctx.pid()),
+                (ctx.atom_any(), ctx.any()),
+                (ctx.atom_lit(a("domain")), ctx.proper_list(ctx.atom_any())),
+                (
+                    ctx.atom_lit(a("file")),
+                    ctx.user_type(tr("file", "filename", 0), vec![]),
+                ),
                 (ctx.atom_lit(a("gl")), ctx.pid()),
                 (
-                    ctx.atom_lit(a("time")),
-                    ctx.user_type(tr("logger", "timestamp", 0), vec![]),
+                    ctx.atom_lit(a("line")),
+                    ctx.int_range(IntRange {
+                        low: IntBound::Value(0),
+                        high: IntBound::PosInf,
+                    }),
                 ),
                 (
                     ctx.atom_lit(a("mfa")),
@@ -4446,23 +4454,15 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                         }),
                     ]),
                 ),
-                (
-                    ctx.atom_lit(a("file")),
-                    ctx.user_type(tr("file", "filename", 0), vec![]),
-                ),
-                (
-                    ctx.atom_lit(a("line")),
-                    ctx.int_range(IntRange {
-                        low: IntBound::Value(0),
-                        high: IntBound::PosInf,
-                    }),
-                ),
-                (ctx.atom_lit(a("domain")), ctx.proper_list(ctx.atom_any())),
+                (ctx.atom_lit(a("pid")), ctx.pid()),
                 (
                     ctx.atom_lit(a("report_cb")),
                     ctx.user_type(tr("logger", "report_cb", 0), vec![]),
                 ),
-                (ctx.atom_any(), ctx.any()),
+                (
+                    ctx.atom_lit(a("time")),
+                    ctx.user_type(tr("logger", "timestamp", 0), vec![]),
+                ),
             ],
             rest: None,
         }),
@@ -4506,6 +4506,17 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
             required: vec![],
             optional: vec![
                 (
+                    ctx.atom_lit(a("filter_default")),
+                    ctx.union(vec![ctx.atom_lit(a("log")), ctx.atom_lit(a("stop"))]),
+                ),
+                (
+                    ctx.atom_lit(a("filters")),
+                    ctx.proper_list(ctx.tuple(vec![
+                        ctx.user_type(tr("logger", "filter_id", 0), vec![]),
+                        ctx.user_type(tr("logger", "filter", 0), vec![]),
+                    ])),
+                ),
+                (
                     ctx.atom_lit(a("level")),
                     ctx.union(vec![
                         ctx.atom_lit(a("all")),
@@ -4517,17 +4528,6 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                     ctx.atom_lit(a("metadata")),
                     ctx.user_type(tr("logger", "metadata", 0), vec![]),
                 ),
-                (
-                    ctx.atom_lit(a("filter_default")),
-                    ctx.union(vec![ctx.atom_lit(a("log")), ctx.atom_lit(a("stop"))]),
-                ),
-                (
-                    ctx.atom_lit(a("filters")),
-                    ctx.proper_list(ctx.tuple(vec![
-                        ctx.user_type(tr("logger", "filter_id", 0), vec![]),
-                        ctx.user_type(tr("logger", "filter", 0), vec![]),
-                    ])),
-                ),
             ],
             rest: None,
         }),
@@ -4538,12 +4538,12 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         ctx.intersection(vec![
             ctx.negation(ctx.empty_list()),
             ctx.union(vec![
-                ctx.proper_list(ctx.tuple(vec![ctx.atom_any(), ctx.any()])),
                 ctx.map_with_shape(MapShape {
                     required: vec![],
                     optional: vec![],
                     rest: Some((ctx.any(), ctx.any())),
                 }),
+                ctx.proper_list(ctx.tuple(vec![ctx.atom_any(), ctx.any()])),
             ]),
         ]),
     );
@@ -4552,18 +4552,18 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         0,
         ctx.union(vec![
             ctx.function(
-                vec![ctx.user_type(tr("logger", "report", 0), vec![])],
-                ctx.tuple(vec![
-                    ctx.user_type(tr("io", "format", 0), vec![]),
-                    ctx.proper_list(ctx.any()),
-                ]),
-            ),
-            ctx.function(
                 vec![
                     ctx.user_type(tr("logger", "report", 0), vec![]),
                     ctx.user_type(tr("logger", "report_cb_config", 0), vec![]),
                 ],
                 ctx.user_type(tr("unicode", "chardata", 0), vec![]),
+            ),
+            ctx.function(
+                vec![ctx.user_type(tr("logger", "report", 0), vec![])],
+                ctx.tuple(vec![
+                    ctx.user_type(tr("io", "format", 0), vec![]),
+                    ctx.proper_list(ctx.any()),
+                ]),
             ),
         ]),
     );
@@ -4573,7 +4573,7 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         ctx.map_with_shape(MapShape {
             required: vec![
                 (
-                    ctx.atom_lit(a("depth")),
+                    ctx.atom_lit(a("chars_limit")),
                     ctx.union(vec![
                         ctx.atom_lit(a("unlimited")),
                         ctx.int_range(IntRange {
@@ -4583,7 +4583,7 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                     ]),
                 ),
                 (
-                    ctx.atom_lit(a("chars_limit")),
+                    ctx.atom_lit(a("depth")),
                     ctx.union(vec![
                         ctx.atom_lit(a("unlimited")),
                         ctx.int_range(IntRange {
@@ -4692,6 +4692,10 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
             required: vec![],
             optional: vec![
                 (
+                    ctx.atom_lit(a("exception_on_failure")),
+                    ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
+                ),
+                (
                     ctx.atom_lit(a("max_size")),
                     ctx.union(vec![
                         ctx.atom_lit(a("infinity")),
@@ -4700,10 +4704,6 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                             high: IntBound::PosInf,
                         }),
                     ]),
-                ),
-                (
-                    ctx.atom_lit(a("exception_on_failure")),
-                    ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
                 ),
             ],
             rest: None,
@@ -4738,10 +4738,6 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         ctx.map_with_shape(MapShape {
             required: vec![
                 (
-                    ctx.atom_lit(a("type")),
-                    ctx.user_type(tr("rand", "alg", 0), vec![]),
-                ),
-                (
                     ctx.atom_lit(a("next")),
                     ctx.function(
                         vec![ctx.user_type(tr("rand", "alg_state", 0), vec![])],
@@ -4754,6 +4750,10 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                         ]),
                     ),
                 ),
+                (
+                    ctx.atom_lit(a("type")),
+                    ctx.user_type(tr("rand", "alg", 0), vec![]),
+                ),
             ],
             optional: vec![
                 (
@@ -4764,11 +4764,11 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                     }),
                 ),
                 (
-                    ctx.atom_lit(a("weak_low_bits")),
-                    ctx.int_range(IntRange {
-                        low: IntBound::Value(0),
-                        high: IntBound::PosInf,
-                    }),
+                    ctx.atom_lit(a("jump")),
+                    ctx.function(
+                        vec![ctx.user_type(tr("rand", "state", 0), vec![])],
+                        ctx.user_type(tr("rand", "state", 0), vec![]),
+                    ),
                 ),
                 (
                     ctx.atom_lit(a("max")),
@@ -4807,11 +4807,11 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                     ),
                 ),
                 (
-                    ctx.atom_lit(a("jump")),
-                    ctx.function(
-                        vec![ctx.user_type(tr("rand", "state", 0), vec![])],
-                        ctx.user_type(tr("rand", "state", 0), vec![]),
-                    ),
+                    ctx.atom_lit(a("weak_low_bits")),
+                    ctx.int_range(IntRange {
+                        low: IntBound::Value(0),
+                        high: IntBound::PosInf,
+                    }),
                 ),
             ],
             rest: None,
@@ -4862,6 +4862,10 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                 low: IntBound::NegInf,
                 high: IntBound::PosInf,
             }),
+            ctx.proper_list(ctx.int_range(IntRange {
+                low: IntBound::NegInf,
+                high: IntBound::PosInf,
+            })),
             ctx.tuple(vec![
                 ctx.int_range(IntRange {
                     low: IntBound::NegInf,
@@ -4876,10 +4880,6 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                     high: IntBound::PosInf,
                 }),
             ]),
-            ctx.proper_list(ctx.int_range(IntRange {
-                low: IntBound::NegInf,
-                high: IntBound::PosInf,
-            })),
         ]),
     );
     ctx.define_body(
@@ -5010,11 +5010,17 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
             ctx.atom_lit(a("noteol")),
             ctx.atom_lit(a("report_errors")),
             ctx.tuple(vec![
-                ctx.atom_lit(a("offset")),
-                ctx.int_range(IntRange {
-                    low: IntBound::Value(0),
-                    high: IntBound::PosInf,
-                }),
+                ctx.atom_lit(a("capture")),
+                ctx.user_type(tr("re", "capture", 0), vec![]),
+                ctx.union(vec![
+                    ctx.atom_lit(a("binary")),
+                    ctx.atom_lit(a("index")),
+                    ctx.atom_lit(a("list")),
+                ]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("capture")),
+                ctx.user_type(tr("re", "capture", 0), vec![]),
             ]),
             ctx.tuple(vec![
                 ctx.atom_lit(a("match_limit")),
@@ -5031,17 +5037,11 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                 }),
             ]),
             ctx.tuple(vec![
-                ctx.atom_lit(a("capture")),
-                ctx.user_type(tr("re", "capture", 0), vec![]),
-            ]),
-            ctx.tuple(vec![
-                ctx.atom_lit(a("capture")),
-                ctx.user_type(tr("re", "capture", 0), vec![]),
-                ctx.union(vec![
-                    ctx.atom_lit(a("binary")),
-                    ctx.atom_lit(a("index")),
-                    ctx.atom_lit(a("list")),
-                ]),
+                ctx.atom_lit(a("offset")),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::PosInf,
+                }),
             ]),
             ctx.user_type(tr("re", "compile_option", 0), vec![]),
         ]),
@@ -5120,14 +5120,6 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         &tr("supervisor", "child_spec", 0),
         0,
         ctx.union(vec![
-            ctx.tuple(vec![
-                ctx.user_type(tr("supervisor", "child_id", 0), vec![]),
-                ctx.user_type(tr("supervisor", "mfargs", 0), vec![]),
-                ctx.user_type(tr("supervisor", "restart", 0), vec![]),
-                ctx.user_type(tr("supervisor", "shutdown", 0), vec![]),
-                ctx.user_type(tr("supervisor", "worker", 0), vec![]),
-                ctx.user_type(tr("supervisor", "modules", 0), vec![]),
-            ]),
             ctx.map_with_shape(MapShape {
                 required: vec![
                     (
@@ -5141,28 +5133,36 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                 ],
                 optional: vec![
                     (
-                        ctx.atom_lit(a("restart")),
-                        ctx.user_type(tr("supervisor", "restart", 0), vec![]),
+                        ctx.atom_lit(a("modules")),
+                        ctx.user_type(tr("supervisor", "modules", 0), vec![]),
                     ),
                     (
-                        ctx.atom_lit(a("significant")),
-                        ctx.user_type(tr("supervisor", "significant", 0), vec![]),
+                        ctx.atom_lit(a("restart")),
+                        ctx.user_type(tr("supervisor", "restart", 0), vec![]),
                     ),
                     (
                         ctx.atom_lit(a("shutdown")),
                         ctx.user_type(tr("supervisor", "shutdown", 0), vec![]),
                     ),
                     (
-                        ctx.atom_lit(a("type")),
-                        ctx.user_type(tr("supervisor", "worker", 0), vec![]),
+                        ctx.atom_lit(a("significant")),
+                        ctx.user_type(tr("supervisor", "significant", 0), vec![]),
                     ),
                     (
-                        ctx.atom_lit(a("modules")),
-                        ctx.user_type(tr("supervisor", "modules", 0), vec![]),
+                        ctx.atom_lit(a("type")),
+                        ctx.user_type(tr("supervisor", "worker", 0), vec![]),
                     ),
                 ],
                 rest: None,
             }),
+            ctx.tuple(vec![
+                ctx.user_type(tr("supervisor", "child_id", 0), vec![]),
+                ctx.user_type(tr("supervisor", "mfargs", 0), vec![]),
+                ctx.user_type(tr("supervisor", "restart", 0), vec![]),
+                ctx.user_type(tr("supervisor", "shutdown", 0), vec![]),
+                ctx.user_type(tr("supervisor", "worker", 0), vec![]),
+                ctx.user_type(tr("supervisor", "modules", 0), vec![]),
+            ]),
         ]),
     );
     ctx.define_body(
@@ -5240,10 +5240,6 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         0,
         ctx.union(vec![
             ctx.tuple(vec![
-                ctx.atom_lit(a("ok")),
-                ctx.user_type(tr("supervisor", "child", 0), vec![]),
-            ]),
-            ctx.tuple(vec![
                 ctx.atom_lit(a("error")),
                 ctx.user_type(tr("supervisor", "startchild_err", 0), vec![]),
             ]),
@@ -5251,6 +5247,10 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                 ctx.atom_lit(a("ok")),
                 ctx.user_type(tr("supervisor", "child", 0), vec![]),
                 ctx.any(),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("ok")),
+                ctx.user_type(tr("supervisor", "child", 0), vec![]),
             ]),
         ]),
     );
@@ -5260,11 +5260,11 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         0,
         ctx.union(vec![
             ctx.atom_lit(a("ignore")),
-            ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.pid()]),
             ctx.tuple(vec![
                 ctx.atom_lit(a("error")),
                 ctx.user_type(tr("supervisor", "startlink_err", 0), vec![]),
             ]),
+            ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.pid()]),
         ]),
     );
     ctx.define_body(&tr("supervisor", "state", 0), 0, ctx.tuple_any());
@@ -5272,12 +5272,12 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         &tr("supervisor", "stop_rsn", 0),
         0,
         ctx.union(vec![
-            ctx.tuple(vec![ctx.atom_lit(a("shutdown")), ctx.any()]),
             ctx.tuple(vec![
                 ctx.atom_lit(a("bad_return")),
                 ctx.tuple(vec![ctx.atom_any(), ctx.atom_lit(a("init")), ctx.any()]),
             ]),
             ctx.tuple(vec![ctx.atom_lit(a("bad_start_spec")), ctx.any()]),
+            ctx.tuple(vec![ctx.atom_lit(a("shutdown")), ctx.any()]),
             ctx.tuple(vec![ctx.atom_lit(a("start_spec")), ctx.any()]),
             ctx.tuple(vec![ctx.atom_lit(a("supervisor_data")), ctx.any()]),
         ]),
@@ -5296,23 +5296,22 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         &tr("supervisor", "sup_flags", 0),
         0,
         ctx.union(vec![
-            ctx.tuple(vec![
-                ctx.user_type(tr("supervisor", "strategy", 0), vec![]),
-                ctx.int_range(IntRange {
-                    low: IntBound::Value(0),
-                    high: IntBound::PosInf,
-                }),
-                ctx.int_range(IntRange {
-                    low: IntBound::Value(1),
-                    high: IntBound::PosInf,
-                }),
-            ]),
             ctx.map_with_shape(MapShape {
                 required: vec![],
                 optional: vec![
                     (
-                        ctx.atom_lit(a("strategy")),
-                        ctx.user_type(tr("supervisor", "strategy", 0), vec![]),
+                        ctx.atom_lit(a("auto_shutdown")),
+                        ctx.user_type(tr("supervisor", "auto_shutdown", 0), vec![]),
+                    ),
+                    (
+                        ctx.atom_lit(a("hibernate_after")),
+                        ctx.union(vec![
+                            ctx.atom_lit(a("infinity")),
+                            ctx.int_range(IntRange {
+                                low: IntBound::Value(0),
+                                high: IntBound::PosInf,
+                            }),
+                        ]),
                     ),
                     (
                         ctx.atom_lit(a("intensity")),
@@ -5329,30 +5328,31 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                         }),
                     ),
                     (
-                        ctx.atom_lit(a("auto_shutdown")),
-                        ctx.user_type(tr("supervisor", "auto_shutdown", 0), vec![]),
-                    ),
-                    (
-                        ctx.atom_lit(a("hibernate_after")),
-                        ctx.union(vec![
-                            ctx.atom_lit(a("infinity")),
-                            ctx.int_range(IntRange {
-                                low: IntBound::Value(0),
-                                high: IntBound::PosInf,
-                            }),
-                        ]),
+                        ctx.atom_lit(a("strategy")),
+                        ctx.user_type(tr("supervisor", "strategy", 0), vec![]),
                     ),
                 ],
                 rest: None,
             }),
+            ctx.tuple(vec![
+                ctx.user_type(tr("supervisor", "strategy", 0), vec![]),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::PosInf,
+                }),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(1),
+                    high: IntBound::PosInf,
+                }),
+            ]),
         ]),
     );
     ctx.define_body(
         &tr("supervisor", "sup_name", 0),
         0,
         ctx.union(vec![
-            ctx.tuple(vec![ctx.atom_lit(a("local")), ctx.atom_any()]),
             ctx.tuple(vec![ctx.atom_lit(a("global")), ctx.any()]),
+            ctx.tuple(vec![ctx.atom_lit(a("local")), ctx.atom_any()]),
             ctx.tuple(vec![ctx.atom_lit(a("via")), ctx.atom_any(), ctx.any()]),
         ]),
     );
@@ -5361,10 +5361,10 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         0,
         ctx.union(vec![
             ctx.atom_any(),
+            ctx.pid(),
             ctx.tuple(vec![ctx.atom_any(), ctx.atom_any()]),
             ctx.tuple(vec![ctx.atom_lit(a("global")), ctx.any()]),
             ctx.tuple(vec![ctx.atom_lit(a("via")), ctx.atom_any(), ctx.any()]),
-            ctx.pid(),
         ]),
     );
     ctx.define_body(
@@ -5405,7 +5405,6 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         &tr("unicode", "charlist", 0),
         0,
         ctx.union(vec![
-            ctx.empty_list(),
             ctx.cons(
                 ctx.union(vec![
                     ctx.int_range(IntRange {
@@ -5428,6 +5427,7 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                     ctx.user_type(tr("unicode", "unicode_binary", 0), vec![]),
                 ]),
             ),
+            ctx.empty_list(),
         ]),
     );
     ctx.define_body(
@@ -5466,7 +5466,6 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         &tr("unicode", "external_charlist", 0),
         0,
         ctx.union(vec![
-            ctx.empty_list(),
             ctx.cons(
                 ctx.union(vec![
                     ctx.int_range(IntRange {
@@ -5489,6 +5488,7 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                     ctx.user_type(tr("unicode", "external_unicode_binary", 0), vec![]),
                 ]),
             ),
+            ctx.empty_list(),
         ]),
     );
     ctx.define_body(
@@ -5517,7 +5517,6 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         &tr("unicode", "latin1_charlist", 0),
         0,
         ctx.union(vec![
-            ctx.empty_list(),
             ctx.cons(
                 ctx.union(vec![
                     ctx.user_type(tr("unicode", "latin1_binary", 0), vec![]),
@@ -5534,6 +5533,7 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                     ctx.user_type(tr("unicode", "latin1_binary", 0), vec![]),
                 ]),
             ),
+            ctx.empty_list(),
         ]),
     );
     ctx.define_body(&tr("unicode", "unicode_binary", 0), 0, ctx.bitstring(8, 0));

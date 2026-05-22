@@ -430,8 +430,8 @@ fn build_merge_with_3(ctx: &TypeCtx) -> Signature {
             ret: ctx.map_with_shape(MapShape {
                 required: vec![],
                 optional: vec![
-                    (ctx.param(4), ctx.param(8)),
                     (ctx.param(4), ctx.param(5)),
+                    (ctx.param(4), ctx.param(8)),
                     (ctx.param(6), ctx.param(7)),
                 ],
                 rest: None,

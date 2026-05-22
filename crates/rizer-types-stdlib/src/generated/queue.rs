@@ -400,11 +400,11 @@ fn build_out_1(ctx: &TypeCtx) -> Signature {
             args: vec![ctx.opaque(tr("queue", "queue", 1), vec![ctx.any()])],
             ret: ctx.union(vec![
                 ctx.tuple(vec![
-                    ctx.tuple(vec![ctx.atom_lit(a("value")), ctx.any()]),
+                    ctx.atom_lit(a("empty")),
                     ctx.opaque(tr("queue", "queue", 1), vec![ctx.any()]),
                 ]),
                 ctx.tuple(vec![
-                    ctx.atom_lit(a("empty")),
+                    ctx.tuple(vec![ctx.atom_lit(a("value")), ctx.any()]),
                     ctx.opaque(tr("queue", "queue", 1), vec![ctx.any()]),
                 ]),
             ]),
@@ -419,11 +419,11 @@ fn build_out_r_1(ctx: &TypeCtx) -> Signature {
             args: vec![ctx.opaque(tr("queue", "queue", 1), vec![ctx.any()])],
             ret: ctx.union(vec![
                 ctx.tuple(vec![
-                    ctx.tuple(vec![ctx.atom_lit(a("value")), ctx.any()]),
+                    ctx.atom_lit(a("empty")),
                     ctx.opaque(tr("queue", "queue", 1), vec![ctx.any()]),
                 ]),
                 ctx.tuple(vec![
-                    ctx.atom_lit(a("empty")),
+                    ctx.tuple(vec![ctx.atom_lit(a("value")), ctx.any()]),
                     ctx.opaque(tr("queue", "queue", 1), vec![ctx.any()]),
                 ]),
             ]),

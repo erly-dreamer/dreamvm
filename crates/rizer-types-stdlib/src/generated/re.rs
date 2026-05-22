@@ -28,10 +28,6 @@ fn build_compile_1(ctx: &TypeCtx) -> Signature {
             args: vec![ctx.user_type(tr("erlang", "iodata", 0), vec![])],
             ret: ctx.union(vec![
                 ctx.tuple(vec![
-                    ctx.atom_lit(a("ok")),
-                    ctx.user_type(tr("re", "mp", 0), vec![]),
-                ]),
-                ctx.tuple(vec![
                     ctx.atom_lit(a("error")),
                     ctx.tuple(vec![
                         ctx.proper_list(ctx.int_range(IntRange {
@@ -43,6 +39,10 @@ fn build_compile_1(ctx: &TypeCtx) -> Signature {
                             high: IntBound::PosInf,
                         }),
                     ]),
+                ]),
+                ctx.tuple(vec![
+                    ctx.atom_lit(a("ok")),
+                    ctx.user_type(tr("re", "mp", 0), vec![]),
                 ]),
             ]),
         }],
@@ -65,13 +65,6 @@ fn build_compile_2(ctx: &TypeCtx) -> Signature {
             ],
             ret: ctx.union(vec![
                 ctx.tuple(vec![
-                    ctx.atom_lit(a("ok")),
-                    ctx.union(vec![
-                        ctx.user_type(tr("re", "exported", 0), vec![]),
-                        ctx.user_type(tr("re", "mp", 0), vec![]),
-                    ]),
-                ]),
-                ctx.tuple(vec![
                     ctx.atom_lit(a("error")),
                     ctx.tuple(vec![
                         ctx.proper_list(ctx.int_range(IntRange {
@@ -82,6 +75,13 @@ fn build_compile_2(ctx: &TypeCtx) -> Signature {
                             low: IntBound::Value(0),
                             high: IntBound::PosInf,
                         }),
+                    ]),
+                ]),
+                ctx.tuple(vec![
+                    ctx.atom_lit(a("ok")),
+                    ctx.union(vec![
+                        ctx.user_type(tr("re", "exported", 0), vec![]),
+                        ctx.user_type(tr("re", "mp", 0), vec![]),
                     ]),
                 ]),
             ]),
@@ -138,48 +138,6 @@ fn build_internal_run_4(ctx: &TypeCtx) -> Signature {
                     ctx.atom_lit(a("noteol")),
                     ctx.atom_lit(a("report_errors")),
                     ctx.tuple(vec![
-                        ctx.atom_lit(a("offset")),
-                        ctx.int_range(IntRange {
-                            low: IntBound::Value(0),
-                            high: IntBound::PosInf,
-                        }),
-                    ]),
-                    ctx.tuple(vec![
-                        ctx.atom_lit(a("match_limit")),
-                        ctx.int_range(IntRange {
-                            low: IntBound::Value(0),
-                            high: IntBound::PosInf,
-                        }),
-                    ]),
-                    ctx.tuple(vec![
-                        ctx.atom_lit(a("match_limit_recursion")),
-                        ctx.int_range(IntRange {
-                            low: IntBound::Value(0),
-                            high: IntBound::PosInf,
-                        }),
-                    ]),
-                    ctx.tuple(vec![
-                        ctx.atom_lit(a("capture")),
-                        ctx.union(vec![
-                            ctx.atom_lit(a("all")),
-                            ctx.atom_lit(a("all_but_first")),
-                            ctx.atom_lit(a("all_names")),
-                            ctx.atom_lit(a("first")),
-                            ctx.atom_lit(a("none")),
-                            ctx.proper_list(ctx.union(vec![
-                                ctx.atom_any(),
-                                ctx.int_range(IntRange {
-                                    low: IntBound::NegInf,
-                                    high: IntBound::PosInf,
-                                }),
-                                ctx.proper_list(ctx.int_range(IntRange {
-                                    low: IntBound::Value(0),
-                                    high: IntBound::Value(1114111),
-                                })),
-                            ])),
-                        ]),
-                    ]),
-                    ctx.tuple(vec![
                         ctx.atom_lit(a("capture")),
                         ctx.union(vec![
                             ctx.atom_lit(a("all")),
@@ -204,6 +162,48 @@ fn build_internal_run_4(ctx: &TypeCtx) -> Signature {
                             ctx.atom_lit(a("index")),
                             ctx.atom_lit(a("list")),
                         ]),
+                    ]),
+                    ctx.tuple(vec![
+                        ctx.atom_lit(a("capture")),
+                        ctx.union(vec![
+                            ctx.atom_lit(a("all")),
+                            ctx.atom_lit(a("all_but_first")),
+                            ctx.atom_lit(a("all_names")),
+                            ctx.atom_lit(a("first")),
+                            ctx.atom_lit(a("none")),
+                            ctx.proper_list(ctx.union(vec![
+                                ctx.atom_any(),
+                                ctx.int_range(IntRange {
+                                    low: IntBound::NegInf,
+                                    high: IntBound::PosInf,
+                                }),
+                                ctx.proper_list(ctx.int_range(IntRange {
+                                    low: IntBound::Value(0),
+                                    high: IntBound::Value(1114111),
+                                })),
+                            ])),
+                        ]),
+                    ]),
+                    ctx.tuple(vec![
+                        ctx.atom_lit(a("match_limit")),
+                        ctx.int_range(IntRange {
+                            low: IntBound::Value(0),
+                            high: IntBound::PosInf,
+                        }),
+                    ]),
+                    ctx.tuple(vec![
+                        ctx.atom_lit(a("match_limit_recursion")),
+                        ctx.int_range(IntRange {
+                            low: IntBound::Value(0),
+                            high: IntBound::PosInf,
+                        }),
+                    ]),
+                    ctx.tuple(vec![
+                        ctx.atom_lit(a("offset")),
+                        ctx.int_range(IntRange {
+                            low: IntBound::Value(0),
+                            high: IntBound::PosInf,
+                        }),
                     ]),
                     ctx.user_type(tr("re", "compile_option", 0), vec![]),
                 ])),
@@ -235,51 +235,12 @@ fn build_internal_run_4(ctx: &TypeCtx) -> Signature {
                 ctx.tuple(vec![
                     ctx.atom_lit(a("match")),
                     ctx.union(vec![
-                        ctx.proper_list(ctx.union(vec![
-                            ctx.bitstring(8, 0),
-                            ctx.tuple(vec![
-                                ctx.int_range(IntRange {
-                                    low: IntBound::NegInf,
-                                    high: IntBound::PosInf,
-                                }),
-                                ctx.int_range(IntRange {
-                                    low: IntBound::NegInf,
-                                    high: IntBound::PosInf,
-                                }),
-                            ]),
-                            ctx.tuple(vec![
-                                ctx.atom_lit(a("error")),
-                                ctx.proper_list(ctx.int_range(IntRange {
-                                    low: IntBound::Value(0),
-                                    high: IntBound::Value(1114111),
-                                })),
-                                ctx.bitstring(8, 0),
-                            ]),
-                            ctx.tuple(vec![
-                                ctx.atom_lit(a("incomplete")),
-                                ctx.proper_list(ctx.int_range(IntRange {
-                                    low: IntBound::Value(0),
-                                    high: IntBound::Value(1114111),
-                                })),
-                                ctx.bitstring(8, 0),
-                            ]),
-                            ctx.proper_list(ctx.int_range(IntRange {
-                                low: IntBound::Value(0),
-                                high: IntBound::Value(1114111),
-                            })),
-                        ])),
                         ctx.proper_list(ctx.proper_list(ctx.union(vec![
                             ctx.bitstring(8, 0),
-                            ctx.tuple(vec![
-                                ctx.int_range(IntRange {
-                                    low: IntBound::NegInf,
-                                    high: IntBound::PosInf,
-                                }),
-                                ctx.int_range(IntRange {
-                                    low: IntBound::NegInf,
-                                    high: IntBound::PosInf,
-                                }),
-                            ]),
+                            ctx.proper_list(ctx.int_range(IntRange {
+                                low: IntBound::Value(0),
+                                high: IntBound::Value(1114111),
+                            })),
                             ctx.tuple(vec![
                                 ctx.atom_lit(a("error")),
                                 ctx.proper_list(ctx.int_range(IntRange {
@@ -296,11 +257,50 @@ fn build_internal_run_4(ctx: &TypeCtx) -> Signature {
                                 })),
                                 ctx.bitstring(8, 0),
                             ]),
+                            ctx.tuple(vec![
+                                ctx.int_range(IntRange {
+                                    low: IntBound::NegInf,
+                                    high: IntBound::PosInf,
+                                }),
+                                ctx.int_range(IntRange {
+                                    low: IntBound::NegInf,
+                                    high: IntBound::PosInf,
+                                }),
+                            ]),
+                        ]))),
+                        ctx.proper_list(ctx.union(vec![
+                            ctx.bitstring(8, 0),
                             ctx.proper_list(ctx.int_range(IntRange {
                                 low: IntBound::Value(0),
                                 high: IntBound::Value(1114111),
                             })),
-                        ]))),
+                            ctx.tuple(vec![
+                                ctx.atom_lit(a("error")),
+                                ctx.proper_list(ctx.int_range(IntRange {
+                                    low: IntBound::Value(0),
+                                    high: IntBound::Value(1114111),
+                                })),
+                                ctx.bitstring(8, 0),
+                            ]),
+                            ctx.tuple(vec![
+                                ctx.atom_lit(a("incomplete")),
+                                ctx.proper_list(ctx.int_range(IntRange {
+                                    low: IntBound::Value(0),
+                                    high: IntBound::Value(1114111),
+                                })),
+                                ctx.bitstring(8, 0),
+                            ]),
+                            ctx.tuple(vec![
+                                ctx.int_range(IntRange {
+                                    low: IntBound::NegInf,
+                                    high: IntBound::PosInf,
+                                }),
+                                ctx.int_range(IntRange {
+                                    low: IntBound::NegInf,
+                                    high: IntBound::PosInf,
+                                }),
+                            ]),
+                        ])),
                     ]),
                 ]),
             ]),
@@ -362,6 +362,20 @@ fn build_replace_4(ctx: &TypeCtx) -> Signature {
                     ctx.atom_lit(a("notempty_atstart")),
                     ctx.atom_lit(a("noteol")),
                     ctx.tuple(vec![
+                        ctx.atom_lit(a("match_limit")),
+                        ctx.int_range(IntRange {
+                            low: IntBound::Value(0),
+                            high: IntBound::PosInf,
+                        }),
+                    ]),
+                    ctx.tuple(vec![
+                        ctx.atom_lit(a("match_limit_recursion")),
+                        ctx.int_range(IntRange {
+                            low: IntBound::Value(0),
+                            high: IntBound::PosInf,
+                        }),
+                    ]),
+                    ctx.tuple(vec![
                         ctx.atom_lit(a("offset")),
                         ctx.int_range(IntRange {
                             low: IntBound::Value(0),
@@ -375,20 +389,6 @@ fn build_replace_4(ctx: &TypeCtx) -> Signature {
                             ctx.atom_lit(a("iodata")),
                             ctx.atom_lit(a("list")),
                         ]),
-                    ]),
-                    ctx.tuple(vec![
-                        ctx.atom_lit(a("match_limit")),
-                        ctx.int_range(IntRange {
-                            low: IntBound::Value(0),
-                            high: IntBound::PosInf,
-                        }),
-                    ]),
-                    ctx.tuple(vec![
-                        ctx.atom_lit(a("match_limit_recursion")),
-                        ctx.int_range(IntRange {
-                            low: IntBound::Value(0),
-                            high: IntBound::PosInf,
-                        }),
                     ]),
                     ctx.user_type(tr("re", "compile_option", 0), vec![]),
                 ])),
@@ -477,51 +477,12 @@ fn build_run_3(ctx: &TypeCtx) -> Signature {
                 ctx.tuple(vec![
                     ctx.atom_lit(a("match")),
                     ctx.union(vec![
-                        ctx.proper_list(ctx.union(vec![
-                            ctx.bitstring(8, 0),
-                            ctx.tuple(vec![
-                                ctx.int_range(IntRange {
-                                    low: IntBound::NegInf,
-                                    high: IntBound::PosInf,
-                                }),
-                                ctx.int_range(IntRange {
-                                    low: IntBound::NegInf,
-                                    high: IntBound::PosInf,
-                                }),
-                            ]),
-                            ctx.tuple(vec![
-                                ctx.atom_lit(a("error")),
-                                ctx.proper_list(ctx.int_range(IntRange {
-                                    low: IntBound::Value(0),
-                                    high: IntBound::Value(1114111),
-                                })),
-                                ctx.bitstring(8, 0),
-                            ]),
-                            ctx.tuple(vec![
-                                ctx.atom_lit(a("incomplete")),
-                                ctx.proper_list(ctx.int_range(IntRange {
-                                    low: IntBound::Value(0),
-                                    high: IntBound::Value(1114111),
-                                })),
-                                ctx.bitstring(8, 0),
-                            ]),
-                            ctx.proper_list(ctx.int_range(IntRange {
-                                low: IntBound::Value(0),
-                                high: IntBound::Value(1114111),
-                            })),
-                        ])),
                         ctx.proper_list(ctx.proper_list(ctx.union(vec![
                             ctx.bitstring(8, 0),
-                            ctx.tuple(vec![
-                                ctx.int_range(IntRange {
-                                    low: IntBound::NegInf,
-                                    high: IntBound::PosInf,
-                                }),
-                                ctx.int_range(IntRange {
-                                    low: IntBound::NegInf,
-                                    high: IntBound::PosInf,
-                                }),
-                            ]),
+                            ctx.proper_list(ctx.int_range(IntRange {
+                                low: IntBound::Value(0),
+                                high: IntBound::Value(1114111),
+                            })),
                             ctx.tuple(vec![
                                 ctx.atom_lit(a("error")),
                                 ctx.proper_list(ctx.int_range(IntRange {
@@ -538,11 +499,50 @@ fn build_run_3(ctx: &TypeCtx) -> Signature {
                                 })),
                                 ctx.bitstring(8, 0),
                             ]),
+                            ctx.tuple(vec![
+                                ctx.int_range(IntRange {
+                                    low: IntBound::NegInf,
+                                    high: IntBound::PosInf,
+                                }),
+                                ctx.int_range(IntRange {
+                                    low: IntBound::NegInf,
+                                    high: IntBound::PosInf,
+                                }),
+                            ]),
+                        ]))),
+                        ctx.proper_list(ctx.union(vec![
+                            ctx.bitstring(8, 0),
                             ctx.proper_list(ctx.int_range(IntRange {
                                 low: IntBound::Value(0),
                                 high: IntBound::Value(1114111),
                             })),
-                        ]))),
+                            ctx.tuple(vec![
+                                ctx.atom_lit(a("error")),
+                                ctx.proper_list(ctx.int_range(IntRange {
+                                    low: IntBound::Value(0),
+                                    high: IntBound::Value(1114111),
+                                })),
+                                ctx.bitstring(8, 0),
+                            ]),
+                            ctx.tuple(vec![
+                                ctx.atom_lit(a("incomplete")),
+                                ctx.proper_list(ctx.int_range(IntRange {
+                                    low: IntBound::Value(0),
+                                    high: IntBound::Value(1114111),
+                                })),
+                                ctx.bitstring(8, 0),
+                            ]),
+                            ctx.tuple(vec![
+                                ctx.int_range(IntRange {
+                                    low: IntBound::NegInf,
+                                    high: IntBound::PosInf,
+                                }),
+                                ctx.int_range(IntRange {
+                                    low: IntBound::NegInf,
+                                    high: IntBound::PosInf,
+                                }),
+                            ]),
+                        ])),
                     ]),
                 ]),
             ]),
@@ -595,21 +595,6 @@ fn build_split_3(ctx: &TypeCtx) -> Signature {
                     ctx.atom_lit(a("noteol")),
                     ctx.atom_lit(a("trim")),
                     ctx.tuple(vec![
-                        ctx.atom_lit(a("offset")),
-                        ctx.int_range(IntRange {
-                            low: IntBound::Value(0),
-                            high: IntBound::PosInf,
-                        }),
-                    ]),
-                    ctx.tuple(vec![
-                        ctx.atom_lit(a("return")),
-                        ctx.union(vec![
-                            ctx.atom_lit(a("binary")),
-                            ctx.atom_lit(a("iodata")),
-                            ctx.atom_lit(a("list")),
-                        ]),
-                    ]),
-                    ctx.tuple(vec![
                         ctx.atom_lit(a("match_limit")),
                         ctx.int_range(IntRange {
                             low: IntBound::Value(0),
@@ -624,6 +609,13 @@ fn build_split_3(ctx: &TypeCtx) -> Signature {
                         }),
                     ]),
                     ctx.tuple(vec![
+                        ctx.atom_lit(a("offset")),
+                        ctx.int_range(IntRange {
+                            low: IntBound::Value(0),
+                            high: IntBound::PosInf,
+                        }),
+                    ]),
+                    ctx.tuple(vec![
                         ctx.atom_lit(a("parts")),
                         ctx.union(vec![
                             ctx.atom_lit(a("infinity")),
@@ -631,6 +623,14 @@ fn build_split_3(ctx: &TypeCtx) -> Signature {
                                 low: IntBound::Value(0),
                                 high: IntBound::PosInf,
                             }),
+                        ]),
+                    ]),
+                    ctx.tuple(vec![
+                        ctx.atom_lit(a("return")),
+                        ctx.union(vec![
+                            ctx.atom_lit(a("binary")),
+                            ctx.atom_lit(a("iodata")),
+                            ctx.atom_lit(a("list")),
                         ]),
                     ]),
                     ctx.user_type(tr("re", "compile_option", 0), vec![]),

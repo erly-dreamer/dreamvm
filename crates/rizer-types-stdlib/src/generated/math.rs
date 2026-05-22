@@ -26,11 +26,11 @@ fn build_acos_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![ctx.union(vec![
+                ctx.float(),
                 ctx.int_range(IntRange {
                     low: IntBound::NegInf,
                     high: IntBound::PosInf,
                 }),
-                ctx.float(),
             ])],
             ret: ctx.float(),
         }],
@@ -42,11 +42,11 @@ fn build_acosh_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![ctx.union(vec![
+                ctx.float(),
                 ctx.int_range(IntRange {
                     low: IntBound::NegInf,
                     high: IntBound::PosInf,
                 }),
-                ctx.float(),
             ])],
             ret: ctx.float(),
         }],
@@ -58,11 +58,11 @@ fn build_asin_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![ctx.union(vec![
+                ctx.float(),
                 ctx.int_range(IntRange {
                     low: IntBound::NegInf,
                     high: IntBound::PosInf,
                 }),
-                ctx.float(),
             ])],
             ret: ctx.float(),
         }],
@@ -74,11 +74,11 @@ fn build_asinh_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![ctx.union(vec![
+                ctx.float(),
                 ctx.int_range(IntRange {
                     low: IntBound::NegInf,
                     high: IntBound::PosInf,
                 }),
-                ctx.float(),
             ])],
             ret: ctx.float(),
         }],
@@ -90,11 +90,11 @@ fn build_atan_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![ctx.union(vec![
+                ctx.float(),
                 ctx.int_range(IntRange {
                     low: IntBound::NegInf,
                     high: IntBound::PosInf,
                 }),
-                ctx.float(),
             ])],
             ret: ctx.float(),
         }],
@@ -107,18 +107,18 @@ fn build_atan2_2(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![
                 ctx.union(vec![
+                    ctx.float(),
                     ctx.int_range(IntRange {
                         low: IntBound::NegInf,
                         high: IntBound::PosInf,
                     }),
-                    ctx.float(),
                 ]),
                 ctx.union(vec![
+                    ctx.float(),
                     ctx.int_range(IntRange {
                         low: IntBound::NegInf,
                         high: IntBound::PosInf,
                     }),
-                    ctx.float(),
                 ]),
             ],
             ret: ctx.float(),
@@ -131,11 +131,11 @@ fn build_atanh_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![ctx.union(vec![
+                ctx.float(),
                 ctx.int_range(IntRange {
                     low: IntBound::NegInf,
                     high: IntBound::PosInf,
                 }),
-                ctx.float(),
             ])],
             ret: ctx.float(),
         }],
@@ -147,11 +147,11 @@ fn build_ceil_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![ctx.union(vec![
+                ctx.float(),
                 ctx.int_range(IntRange {
                     low: IntBound::NegInf,
                     high: IntBound::PosInf,
                 }),
-                ctx.float(),
             ])],
             ret: ctx.float(),
         }],
@@ -163,11 +163,11 @@ fn build_cos_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![ctx.union(vec![
+                ctx.float(),
                 ctx.int_range(IntRange {
                     low: IntBound::NegInf,
                     high: IntBound::PosInf,
                 }),
-                ctx.float(),
             ])],
             ret: ctx.float(),
         }],
@@ -179,11 +179,11 @@ fn build_cosh_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![ctx.union(vec![
+                ctx.float(),
                 ctx.int_range(IntRange {
                     low: IntBound::NegInf,
                     high: IntBound::PosInf,
                 }),
-                ctx.float(),
             ])],
             ret: ctx.float(),
         }],
@@ -195,11 +195,11 @@ fn build_erf_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![ctx.union(vec![
+                ctx.float(),
                 ctx.int_range(IntRange {
                     low: IntBound::NegInf,
                     high: IntBound::PosInf,
                 }),
-                ctx.float(),
             ])],
             ret: ctx.float(),
         }],
@@ -211,11 +211,11 @@ fn build_erfc_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![ctx.union(vec![
+                ctx.float(),
                 ctx.int_range(IntRange {
                     low: IntBound::NegInf,
                     high: IntBound::PosInf,
                 }),
-                ctx.float(),
             ])],
             ret: ctx.float(),
         }],
@@ -227,11 +227,11 @@ fn build_exp_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![ctx.union(vec![
+                ctx.float(),
                 ctx.int_range(IntRange {
                     low: IntBound::NegInf,
                     high: IntBound::PosInf,
                 }),
-                ctx.float(),
             ])],
             ret: ctx.float(),
         }],
@@ -243,11 +243,11 @@ fn build_floor_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![ctx.union(vec![
+                ctx.float(),
                 ctx.int_range(IntRange {
                     low: IntBound::NegInf,
                     high: IntBound::PosInf,
                 }),
-                ctx.float(),
             ])],
             ret: ctx.float(),
         }],
@@ -260,18 +260,18 @@ fn build_fmod_2(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![
                 ctx.union(vec![
+                    ctx.float(),
                     ctx.int_range(IntRange {
                         low: IntBound::NegInf,
                         high: IntBound::PosInf,
                     }),
-                    ctx.float(),
                 ]),
                 ctx.union(vec![
+                    ctx.float(),
                     ctx.int_range(IntRange {
                         low: IntBound::NegInf,
                         high: IntBound::PosInf,
                     }),
-                    ctx.float(),
                 ]),
             ],
             ret: ctx.float(),
@@ -284,11 +284,11 @@ fn build_log_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![ctx.union(vec![
+                ctx.float(),
                 ctx.int_range(IntRange {
                     low: IntBound::NegInf,
                     high: IntBound::PosInf,
                 }),
-                ctx.float(),
             ])],
             ret: ctx.float(),
         }],
@@ -300,11 +300,11 @@ fn build_log10_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![ctx.union(vec![
+                ctx.float(),
                 ctx.int_range(IntRange {
                     low: IntBound::NegInf,
                     high: IntBound::PosInf,
                 }),
-                ctx.float(),
             ])],
             ret: ctx.float(),
         }],
@@ -316,11 +316,11 @@ fn build_log2_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![ctx.union(vec![
+                ctx.float(),
                 ctx.int_range(IntRange {
                     low: IntBound::NegInf,
                     high: IntBound::PosInf,
                 }),
-                ctx.float(),
             ])],
             ret: ctx.float(),
         }],
@@ -343,18 +343,18 @@ fn build_pow_2(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![
                 ctx.union(vec![
+                    ctx.float(),
                     ctx.int_range(IntRange {
                         low: IntBound::NegInf,
                         high: IntBound::PosInf,
                     }),
-                    ctx.float(),
                 ]),
                 ctx.union(vec![
+                    ctx.float(),
                     ctx.int_range(IntRange {
                         low: IntBound::NegInf,
                         high: IntBound::PosInf,
                     }),
-                    ctx.float(),
                 ]),
             ],
             ret: ctx.float(),
@@ -367,11 +367,11 @@ fn build_sin_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![ctx.union(vec![
+                ctx.float(),
                 ctx.int_range(IntRange {
                     low: IntBound::NegInf,
                     high: IntBound::PosInf,
                 }),
-                ctx.float(),
             ])],
             ret: ctx.float(),
         }],
@@ -383,11 +383,11 @@ fn build_sinh_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![ctx.union(vec![
+                ctx.float(),
                 ctx.int_range(IntRange {
                     low: IntBound::NegInf,
                     high: IntBound::PosInf,
                 }),
-                ctx.float(),
             ])],
             ret: ctx.float(),
         }],
@@ -399,11 +399,11 @@ fn build_sqrt_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![ctx.union(vec![
+                ctx.float(),
                 ctx.int_range(IntRange {
                     low: IntBound::NegInf,
                     high: IntBound::PosInf,
                 }),
-                ctx.float(),
             ])],
             ret: ctx.float(),
         }],
@@ -415,11 +415,11 @@ fn build_tan_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![ctx.union(vec![
+                ctx.float(),
                 ctx.int_range(IntRange {
                     low: IntBound::NegInf,
                     high: IntBound::PosInf,
                 }),
-                ctx.float(),
             ])],
             ret: ctx.float(),
         }],
@@ -431,11 +431,11 @@ fn build_tanh_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![ctx.union(vec![
+                ctx.float(),
                 ctx.int_range(IntRange {
                     low: IntBound::NegInf,
                     high: IntBound::PosInf,
                 }),
-                ctx.float(),
             ])],
             ret: ctx.float(),
         }],

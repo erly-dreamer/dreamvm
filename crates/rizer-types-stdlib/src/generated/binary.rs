@@ -99,11 +99,11 @@ fn build_compile_pattern_1(ctx: &TypeCtx) -> Signature {
             args: vec![ctx.intersection(vec![
                 ctx.negation(ctx.empty_list()),
                 ctx.union(vec![
+                    ctx.intersection(vec![ctx.bitstring(8, 0), ctx.negation(ctx.bitstring(0, 0))]),
                     ctx.proper_list(ctx.intersection(vec![
-                        ctx.negation(ctx.bitstring(0, 0)),
                         ctx.bitstring(8, 0),
+                        ctx.negation(ctx.bitstring(0, 0)),
                     ])),
-                    ctx.intersection(vec![ctx.negation(ctx.bitstring(0, 0)), ctx.bitstring(8, 0)]),
                 ]),
             ])],
             ret: ctx.opaque(tr("binary", "cp", 0), vec![]),
@@ -324,8 +324,8 @@ fn build_match_2(ctx: &TypeCtx) -> Signature {
                         ctx.negation(ctx.empty_list()),
                         ctx.union(vec![
                             ctx.proper_list(ctx.intersection(vec![
-                                ctx.negation(ctx.bitstring(0, 0)),
                                 ctx.bitstring(8, 0),
+                                ctx.negation(ctx.bitstring(0, 0)),
                             ])),
                             ctx.union(vec![
                                 ctx.intersection(vec![
@@ -367,8 +367,8 @@ fn build_match_3(ctx: &TypeCtx) -> Signature {
                         ctx.negation(ctx.empty_list()),
                         ctx.union(vec![
                             ctx.proper_list(ctx.intersection(vec![
-                                ctx.negation(ctx.bitstring(0, 0)),
                                 ctx.bitstring(8, 0),
+                                ctx.negation(ctx.bitstring(0, 0)),
                             ])),
                             ctx.union(vec![
                                 ctx.intersection(vec![
@@ -414,8 +414,8 @@ fn build_matches_2(ctx: &TypeCtx) -> Signature {
                         ctx.negation(ctx.empty_list()),
                         ctx.union(vec![
                             ctx.proper_list(ctx.intersection(vec![
-                                ctx.negation(ctx.bitstring(0, 0)),
                                 ctx.bitstring(8, 0),
+                                ctx.negation(ctx.bitstring(0, 0)),
                             ])),
                             ctx.union(vec![
                                 ctx.intersection(vec![
@@ -454,8 +454,8 @@ fn build_matches_3(ctx: &TypeCtx) -> Signature {
                         ctx.negation(ctx.empty_list()),
                         ctx.union(vec![
                             ctx.proper_list(ctx.intersection(vec![
-                                ctx.negation(ctx.bitstring(0, 0)),
                                 ctx.bitstring(8, 0),
+                                ctx.negation(ctx.bitstring(0, 0)),
                             ])),
                             ctx.union(vec![
                                 ctx.intersection(vec![
@@ -544,8 +544,8 @@ fn build_replace_3(ctx: &TypeCtx) -> Signature {
                         ctx.negation(ctx.empty_list()),
                         ctx.union(vec![
                             ctx.proper_list(ctx.intersection(vec![
-                                ctx.negation(ctx.bitstring(0, 0)),
                                 ctx.bitstring(8, 0),
+                                ctx.negation(ctx.bitstring(0, 0)),
                             ])),
                             ctx.union(vec![
                                 ctx.intersection(vec![
@@ -588,8 +588,8 @@ fn build_replace_4(ctx: &TypeCtx) -> Signature {
                         ctx.negation(ctx.empty_list()),
                         ctx.union(vec![
                             ctx.proper_list(ctx.intersection(vec![
-                                ctx.negation(ctx.bitstring(0, 0)),
                                 ctx.bitstring(8, 0),
+                                ctx.negation(ctx.bitstring(0, 0)),
                             ])),
                             ctx.union(vec![
                                 ctx.intersection(vec![
@@ -614,21 +614,21 @@ fn build_replace_4(ctx: &TypeCtx) -> Signature {
                 ctx.proper_list(ctx.union(vec![
                     ctx.atom_lit(a("global")),
                     ctx.tuple(vec![
-                        ctx.atom_lit(a("scope")),
-                        ctx.user_type(tr("binary", "part", 0), vec![]),
-                    ]),
-                    ctx.tuple(vec![
                         ctx.atom_lit(a("insert_replaced")),
                         ctx.union(vec![
-                            ctx.proper_list(ctx.int_range(IntRange {
-                                low: IntBound::Value(0),
-                                high: IntBound::PosInf,
-                            })),
                             ctx.int_range(IntRange {
                                 low: IntBound::Value(0),
                                 high: IntBound::PosInf,
                             }),
+                            ctx.proper_list(ctx.int_range(IntRange {
+                                low: IntBound::Value(0),
+                                high: IntBound::PosInf,
+                            })),
                         ]),
+                    ]),
+                    ctx.tuple(vec![
+                        ctx.atom_lit(a("scope")),
+                        ctx.user_type(tr("binary", "part", 0), vec![]),
                     ]),
                 ])),
             ],
@@ -652,8 +652,8 @@ fn build_split_2(ctx: &TypeCtx) -> Signature {
                         ctx.negation(ctx.empty_list()),
                         ctx.union(vec![
                             ctx.proper_list(ctx.intersection(vec![
-                                ctx.negation(ctx.bitstring(0, 0)),
                                 ctx.bitstring(8, 0),
+                                ctx.negation(ctx.bitstring(0, 0)),
                             ])),
                             ctx.union(vec![
                                 ctx.intersection(vec![
@@ -692,8 +692,8 @@ fn build_split_3(ctx: &TypeCtx) -> Signature {
                         ctx.negation(ctx.empty_list()),
                         ctx.union(vec![
                             ctx.proper_list(ctx.intersection(vec![
-                                ctx.negation(ctx.bitstring(0, 0)),
                                 ctx.bitstring(8, 0),
+                                ctx.negation(ctx.bitstring(0, 0)),
                             ])),
                             ctx.union(vec![
                                 ctx.intersection(vec![

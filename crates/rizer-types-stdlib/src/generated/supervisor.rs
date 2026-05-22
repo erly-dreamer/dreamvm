@@ -110,13 +110,13 @@ fn build_children_map_2(ctx: &TypeCtx) -> Signature {
             ],
             ret: ctx.union(vec![
                 ctx.tuple(vec![
-                    ctx.atom_lit(a("ok")),
-                    ctx.user_type(tr("supervisor", "children", 0), vec![]),
-                ]),
-                ctx.tuple(vec![
                     ctx.atom_lit(a("error")),
                     ctx.user_type(tr("supervisor", "children", 0), vec![]),
                     ctx.any(),
+                ]),
+                ctx.tuple(vec![
+                    ctx.atom_lit(a("ok")),
+                    ctx.user_type(tr("supervisor", "children", 0), vec![]),
                 ]),
             ]),
         }],
@@ -152,11 +152,11 @@ fn build_code_change_3(ctx: &TypeCtx) -> Signature {
                 ctx.any(),
             ],
             ret: ctx.union(vec![
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.user_type(tr("supervisor", "state", 0), vec![]),
                 ]),
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
             ]),
         }],
     }
@@ -169,14 +169,14 @@ fn build_count_children_1(ctx: &TypeCtx) -> Signature {
             args: vec![ctx.user_type(tr("supervisor", "sup_ref", 0), vec![])],
             ret: ctx.proper_list(ctx.union(vec![
                 ctx.tuple(vec![
-                    ctx.atom_lit(a("specs")),
+                    ctx.atom_lit(a("active")),
                     ctx.int_range(IntRange {
                         low: IntBound::Value(0),
                         high: IntBound::PosInf,
                     }),
                 ]),
                 ctx.tuple(vec![
-                    ctx.atom_lit(a("active")),
+                    ctx.atom_lit(a("specs")),
                     ctx.int_range(IntRange {
                         low: IntBound::Value(0),
                         high: IntBound::PosInf,
@@ -288,8 +288,8 @@ fn build_find_child_and_args_2(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![
                 ctx.union(vec![
-                    ctx.tuple(vec![ctx.atom_lit(a("restarting")), ctx.pid()]),
                     ctx.pid(),
+                    ctx.tuple(vec![ctx.atom_lit(a("restarting")), ctx.pid()]),
                     ctx.user_type(tr("supervisor", "child_id", 0), vec![]),
                 ]),
                 ctx.user_type(tr("supervisor", "state", 0), vec![]),
@@ -311,8 +311,8 @@ fn build_find_child_by_pid_2(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![
                 ctx.union(vec![
-                    ctx.tuple(vec![ctx.atom_lit(a("restarting")), ctx.pid()]),
                     ctx.pid(),
+                    ctx.tuple(vec![ctx.atom_lit(a("restarting")), ctx.pid()]),
                 ]),
                 ctx.user_type(tr("supervisor", "state", 0), vec![]),
             ],
@@ -333,8 +333,8 @@ fn build_find_dynamic_child_2(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![
                 ctx.union(vec![
-                    ctx.tuple(vec![ctx.atom_lit(a("restarting")), ctx.pid()]),
                     ctx.pid(),
+                    ctx.tuple(vec![ctx.atom_lit(a("restarting")), ctx.pid()]),
                     ctx.user_type(tr("supervisor", "child_id", 0), vec![]),
                 ]),
                 ctx.user_type(tr("supervisor", "state", 0), vec![]),
@@ -372,11 +372,11 @@ fn build_get_childspec_2(ctx: &TypeCtx) -> Signature {
                 ]),
             ],
             ret: ctx.union(vec![
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.atom_lit(a("not_found"))]),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.user_type(tr("supervisor", "child_spec", 0), vec![]),
                 ]),
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.atom_lit(a("not_found"))]),
             ]),
         }],
     }
@@ -428,14 +428,14 @@ fn build_handle_cast_2(ctx: &TypeCtx) -> Signature {
             ],
             ret: ctx.union(vec![
                 ctx.tuple(vec![
-                    ctx.atom_lit(a("stop")),
-                    ctx.atom_lit(a("shutdown")),
-                    ctx.user_type(tr("supervisor", "state", 0), vec![]),
-                ]),
-                ctx.tuple(vec![
                     ctx.atom_lit(a("noreply")),
                     ctx.user_type(tr("supervisor", "state", 0), vec![]),
                     ctx.user_type(tr("gen_server", "action", 0), vec![]),
+                ]),
+                ctx.tuple(vec![
+                    ctx.atom_lit(a("stop")),
+                    ctx.atom_lit(a("shutdown")),
+                    ctx.user_type(tr("supervisor", "state", 0), vec![]),
                 ]),
             ]),
         }],
@@ -452,14 +452,14 @@ fn build_handle_info_2(ctx: &TypeCtx) -> Signature {
             ],
             ret: ctx.union(vec![
                 ctx.tuple(vec![
-                    ctx.atom_lit(a("stop")),
-                    ctx.atom_lit(a("shutdown")),
-                    ctx.user_type(tr("supervisor", "state", 0), vec![]),
-                ]),
-                ctx.tuple(vec![
                     ctx.atom_lit(a("noreply")),
                     ctx.user_type(tr("supervisor", "state", 0), vec![]),
                     ctx.user_type(tr("gen_server", "action", 0), vec![]),
+                ]),
+                ctx.tuple(vec![
+                    ctx.atom_lit(a("stop")),
+                    ctx.atom_lit(a("shutdown")),
+                    ctx.user_type(tr("supervisor", "state", 0), vec![]),
                 ]),
             ]),
         }],
@@ -512,15 +512,15 @@ fn build_restart_child_2(ctx: &TypeCtx) -> Signature {
                 ctx.user_type(tr("supervisor", "child_id", 0), vec![]),
             ],
             ret: ctx.union(vec![
-                ctx.tuple(vec![
-                    ctx.atom_lit(a("ok")),
-                    ctx.user_type(tr("supervisor", "child", 0), vec![]),
-                ]),
                 ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.user_type(tr("supervisor", "child", 0), vec![]),
                     ctx.any(),
+                ]),
+                ctx.tuple(vec![
+                    ctx.atom_lit(a("ok")),
+                    ctx.user_type(tr("supervisor", "child", 0), vec![]),
                 ]),
             ]),
         }],
@@ -692,6 +692,7 @@ fn build_which_child_2(ctx: &TypeCtx) -> Signature {
                 ]),
             ],
             ret: ctx.union(vec![
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.atom_lit(a("not_found"))]),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.tuple(vec![
@@ -707,7 +708,6 @@ fn build_which_child_2(ctx: &TypeCtx) -> Signature {
                         ctx.user_type(tr("supervisor", "modules", 0), vec![]),
                     ]),
                 ]),
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.atom_lit(a("not_found"))]),
             ]),
         }],
     }

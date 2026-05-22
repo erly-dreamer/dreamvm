@@ -137,18 +137,6 @@ fn build_dm_1(ctx: &TypeCtx) -> Signature {
                     high: IntBound::Value(0),
                 }),
                 ctx.int_range(IntRange {
-                    low: IntBound::Value(31),
-                    high: IntBound::Value(31),
-                }),
-                ctx.int_range(IntRange {
-                    low: IntBound::Value(59),
-                    high: IntBound::Value(59),
-                }),
-                ctx.int_range(IntRange {
-                    low: IntBound::Value(90),
-                    high: IntBound::Value(90),
-                }),
-                ctx.int_range(IntRange {
                     low: IntBound::Value(120),
                     high: IntBound::Value(120),
                 }),
@@ -177,8 +165,20 @@ fn build_dm_1(ctx: &TypeCtx) -> Signature {
                     high: IntBound::Value(304),
                 }),
                 ctx.int_range(IntRange {
+                    low: IntBound::Value(31),
+                    high: IntBound::Value(31),
+                }),
+                ctx.int_range(IntRange {
                     low: IntBound::Value(334),
                     high: IntBound::Value(334),
+                }),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(59),
+                    high: IntBound::Value(59),
+                }),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(90),
+                    high: IntBound::Value(90),
                 }),
             ]),
         }],
@@ -547,12 +547,12 @@ fn build_system_time_to_rfc3339_2(ctx: &TypeCtx) -> Signature {
                 }),
                 ctx.proper_list(ctx.union(vec![
                     ctx.tuple(vec![
-                        ctx.atom_lit(a("unit")),
-                        ctx.user_type(tr("calendar", "rfc3339_time_unit", 0), vec![]),
-                    ]),
-                    ctx.tuple(vec![
                         ctx.atom_lit(a("offset")),
                         ctx.user_type(tr("calendar", "offset", 0), vec![]),
+                    ]),
+                    ctx.tuple(vec![
+                        ctx.atom_lit(a("return")),
+                        ctx.union(vec![ctx.atom_lit(a("binary")), ctx.atom_lit(a("string"))]),
                     ]),
                     ctx.tuple(vec![
                         ctx.atom_lit(a("time_designator")),
@@ -562,8 +562,8 @@ fn build_system_time_to_rfc3339_2(ctx: &TypeCtx) -> Signature {
                         }),
                     ]),
                     ctx.tuple(vec![
-                        ctx.atom_lit(a("return")),
-                        ctx.union(vec![ctx.atom_lit(a("binary")), ctx.atom_lit(a("string"))]),
+                        ctx.atom_lit(a("unit")),
+                        ctx.user_type(tr("calendar", "rfc3339_time_unit", 0), vec![]),
                     ]),
                 ])),
             ],

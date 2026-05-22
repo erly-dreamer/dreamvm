@@ -293,11 +293,11 @@ fn build_update_counter_3(ctx: &TypeCtx) -> Signature {
             args: vec![
                 ctx.param(3),
                 ctx.union(vec![
+                    ctx.float(),
                     ctx.int_range(IntRange {
                         low: IntBound::NegInf,
                         high: IntBound::PosInf,
                     }),
-                    ctx.float(),
                 ]),
                 ctx.opaque(tr("dict", "dict", 2), vec![ctx.param(3), ctx.param(4)]),
             ],

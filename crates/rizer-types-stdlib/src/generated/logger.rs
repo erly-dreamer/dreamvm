@@ -533,16 +533,8 @@ fn build_get_config_0(ctx: &TypeCtx) -> Signature {
                 required: vec![],
                 optional: vec![
                     (
-                        ctx.atom_lit(a("primary")),
-                        ctx.user_type(tr("logger", "primary_config", 0), vec![]),
-                    ),
-                    (
                         ctx.atom_lit(a("handlers")),
                         ctx.proper_list(ctx.user_type(tr("logger_handler", "config", 0), vec![])),
-                    ),
-                    (
-                        ctx.atom_lit(a("proxy")),
-                        ctx.user_type(tr("logger", "olp_config", 0), vec![]),
                     ),
                     (
                         ctx.atom_lit(a("module_levels")),
@@ -554,6 +546,14 @@ fn build_get_config_0(ctx: &TypeCtx) -> Signature {
                                 ctx.user_type(tr("logger", "level", 0), vec![]),
                             ]),
                         ])),
+                    ),
+                    (
+                        ctx.atom_lit(a("primary")),
+                        ctx.user_type(tr("logger", "primary_config", 0), vec![]),
+                    ),
+                    (
+                        ctx.atom_lit(a("proxy")),
+                        ctx.user_type(tr("logger", "olp_config", 0), vec![]),
                     ),
                 ],
                 rest: None,
@@ -578,11 +578,11 @@ fn build_get_handler_config_1(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![ctx.user_type(tr("logger_handler", "id", 0), vec![])],
             ret: ctx.union(vec![
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.user_type(tr("logger_handler", "config", 0), vec![]),
                 ]),
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
             ]),
         }],
     }
@@ -612,11 +612,11 @@ fn build_get_logger_type_1(ctx: &TypeCtx) -> Signature {
                     ctx.tuple(vec![
                         ctx.atom_lit(a("file")),
                         ctx.user_type(tr("file", "name_all", 0), vec![]),
+                        ctx.proper_list(ctx.user_type(tr("file", "mode", 0), vec![])),
                     ]),
                     ctx.tuple(vec![
                         ctx.atom_lit(a("file")),
                         ctx.user_type(tr("file", "name_all", 0), vec![]),
-                        ctx.proper_list(ctx.user_type(tr("file", "mode", 0), vec![])),
                     ]),
                 ]),
             ]),
@@ -645,7 +645,7 @@ fn build_get_module_level_0(ctx: &TypeCtx) -> Signature {
 fn build_get_module_level_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.union(vec![ctx.proper_list(ctx.atom_any()), ctx.atom_any()])],
+            args: vec![ctx.union(vec![ctx.atom_any(), ctx.proper_list(ctx.atom_any())])],
             ret: ctx.proper_list(ctx.tuple(vec![
                 ctx.atom_any(),
                 ctx.union(vec![

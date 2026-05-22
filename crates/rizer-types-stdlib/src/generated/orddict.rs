@@ -365,11 +365,11 @@ fn build_update_counter_3(ctx: &TypeCtx) -> Signature {
             args: vec![
                 ctx.param(3),
                 ctx.union(vec![
+                    ctx.float(),
                     ctx.int_range(IntRange {
                         low: IntBound::NegInf,
                         high: IntBound::PosInf,
                     }),
-                    ctx.float(),
                 ]),
                 ctx.user_type(
                     tr("orddict", "orddict", 2),

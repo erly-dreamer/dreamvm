@@ -27,8 +27,8 @@ fn build_ensure_all_started_1(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![ctx.union(vec![ctx.atom_any(), ctx.proper_list(ctx.atom_any())])],
             ret: ctx.union(vec![
-                ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.proper_list(ctx.atom_any())]),
                 ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
+                ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.proper_list(ctx.atom_any())]),
             ]),
         }],
     }
@@ -43,11 +43,11 @@ fn build_ensure_all_started_2(ctx: &TypeCtx) -> Signature {
                 ctx.user_type(tr("application", "restart_type", 0), vec![]),
             ],
             ret: ctx.union(vec![
-                ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.proper_list(ctx.atom_any())]),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("error")),
                     ctx.tuple(vec![ctx.atom_any(), ctx.any()]),
                 ]),
+                ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.proper_list(ctx.atom_any())]),
             ]),
         }],
     }
@@ -66,11 +66,11 @@ fn build_ensure_all_started_3(ctx: &TypeCtx) -> Signature {
                 ]),
             ],
             ret: ctx.union(vec![
-                ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.proper_list(ctx.atom_any())]),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("error")),
                     ctx.tuple(vec![ctx.atom_any(), ctx.any()]),
                 ]),
+                ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.proper_list(ctx.atom_any())]),
             ]),
         }],
     }
@@ -131,6 +131,7 @@ fn build_get_all_key_0(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![],
             ret: ctx.union(vec![
+                ctx.empty_list(),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.intersection(vec![
@@ -138,7 +139,6 @@ fn build_get_all_key_0(ctx: &TypeCtx) -> Signature {
                         ctx.proper_list(ctx.tuple(vec![ctx.atom_any(), ctx.any()])),
                     ]),
                 ]),
-                ctx.empty_list(),
             ]),
         }],
     }
@@ -303,6 +303,10 @@ fn build_load_2(ctx: &TypeCtx) -> Signature {
                     ctx.atom_lit(a("default")),
                     ctx.tuple(vec![
                         ctx.atom_any(),
+                        ctx.int_range(IntRange {
+                            low: IntBound::Value(1),
+                            high: IntBound::PosInf,
+                        }),
                         ctx.proper_list(ctx.union(vec![
                             ctx.atom_any(),
                             ctx.user_type(tr("application", "tuple_of", 1), vec![ctx.atom_any()]),
@@ -310,10 +314,6 @@ fn build_load_2(ctx: &TypeCtx) -> Signature {
                     ]),
                     ctx.tuple(vec![
                         ctx.atom_any(),
-                        ctx.int_range(IntRange {
-                            low: IntBound::Value(1),
-                            high: IntBound::PosInf,
-                        }),
                         ctx.proper_list(ctx.union(vec![
                             ctx.atom_any(),
                             ctx.user_type(tr("application", "tuple_of", 1), vec![ctx.atom_any()]),
@@ -389,6 +389,10 @@ fn build_set_env_2(ctx: &TypeCtx) -> Signature {
                 ])),
                 ctx.proper_list(ctx.union(vec![
                     ctx.tuple(vec![
+                        ctx.atom_lit(a("persistent")),
+                        ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
+                    ]),
+                    ctx.tuple(vec![
                         ctx.atom_lit(a("timeout")),
                         ctx.union(vec![
                             ctx.atom_lit(a("infinity")),
@@ -397,10 +401,6 @@ fn build_set_env_2(ctx: &TypeCtx) -> Signature {
                                 high: IntBound::PosInf,
                             }),
                         ]),
-                    ]),
-                    ctx.tuple(vec![
-                        ctx.atom_lit(a("persistent")),
-                        ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
                     ]),
                 ])),
             ],
@@ -429,6 +429,10 @@ fn build_set_env_4(ctx: &TypeCtx) -> Signature {
                 ctx.any(),
                 ctx.proper_list(ctx.union(vec![
                     ctx.tuple(vec![
+                        ctx.atom_lit(a("persistent")),
+                        ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
+                    ]),
+                    ctx.tuple(vec![
                         ctx.atom_lit(a("timeout")),
                         ctx.union(vec![
                             ctx.atom_lit(a("infinity")),
@@ -437,10 +441,6 @@ fn build_set_env_4(ctx: &TypeCtx) -> Signature {
                                 high: IntBound::PosInf,
                             }),
                         ]),
-                    ]),
-                    ctx.tuple(vec![
-                        ctx.atom_lit(a("persistent")),
-                        ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
                     ]),
                 ])),
             ],
@@ -582,6 +582,10 @@ fn build_unset_env_3(ctx: &TypeCtx) -> Signature {
                 ctx.atom_any(),
                 ctx.proper_list(ctx.union(vec![
                     ctx.tuple(vec![
+                        ctx.atom_lit(a("persistent")),
+                        ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
+                    ]),
+                    ctx.tuple(vec![
                         ctx.atom_lit(a("timeout")),
                         ctx.union(vec![
                             ctx.atom_lit(a("infinity")),
@@ -590,10 +594,6 @@ fn build_unset_env_3(ctx: &TypeCtx) -> Signature {
                                 high: IntBound::PosInf,
                             }),
                         ]),
-                    ]),
-                    ctx.tuple(vec![
-                        ctx.atom_lit(a("persistent")),
-                        ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
                     ]),
                 ])),
             ],

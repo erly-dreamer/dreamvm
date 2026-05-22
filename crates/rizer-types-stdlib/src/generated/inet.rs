@@ -58,12 +58,12 @@ fn build_fdopen_6(ctx: &TypeCtx) -> Signature {
             ],
             ret: ctx.union(vec![
                 ctx.tuple(vec![
-                    ctx.atom_lit(a("ok")),
-                    ctx.user_type(tr("inet", "socket", 0), vec![]),
-                ]),
-                ctx.tuple(vec![
                     ctx.atom_lit(a("error")),
                     ctx.user_type(tr("inet", "posix", 0), vec![]),
+                ]),
+                ctx.tuple(vec![
+                    ctx.atom_lit(a("ok")),
+                    ctx.user_type(tr("inet", "socket", 0), vec![]),
                 ]),
             ]),
         }],
@@ -92,8 +92,8 @@ fn build_get_rc_0(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![],
             ret: ctx.proper_list(ctx.union(vec![
-                ctx.tuple(vec![ctx.atom_any(), ctx.any()]),
                 ctx.tuple(vec![ctx.atom_any(), ctx.any(), ctx.any()]),
+                ctx.tuple(vec![ctx.atom_any(), ctx.any()]),
             ])),
         }],
     }
@@ -112,12 +112,12 @@ fn build_getaddr_2(ctx: &TypeCtx) -> Signature {
             ],
             ret: ctx.union(vec![
                 ctx.tuple(vec![
-                    ctx.atom_lit(a("ok")),
-                    ctx.user_type(tr("inet", "ip_address", 0), vec![]),
-                ]),
-                ctx.tuple(vec![
                     ctx.atom_lit(a("error")),
                     ctx.user_type(tr("inet", "posix", 0), vec![]),
+                ]),
+                ctx.tuple(vec![
+                    ctx.atom_lit(a("ok")),
+                    ctx.user_type(tr("inet", "ip_address", 0), vec![]),
                 ]),
             ]),
         }],
@@ -144,12 +144,12 @@ fn build_getaddr_3(ctx: &TypeCtx) -> Signature {
             ],
             ret: ctx.union(vec![
                 ctx.tuple(vec![
-                    ctx.atom_lit(a("ok")),
-                    ctx.user_type(tr("inet", "ip_address", 0), vec![]),
-                ]),
-                ctx.tuple(vec![
                     ctx.atom_lit(a("error")),
                     ctx.user_type(tr("inet", "posix", 0), vec![]),
+                ]),
+                ctx.tuple(vec![
+                    ctx.atom_lit(a("ok")),
+                    ctx.user_type(tr("inet", "ip_address", 0), vec![]),
                 ]),
             ]),
         }],
@@ -169,12 +169,12 @@ fn build_getaddrs_2(ctx: &TypeCtx) -> Signature {
             ],
             ret: ctx.union(vec![
                 ctx.tuple(vec![
-                    ctx.atom_lit(a("ok")),
-                    ctx.proper_list(ctx.user_type(tr("inet", "ip_address", 0), vec![])),
-                ]),
-                ctx.tuple(vec![
                     ctx.atom_lit(a("error")),
                     ctx.user_type(tr("inet", "posix", 0), vec![]),
+                ]),
+                ctx.tuple(vec![
+                    ctx.atom_lit(a("ok")),
+                    ctx.proper_list(ctx.user_type(tr("inet", "ip_address", 0), vec![])),
                 ]),
             ]),
         }],
@@ -205,12 +205,12 @@ fn build_getaddrs_3(ctx: &TypeCtx) -> Signature {
             ],
             ret: ctx.union(vec![
                 ctx.tuple(vec![
-                    ctx.atom_lit(a("ok")),
-                    ctx.proper_list(ctx.user_type(tr("inet", "ip_address", 0), vec![])),
-                ]),
-                ctx.tuple(vec![
                     ctx.atom_lit(a("error")),
                     ctx.user_type(tr("inet", "posix", 0), vec![]),
+                ]),
+                ctx.tuple(vec![
+                    ctx.atom_lit(a("ok")),
+                    ctx.proper_list(ctx.user_type(tr("inet", "ip_address", 0), vec![])),
                 ]),
             ]),
         }],
@@ -224,15 +224,15 @@ fn build_getfd_1(ctx: &TypeCtx) -> Signature {
             args: vec![ctx.user_type(tr("inet", "socket", 0), vec![])],
             ret: ctx.union(vec![
                 ctx.tuple(vec![
+                    ctx.atom_lit(a("error")),
+                    ctx.user_type(tr("inet", "posix", 0), vec![]),
+                ]),
+                ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.int_range(IntRange {
                         low: IntBound::Value(0),
                         high: IntBound::PosInf,
                     }),
-                ]),
-                ctx.tuple(vec![
-                    ctx.atom_lit(a("error")),
-                    ctx.user_type(tr("inet", "posix", 0), vec![]),
                 ]),
             ]),
         }],
@@ -252,12 +252,12 @@ fn build_gethostbyaddr_1(ctx: &TypeCtx) -> Signature {
             ])],
             ret: ctx.union(vec![
                 ctx.tuple(vec![
-                    ctx.atom_lit(a("ok")),
-                    ctx.user_type(tr("inet", "hostent", 0), vec![]),
-                ]),
-                ctx.tuple(vec![
                     ctx.atom_lit(a("error")),
                     ctx.user_type(tr("inet", "posix", 0), vec![]),
+                ]),
+                ctx.tuple(vec![
+                    ctx.atom_lit(a("ok")),
+                    ctx.user_type(tr("inet", "hostent", 0), vec![]),
                 ]),
             ]),
         }],
@@ -285,11 +285,11 @@ fn build_gethostbyaddr_2(ctx: &TypeCtx) -> Signature {
                 ]),
             ],
             ret: ctx.union(vec![
-                ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.tuple_any()]),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("error")),
                     ctx.user_type(tr("inet", "posix", 0), vec![]),
                 ]),
+                ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.tuple_any()]),
             ]),
         }],
     }
@@ -302,12 +302,12 @@ fn build_gethostbyname_1(ctx: &TypeCtx) -> Signature {
             args: vec![ctx.user_type(tr("inet", "hostname", 0), vec![])],
             ret: ctx.union(vec![
                 ctx.tuple(vec![
-                    ctx.atom_lit(a("ok")),
-                    ctx.user_type(tr("inet", "hostent", 0), vec![]),
-                ]),
-                ctx.tuple(vec![
                     ctx.atom_lit(a("error")),
                     ctx.user_type(tr("inet", "posix", 0), vec![]),
+                ]),
+                ctx.tuple(vec![
+                    ctx.atom_lit(a("ok")),
+                    ctx.user_type(tr("inet", "hostent", 0), vec![]),
                 ]),
             ]),
         }],
@@ -324,12 +324,12 @@ fn build_gethostbyname_2(ctx: &TypeCtx) -> Signature {
             ],
             ret: ctx.union(vec![
                 ctx.tuple(vec![
-                    ctx.atom_lit(a("ok")),
-                    ctx.user_type(tr("inet", "hostent", 0), vec![]),
-                ]),
-                ctx.tuple(vec![
                     ctx.atom_lit(a("error")),
                     ctx.user_type(tr("inet", "posix", 0), vec![]),
+                ]),
+                ctx.tuple(vec![
+                    ctx.atom_lit(a("ok")),
+                    ctx.user_type(tr("inet", "hostent", 0), vec![]),
                 ]),
             ]),
         }],
@@ -352,11 +352,11 @@ fn build_gethostbyname_3(ctx: &TypeCtx) -> Signature {
                 ]),
             ],
             ret: ctx.union(vec![
-                ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.tuple_any()]),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("error")),
                     ctx.user_type(tr("inet", "posix", 0), vec![]),
                 ]),
+                ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.tuple_any()]),
             ]),
         }],
     }
@@ -385,15 +385,15 @@ fn build_gethostname_1(ctx: &TypeCtx) -> Signature {
             args: vec![ctx.user_type(tr("inet", "socket", 0), vec![])],
             ret: ctx.union(vec![
                 ctx.tuple(vec![
+                    ctx.atom_lit(a("error")),
+                    ctx.user_type(tr("inet", "posix", 0), vec![]),
+                ]),
+                ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.proper_list(ctx.int_range(IntRange {
                         low: IntBound::Value(0),
                         high: IntBound::Value(1114111),
                     })),
-                ]),
-                ctx.tuple(vec![
-                    ctx.atom_lit(a("error")),
-                    ctx.user_type(tr("inet", "posix", 0), vec![]),
                 ]),
             ]),
         }],
@@ -407,6 +407,10 @@ fn build_getif_0(ctx: &TypeCtx) -> Signature {
             args: vec![],
             ret: ctx.union(vec![
                 ctx.tuple(vec![
+                    ctx.atom_lit(a("error")),
+                    ctx.user_type(tr("inet", "posix", 0), vec![]),
+                ]),
+                ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.proper_list(ctx.tuple(vec![
                         ctx.user_type(tr("inet", "ip_address", 0), vec![]),
@@ -416,10 +420,6 @@ fn build_getif_0(ctx: &TypeCtx) -> Signature {
                         ]),
                         ctx.user_type(tr("inet", "ip_address", 0), vec![]),
                     ])),
-                ]),
-                ctx.tuple(vec![
-                    ctx.atom_lit(a("error")),
-                    ctx.user_type(tr("inet", "posix", 0), vec![]),
                 ]),
             ]),
         }],
@@ -442,6 +442,10 @@ fn build_getif_1(ctx: &TypeCtx) -> Signature {
             ])],
             ret: ctx.union(vec![
                 ctx.tuple(vec![
+                    ctx.atom_lit(a("error")),
+                    ctx.user_type(tr("inet", "posix", 0), vec![]),
+                ]),
+                ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.proper_list(ctx.tuple(vec![
                         ctx.user_type(tr("inet", "ip_address", 0), vec![]),
@@ -451,10 +455,6 @@ fn build_getif_1(ctx: &TypeCtx) -> Signature {
                         ]),
                         ctx.user_type(tr("inet", "ip_address", 0), vec![]),
                     ])),
-                ]),
-                ctx.tuple(vec![
-                    ctx.atom_lit(a("error")),
-                    ctx.user_type(tr("inet", "posix", 0), vec![]),
                 ]),
             ]),
         }],
@@ -468,6 +468,10 @@ fn build_getifaddrs_0(ctx: &TypeCtx) -> Signature {
             args: vec![],
             ret: ctx.union(vec![
                 ctx.tuple(vec![
+                    ctx.atom_lit(a("error")),
+                    ctx.user_type(tr("inet", "posix", 0), vec![]),
+                ]),
+                ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.proper_list(ctx.tuple(vec![
                         ctx.proper_list(ctx.int_range(IntRange {
@@ -476,10 +480,6 @@ fn build_getifaddrs_0(ctx: &TypeCtx) -> Signature {
                         })),
                         ctx.user_type(tr("inet", "getifaddrs_ifopts", 0), vec![]),
                     ])),
-                ]),
-                ctx.tuple(vec![
-                    ctx.atom_lit(a("error")),
-                    ctx.user_type(tr("inet", "posix", 0), vec![]),
                 ]),
             ]),
         }],
@@ -502,6 +502,10 @@ fn build_getifaddrs_1(ctx: &TypeCtx) -> Signature {
             ])],
             ret: ctx.union(vec![
                 ctx.tuple(vec![
+                    ctx.atom_lit(a("error")),
+                    ctx.user_type(tr("inet", "posix", 0), vec![]),
+                ]),
+                ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.proper_list(ctx.tuple(vec![
                         ctx.proper_list(ctx.int_range(IntRange {
@@ -510,10 +514,6 @@ fn build_getifaddrs_1(ctx: &TypeCtx) -> Signature {
                         })),
                         ctx.user_type(tr("inet", "getifaddrs_ifopts", 0), vec![]),
                     ])),
-                ]),
-                ctx.tuple(vec![
-                    ctx.atom_lit(a("error")),
-                    ctx.user_type(tr("inet", "posix", 0), vec![]),
                 ]),
             ]),
         }],
@@ -527,15 +527,15 @@ fn build_getiflist_0(ctx: &TypeCtx) -> Signature {
             args: vec![],
             ret: ctx.union(vec![
                 ctx.tuple(vec![
+                    ctx.atom_lit(a("error")),
+                    ctx.user_type(tr("inet", "posix", 0), vec![]),
+                ]),
+                ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.proper_list(ctx.proper_list(ctx.int_range(IntRange {
                         low: IntBound::Value(0),
                         high: IntBound::Value(1114111),
                     }))),
-                ]),
-                ctx.tuple(vec![
-                    ctx.atom_lit(a("error")),
-                    ctx.user_type(tr("inet", "posix", 0), vec![]),
                 ]),
             ]),
         }],
@@ -558,15 +558,15 @@ fn build_getiflist_1(ctx: &TypeCtx) -> Signature {
             ])],
             ret: ctx.union(vec![
                 ctx.tuple(vec![
+                    ctx.atom_lit(a("error")),
+                    ctx.user_type(tr("inet", "posix", 0), vec![]),
+                ]),
+                ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.proper_list(ctx.proper_list(ctx.int_range(IntRange {
                         low: IntBound::Value(0),
                         high: IntBound::Value(1114111),
                     }))),
-                ]),
-                ctx.tuple(vec![
-                    ctx.atom_lit(a("error")),
-                    ctx.user_type(tr("inet", "posix", 0), vec![]),
                 ]),
             ]),
         }],
@@ -596,12 +596,12 @@ fn build_getopts_2(ctx: &TypeCtx) -> Signature {
             ],
             ret: ctx.union(vec![
                 ctx.tuple(vec![
-                    ctx.atom_lit(a("ok")),
-                    ctx.proper_list(ctx.user_type(tr("inet", "socket_optval", 0), vec![])),
-                ]),
-                ctx.tuple(vec![
                     ctx.atom_lit(a("error")),
                     ctx.user_type(tr("inet", "posix", 0), vec![]),
+                ]),
+                ctx.tuple(vec![
+                    ctx.atom_lit(a("ok")),
+                    ctx.proper_list(ctx.user_type(tr("inet", "socket_optval", 0), vec![])),
                 ]),
             ]),
         }],
@@ -630,12 +630,12 @@ fn build_getservbyname_2(ctx: &TypeCtx) -> Signature {
             ],
             ret: ctx.union(vec![
                 ctx.tuple(vec![
-                    ctx.atom_lit(a("ok")),
-                    ctx.user_type(tr("inet", "port_number", 0), vec![]),
-                ]),
-                ctx.tuple(vec![
                     ctx.atom_lit(a("error")),
                     ctx.user_type(tr("inet", "posix", 0), vec![]),
+                ]),
+                ctx.tuple(vec![
+                    ctx.atom_lit(a("ok")),
+                    ctx.user_type(tr("inet", "port_number", 0), vec![]),
                 ]),
             ]),
         }],
@@ -658,15 +658,15 @@ fn build_getservbyport_2(ctx: &TypeCtx) -> Signature {
             ],
             ret: ctx.union(vec![
                 ctx.tuple(vec![
+                    ctx.atom_lit(a("error")),
+                    ctx.user_type(tr("inet", "posix", 0), vec![]),
+                ]),
+                ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.proper_list(ctx.int_range(IntRange {
                         low: IntBound::Value(0),
                         high: IntBound::Value(1114111),
                     })),
-                ]),
-                ctx.tuple(vec![
-                    ctx.atom_lit(a("error")),
-                    ctx.user_type(tr("inet", "posix", 0), vec![]),
                 ]),
             ]),
         }],
@@ -680,6 +680,10 @@ fn build_getstat_1(ctx: &TypeCtx) -> Signature {
             args: vec![ctx.user_type(tr("inet", "socket", 0), vec![])],
             ret: ctx.union(vec![
                 ctx.tuple(vec![
+                    ctx.atom_lit(a("error")),
+                    ctx.user_type(tr("inet", "posix", 0), vec![]),
+                ]),
+                ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.proper_list(ctx.tuple(vec![
                         ctx.user_type(tr("inet", "stat_option", 0), vec![]),
@@ -688,10 +692,6 @@ fn build_getstat_1(ctx: &TypeCtx) -> Signature {
                             high: IntBound::PosInf,
                         }),
                     ])),
-                ]),
-                ctx.tuple(vec![
-                    ctx.atom_lit(a("error")),
-                    ctx.user_type(tr("inet", "posix", 0), vec![]),
                 ]),
             ]),
         }],
@@ -708,6 +708,10 @@ fn build_getstat_2(ctx: &TypeCtx) -> Signature {
             ],
             ret: ctx.union(vec![
                 ctx.tuple(vec![
+                    ctx.atom_lit(a("error")),
+                    ctx.user_type(tr("inet", "posix", 0), vec![]),
+                ]),
+                ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.proper_list(ctx.tuple(vec![
                         ctx.user_type(tr("inet", "stat_option", 0), vec![]),
@@ -716,10 +720,6 @@ fn build_getstat_2(ctx: &TypeCtx) -> Signature {
                             high: IntBound::PosInf,
                         }),
                     ])),
-                ]),
-                ctx.tuple(vec![
-                    ctx.atom_lit(a("error")),
-                    ctx.user_type(tr("inet", "posix", 0), vec![]),
                 ]),
             ]),
         }],
@@ -789,12 +789,12 @@ fn build_ifget_2(ctx: &TypeCtx) -> Signature {
             ],
             ret: ctx.union(vec![
                 ctx.tuple(vec![
-                    ctx.atom_lit(a("ok")),
-                    ctx.proper_list(ctx.user_type(tr("inet", "if_getopt_result", 0), vec![])),
-                ]),
-                ctx.tuple(vec![
                     ctx.atom_lit(a("error")),
                     ctx.user_type(tr("inet", "posix", 0), vec![]),
+                ]),
+                ctx.tuple(vec![
+                    ctx.atom_lit(a("ok")),
+                    ctx.proper_list(ctx.user_type(tr("inet", "if_getopt_result", 0), vec![])),
                 ]),
             ]),
         }],
@@ -818,12 +818,12 @@ fn build_ifget_3(ctx: &TypeCtx) -> Signature {
             ],
             ret: ctx.union(vec![
                 ctx.tuple(vec![
-                    ctx.atom_lit(a("ok")),
-                    ctx.proper_list(ctx.user_type(tr("inet", "if_getopt_result", 0), vec![])),
-                ]),
-                ctx.tuple(vec![
                     ctx.atom_lit(a("error")),
                     ctx.user_type(tr("inet", "posix", 0), vec![]),
+                ]),
+                ctx.tuple(vec![
+                    ctx.atom_lit(a("ok")),
+                    ctx.proper_list(ctx.user_type(tr("inet", "if_getopt_result", 0), vec![])),
                 ]),
             ]),
         }],
@@ -912,12 +912,12 @@ fn build_ip_1(ctx: &TypeCtx) -> Signature {
             ])],
             ret: ctx.union(vec![
                 ctx.tuple(vec![
-                    ctx.atom_lit(a("ok")),
-                    ctx.user_type(tr("inet", "ip_address", 0), vec![]),
-                ]),
-                ctx.tuple(vec![
                     ctx.atom_lit(a("error")),
                     ctx.user_type(tr("inet", "posix", 0), vec![]),
+                ]),
+                ctx.tuple(vec![
+                    ctx.atom_lit(a("ok")),
+                    ctx.user_type(tr("inet", "ip_address", 0), vec![]),
                 ]),
             ]),
         }],
@@ -980,11 +980,11 @@ fn build_ntoa_1(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![ctx.user_type(tr("inet", "ip_address", 0), vec![])],
             ret: ctx.union(vec![
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.atom_lit(a("einval"))]),
                 ctx.proper_list(ctx.int_range(IntRange {
                     low: IntBound::Value(0),
                     high: IntBound::Value(1114111),
                 })),
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.atom_lit(a("einval"))]),
             ]),
         }],
     }
@@ -1048,11 +1048,11 @@ fn build_open_8(ctx: &TypeCtx) -> Signature {
                 ctx.atom_any(),
             ],
             ret: ctx.union(vec![
-                ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.port()]),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("error")),
                     ctx.user_type(tr("inet", "posix", 0), vec![]),
                 ]),
+                ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.port()]),
             ]),
         }],
     }
@@ -1116,11 +1116,11 @@ fn build_open_bind_8(ctx: &TypeCtx) -> Signature {
                 ctx.atom_any(),
             ],
             ret: ctx.union(vec![
-                ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.port()]),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("error")),
                     ctx.user_type(tr("inet", "posix", 0), vec![]),
                 ]),
+                ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.port()]),
             ]),
         }],
     }
@@ -1135,11 +1135,11 @@ fn build_parse_address_1(ctx: &TypeCtx) -> Signature {
                 high: IntBound::Value(1114111),
             }))],
             ret: ctx.union(vec![
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.atom_lit(a("einval"))]),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.user_type(tr("inet", "ip_address", 0), vec![]),
                 ]),
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.atom_lit(a("einval"))]),
             ]),
         }],
     }
@@ -1158,11 +1158,11 @@ fn build_parse_address_2(ctx: &TypeCtx) -> Signature {
                     ctx.atom_lit(a("inet")),
                 ],
                 ret: ctx.union(vec![
+                    ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.atom_lit(a("einval"))]),
                     ctx.tuple(vec![
                         ctx.atom_lit(a("ok")),
                         ctx.user_type(tr("inet", "ip_address", 0), vec![]),
                     ]),
-                    ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.atom_lit(a("einval"))]),
                 ]),
             },
             SigClause {
@@ -1174,11 +1174,11 @@ fn build_parse_address_2(ctx: &TypeCtx) -> Signature {
                     ctx.atom_lit(a("inet6")),
                 ],
                 ret: ctx.union(vec![
+                    ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.atom_lit(a("einval"))]),
                     ctx.tuple(vec![
                         ctx.atom_lit(a("ok")),
                         ctx.user_type(tr("inet", "ip6_address", 0), vec![]),
                     ]),
-                    ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.atom_lit(a("einval"))]),
                 ]),
             },
         ],
@@ -1194,11 +1194,11 @@ fn build_parse_ipv4_address_1(ctx: &TypeCtx) -> Signature {
                 high: IntBound::Value(1114111),
             }))],
             ret: ctx.union(vec![
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.atom_lit(a("einval"))]),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.user_type(tr("inet", "ip4_address", 0), vec![]),
                 ]),
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.atom_lit(a("einval"))]),
             ]),
         }],
     }
@@ -1213,11 +1213,11 @@ fn build_parse_ipv4strict_address_1(ctx: &TypeCtx) -> Signature {
                 high: IntBound::Value(1114111),
             }))],
             ret: ctx.union(vec![
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.atom_lit(a("einval"))]),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.user_type(tr("inet", "ip4_address", 0), vec![]),
                 ]),
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.atom_lit(a("einval"))]),
             ]),
         }],
     }
@@ -1232,11 +1232,11 @@ fn build_parse_ipv6_address_1(ctx: &TypeCtx) -> Signature {
                 high: IntBound::Value(1114111),
             }))],
             ret: ctx.union(vec![
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.atom_lit(a("einval"))]),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.user_type(tr("inet", "ip6_address", 0), vec![]),
                 ]),
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.atom_lit(a("einval"))]),
             ]),
         }],
     }
@@ -1251,11 +1251,11 @@ fn build_parse_ipv6strict_address_1(ctx: &TypeCtx) -> Signature {
                 high: IntBound::Value(1114111),
             }))],
             ret: ctx.union(vec![
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.atom_lit(a("einval"))]),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.user_type(tr("inet", "ip6_address", 0), vec![]),
                 ]),
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.atom_lit(a("einval"))]),
             ]),
         }],
     }
@@ -1270,11 +1270,11 @@ fn build_parse_strict_address_1(ctx: &TypeCtx) -> Signature {
                 high: IntBound::Value(1114111),
             }))],
             ret: ctx.union(vec![
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.atom_lit(a("einval"))]),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.user_type(tr("inet", "ip_address", 0), vec![]),
                 ]),
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.atom_lit(a("einval"))]),
             ]),
         }],
     }
@@ -1293,11 +1293,11 @@ fn build_parse_strict_address_2(ctx: &TypeCtx) -> Signature {
                     ctx.atom_lit(a("inet")),
                 ],
                 ret: ctx.union(vec![
+                    ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.atom_lit(a("einval"))]),
                     ctx.tuple(vec![
                         ctx.atom_lit(a("ok")),
                         ctx.user_type(tr("inet", "ip_address", 0), vec![]),
                     ]),
-                    ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.atom_lit(a("einval"))]),
                 ]),
             },
             SigClause {
@@ -1309,11 +1309,11 @@ fn build_parse_strict_address_2(ctx: &TypeCtx) -> Signature {
                     ctx.atom_lit(a("inet6")),
                 ],
                 ret: ctx.union(vec![
+                    ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.atom_lit(a("einval"))]),
                     ctx.tuple(vec![
                         ctx.atom_lit(a("ok")),
                         ctx.user_type(tr("inet", "ip6_address", 0), vec![]),
                     ]),
-                    ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.atom_lit(a("einval"))]),
                 ]),
             },
         ],
@@ -1327,6 +1327,10 @@ fn build_peername_1(ctx: &TypeCtx) -> Signature {
             args: vec![ctx.user_type(tr("inet", "socket", 0), vec![])],
             ret: ctx.union(vec![
                 ctx.tuple(vec![
+                    ctx.atom_lit(a("error")),
+                    ctx.user_type(tr("inet", "posix", 0), vec![]),
+                ]),
+                ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.union(vec![
                         ctx.tuple(vec![
@@ -1335,10 +1339,6 @@ fn build_peername_1(ctx: &TypeCtx) -> Signature {
                         ]),
                         ctx.user_type(tr("inet", "returned_non_ip_address", 0), vec![]),
                     ]),
-                ]),
-                ctx.tuple(vec![
-                    ctx.atom_lit(a("error")),
-                    ctx.user_type(tr("inet", "posix", 0), vec![]),
                 ]),
             ]),
         }],
@@ -1352,6 +1352,10 @@ fn build_peernames_1(ctx: &TypeCtx) -> Signature {
             args: vec![ctx.user_type(tr("inet", "socket", 0), vec![])],
             ret: ctx.union(vec![
                 ctx.tuple(vec![
+                    ctx.atom_lit(a("error")),
+                    ctx.user_type(tr("inet", "posix", 0), vec![]),
+                ]),
+                ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.proper_list(ctx.union(vec![
                         ctx.tuple(vec![
@@ -1360,10 +1364,6 @@ fn build_peernames_1(ctx: &TypeCtx) -> Signature {
                         ]),
                         ctx.user_type(tr("inet", "returned_non_ip_address", 0), vec![]),
                     ])),
-                ]),
-                ctx.tuple(vec![
-                    ctx.atom_lit(a("error")),
-                    ctx.user_type(tr("inet", "posix", 0), vec![]),
                 ]),
             ]),
         }],
@@ -1383,6 +1383,10 @@ fn build_peernames_2(ctx: &TypeCtx) -> Signature {
             ],
             ret: ctx.union(vec![
                 ctx.tuple(vec![
+                    ctx.atom_lit(a("error")),
+                    ctx.user_type(tr("inet", "posix", 0), vec![]),
+                ]),
+                ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.proper_list(ctx.tuple(vec![
                         ctx.user_type(tr("inet", "ip_address", 0), vec![]),
@@ -1391,10 +1395,6 @@ fn build_peernames_2(ctx: &TypeCtx) -> Signature {
                             high: IntBound::PosInf,
                         }),
                     ])),
-                ]),
-                ctx.tuple(vec![
-                    ctx.atom_lit(a("error")),
-                    ctx.user_type(tr("inet", "posix", 0), vec![]),
                 ]),
             ]),
         }],
@@ -1407,11 +1407,11 @@ fn build_port_1(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![ctx.user_type(tr("inet", "socket", 0), vec![])],
             ret: ctx.union(vec![
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
                 ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.user_type(tr("inet", "port_number", 0), vec![]),
                 ]),
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.any()]),
             ]),
         }],
     }
@@ -1524,6 +1524,10 @@ fn build_sockname_1(ctx: &TypeCtx) -> Signature {
             args: vec![ctx.user_type(tr("inet", "socket", 0), vec![])],
             ret: ctx.union(vec![
                 ctx.tuple(vec![
+                    ctx.atom_lit(a("error")),
+                    ctx.user_type(tr("inet", "posix", 0), vec![]),
+                ]),
+                ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.union(vec![
                         ctx.tuple(vec![
@@ -1532,10 +1536,6 @@ fn build_sockname_1(ctx: &TypeCtx) -> Signature {
                         ]),
                         ctx.user_type(tr("inet", "returned_non_ip_address", 0), vec![]),
                     ]),
-                ]),
-                ctx.tuple(vec![
-                    ctx.atom_lit(a("error")),
-                    ctx.user_type(tr("inet", "posix", 0), vec![]),
                 ]),
             ]),
         }],
@@ -1549,6 +1549,10 @@ fn build_socknames_1(ctx: &TypeCtx) -> Signature {
             args: vec![ctx.user_type(tr("inet", "socket", 0), vec![])],
             ret: ctx.union(vec![
                 ctx.tuple(vec![
+                    ctx.atom_lit(a("error")),
+                    ctx.user_type(tr("inet", "posix", 0), vec![]),
+                ]),
+                ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.proper_list(ctx.union(vec![
                         ctx.tuple(vec![
@@ -1557,10 +1561,6 @@ fn build_socknames_1(ctx: &TypeCtx) -> Signature {
                         ]),
                         ctx.user_type(tr("inet", "returned_non_ip_address", 0), vec![]),
                     ])),
-                ]),
-                ctx.tuple(vec![
-                    ctx.atom_lit(a("error")),
-                    ctx.user_type(tr("inet", "posix", 0), vec![]),
                 ]),
             ]),
         }],
@@ -1580,6 +1580,10 @@ fn build_socknames_2(ctx: &TypeCtx) -> Signature {
             ],
             ret: ctx.union(vec![
                 ctx.tuple(vec![
+                    ctx.atom_lit(a("error")),
+                    ctx.user_type(tr("inet", "posix", 0), vec![]),
+                ]),
+                ctx.tuple(vec![
                     ctx.atom_lit(a("ok")),
                     ctx.proper_list(ctx.tuple(vec![
                         ctx.user_type(tr("inet", "ip_address", 0), vec![]),
@@ -1588,10 +1592,6 @@ fn build_socknames_2(ctx: &TypeCtx) -> Signature {
                             high: IntBound::PosInf,
                         }),
                     ])),
-                ]),
-                ctx.tuple(vec![
-                    ctx.atom_lit(a("error")),
-                    ctx.user_type(tr("inet", "posix", 0), vec![]),
                 ]),
             ]),
         }],

@@ -79,11 +79,11 @@ fn build_concat_1(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![ctx.proper_list(ctx.union(vec![
                 ctx.atom_any(),
+                ctx.float(),
                 ctx.int_range(IntRange {
                     low: IntBound::NegInf,
                     high: IntBound::PosInf,
                 }),
-                ctx.float(),
                 ctx.proper_list(ctx.int_range(IntRange {
                     low: IntBound::Value(0),
                     high: IntBound::Value(1114111),
@@ -1066,18 +1066,18 @@ fn build_sum_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![ctx.proper_list(ctx.union(vec![
+                ctx.float(),
                 ctx.int_range(IntRange {
                     low: IntBound::NegInf,
                     high: IntBound::PosInf,
                 }),
-                ctx.float(),
             ]))],
             ret: ctx.union(vec![
+                ctx.float(),
                 ctx.int_range(IntRange {
                     low: IntBound::NegInf,
                     high: IntBound::PosInf,
                 }),
-                ctx.float(),
             ]),
         }],
     }

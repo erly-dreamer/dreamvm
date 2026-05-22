@@ -147,6 +147,7 @@ fn build_exro928_seed_1(ctx: &TypeCtx) -> Signature {
                     low: IntBound::NegInf,
                     high: IntBound::PosInf,
                 }),
+                ctx.proper_list(ctx.user_type(tr("rand", "uint58", 0), vec![])),
                 ctx.tuple(vec![
                     ctx.int_range(IntRange {
                         low: IntBound::NegInf,
@@ -161,7 +162,6 @@ fn build_exro928_seed_1(ctx: &TypeCtx) -> Signature {
                         high: IntBound::PosInf,
                     }),
                 ]),
-                ctx.proper_list(ctx.user_type(tr("rand", "uint58", 0), vec![])),
             ])],
             ret: ctx.opaque(tr("rand", "exro928_state", 0), vec![]),
         }],
@@ -406,18 +406,18 @@ fn build_normal_2(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![
                 ctx.union(vec![
+                    ctx.float(),
                     ctx.int_range(IntRange {
                         low: IntBound::NegInf,
                         high: IntBound::PosInf,
                     }),
-                    ctx.float(),
                 ]),
                 ctx.union(vec![
+                    ctx.float(),
                     ctx.int_range(IntRange {
                         low: IntBound::NegInf,
                         high: IntBound::PosInf,
                     }),
-                    ctx.float(),
                 ]),
             ],
             ret: ctx.float(),
@@ -444,18 +444,18 @@ fn build_normal_s_3(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![
                 ctx.union(vec![
+                    ctx.float(),
                     ctx.int_range(IntRange {
                         low: IntBound::NegInf,
                         high: IntBound::PosInf,
                     }),
-                    ctx.float(),
                 ]),
                 ctx.union(vec![
+                    ctx.float(),
                     ctx.int_range(IntRange {
                         low: IntBound::NegInf,
                         high: IntBound::PosInf,
                     }),
-                    ctx.float(),
                 ]),
                 ctx.user_type(tr("rand", "state", 0), vec![]),
             ],

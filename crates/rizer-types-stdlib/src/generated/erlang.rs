@@ -862,8 +862,8 @@ fn build_cancel_timer_2(ctx: &TypeCtx) -> Signature {
                 ])),
             ],
             ret: ctx.union(vec![
-                ctx.atom_lit(a("ok")),
                 ctx.atom_lit(a("false")),
+                ctx.atom_lit(a("ok")),
                 ctx.int_range(IntRange {
                     low: IntBound::Value(0),
                     high: IntBound::PosInf,
@@ -915,18 +915,18 @@ fn build_check_process_code_3(ctx: &TypeCtx) -> Signature {
                 ctx.user_type(tr("erlang", "module", 0), vec![]),
                 ctx.proper_list(ctx.union(vec![
                     ctx.tuple(vec![
-                        ctx.atom_lit(a("async")),
-                        ctx.user_type(tr("erlang", "term", 0), vec![]),
-                    ]),
-                    ctx.tuple(vec![
                         ctx.atom_lit(a("allow_gc")),
                         ctx.user_type(tr("erlang", "boolean", 0), vec![]),
+                    ]),
+                    ctx.tuple(vec![
+                        ctx.atom_lit(a("async")),
+                        ctx.user_type(tr("erlang", "term", 0), vec![]),
                     ]),
                 ])),
             ],
             ret: ctx.union(vec![
-                ctx.atom_lit(a("async")),
                 ctx.atom_lit(a("aborted")),
+                ctx.atom_lit(a("async")),
                 ctx.user_type(tr("erlang", "boolean", 0), vec![]),
             ]),
         }],
@@ -1058,14 +1058,14 @@ fn build_decode_packet_3(ctx: &TypeCtx) -> Signature {
                 ctx.user_type(tr("erlang", "binary", 0), vec![]),
                 ctx.proper_list(ctx.union(vec![
                     ctx.tuple(vec![
-                        ctx.atom_lit(a("packet_size")),
+                        ctx.atom_lit(a("line_length")),
                         ctx.int_range(IntRange {
                             low: IntBound::Value(0),
                             high: IntBound::PosInf,
                         }),
                     ]),
                     ctx.tuple(vec![
-                        ctx.atom_lit(a("line_length")),
+                        ctx.atom_lit(a("packet_size")),
                         ctx.int_range(IntRange {
                             low: IntBound::Value(0),
                             high: IntBound::PosInf,
@@ -1100,6 +1100,26 @@ fn build_decode_packet_3(ctx: &TypeCtx) -> Signature {
                             ]),
                         ]),
                         ctx.tuple(vec![
+                            ctx.atom_lit(a("http_header")),
+                            ctx.int_range(IntRange {
+                                low: IntBound::NegInf,
+                                high: IntBound::PosInf,
+                            }),
+                            ctx.union(vec![
+                                ctx.atom_any(),
+                                ctx.user_type(tr("erlang", "binary", 0), vec![]),
+                                ctx.user_type(tr("erlang", "string", 0), vec![]),
+                            ]),
+                            ctx.union(vec![
+                                ctx.user_type(tr("erlang", "binary", 0), vec![]),
+                                ctx.user_type(tr("erlang", "string", 0), vec![]),
+                            ]),
+                            ctx.union(vec![
+                                ctx.user_type(tr("erlang", "binary", 0), vec![]),
+                                ctx.user_type(tr("erlang", "string", 0), vec![]),
+                            ]),
+                        ]),
+                        ctx.tuple(vec![
                             ctx.atom_lit(a("http_request")),
                             ctx.union(vec![
                                 ctx.atom_lit(a("DELETE")),
@@ -1122,17 +1142,6 @@ fn build_decode_packet_3(ctx: &TypeCtx) -> Signature {
                                     ]),
                                 ]),
                                 ctx.tuple(vec![
-                                    ctx.atom_lit(a("scheme")),
-                                    ctx.union(vec![
-                                        ctx.user_type(tr("erlang", "binary", 0), vec![]),
-                                        ctx.user_type(tr("erlang", "string", 0), vec![]),
-                                    ]),
-                                    ctx.union(vec![
-                                        ctx.user_type(tr("erlang", "binary", 0), vec![]),
-                                        ctx.user_type(tr("erlang", "string", 0), vec![]),
-                                    ]),
-                                ]),
-                                ctx.tuple(vec![
                                     ctx.atom_lit(a("absoluteURI")),
                                     ctx.union(vec![
                                         ctx.atom_lit(a("http")),
@@ -1145,6 +1154,17 @@ fn build_decode_packet_3(ctx: &TypeCtx) -> Signature {
                                     ctx.union(vec![
                                         ctx.atom_lit(a("undefined")),
                                         ctx.user_type(tr("inet", "port_number", 0), vec![]),
+                                    ]),
+                                    ctx.union(vec![
+                                        ctx.user_type(tr("erlang", "binary", 0), vec![]),
+                                        ctx.user_type(tr("erlang", "string", 0), vec![]),
+                                    ]),
+                                ]),
+                                ctx.tuple(vec![
+                                    ctx.atom_lit(a("scheme")),
+                                    ctx.union(vec![
+                                        ctx.user_type(tr("erlang", "binary", 0), vec![]),
+                                        ctx.user_type(tr("erlang", "string", 0), vec![]),
                                     ]),
                                     ctx.union(vec![
                                         ctx.user_type(tr("erlang", "binary", 0), vec![]),
@@ -1181,26 +1201,6 @@ fn build_decode_packet_3(ctx: &TypeCtx) -> Signature {
                                 low: IntBound::NegInf,
                                 high: IntBound::PosInf,
                             }),
-                            ctx.union(vec![
-                                ctx.user_type(tr("erlang", "binary", 0), vec![]),
-                                ctx.user_type(tr("erlang", "string", 0), vec![]),
-                            ]),
-                        ]),
-                        ctx.tuple(vec![
-                            ctx.atom_lit(a("http_header")),
-                            ctx.int_range(IntRange {
-                                low: IntBound::NegInf,
-                                high: IntBound::PosInf,
-                            }),
-                            ctx.union(vec![
-                                ctx.atom_any(),
-                                ctx.user_type(tr("erlang", "binary", 0), vec![]),
-                                ctx.user_type(tr("erlang", "string", 0), vec![]),
-                            ]),
-                            ctx.union(vec![
-                                ctx.user_type(tr("erlang", "binary", 0), vec![]),
-                                ctx.user_type(tr("erlang", "string", 0), vec![]),
-                            ]),
                             ctx.union(vec![
                                 ctx.user_type(tr("erlang", "binary", 0), vec![]),
                                 ctx.user_type(tr("erlang", "string", 0), vec![]),
@@ -1622,11 +1622,11 @@ fn build_error_3(ctx: &TypeCtx) -> Signature {
                                 ctx.atom_lit(a("cause")),
                                 ctx.user_type(tr("erlang", "term", 0), vec![]),
                             ),
+                            (ctx.atom_lit(a("function")), ctx.atom_any()),
                             (
                                 ctx.atom_lit(a("module")),
                                 ctx.user_type(tr("erlang", "module", 0), vec![]),
                             ),
-                            (ctx.atom_lit(a("function")), ctx.atom_any()),
                         ],
                         rest: None,
                     }),
@@ -1982,12 +1982,12 @@ fn build_garbage_collect_2(ctx: &TypeCtx) -> Signature {
                 ctx.pid(),
                 ctx.proper_list(ctx.union(vec![
                     ctx.tuple(vec![
-                        ctx.atom_lit(a("type")),
-                        ctx.union(vec![ctx.atom_lit(a("major")), ctx.atom_lit(a("minor"))]),
-                    ]),
-                    ctx.tuple(vec![
                         ctx.atom_lit(a("async")),
                         ctx.user_type(tr("erlang", "term", 0), vec![]),
+                    ]),
+                    ctx.tuple(vec![
+                        ctx.atom_lit(a("type")),
+                        ctx.union(vec![ctx.atom_lit(a("major")), ctx.atom_lit(a("minor"))]),
                     ]),
                 ])),
             ],
@@ -2057,7 +2057,7 @@ fn build_get_cookie_0(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![],
-            ret: ctx.union(vec![ctx.atom_lit(a("nocookie")), ctx.atom_any()]),
+            ret: ctx.union(vec![ctx.atom_any(), ctx.atom_lit(a("nocookie"))]),
         }],
     }
 }
@@ -2067,7 +2067,7 @@ fn build_get_cookie_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![ctx.user_type(tr("erlang", "node", 0), vec![])],
-            ret: ctx.union(vec![ctx.atom_lit(a("nocookie")), ctx.atom_any()]),
+            ret: ctx.union(vec![ctx.atom_any(), ctx.atom_lit(a("nocookie"))]),
         }],
     }
 }
@@ -2972,8 +2972,8 @@ fn build_match_spec_test_3(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![
                 ctx.union(vec![
-                    ctx.tuple_any(),
                     ctx.proper_list(ctx.user_type(tr("erlang", "term", 0), vec![])),
+                    ctx.tuple_any(),
                 ]),
                 ctx.user_type(tr("erlang", "term", 0), vec![]),
                 ctx.union(vec![ctx.atom_lit(a("table")), ctx.atom_lit(a("trace"))]),
@@ -3292,6 +3292,11 @@ fn build_nodes_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![ctx.union(vec![
+                ctx.atom_lit(a("connected")),
+                ctx.atom_lit(a("hidden")),
+                ctx.atom_lit(a("known")),
+                ctx.atom_lit(a("this")),
+                ctx.atom_lit(a("visible")),
                 ctx.proper_list(ctx.union(vec![
                     ctx.atom_lit(a("connected")),
                     ctx.atom_lit(a("hidden")),
@@ -3299,11 +3304,6 @@ fn build_nodes_1(ctx: &TypeCtx) -> Signature {
                     ctx.atom_lit(a("this")),
                     ctx.atom_lit(a("visible")),
                 ])),
-                ctx.atom_lit(a("connected")),
-                ctx.atom_lit(a("hidden")),
-                ctx.atom_lit(a("known")),
-                ctx.atom_lit(a("this")),
-                ctx.atom_lit(a("visible")),
             ])],
             ret: ctx.proper_list(ctx.user_type(tr("erlang", "node", 0), vec![])),
         }],
@@ -3316,6 +3316,11 @@ fn build_nodes_2(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![
                 ctx.union(vec![
+                    ctx.atom_lit(a("connected")),
+                    ctx.atom_lit(a("hidden")),
+                    ctx.atom_lit(a("known")),
+                    ctx.atom_lit(a("this")),
+                    ctx.atom_lit(a("visible")),
                     ctx.proper_list(ctx.union(vec![
                         ctx.atom_lit(a("connected")),
                         ctx.atom_lit(a("hidden")),
@@ -3323,11 +3328,6 @@ fn build_nodes_2(ctx: &TypeCtx) -> Signature {
                         ctx.atom_lit(a("this")),
                         ctx.atom_lit(a("visible")),
                     ])),
-                    ctx.atom_lit(a("connected")),
-                    ctx.atom_lit(a("hidden")),
-                    ctx.atom_lit(a("known")),
-                    ctx.atom_lit(a("this")),
-                    ctx.atom_lit(a("visible")),
                 ]),
                 ctx.map_with_shape(MapShape {
                     required: vec![],
@@ -3403,6 +3403,17 @@ fn build_open_port_2(ctx: &TypeCtx) -> Signature {
             args: vec![
                 ctx.union(vec![
                     ctx.tuple(vec![
+                        ctx.atom_lit(a("fd")),
+                        ctx.int_range(IntRange {
+                            low: IntBound::Value(0),
+                            high: IntBound::PosInf,
+                        }),
+                        ctx.int_range(IntRange {
+                            low: IntBound::Value(0),
+                            high: IntBound::PosInf,
+                        }),
+                    ]),
+                    ctx.tuple(vec![
                         ctx.atom_lit(a("spawn")),
                         ctx.union(vec![
                             ctx.user_type(tr("erlang", "binary", 0), vec![]),
@@ -3420,17 +3431,6 @@ fn build_open_port_2(ctx: &TypeCtx) -> Signature {
                         ctx.atom_lit(a("spawn_executable")),
                         ctx.user_type(tr("file", "name_all", 0), vec![]),
                     ]),
-                    ctx.tuple(vec![
-                        ctx.atom_lit(a("fd")),
-                        ctx.int_range(IntRange {
-                            low: IntBound::Value(0),
-                            high: IntBound::PosInf,
-                        }),
-                        ctx.int_range(IntRange {
-                            low: IntBound::Value(0),
-                            high: IntBound::PosInf,
-                        }),
-                    ]),
                 ]),
                 ctx.proper_list(ctx.union(vec![
                     ctx.atom_lit(a("binary")),
@@ -3443,6 +3443,59 @@ fn build_open_port_2(ctx: &TypeCtx) -> Signature {
                     ctx.atom_lit(a("stderr_to_stdout")),
                     ctx.atom_lit(a("stream")),
                     ctx.atom_lit(a("use_stdio")),
+                    ctx.tuple(vec![
+                        ctx.atom_lit(a("arg0")),
+                        ctx.union(vec![
+                            ctx.user_type(tr("erlang", "binary", 0), vec![]),
+                            ctx.user_type(tr("erlang", "string", 0), vec![]),
+                        ]),
+                    ]),
+                    ctx.tuple(vec![
+                        ctx.atom_lit(a("args")),
+                        ctx.proper_list(ctx.union(vec![
+                            ctx.user_type(tr("erlang", "binary", 0), vec![]),
+                            ctx.user_type(tr("erlang", "string", 0), vec![]),
+                        ])),
+                    ]),
+                    ctx.tuple(vec![
+                        ctx.atom_lit(a("busy_limits_msgq")),
+                        ctx.union(vec![
+                            ctx.atom_lit(a("disabled")),
+                            ctx.tuple(vec![
+                                ctx.int_range(IntRange {
+                                    low: IntBound::Value(0),
+                                    high: IntBound::PosInf,
+                                }),
+                                ctx.int_range(IntRange {
+                                    low: IntBound::Value(0),
+                                    high: IntBound::PosInf,
+                                }),
+                            ]),
+                        ]),
+                    ]),
+                    ctx.tuple(vec![
+                        ctx.atom_lit(a("busy_limits_port")),
+                        ctx.union(vec![
+                            ctx.atom_lit(a("disabled")),
+                            ctx.tuple(vec![
+                                ctx.int_range(IntRange {
+                                    low: IntBound::Value(0),
+                                    high: IntBound::PosInf,
+                                }),
+                                ctx.int_range(IntRange {
+                                    low: IntBound::Value(0),
+                                    high: IntBound::PosInf,
+                                }),
+                            ]),
+                        ]),
+                    ]),
+                    ctx.tuple(vec![
+                        ctx.atom_lit(a("cd")),
+                        ctx.union(vec![
+                            ctx.user_type(tr("erlang", "binary", 0), vec![]),
+                            ctx.user_type(tr("erlang", "string", 0), vec![]),
+                        ]),
+                    ]),
                     ctx.tuple(vec![
                         ctx.atom_lit(a("env")),
                         ctx.proper_list(ctx.tuple(vec![
@@ -3479,61 +3532,8 @@ fn build_open_port_2(ctx: &TypeCtx) -> Signature {
                         ]),
                     ]),
                     ctx.tuple(vec![
-                        ctx.atom_lit(a("cd")),
-                        ctx.union(vec![
-                            ctx.user_type(tr("erlang", "binary", 0), vec![]),
-                            ctx.user_type(tr("erlang", "string", 0), vec![]),
-                        ]),
-                    ]),
-                    ctx.tuple(vec![
-                        ctx.atom_lit(a("args")),
-                        ctx.proper_list(ctx.union(vec![
-                            ctx.user_type(tr("erlang", "binary", 0), vec![]),
-                            ctx.user_type(tr("erlang", "string", 0), vec![]),
-                        ])),
-                    ]),
-                    ctx.tuple(vec![
-                        ctx.atom_lit(a("arg0")),
-                        ctx.union(vec![
-                            ctx.user_type(tr("erlang", "binary", 0), vec![]),
-                            ctx.user_type(tr("erlang", "string", 0), vec![]),
-                        ]),
-                    ]),
-                    ctx.tuple(vec![
                         ctx.atom_lit(a("parallelism")),
                         ctx.user_type(tr("erlang", "boolean", 0), vec![]),
-                    ]),
-                    ctx.tuple(vec![
-                        ctx.atom_lit(a("busy_limits_port")),
-                        ctx.union(vec![
-                            ctx.atom_lit(a("disabled")),
-                            ctx.tuple(vec![
-                                ctx.int_range(IntRange {
-                                    low: IntBound::Value(0),
-                                    high: IntBound::PosInf,
-                                }),
-                                ctx.int_range(IntRange {
-                                    low: IntBound::Value(0),
-                                    high: IntBound::PosInf,
-                                }),
-                            ]),
-                        ]),
-                    ]),
-                    ctx.tuple(vec![
-                        ctx.atom_lit(a("busy_limits_msgq")),
-                        ctx.union(vec![
-                            ctx.atom_lit(a("disabled")),
-                            ctx.tuple(vec![
-                                ctx.int_range(IntRange {
-                                    low: IntBound::Value(0),
-                                    high: IntBound::PosInf,
-                                }),
-                                ctx.int_range(IntRange {
-                                    low: IntBound::Value(0),
-                                    high: IntBound::PosInf,
-                                }),
-                            ]),
-                        ]),
                     ]),
                 ])),
             ],
@@ -3733,6 +3733,7 @@ fn build_port_info_1(ctx: &TypeCtx) -> Signature {
             ret: ctx.union(vec![
                 ctx.atom_lit(a("undefined")),
                 ctx.proper_list(ctx.union(vec![
+                    ctx.tuple(vec![ctx.atom_lit(a("connected")), ctx.pid()]),
                     ctx.tuple(vec![
                         ctx.atom_lit(a("id")),
                         ctx.int_range(IntRange {
@@ -3741,25 +3742,16 @@ fn build_port_info_1(ctx: &TypeCtx) -> Signature {
                         }),
                     ]),
                     ctx.tuple(vec![
-                        ctx.atom_lit(a("name")),
-                        ctx.user_type(tr("erlang", "string", 0), vec![]),
-                    ]),
-                    ctx.tuple(vec![ctx.atom_lit(a("links")), ctx.proper_list(ctx.pid())]),
-                    ctx.tuple(vec![ctx.atom_lit(a("registered_name")), ctx.atom_any()]),
-                    ctx.tuple(vec![ctx.atom_lit(a("connected")), ctx.pid()]),
-                    ctx.tuple(vec![
                         ctx.atom_lit(a("input")),
                         ctx.int_range(IntRange {
                             low: IntBound::Value(0),
                             high: IntBound::PosInf,
                         }),
                     ]),
+                    ctx.tuple(vec![ctx.atom_lit(a("links")), ctx.proper_list(ctx.pid())]),
                     ctx.tuple(vec![
-                        ctx.atom_lit(a("output")),
-                        ctx.int_range(IntRange {
-                            low: IntBound::Value(0),
-                            high: IntBound::PosInf,
-                        }),
+                        ctx.atom_lit(a("name")),
+                        ctx.user_type(tr("erlang", "string", 0), vec![]),
                     ]),
                     ctx.tuple(vec![
                         ctx.atom_lit(a("os_pid")),
@@ -3771,6 +3763,14 @@ fn build_port_info_1(ctx: &TypeCtx) -> Signature {
                             }),
                         ]),
                     ]),
+                    ctx.tuple(vec![
+                        ctx.atom_lit(a("output")),
+                        ctx.int_range(IntRange {
+                            low: IntBound::Value(0),
+                            high: IntBound::PosInf,
+                        }),
+                    ]),
+                    ctx.tuple(vec![ctx.atom_lit(a("registered_name")), ctx.atom_any()]),
                 ])),
             ]),
         }],
@@ -3976,8 +3976,8 @@ fn build_port_info_2(ctx: &TypeCtx) -> Signature {
                 ],
                 ret: ctx.union(vec![
                     ctx.atom_lit(a("undefined")),
-                    ctx.tuple(vec![ctx.atom_lit(a("registered_name")), ctx.atom_any()]),
                     ctx.empty_list(),
+                    ctx.tuple(vec![ctx.atom_lit(a("registered_name")), ctx.atom_any()]),
                 ]),
             },
         ],
@@ -4052,8 +4052,8 @@ fn build_prepare_loading_2(ctx: &TypeCtx) -> Signature {
                 ctx.user_type(tr("erlang", "binary", 0), vec![]),
             ],
             ret: ctx.union(vec![
-                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.atom_lit(a("badfile"))]),
                 ctx.opaque(tr("erlang", "prepared_code", 0), vec![]),
+                ctx.tuple(vec![ctx.atom_lit(a("error")), ctx.atom_lit(a("badfile"))]),
             ]),
         }],
     }
@@ -4362,8 +4362,8 @@ fn build_read_timer_2(ctx: &TypeCtx) -> Signature {
                 ])),
             ],
             ret: ctx.union(vec![
-                ctx.atom_lit(a("ok")),
                 ctx.atom_lit(a("false")),
+                ctx.atom_lit(a("ok")),
                 ctx.int_range(IntRange {
                     low: IntBound::Value(0),
                     high: IntBound::PosInf,
@@ -4629,16 +4629,17 @@ fn build_seq_trace_info_1(ctx: &TypeCtx) -> Signature {
             SigClause {
                 args: vec![ctx.atom_lit(a("label"))],
                 ret: ctx.union(vec![
+                    ctx.empty_list(),
                     ctx.tuple(vec![
                         ctx.atom_lit(a("label")),
                         ctx.user_type(tr("erlang", "term", 0), vec![]),
                     ]),
-                    ctx.empty_list(),
                 ]),
             },
             SigClause {
                 args: vec![ctx.atom_lit(a("serial"))],
                 ret: ctx.union(vec![
+                    ctx.empty_list(),
                     ctx.tuple(vec![
                         ctx.atom_lit(a("serial")),
                         ctx.tuple(vec![
@@ -4652,7 +4653,6 @@ fn build_seq_trace_info_1(ctx: &TypeCtx) -> Signature {
                             }),
                         ]),
                     ]),
-                    ctx.empty_list(),
                 ]),
             },
         ],
@@ -4947,7 +4947,7 @@ fn build_spawn_opt_2(ctx: &TypeCtx) -> Signature {
                 ctx.user_type(tr("erlang", "function", 0), vec![]),
                 ctx.proper_list(ctx.user_type(tr("erlang", "spawn_opt_option", 0), vec![])),
             ],
-            ret: ctx.union(vec![ctx.tuple(vec![ctx.pid(), ctx.reference()]), ctx.pid()]),
+            ret: ctx.union(vec![ctx.pid(), ctx.tuple(vec![ctx.pid(), ctx.reference()])]),
         }],
     }
 }
@@ -4969,7 +4969,7 @@ fn build_spawn_opt_3(ctx: &TypeCtx) -> Signature {
                     ctx.user_type(tr("erlang", "term", 0), vec![]),
                 ])),
             ],
-            ret: ctx.union(vec![ctx.tuple(vec![ctx.pid(), ctx.reference()]), ctx.pid()]),
+            ret: ctx.union(vec![ctx.pid(), ctx.tuple(vec![ctx.pid(), ctx.reference()])]),
         }],
     }
 }
@@ -4984,7 +4984,7 @@ fn build_spawn_opt_4(ctx: &TypeCtx) -> Signature {
                 ctx.proper_list(ctx.user_type(tr("erlang", "term", 0), vec![])),
                 ctx.proper_list(ctx.user_type(tr("erlang", "spawn_opt_option", 0), vec![])),
             ],
-            ret: ctx.union(vec![ctx.tuple(vec![ctx.pid(), ctx.reference()]), ctx.pid()]),
+            ret: ctx.union(vec![ctx.pid(), ctx.tuple(vec![ctx.pid(), ctx.reference()])]),
         }],
     }
 }
@@ -5008,7 +5008,7 @@ fn build_spawn_opt_5(ctx: &TypeCtx) -> Signature {
                     ctx.user_type(tr("erlang", "term", 0), vec![]),
                 ])),
             ],
-            ret: ctx.union(vec![ctx.tuple(vec![ctx.pid(), ctx.reference()]), ctx.pid()]),
+            ret: ctx.union(vec![ctx.pid(), ctx.tuple(vec![ctx.pid(), ctx.reference()])]),
         }],
     }
 }
@@ -5339,24 +5339,6 @@ fn build_statistics_1(ctx: &TypeCtx) -> Signature {
                     ctx.proper_list(ctx.map_with_shape(MapShape {
                         required: vec![
                             (
-                                ctx.atom_lit(a("type")),
-                                ctx.union(vec![
-                                    ctx.atom_lit(a("async")),
-                                    ctx.atom_lit(a("aux")),
-                                    ctx.atom_lit(a("dirty_cpu_scheduler")),
-                                    ctx.atom_lit(a("dirty_io_scheduler")),
-                                    ctx.atom_lit(a("poll")),
-                                    ctx.atom_lit(a("scheduler")),
-                                ]),
-                            ),
-                            (
-                                ctx.atom_lit(a("id")),
-                                ctx.int_range(IntRange {
-                                    low: IntBound::Value(0),
-                                    high: IntBound::PosInf,
-                                }),
-                            ),
-                            (
                                 ctx.atom_lit(a("counters")),
                                 ctx.map_with_shape(MapShape {
                                     required: vec![],
@@ -5385,6 +5367,24 @@ fn build_statistics_1(ctx: &TypeCtx) -> Signature {
                                     )],
                                     rest: None,
                                 }),
+                            ),
+                            (
+                                ctx.atom_lit(a("id")),
+                                ctx.int_range(IntRange {
+                                    low: IntBound::Value(0),
+                                    high: IntBound::PosInf,
+                                }),
+                            ),
+                            (
+                                ctx.atom_lit(a("type")),
+                                ctx.union(vec![
+                                    ctx.atom_lit(a("async")),
+                                    ctx.atom_lit(a("aux")),
+                                    ctx.atom_lit(a("dirty_cpu_scheduler")),
+                                    ctx.atom_lit(a("dirty_io_scheduler")),
+                                    ctx.atom_lit(a("poll")),
+                                    ctx.atom_lit(a("scheduler")),
+                                ]),
                             ),
                         ],
                         optional: vec![],
@@ -5782,22 +5782,22 @@ fn build_system_flag_2(ctx: &TypeCtx) -> Signature {
                     ctx.atom_lit(a("sequential_tracer")),
                     ctx.union(vec![
                         ctx.atom_lit(a("false")),
+                        ctx.pid(),
+                        ctx.port(),
                         ctx.tuple(vec![
                             ctx.user_type(tr("erlang", "module", 0), vec![]),
                             ctx.user_type(tr("erlang", "term", 0), vec![]),
                         ]),
-                        ctx.pid(),
-                        ctx.port(),
                     ]),
                 ],
                 ret: ctx.union(vec![
                     ctx.atom_lit(a("false")),
+                    ctx.pid(),
+                    ctx.port(),
                     ctx.tuple(vec![
                         ctx.user_type(tr("erlang", "module", 0), vec![]),
                         ctx.user_type(tr("erlang", "term", 0), vec![]),
                     ]),
-                    ctx.pid(),
-                    ctx.port(),
                 ]),
             },
             SigClause {
@@ -6316,11 +6316,11 @@ fn build_system_info_1(ctx: &TypeCtx) -> Signature {
                     ctx.atom_lit(a("wordsize")),
                     ctx.tuple(vec![
                         ctx.atom_lit(a("wordsize")),
-                        ctx.atom_lit(a("internal")),
+                        ctx.atom_lit(a("external")),
                     ]),
                     ctx.tuple(vec![
                         ctx.atom_lit(a("wordsize")),
-                        ctx.atom_lit(a("external")),
+                        ctx.atom_lit(a("internal")),
                     ]),
                 ])],
                 ret: ctx.union(vec![
@@ -6681,6 +6681,8 @@ fn build_trace_info_2(ctx: &TypeCtx) -> Signature {
                     ctx.atom_lit(a("on_load")),
                     ctx.atom_lit(a("receive")),
                     ctx.atom_lit(a("send")),
+                    ctx.pid(),
+                    ctx.port(),
                     ctx.tuple(vec![
                         ctx.user_type(tr("erlang", "module", 0), vec![]),
                         ctx.atom_any(),
@@ -6689,8 +6691,6 @@ fn build_trace_info_2(ctx: &TypeCtx) -> Signature {
                             high: IntBound::Value(255),
                         }),
                     ]),
-                    ctx.pid(),
-                    ctx.port(),
                 ]),
                 ctx.union(vec![
                     ctx.atom_lit(a("all")),
