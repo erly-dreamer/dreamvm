@@ -2,13 +2,14 @@
 
 use std::time::Duration;
 
-use rizer_erldist::{DistMessage, HandshakeIdentity, PeerInfo};
+use rizer_erldist::HandshakeIdentity;
+use rizer_erldist::PeerInfo;
 use rizer_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
-use rizer_etf::Term;
-use rizer_rpc::{LocalCaller, PendingId, Rpc};
+use rizer_rpc::Rpc;
+use rizer_rpc_live::LiveClient;
 use rizer_symbols::NodeName;
 use rizer_system_info::{
-    MemorySnapshot, MemoryType, NodeFilter, NodeInfo, NodesInfoOptions, RpcEnvelope, StatisticsKey,
+    MemorySnapshot, MemoryType, NodeFilter, NodeInfo, NodesInfoOptions, StatisticsKey,
     StatisticsValue, SystemFlag, SystemFlagPrevious, SystemInfo, SystemInfoKey, SystemInfoValue,
     apply_system_info_value, encode_memory_call, encode_memory_one_call, encode_nodes_call,
     encode_nodes_filtered_call, encode_nodes_with_info_call, encode_statistics_call,
@@ -19,48 +20,32 @@ use rizer_system_info::{
 
 use crate::error::SystemInfoLiveError;
 
-pub(crate) const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
-
 /// A live connection to a remote BEAM node for querying VM-wide information.
 ///
 /// Wraps `erlang:system_info/1`, `erlang:system_flag/2`,
 /// `erlang:statistics/1`, `erlang:memory/0,1`, and `erlang:nodes/0,1,2`
 /// via the BEAM distribution protocol.
 ///
-/// Generic over the control-plane adapter so tests can substitute a
-/// recording mock; production code uses the default [`DistConnection`]
-/// adapter via [`SystemInfoLive::connect`].
-pub struct SystemInfoLive<A: Adapter = DistConnection> {
-    adapter: A,
-    rpc: Rpc,
-    peer_info: PeerInfo,
-    rpc_timeout: Duration,
-}
+/// A thin newtype over the shared [`LiveClient`] (which owns the adapter,
+/// the RPC correlation state machine, and the per-call timeout); this type
+/// adds the typed system-info query surface. Generic over the control-plane
+/// adapter so tests can substitute a recording mock; production code uses the
+/// default [`DistConnection`] adapter via [`SystemInfoLive::connect`].
+pub struct SystemInfoLive<A: Adapter = DistConnection>(LiveClient<A, SystemInfoLiveError>);
 
 impl SystemInfoLive<DistConnection> {
     /// Connect to a remote BEAM node and prepare for system-info queries.
     ///
     /// Performs the full EPMD lookup + dist handshake via
     /// [`rizer_erldist_blocking::connect`], then synthesises the local
-    /// caller identity for the [`Rpc`] state machine.
+    /// caller identity for the RPC state machine.
     pub fn connect(
         local: &HandshakeIdentity,
         peer: &NodeName,
         cookie: &str,
         options: &ConnectOptions,
     ) -> Result<Self, SystemInfoLiveError> {
-        let conn = rizer_erldist_blocking::connect(local, peer, cookie, options)
-            .map_err(SystemInfoLiveError::Connect)?;
-        let peer_info = conn.peer().clone();
-        let lc = LocalCaller::try_from(local)
-            .expect("caller-supplied HandshakeIdentity must carry non-zero creation for distribution-tier RPC");
-        let rpc = Rpc::new(lc, false);
-        Ok(Self {
-            adapter: conn,
-            rpc,
-            peer_info,
-            rpc_timeout: DEFAULT_RPC_TIMEOUT,
-        })
+        LiveClient::connect(local, peer, cookie, options).map(Self)
     }
 }
 
@@ -72,37 +57,32 @@ impl<A: Adapter> SystemInfoLive<A> {
     /// [`SystemInfoLive::connect`].
     #[doc(hidden)]
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
-        Self {
-            adapter,
-            rpc,
-            peer_info,
-            rpc_timeout: DEFAULT_RPC_TIMEOUT,
-        }
+        Self(LiveClient::with_adapter(adapter, rpc, peer_info))
     }
 
     /// The per-call RPC timeout (the round-trip deadline each query waits
     /// for a reply before returning [`SystemInfoLiveError::RpcTimeout`]).
-    /// Defaults to [`DEFAULT_RPC_TIMEOUT`] (5s).
+    /// Defaults to 5s.
     pub fn rpc_timeout(&self) -> Duration {
-        self.rpc_timeout
+        self.0.rpc_timeout()
     }
 
     /// Set the per-call RPC timeout. Tool builders tune this to their
     /// deployment: a short timeout for interactive use, a longer one for
     /// slow operations. Applies to every subsequent query on this client.
     pub fn set_rpc_timeout(&mut self, timeout: Duration) {
-        self.rpc_timeout = timeout;
+        self.0.set_rpc_timeout(timeout);
     }
 
     /// The validated identity of the remote peer.
     pub fn peer(&self) -> &PeerInfo {
-        &self.peer_info
+        self.0.peer()
     }
 
     /// Explicit close. Equivalent to letting `SystemInfoLive` drop;
     /// surfaced for symmetry with `rizer-erldist-blocking::DistConnection`.
     pub fn close(self) {
-        drop(self);
+        self.0.close();
     }
 
     // ----- system_info -----
@@ -116,8 +96,7 @@ impl<A: Adapter> SystemInfoLive<A> {
         &mut self,
         key: SystemInfoKey,
     ) -> Result<SystemInfoValue, SystemInfoLiveError> {
-        let env = encode_system_info_call(key);
-        let reply = self.run_rpc(env)?;
+        let reply = self.0.run_rpc(encode_system_info_call(key))?;
         parse_system_info_reply(reply, key, "erlang:system_info").map_err(Into::into)
     }
 
@@ -150,8 +129,7 @@ impl<A: Adapter> SystemInfoLive<A> {
         &mut self,
         key: StatisticsKey,
     ) -> Result<StatisticsValue, SystemInfoLiveError> {
-        let env = encode_statistics_call(key);
-        let reply = self.run_rpc(env)?;
+        let reply = self.0.run_rpc(encode_statistics_call(key))?;
         parse_statistics_reply(reply, key, "erlang:statistics").map_err(Into::into)
     }
 
@@ -164,8 +142,7 @@ impl<A: Adapter> SystemInfoLive<A> {
     ///
     /// Reference: `erts/preloaded/src/erlang.erl::memory/0`, lines 13018-13035.
     pub fn memory(&mut self) -> Result<MemorySnapshot, SystemInfoLiveError> {
-        let env = encode_memory_call();
-        let reply = self.run_rpc(env)?;
+        let reply = self.0.run_rpc(encode_memory_call())?;
         parse_memory_reply(reply, "erlang:memory").map_err(Into::into)
     }
 
@@ -175,8 +152,7 @@ impl<A: Adapter> SystemInfoLive<A> {
     ///
     /// Reference: `erts/preloaded/src/erlang.erl::memory/1`, lines 13062-13099.
     pub fn memory_one(&mut self, ty: MemoryType) -> Result<u64, SystemInfoLiveError> {
-        let env = encode_memory_one_call(ty);
-        let reply = self.run_rpc(env)?;
+        let reply = self.0.run_rpc(encode_memory_one_call(ty))?;
         parse_memory_one_reply(reply, ty, "erlang:memory").map_err(Into::into)
     }
 
@@ -186,8 +162,7 @@ impl<A: Adapter> SystemInfoLive<A> {
     ///
     /// Reference: `erts/preloaded/src/erlang.erl::nodes/0`, lines 11530-11639.
     pub fn nodes(&mut self) -> Result<Vec<NodeName>, SystemInfoLiveError> {
-        let env = encode_nodes_call();
-        let reply = self.run_rpc(env)?;
+        let reply = self.0.run_rpc(encode_nodes_call())?;
         parse_nodes_reply(reply, "erlang:nodes").map_err(Into::into)
     }
 
@@ -198,8 +173,7 @@ impl<A: Adapter> SystemInfoLive<A> {
         &mut self,
         filter: NodeFilter,
     ) -> Result<Vec<NodeName>, SystemInfoLiveError> {
-        let env = encode_nodes_filtered_call(&filter);
-        let reply = self.run_rpc(env)?;
+        let reply = self.0.run_rpc(encode_nodes_filtered_call(&filter))?;
         parse_nodes_reply(reply, "erlang:nodes").map_err(Into::into)
     }
 
@@ -211,8 +185,9 @@ impl<A: Adapter> SystemInfoLive<A> {
         filter: NodeFilter,
         opts: NodesInfoOptions,
     ) -> Result<Vec<NodeInfo>, SystemInfoLiveError> {
-        let env = encode_nodes_with_info_call(&filter, &opts);
-        let reply = self.run_rpc(env)?;
+        let reply = self
+            .0
+            .run_rpc(encode_nodes_with_info_call(&filter, &opts))?;
         parse_nodes_with_info_reply(reply, &filter, &opts, "erlang:nodes").map_err(Into::into)
     }
 
@@ -230,7 +205,7 @@ impl<A: Adapter> SystemInfoLive<A> {
         flag: SystemFlag,
     ) -> Result<SystemFlagPrevious, SystemInfoLiveError> {
         let env = encode_system_flag_call(&flag).map_err(SystemInfoLiveError::from)?;
-        let reply = self.run_rpc(env)?;
+        let reply = self.0.run_rpc(env)?;
         parse_system_flag_reply(reply, &flag, "erlang:system_flag").map_err(Into::into)
     }
 
@@ -256,47 +231,4 @@ impl<A: Adapter> SystemInfoLive<A> {
             }),
         }
     }
-
-    /// Drive one RPC round-trip through the adapter.
-    fn run_rpc(&mut self, env: RpcEnvelope) -> Result<Term, SystemInfoLiveError> {
-        let RpcEnvelope {
-            module,
-            function,
-            args,
-            label,
-        } = env;
-        let (pending_id, msg) = self.rpc.call(module, function, args);
-        send_msg(&mut self.adapter, msg)?;
-        drive_pending(
-            &mut self.adapter,
-            &mut self.rpc,
-            pending_id,
-            label,
-            self.rpc_timeout,
-        )
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Internal helpers
-// ---------------------------------------------------------------------------
-
-fn send_msg<A: Adapter>(adapter: &mut A, msg: DistMessage) -> Result<(), SystemInfoLiveError> {
-    adapter
-        .send(msg)
-        .map_err(|e| SystemInfoLiveError::Adapter(Box::new(e)))
-}
-
-fn drive_pending<A: Adapter>(
-    adapter: &mut A,
-    rpc: &mut Rpc,
-    pending_id: PendingId,
-    label: &'static str,
-    rpc_timeout: Duration,
-) -> Result<Term, SystemInfoLiveError> {
-    rizer_rpc_blocking::drive(adapter, rpc, pending_id, rpc_timeout).map_err(|e| match e {
-        rizer_rpc_blocking::DriveError::Timeout => SystemInfoLiveError::RpcTimeout { call: label },
-        rizer_rpc_blocking::DriveError::NodeDown => SystemInfoLiveError::NodeDown { call: label },
-        rizer_rpc_blocking::DriveError::Adapter(e) => SystemInfoLiveError::Adapter(Box::new(e)),
-    })
 }

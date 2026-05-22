@@ -2,42 +2,37 @@
 
 use std::time::Duration;
 
-use rizer_erldist::{DistMessage, HandshakeIdentity, PeerInfo};
+use rizer_erldist::HandshakeIdentity;
+use rizer_erldist::PeerInfo;
 use rizer_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
-use rizer_etf::Term;
 use rizer_port_info::{
-    Item, PortInfo, PortInfoItem, RpcEnvelope, encode_port_info_call_all,
-    encode_port_info_call_item, encode_ports_call, parse_port_info_item_reply,
-    parse_port_info_reply, parse_ports_reply,
+    Item, PortInfo, PortInfoItem, encode_port_info_call_all, encode_port_info_call_item,
+    encode_ports_call, parse_port_info_item_reply, parse_port_info_reply, parse_ports_reply,
 };
-use rizer_rpc::{LocalCaller, PendingId, Rpc};
+use rizer_rpc::Rpc;
+use rizer_rpc_live::LiveClient;
 use rizer_symbols::{NodeName, Port};
 
 use crate::error::PortInfoLiveError;
-
-pub(crate) const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A live connection to a remote BEAM node for querying port information.
 ///
 /// Wraps `erlang:ports/0`, `erlang:port_info/1`, and `erlang:port_info/2`
 /// via the BEAM distribution protocol.
 ///
-/// Generic over the control-plane adapter so tests can substitute a
-/// recording mock; production code uses the default [`DistConnection`]
-/// adapter via [`PortInfoLive::connect`].
-pub struct PortInfoLive<A: Adapter = DistConnection> {
-    adapter: A,
-    rpc: Rpc,
-    peer_info: PeerInfo,
-    rpc_timeout: Duration,
-}
+/// A thin newtype over the shared [`LiveClient`] (which owns the adapter,
+/// the RPC correlation state machine, and the per-call timeout); this type
+/// adds the typed port-info query surface. Generic over the control-plane
+/// adapter so tests can substitute a recording mock; production code uses the
+/// default [`DistConnection`] adapter via [`PortInfoLive::connect`].
+pub struct PortInfoLive<A: Adapter = DistConnection>(LiveClient<A, PortInfoLiveError>);
 
 impl PortInfoLive<DistConnection> {
     /// Connect to a remote BEAM node and prepare for port-info queries.
     ///
     /// Performs the full EPMD lookup + dist handshake via
     /// [`rizer_erldist_blocking::connect`], then synthesises the local
-    /// caller identity for the [`Rpc`] state machine.
+    /// caller identity for the RPC state machine.
     ///
     /// Entry point: standalone Mode-A consumer per ADR 0022. The identity
     /// is fabricated (`LocalCaller::try_from(local)`); no `rizer-node` needed.
@@ -47,18 +42,7 @@ impl PortInfoLive<DistConnection> {
         cookie: &str,
         options: &ConnectOptions,
     ) -> Result<Self, PortInfoLiveError> {
-        let conn = rizer_erldist_blocking::connect(local, peer, cookie, options)
-            .map_err(PortInfoLiveError::Connect)?;
-        let peer_info = conn.peer().clone();
-        let lc = LocalCaller::try_from(local)
-            .expect("caller-supplied HandshakeIdentity must carry non-zero creation for distribution-tier RPC");
-        let rpc = Rpc::new(lc, false);
-        Ok(Self {
-            adapter: conn,
-            rpc,
-            peer_info,
-            rpc_timeout: DEFAULT_RPC_TIMEOUT,
-        })
+        LiveClient::connect(local, peer, cookie, options).map(Self)
     }
 }
 
@@ -69,37 +53,32 @@ impl<A: Adapter> PortInfoLive<A> {
     /// adapters) and for tests using `MockAdapter`. Production code that
     /// wants plaintext dist uses [`PortInfoLive::connect`].
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
-        Self {
-            adapter,
-            rpc,
-            peer_info,
-            rpc_timeout: DEFAULT_RPC_TIMEOUT,
-        }
+        Self(LiveClient::with_adapter(adapter, rpc, peer_info))
     }
 
     /// The per-call RPC timeout (the round-trip deadline each query waits
     /// for a reply before returning [`PortInfoLiveError::RpcTimeout`]).
-    /// Defaults to [`DEFAULT_RPC_TIMEOUT`] (5s).
+    /// Defaults to 5s.
     pub fn rpc_timeout(&self) -> Duration {
-        self.rpc_timeout
+        self.0.rpc_timeout()
     }
 
     /// Set the per-call RPC timeout. Tool builders tune this to their
     /// deployment: a short timeout for interactive use, a longer one for
     /// slow operations. Applies to every subsequent query on this client.
     pub fn set_rpc_timeout(&mut self, timeout: Duration) {
-        self.rpc_timeout = timeout;
+        self.0.set_rpc_timeout(timeout);
     }
 
     /// The validated identity of the remote peer.
     pub fn peer(&self) -> &PeerInfo {
-        &self.peer_info
+        self.0.peer()
     }
 
     /// Explicit close. Equivalent to letting `PortInfoLive` drop;
     /// surfaced for symmetry with `rizer-erldist-blocking::DistConnection`.
     pub fn close(self) {
-        drop(self);
+        self.0.close();
     }
 
     // ----- ports -----
@@ -110,8 +89,7 @@ impl<A: Adapter> PortInfoLive<A> {
     ///
     /// Reference: `erts/preloaded/src/erlang.erl:5085-5087`.
     pub fn ports(&mut self) -> Result<Vec<Port>, PortInfoLiveError> {
-        let env = encode_ports_call();
-        let reply = self.run_rpc(env)?;
+        let reply = self.0.run_rpc(encode_ports_call())?;
         parse_ports_reply(reply, "erlang:ports").map_err(Into::into)
     }
 
@@ -127,8 +105,7 @@ impl<A: Adapter> PortInfoLive<A> {
     ///
     /// Reference: `erts/preloaded/src/erlang.erl:12248-12267`.
     pub fn info(&mut self, port: Port) -> Result<PortInfo, PortInfoLiveError> {
-        let env = encode_port_info_call_all(&port);
-        let reply = self.run_rpc(env)?;
+        let reply = self.0.run_rpc(encode_port_info_call_all(&port))?;
         let opt = parse_port_info_reply(reply, "erlang:port_info/1")?;
         opt.ok_or(PortInfoLiveError::PortDead { port })
     }
@@ -150,53 +127,7 @@ impl<A: Adapter> PortInfoLive<A> {
         port: Port,
         item: Item,
     ) -> Result<Option<PortInfoItem>, PortInfoLiveError> {
-        let env = encode_port_info_call_item(&port, &item);
-        let reply = self.run_rpc(env)?;
+        let reply = self.0.run_rpc(encode_port_info_call_item(&port, &item))?;
         parse_port_info_item_reply(reply, &item, "erlang:port_info/2").map_err(Into::into)
     }
-
-    // ----- internal -----
-
-    /// Drive one RPC round-trip through the adapter.
-    fn run_rpc(&mut self, env: RpcEnvelope) -> Result<Term, PortInfoLiveError> {
-        let RpcEnvelope {
-            module,
-            function,
-            args,
-            label,
-        } = env;
-        let (pending_id, msg) = self.rpc.call(module, function, args);
-        send_msg(&mut self.adapter, msg)?;
-        drive_pending(
-            &mut self.adapter,
-            &mut self.rpc,
-            pending_id,
-            label,
-            self.rpc_timeout,
-        )
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Internal helpers
-// ---------------------------------------------------------------------------
-
-fn send_msg<A: Adapter>(adapter: &mut A, msg: DistMessage) -> Result<(), PortInfoLiveError> {
-    adapter
-        .send(msg)
-        .map_err(|e| PortInfoLiveError::Adapter(Box::new(e)))
-}
-
-fn drive_pending<A: Adapter>(
-    adapter: &mut A,
-    rpc: &mut Rpc,
-    pending_id: PendingId,
-    label: &'static str,
-    rpc_timeout: Duration,
-) -> Result<Term, PortInfoLiveError> {
-    rizer_rpc_blocking::drive(adapter, rpc, pending_id, rpc_timeout).map_err(|e| match e {
-        rizer_rpc_blocking::DriveError::Timeout => PortInfoLiveError::RpcTimeout { call: label },
-        rizer_rpc_blocking::DriveError::NodeDown => PortInfoLiveError::NodeDown { call: label },
-        rizer_rpc_blocking::DriveError::Adapter(e) => PortInfoLiveError::Adapter(Box::new(e)),
-    })
 }

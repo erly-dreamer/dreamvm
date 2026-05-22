@@ -2,36 +2,33 @@
 
 use std::time::Duration;
 
-use rizer_erldist::{DistMessage, HandshakeIdentity, PeerInfo};
+use rizer_erldist::HandshakeIdentity;
+use rizer_erldist::PeerInfo;
 use rizer_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use rizer_etf::Term;
-use rizer_rpc::{LocalCaller, PendingId, Rpc};
+use rizer_rpc::Rpc;
+use rizer_rpc_live::LiveClient;
 use rizer_symbols::NodeName;
 use rizer_sys::{
-    LogFlag, RpcEnvelope, StatisticsFlag, encode_get_state_call, encode_get_status_call,
-    encode_log_call, encode_resume_call, encode_statistics_call, encode_suspend_call,
-    parse_get_state_reply, parse_get_status_reply, parse_log_reply, parse_resume_reply,
-    parse_statistics_reply, parse_suspend_reply,
+    LogFlag, StatisticsFlag, encode_get_state_call, encode_get_status_call, encode_log_call,
+    encode_resume_call, encode_statistics_call, encode_suspend_call, parse_get_state_reply,
+    parse_get_status_reply, parse_log_reply, parse_resume_reply, parse_statistics_reply,
+    parse_suspend_reply,
 };
 
 use crate::error::SysLiveError;
-
-pub(crate) const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A live connection to a remote BEAM node for querying `sys` state.
 ///
 /// Wraps `sys:get_status/1`, `sys:get_state/1`, `sys:log/2`, and
 /// `sys:statistics/2` via the BEAM distribution protocol.
 ///
-/// Generic over the control-plane adapter so tests can substitute a
-/// recording mock; production code uses the default [`DistConnection`]
-/// adapter via [`SysLive::connect`].
-pub struct SysLive<A: Adapter = DistConnection> {
-    adapter: A,
-    rpc: Rpc,
-    peer_info: PeerInfo,
-    rpc_timeout: Duration,
-}
+/// A thin newtype over the shared [`LiveClient`] (which owns the adapter,
+/// the RPC correlation state machine, and the per-call timeout); this type
+/// adds the typed `sys` query surface. Generic over the control-plane adapter
+/// so tests can substitute a recording mock; production code uses the default
+/// [`DistConnection`] adapter via [`SysLive::connect`].
+pub struct SysLive<A: Adapter = DistConnection>(LiveClient<A, SysLiveError>);
 
 impl SysLive<DistConnection> {
     /// Connect to a remote BEAM node and prepare for `sys` queries.
@@ -45,18 +42,7 @@ impl SysLive<DistConnection> {
         cookie: &str,
         options: &ConnectOptions,
     ) -> Result<Self, SysLiveError> {
-        let conn = rizer_erldist_blocking::connect(local, peer, cookie, options)
-            .map_err(SysLiveError::Connect)?;
-        let peer_info = conn.peer().clone();
-        let lc = LocalCaller::try_from(local)
-            .expect("caller-supplied HandshakeIdentity must carry non-zero creation for distribution-tier RPC");
-        let rpc = Rpc::new(lc, false);
-        Ok(Self {
-            adapter: conn,
-            rpc,
-            peer_info,
-            rpc_timeout: DEFAULT_RPC_TIMEOUT,
-        })
+        LiveClient::connect(local, peer, cookie, options).map(Self)
     }
 }
 
@@ -67,31 +53,26 @@ impl<A: Adapter> SysLive<A> {
     /// recording mock adapter; production code calls [`SysLive::connect`].
     #[doc(hidden)]
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
-        Self {
-            adapter,
-            rpc,
-            peer_info,
-            rpc_timeout: DEFAULT_RPC_TIMEOUT,
-        }
+        Self(LiveClient::with_adapter(adapter, rpc, peer_info))
     }
 
     /// The per-call RPC timeout (the round-trip deadline each query waits
     /// for a reply before returning [`SysLiveError::RpcTimeout`]).
-    /// Defaults to [`DEFAULT_RPC_TIMEOUT`] (5s).
+    /// Defaults to 5s.
     pub fn rpc_timeout(&self) -> Duration {
-        self.rpc_timeout
+        self.0.rpc_timeout()
     }
 
     /// Set the per-call RPC timeout. Tool builders tune this to their
     /// deployment: a short timeout for interactive use, a longer one for
     /// slow operations. Applies to every subsequent query on this client.
     pub fn set_rpc_timeout(&mut self, timeout: Duration) {
-        self.rpc_timeout = timeout;
+        self.0.set_rpc_timeout(timeout);
     }
 
     /// The validated identity of the remote peer.
     pub fn peer(&self) -> &PeerInfo {
-        &self.peer_info
+        self.0.peer()
     }
 
     /// Explicit close. Equivalent to letting `SysLive` drop; surfaced as a
@@ -101,7 +82,7 @@ impl<A: Adapter> SysLive<A> {
     /// here); consumers that need to inspect the close result drive the
     /// adapter directly.
     pub fn close(self) {
-        drop(self);
+        self.0.close();
     }
 
     // ----- get_status -----
@@ -116,9 +97,10 @@ impl<A: Adapter> SysLive<A> {
     /// for the two most common forms.
     ///
     /// Reference: `lib/stdlib/src/sys.erl::get_status/1`, lines 296-305.
+    ///
+    /// [`SysStatus`]: rizer_sys::SysStatus
     pub fn get_status(&mut self, name: Term) -> Result<rizer_sys::SysStatus, SysLiveError> {
-        let env = encode_get_status_call(name);
-        let reply = self.run_rpc(env)?;
+        let reply = self.0.run_rpc(encode_get_status_call(name))?;
         parse_get_status_reply(reply, "sys:get_status").map_err(Into::into)
     }
 
@@ -133,8 +115,7 @@ impl<A: Adapter> SysLive<A> {
     ///
     /// Reference: `lib/stdlib/src/sys.erl::get_state/1`, lines 336-345.
     pub fn get_state(&mut self, name: Term) -> Result<Term, SysLiveError> {
-        let env = encode_get_state_call(name);
-        let reply = self.run_rpc(env)?;
+        let reply = self.0.run_rpc(encode_get_state_call(name))?;
         parse_get_state_reply(reply, "sys:get_state").map_err(Into::into)
     }
 
@@ -147,9 +128,11 @@ impl<A: Adapter> SysLive<A> {
     /// `system_event()` terms) for the `Get` flag.
     ///
     /// Reference: `lib/stdlib/src/sys.erl::log/2`, lines 570-577.
+    ///
+    /// [`LogReply::Ok`]: rizer_sys::LogReply::Ok
+    /// [`LogReply::Events`]: rizer_sys::LogReply::Events
     pub fn log(&mut self, name: Term, flag: LogFlag) -> Result<rizer_sys::LogReply, SysLiveError> {
-        let env = encode_log_call(name, flag);
-        let reply = self.run_rpc(env)?;
+        let reply = self.0.run_rpc(encode_log_call(name, flag))?;
         parse_log_reply(reply, "sys:log").map_err(Into::into)
     }
 
@@ -163,13 +146,17 @@ impl<A: Adapter> SysLive<A> {
     /// [`Statistics`] struct when `Get` is called with stats enabled.
     ///
     /// Reference: `lib/stdlib/src/sys.erl::statistics/2`, lines 639-652.
+    ///
+    /// [`StatisticsReply::Ok`]: rizer_sys::StatisticsReply::Ok
+    /// [`StatisticsReply::NoStatistics`]: rizer_sys::StatisticsReply::NoStatistics
+    /// [`StatisticsReply::Stats`]: rizer_sys::StatisticsReply::Stats
+    /// [`Statistics`]: rizer_sys::Statistics
     pub fn statistics(
         &mut self,
         name: Term,
         flag: StatisticsFlag,
     ) -> Result<rizer_sys::StatisticsReply, SysLiveError> {
-        let env = encode_statistics_call(name, flag);
-        let reply = self.run_rpc(env)?;
+        let reply = self.0.run_rpc(encode_statistics_call(name, flag))?;
         parse_statistics_reply(reply, "sys:statistics").map_err(Into::into)
     }
 
@@ -188,8 +175,7 @@ impl<A: Adapter> SysLive<A> {
     /// has no built-in dead-man's-switch for this verb. Composers that
     /// want recovery should pair this with their own monitoring.
     pub fn suspend(&mut self, name: Term) -> Result<(), SysLiveError> {
-        let env = encode_suspend_call(name);
-        let reply = self.run_rpc(env)?;
+        let reply = self.0.run_rpc(encode_suspend_call(name))?;
         parse_suspend_reply(reply, "sys:suspend").map_err(Into::into)
     }
 
@@ -202,53 +188,7 @@ impl<A: Adapter> SysLive<A> {
     /// process that is not currently suspended is a no-op at the OTP
     /// level (the BIF returns `ok` either way).
     pub fn resume(&mut self, name: Term) -> Result<(), SysLiveError> {
-        let env = encode_resume_call(name);
-        let reply = self.run_rpc(env)?;
+        let reply = self.0.run_rpc(encode_resume_call(name))?;
         parse_resume_reply(reply, "sys:resume").map_err(Into::into)
     }
-
-    // ----- internal -----
-
-    /// Drive one RPC round-trip through the adapter.
-    fn run_rpc(&mut self, env: RpcEnvelope) -> Result<Term, SysLiveError> {
-        let RpcEnvelope {
-            module,
-            function,
-            args,
-            label,
-        } = env;
-        let (pending_id, msg) = self.rpc.call(module, function, args);
-        send_msg(&mut self.adapter, msg)?;
-        drive_pending(
-            &mut self.adapter,
-            &mut self.rpc,
-            pending_id,
-            label,
-            self.rpc_timeout,
-        )
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Internal helpers
-// ---------------------------------------------------------------------------
-
-fn send_msg<A: Adapter>(adapter: &mut A, msg: DistMessage) -> Result<(), SysLiveError> {
-    adapter
-        .send(msg)
-        .map_err(|e| SysLiveError::Adapter(Box::new(e)))
-}
-
-fn drive_pending<A: Adapter>(
-    adapter: &mut A,
-    rpc: &mut Rpc,
-    pending_id: PendingId,
-    label: &'static str,
-    rpc_timeout: Duration,
-) -> Result<Term, SysLiveError> {
-    rizer_rpc_blocking::drive(adapter, rpc, pending_id, rpc_timeout).map_err(|e| match e {
-        rizer_rpc_blocking::DriveError::Timeout => SysLiveError::RpcTimeout { call: label },
-        rizer_rpc_blocking::DriveError::NodeDown => SysLiveError::NodeDown { call: label },
-        rizer_rpc_blocking::DriveError::Adapter(e) => SysLiveError::Adapter(Box::new(e)),
-    })
 }
