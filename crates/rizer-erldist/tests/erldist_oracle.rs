@@ -598,6 +598,137 @@ fn probe_to_peer_frames_are_well_formed() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Encode-direction differential oracle (ADR 0008 / erldist Open Q10).
+//
+// The decode-direction oracle above drives OTP's captured bytes through our
+// DECODER. It never compares our ENCODER's output to OTP's bytes -- the gap
+// that let the `am_Empty`-vs-`Nil` and atom-cache encoder divergences survive
+// round-trip + structural assertions. This section closes that gap for the
+// PASS-THROUGH (`'p'`) path: for each post-handshake frame OTP emitted, we
+// decode it to a `DistMessage`, re-encode it via `Connection::send`, and
+// assert byte-equality against OTP's original frame.
+//
+// Why this catches what round-trip cannot: round-trip (encode -> decode ->
+// compare-term) only exercises data-carrying fields, which survive the
+// round trip by construction. The control-message *structural* fields our
+// encoder synthesises (the REG_SEND "Unused" cookie slot, fixed atoms) never
+// appear in the decoded `DistMessage`, so a round trip can't see them. Byte-
+// comparison against OTP's real frame does.
+//
+// The `'D'` atom-cache path is deferred (Open Q10 + Q8): OTP's header slot
+// assignment is run-dependent and cannot be byte-matched without replicating
+// OTP's cache-eviction policy. The `atom_cache_*` scenarios are therefore
+// excluded here; they keep their decode-direction coverage above.
+// ---------------------------------------------------------------------------
+
+/// Scenarios whose post-handshake frames OTP emitted in PASS-THROUGH (`'p'`)
+/// form. The probe omits `DFLAG_DIST_HDR_ATOM_CACHE` from `PROBE_FLAGS` for
+/// these, so OTP (the initiator) negotiates cache-off and emits `'p'`.
+const ENCODE_P_PATH_SCENARIOS: &[&str] = &[
+    "post_send_atom_message",
+    "post_link_then_unlink",
+    "spawn_request_basic",
+    "spawn_request_with_options",
+];
+
+/// Build an acceptor whose negotiated flags exclude `DFLAG_DIST_HDR_ATOM_CACHE`,
+/// so the resulting `Connection`'s encoder emits `'p'` pass-through frames --
+/// matching what OTP emitted for the `ENCODE_P_PATH_SCENARIOS` (where the probe
+/// did not negotiate the atom cache).
+fn build_passthrough_acceptor() -> Handshake {
+    let id = HandshakeIdentity::new(
+        NodeName::parse("fake_node@mizu").expect("valid node name"),
+        PROBE_ACCEPTOR_CREATION,
+        HandshakeRole::Acceptor,
+        DFlags::default().clear(DFlag::DistHdrAtomCache),
+    );
+    Handshake::with_accept_challenge(id, PROBE_COOKIE, PROBE_ACCEPTOR_CHALLENGE)
+}
+
+/// Split a post-handshake byte stream into individual 4-byte-length-prefixed
+/// frames, returning each frame *including* its length prefix. Zero-length
+/// (tick) frames are included as 4 zero bytes.
+fn split_dist_frames(bytes: &[u8]) -> Vec<Vec<u8>> {
+    let mut frames = Vec::new();
+    let mut pos = 0usize;
+    while pos + 4 <= bytes.len() {
+        let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+            as usize;
+        let frame_end = pos + 4 + len;
+        if frame_end > bytes.len() {
+            break;
+        }
+        frames.push(bytes[pos..frame_end].to_vec());
+        pos = frame_end;
+    }
+    frames
+}
+
+/// Lower-case hex for diff-friendly assertion messages.
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn check_encode_entry(entry: &Entry) {
+    let from_peer = hex_decode(&entry.wire_from_peer_hex);
+
+    let mut hs = build_passthrough_acceptor();
+    hs.feed_bytes(&from_peer);
+    let mut conn = hs
+        .into_connection()
+        .expect("handshake completes for a 'p'-path scenario");
+    assert!(
+        conn.atom_cache_stats().is_none(),
+        "[{}] encode oracle requires a pass-through (no-atom-cache) connection",
+        entry.description
+    );
+
+    let (_, residual) = split_handshake_frames(&from_peer, 2);
+
+    let mut messages_checked = 0usize;
+    for raw in split_dist_frames(residual) {
+        let events = conn.feed_bytes(&raw);
+        for e in &events {
+            if let DistEvent::Message(m) = e {
+                let reencoded = conn.send((**m).clone()).unwrap_or_else(|err| {
+                    panic!(
+                        "[{}] re-encoding decoded message failed: {err:?}; msg: {m:?}",
+                        entry.description
+                    )
+                });
+                assert_eq!(
+                    hex_encode(&reencoded),
+                    hex_encode(&raw),
+                    "[{}] re-encoded bytes diverge from OTP's wire frame.\n  \
+                     decoded message: {m:?}",
+                    entry.description
+                );
+                messages_checked += 1;
+            }
+        }
+    }
+
+    assert!(
+        messages_checked > 0,
+        "[{}] expected at least one re-encodable message",
+        entry.description
+    );
+}
+
+/// Encode-direction differential oracle: our encoder reproduces OTP's exact
+/// wire bytes for the pass-through path. See the section comment above.
+#[test]
+fn erldist_encoder_matches_otp_wire_bytes() {
+    let oracle: Oracle = toml::from_str(ORACLE_TOML).expect("erldist_oracle.toml parses");
+
+    for entry in &oracle.entry {
+        if ENCODE_P_PATH_SCENARIOS.contains(&entry.description.as_str()) {
+            check_encode_entry(entry);
+        }
+    }
+}
+
 // Suppress unused-import warning if the test never reaches the post_*
 // arm; DistEvent is used inside check_entry's residual decode block above.
 const _: fn() = || {
