@@ -202,6 +202,32 @@ pub fn decode_cleanup_anchor<E: std::error::Error + 'static>(
 }
 
 // ---------------------------------------------------------------------------
+// dismiss_anchor/1 reply
+// ---------------------------------------------------------------------------
+
+/// Decode the reply from `rizer_companion:dismiss_anchor/1`.
+///
+/// Expected shapes:
+/// - `ok` (atom) -> `Ok(())`
+/// - `{error, Reason}` -> companion error
+/// - anything else -> `UnexpectedReply`
+pub fn decode_dismiss_anchor<E: std::error::Error + 'static>(
+    reply: Term,
+) -> Result<(), AnchorError<E>> {
+    match &reply {
+        Term::Atom(a) if a.as_str() == "ok" => return Ok(()),
+        Term::Tuple(elems) if elems.len() == 2 && atom_eq(&elems[0], "error") => {
+            return Err(map_companion_error(elems[1].clone()));
+        }
+        _ => {}
+    }
+    Err(AnchorError::UnexpectedReply {
+        context: "rizer_companion:dismiss_anchor",
+        term: describe_term(&reply),
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
 

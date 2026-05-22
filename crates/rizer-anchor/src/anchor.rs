@@ -16,12 +16,12 @@ use rizer_symbols::{NodeName, Pid};
 use rizer_erldist::Adapter;
 
 use crate::decoding::{
-    decode_cleanup_anchor, decode_install_anchor, decode_load_binary, decode_otp_release,
-    decode_ping_anchor, decode_update_anchor, decode_version,
+    decode_cleanup_anchor, decode_dismiss_anchor, decode_install_anchor, decode_load_binary,
+    decode_otp_release, decode_ping_anchor, decode_update_anchor, decode_version,
 };
 use crate::encoding::{
-    args_cleanup_anchor, args_install_anchor, args_load_binary, args_ping_anchor,
-    args_system_info_otp_release, args_update_anchor, args_version,
+    args_cleanup_anchor, args_dismiss_anchor, args_install_anchor, args_load_binary,
+    args_ping_anchor, args_system_info_otp_release, args_update_anchor, args_version,
 };
 use crate::error::{AnchorError, CompanionError, OrphanState};
 use crate::types::CleanupAction;
@@ -188,6 +188,32 @@ impl<'a, A: Adapter> Anchor<'a, A> {
         send_msg(self.adapter, msg)?;
         let reply = drive_pending(self.adapter, self.rpc, pending_id, timeout)?;
         decode_cleanup_anchor(reply)
+    }
+
+    /// Terminate the peer-side anchor WITHOUT running its actions.
+    ///
+    /// Consumes `self`; the synchronous reply confirms the anchor has
+    /// exited cleanly without executing the registered cleanup actions.
+    ///
+    /// This is the graceful-completion counterpart to
+    /// [`cleanup_now`](Self::cleanup_now) (which runs them). Use `dismiss`
+    /// after a destructive operation succeeds and the revert anchor should
+    /// NOT fire -- for example, after `supervisor:start_child` succeeds, call
+    /// `dismiss` to keep the child rather than letting the revert run on
+    /// caller-death. For symmetric verbs where the revert equals the
+    /// completion (e.g. `sys:suspend` -> `resume`), `cleanup_now` already
+    /// suffices: both the success path and the caller-death path run
+    /// `resume`.
+    pub fn dismiss(self, timeout: Duration) -> Result<(), AnchorError<A::Error>> {
+        let anchor_pid = self.anchor_pid.clone();
+        let (pending_id, msg) = self.rpc.call(
+            atom("rizer_companion"),
+            atom("dismiss_anchor"),
+            args_dismiss_anchor(&anchor_pid),
+        );
+        send_msg(self.adapter, msg)?;
+        let reply = drive_pending(self.adapter, self.rpc, pending_id, timeout)?;
+        decode_dismiss_anchor(reply)
     }
 
     /// The peer-side anchor pid. Introspection only.

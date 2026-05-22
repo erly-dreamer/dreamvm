@@ -111,6 +111,13 @@ pub fn args_cleanup_anchor(anchor_pid: &Pid) -> Term {
     proper_list(vec![Term::Pid(anchor_pid.clone())])
 }
 
+/// Build the `args` term for `rizer_companion:dismiss_anchor/1`.
+///
+/// `dismiss_anchor(AnchorPid)`.
+pub fn args_dismiss_anchor(anchor_pid: &Pid) -> Term {
+    proper_list(vec![Term::Pid(anchor_pid.clone())])
+}
+
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
