@@ -82,12 +82,16 @@
 //!                              (pinned via `mise.toml`). See ADR 0008.
 //!   gen-types-stdlib           Generate the rizer-types-stdlib signature corpus:
 //!                              drive the spec-lowering pipeline over the pinned
-//!                              OTP stdlib (pilot: lists, maps) and emit committed
-//!                              builder source under src/generated/. Requires the
-//!                              mise-pinned OTP + rustfmt on PATH.
+//!                              OTP stdlib/kernel/erlang module set and emit
+//!                              committed builder source under src/generated/.
+//!                              Requires the mise-pinned OTP + rustfmt on PATH.
 //!   check-types-stdlib         Re-render the rizer-types-stdlib corpus and
 //!                              byte-compare against the committed source (drift
 //!                              gate; the corpus's check-companion-beams).
+//!   check-types-stdlib-coverage
+//!                              Assert every documented function in the corpus
+//!                              module set carries a -spec (completeness gate;
+//!                              guards against silent drift on OTP bumps).
 //!   gen-elixir-spec-oracle     Compile the rizer-elixir-spec cross-language
 //!                              differential oracle fixtures: elixir_spec_sample.ex
 //!                              (Elixir) and rizer_elixir_spec_sample.erl (Erlang)
@@ -425,6 +429,7 @@ fn main() {
         Some("gen-spec-oracle") => exit_on_err(oracle::gen_spec_oracle()),
         Some("gen-types-stdlib") => exit_on_err(oracle::gen_types_stdlib()),
         Some("check-types-stdlib") => exit_on_err(oracle::check_types_stdlib()),
+        Some("check-types-stdlib-coverage") => exit_on_err(oracle::check_types_stdlib_coverage()),
         Some("gen-elixir-spec-oracle") => exit_on_err(oracle::gen_elixir_spec_oracle()),
         Some("gen-erl-term-oracle") => exit_on_err(oracle::gen_erl_term_oracle()),
         Some("gen-appup-fixtures") => exit_on_err(oracle::gen_appup_fixtures()),
@@ -502,7 +507,7 @@ fn usage() {
          gen-companion-beams, \
          check-companion-beams, gen-erl-ast-oracle, \
          gen-epmd-oracle, gen-erldist-oracle, gen-rpc-oracle, gen-spec-oracle, \
-         gen-types-stdlib, check-types-stdlib, \
+         gen-types-stdlib, check-types-stdlib, check-types-stdlib-coverage, \
          gen-appup-fixtures, gen-relup-fixtures, gen-release-fixtures, gen-erl-term-oracle, \
          gen-boot-script-fixtures, \
          gen-hcr-safety-fixtures, gen-app-resource-fixtures, gen-crashdump-fixtures, \
@@ -554,6 +559,11 @@ fn cmd_preflight() -> Result<(), String> {
         (
             "xtask check-companion-beams",
             &["xtask", "check-companion-beams"],
+        ),
+        ("xtask check-types-stdlib", &["xtask", "check-types-stdlib"]),
+        (
+            "xtask check-types-stdlib-coverage",
+            &["xtask", "check-types-stdlib-coverage"],
         ),
         (
             "xtask check-roadmap-status",

@@ -44,7 +44,7 @@ use rizer_spec_lower::{LoweredTypeBody, lower_spec_db};
 use rizer_symbols::{Atom, ModuleRef, TypeRef};
 use rizer_types::{AtomKind, IntBound, Type, TypeCtx, TypeKind};
 
-use super::shared::xtask_dir;
+use super::shared::{run_probe, xtask_dir};
 
 /// Module set for the corpus. Each entry is an OTP module (stdlib or kernel)
 /// whose exported `-spec`s become builder functions. Fan-out extends this list.
@@ -136,6 +136,58 @@ pub fn check_types_stdlib() -> Result<(), String> {
         eprintln!("check-types-stdlib: {filename} ok");
     }
     Ok(())
+}
+
+/// Path to the completeness-discriminator escript, relative to xtask.
+const COVERAGE_PROBE_REL: &str = "oracles/types-stdlib/coverage_probe.erl";
+
+/// Completeness gate: assert every *documented* function in the corpus
+/// module set carries a `-spec` (so it has a signature builder). The corpus
+/// claim is "complete within the declared domain"; the declared domain is
+/// the documented standard-library surface. Spec-less exports are allowed
+/// only when they are undocumented internals (`-doc false`) or the
+/// compiler-injected `behaviour_info/1` -- both out-of-domain per the scope
+/// doc. A documented spec-less export is a coverage gap and a hard failure.
+///
+/// This is the executable form of the discriminator that justifies the
+/// crate's `ready` status, and a no-silent-drift guard: bumping the pinned
+/// OTP to a release that documents a previously-internal (or new) spec-less
+/// function trips it, forcing a deliberate coverage decision.
+///
+/// Runs the `coverage_probe.erl` escript against the pinned OTP, feeding it
+/// [`MODULES`] on stdin (single source of truth -- no duplicate module list).
+pub fn check_types_stdlib_coverage() -> Result<(), String> {
+    let probe = xtask_dir().join(COVERAGE_PROBE_REL);
+    let mut cmd = Command::new("escript");
+    cmd.arg(&probe);
+
+    let stdin_lines: Vec<String> = MODULES.iter().map(|m| m.to_string()).collect();
+    let lines = run_probe(cmd, &stdin_lines)?;
+
+    let mut gaps: Vec<String> = Vec::new();
+    for line in &lines {
+        let (module, verdict) = line
+            .split_once('\t')
+            .ok_or_else(|| format!("coverage probe line missing tab: {line:?}"))?;
+        if verdict != "none" {
+            gaps.push(format!("{module}: {verdict}"));
+        } else {
+            eprintln!("check-types-stdlib-coverage: {module} ok");
+        }
+    }
+
+    if gaps.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "check-types-stdlib-coverage: documented function(s) without a \
+             `.beam` -spec -- the corpus resolves these to `None` but a tool \
+             builder expects a signature. Either OTP added/documented a \
+             spec-less function (decide coverage deliberately) or the scope \
+             doc's completeness claim is now false:\n  {}",
+            gaps.join("\n  ")
+        ))
+    }
 }
 
 // ---------------------------------------------------------------------------

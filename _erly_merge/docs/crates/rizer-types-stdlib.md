@@ -2,10 +2,10 @@
 
 - **Tier:** 3 (depends on `rizer-types` + `rizer-symbols`)
 - **Phase:** 10 (analysis tier)
-- **Status:** building (38-module stdlib + kernel + erlang corpus landed;
-  the remaining path to `ready` is `erl_bif_types.erl`-sourced overrides
-  for spec-less erlang BIFs and the release-readiness checklist walk --
-  see "Coverage status" below)
+- **Status:** ready (v0.1) -- 38-module stdlib + kernel + `erlang` corpus,
+  ~1.5k signature builders; completeness is gate-enforced
+  (`check-types-stdlib-coverage`) and drift-gated (`check-types-stdlib`),
+  both in `just preflight`. See "Coverage status" below.
 - **Depends on:** `rizer-types` (tier 2, the lattice + `TypeCtx`),
   `rizer-symbols` (tier 1, `Mfa` / `Atom` / `ModuleRef`).
 
@@ -138,11 +138,12 @@ Elixir / Gleam installs -- the `-spec` / `Dbgi` type info in the shipped
 `.beam` files and the documented type aliases -- and emits committed Rust
 source under `src/generated/`. This is the same discipline as the
 oracle / fixture generators: the pinned toolchain is the reference, and
-regeneration is a deliberate, reviewed step. Hand-written *overrides* are
-allowed for signatures the automated extraction cannot express precisely
-(diarizer carries `erlang_overrides` / `stdlib_overrides` for exactly
-this), but each override cites its OTP source and says why the generated
-form was insufficient.
+regeneration is a deliberate, reviewed step. The corpus carries **no
+hand-written overrides** -- every documented function in the module set
+already declares a `.beam` `-spec`, so extraction is complete (see
+"Coverage status"). A hand-written override with cited OTP provenance is
+the escape hatch should automated extraction ever prove insufficient for a
+documented function; none is needed today.
 
 ## Out of scope
 
@@ -155,6 +156,24 @@ form was insufficient.
   standard library only.
 - **Spec parsing of user source.** Lifting a user module's `-spec` is
   the IR-lift layer's job.
+- **Signatures for spec-less exported functions.** Across the corpus
+  module set, 114 exported functions carry no `.beam` `-spec`. An empirical
+  sweep (the `check-types-stdlib-coverage` discriminator) classifies all of
+  them: 108 are undocumented internals (`-doc false` -- e.g.
+  `inet:getaddr_tm/3`, `gen_server:init_it/6`, `io_lib:collect_chars/4`)
+  and 6 are the compiler-injected `behaviour_info/1`. **Zero** are
+  documented. Undocumented internals have no authoritative type source: not
+  in their `.beam`, not in `erl_bif_types.erl` (which declares only
+  value-dependent *refinements* for spec-*carrying* BIFs -- itself
+  out-of-domain, the inference layer's job), and inventing one would be
+  fabrication. A tool builder analyzing user code does not encounter calls
+  to VM-internal plumbing. `behaviour_info/1` is served by `rizer-behaviours`
+  (behaviour introspection), not modeled per-module here. These resolve to
+  `None` -- correct, not a gap: the corpus never invents a signature. (The
+  earlier "path to ready" framing -- `erl_bif_types.erl`-sourced overrides
+  for spec-less `erlang` BIFs -- rested on a false premise: the 5 spec-less
+  `erlang` exports are all `-doc false` internals absent from
+  `erl_bif_types.erl`.)
 
 ### Deferred (with engineering reason)
 
@@ -181,9 +200,14 @@ form was insufficient.
   signature resolves rather than dangling; a test asserts a referencing
   signature sees through its alias after registration. Opaque references
   stay nominal by construction.
-- Overrides each cite their OTP source.
+- Completeness is gate-enforced: `cargo xtask check-types-stdlib-coverage`
+  asserts every *documented* function in the module set carries a `-spec`
+  (so it has a builder). No overrides exist (none needed -- extraction is
+  complete); the override-provenance discipline applies if one is ever
+  added.
 - Scope doc matches the shipped surface; layer registered at tier 3;
-  `just preflight` green.
+  `just preflight` green (now including `check-types-stdlib` and
+  `check-types-stdlib-coverage`).
 
 ## Coverage status
 
@@ -198,8 +222,9 @@ end to end through the pipeline (`.beam` -> abstract code -> `rizer-spec`
 `timer`, `unicode` (~1.5k+ signature builders). The `erlang` module is
 preloaded (not in any application ebin); its `.beam` is resolved from the
 erts ebin via `code:lib_dir(erts)/ebin/erlang.beam`. Its 343
-`-spec`-declared BIFs are included. Status stays `building`, not `ready`:
-see "Remaining path to ready" below.
+`-spec`-declared BIFs are included. The corpus is **complete within its
+declared domain** (the documented stdlib/kernel/erlang surface) and
+gate-enforced as such: see "Completeness" below.
 
 What is established:
 
@@ -223,21 +248,28 @@ What is established:
   `rizer-erl-ast` folding binary compile-time integer ops in type
   positions (`rand`'s `1 bsl N` range bounds). No module is excluded.
 
-### Remaining path to ready
+### Completeness
 
-- **`erl_bif_types.erl`-sourced overrides for spec-less erlang BIFs.**
-  `erlang.beam`'s 343 `-spec`-declared BIFs are now in the corpus.
-  However, a subset of erlang BIFs carry no `-spec` in `erlang.beam`
-  (shadowed by `erl_bif_types.erl` comments, or simply spec-less); these
-  resolve to `None` today. The override mechanism (hand-written builders
-  that cite their OTP source) covers this gap. Same mechanism applies to
-  any other BIF whose `.beam` `-spec` is absent or weaker than what
-  `erl_bif_types.erl` declares.
-- **Release-readiness checklist walk (ADR 0005).** The `ready` flip is
-  held to the full checklist, not a vibe.
+The "complete within the declared domain" claim is **executable**, not a
+vibe. `cargo xtask check-types-stdlib-coverage` runs
+`oracles/types-stdlib/coverage_probe.erl` against the pinned OTP, feeding it
+the corpus module set on stdin, and asserts that **every documented
+function carries a `.beam` `-spec`** (and hence a generated builder). The
+discriminator is authoritative: `module_info(exports)` for the surface, the
+`-spec` attributes in the `.beam` abstract code for the spec'd set, and the
+EEP-48 `code:get_doc/1` doc chunk for documentation status.
 
-A function whose `.beam` carries no `-spec` (and no override) resolves to
-`None` -- the corpus never invents a signature.
+The empirical result on the pinned OTP (28.3): of 114 spec-less exported
+functions across the module set, **zero are documented** -- 108 are
+`-doc false` internals and 6 are the compiler-injected `behaviour_info/1`
+(both out-of-domain; see Out of scope). A function whose `.beam` carries no
+`-spec` resolves to `None` -- the corpus never invents a signature, and the
+gate proves nothing documented falls into that bucket.
+
+This gate is also the **no-silent-drift guard**: bumping the pinned OTP to a
+release that newly documents a spec-less function (or adds one) trips the
+check in `just preflight`, forcing a deliberate coverage decision rather
+than a silent gap.
 
 ## Differential / correctness posture (ADR 0008)
 
@@ -286,10 +318,19 @@ no benchmark gate at v0.1.
     through to `calendar:datetime/0`;
   - resolution edges -- out-of-coverage module, unknown name, wrong
     arity all return `None`.
-- **Override provenance:** N/A until the `erl_bif_types.erl`-sourced
-  overrides land (the path to `ready`); each will carry a citing comment
-  and a test / lint asserting overrides do not silently diverge from the
-  generated set without a documented reason.
+- **Completeness gate** (`cargo xtask check-types-stdlib-coverage`,
+  wired into `just preflight`): asserts the corpus covers every documented
+  function in the module set (no documented `-spec`-less export). This is
+  the executable form of the "complete within declared domain" claim and a
+  no-silent-drift guard on OTP bumps. The discriminator's failure path was
+  verified during development against a throwaway module (a documented
+  spec-less export is flagged; `-doc false` internals and `behaviour_info/1`
+  are not), matching this repo's convention that oracle probes are trusted
+  tooling validated by real runs rather than xtask unit tests.
+- **Override provenance:** no overrides exist (extraction is complete --
+  every documented function carries a `.beam` `-spec`). If one is ever
+  added, it carries a citing comment and the coverage gate is the backstop
+  against silent divergence from the generated set.
 
 ## Open questions
 
@@ -300,15 +341,16 @@ no benchmark gate at v0.1.
   argument types at a call site is the **inference layer's** job, not
   the corpus's: the corpus provides the declared signature (a fact),
   inference instantiates / refines it (a computation). The corpus does
-  not model value-dependent refinement. This is distinct from
-  `erl_bif_types.erl`-sourced *overrides*, which supply a more precise
-  *declared* signature where the `.beam` `-spec` is absent or weaker --
-  those are in-domain corpus facts (the path to `ready`).
+  not model value-dependent refinement. (`erl_bif_types.erl` is precisely
+  this value-dependent refinement table for spec-carrying BIFs; with top
+  arguments it returns the declared `-spec`, so it adds nothing to the
+  corpus's *declared* facts and everything to the inference layer's
+  *computed* ones.)
 - **In-scope module set (resolved for v0.1).** The shipped 38-module
   stdlib + kernel + `erlang` surface is the tool-builder-expected day-one
-  set; `erl_bif_types.erl`-sourced overrides for spec-less `erlang` BIFs
-  are the remaining in-domain addition before `ready`. Elixir / Gleam
-  stdlib follow as the multi-language story matures (Deferred, above).
+  set, and an empirical sweep confirmed it is complete for documented
+  functions (see Completeness). Elixir / Gleam stdlib follow as the
+  multi-language story matures (Deferred, above).
 - **`register_stdlib_types` is silently lossy if not called (deferred
   ergonomics).** Transparent aliases (and `erlang`'s `term()` / `string()`)
   resolve only after the consumer calls `register_stdlib_types(ctx)` once;

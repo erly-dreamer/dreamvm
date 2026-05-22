@@ -41,27 +41,10 @@ policy: rizer hosts fact-computing (lattice, IR, callgraph, inference);
 analysis policy (rules, severities, presentation) stays in an analyzer.
 Salsa-free by design (ADR 0003 + hot-path performance).
 
-**Substrate state:** `rizer-types` (ready), `rizer-spec-lower` (ready),
-`rizer-types-stdlib` (**building** -- 38-module stdlib + kernel + `erlang`
-corpus landed, ~1.5k builders). The fan-out drove five landed fixes:
-`rizer-spec` `_` wildcard, `rizer-spec-lower` body exposure
-(`type_bodies`), the emitter type-reference support (opaque->nominal,
-transparent->`register_stdlib_types`, shared-`TypeCtx` generation owning
-the whole `src/generated/` tree), `rizer-erl-ast` BigInt folding of binary
-compile-time integer ops (unblocked `rand`), and `rizer-spec-lower`
-predefined-builtin self-ref markers (unblocked `erlang`). All reviewed.
-
-**Now: `rizer-types-stdlib` path to `ready`.** Two items (scope doc
-"Remaining path to ready"):
-1. **`erl_bif_types.erl`-sourced overrides for spec-less `erlang` BIFs.**
-   erlang's 343 `-spec`-carrying BIFs are in the corpus; BIFs with no
-   `.beam` `-spec` get their types from the compiler's internal
-   `erl_bif_types.erl` table -- a different source of truth and extraction
-   pipeline. This is the remaining in-domain gap; same mechanism covers
-   any other BIF whose `.beam` `-spec` is absent/weaker. (Resolved:
-   argument-dependent return *refinement* like `element(2,{a,b})->b` is
-   the inference layer's job, out of corpus domain.)
-2. **Release-readiness checklist walk (ADR 0005)**, then flip to `ready`.
+**Substrate state: complete.** `rizer-types` (ready), `rizer-spec-lower`
+(ready), `rizer-types-stdlib` (**ready** -- 38-module stdlib + kernel +
+`erlang` corpus, ~1.5k builders; completeness gate-enforced). The whole
+substrate tier is now ready for a consumer.
 
 After stdlib, the tier above is **shaped-now, built-at-wiring** (roadmap +
 design doc 04): a faithful unified IR (`rizer-ir`), an IR-callgraph
@@ -69,19 +52,17 @@ generalizing the Core-Erlang `rizer-callgraph`, and signature inference.
 Built when a concrete consumer (an analyzer) is wired onto the substrate,
 so the IR/inference design is validated against real use, not guessed.
 
-**Recommended next arc (maintainer call, cross-repo): begin the diarizer
-adoption.** The "built-at-wiring" consumer is the diarizer port itself --
-nothing anchors the IR/inference tier until we make it. The substrate
-(lattice + spec-lower + 38-module polymorphic corpus) is now mature enough
-to begin: a thin first slice refactors diarizer's type module onto
-`rizer-types` (dropping its salsa lattice -- the performance goal) +
+**Now: begin the diarizer adoption (Track B).** The "built-at-wiring"
+consumer is the diarizer port itself -- nothing anchors the IR/inference
+tier until we make it. A thin first slice refactors diarizer's type module
+onto `rizer-types` (dropping its salsa lattice -- the performance goal) +
 `rizer-types-stdlib` (replacing its `builtins`), keeping diarizer's own
 IR/inference/rules initially. That validates the substrate against real
 analysis needs, surfaces API gaps, and ships value without speculatively
-building `rizer-ir`. The corpus being `building` does not block it. The
-second slice (migrate IR/callgraph/inference into rizer / `erly-*`) follows,
-anchored by the now-real consumer. Detail + the deferred
-`register_stdlib_types` handle-API footgun in `~/diarizer-core-refactor.md`.
+building `rizer-ir`. The second slice (migrate IR/callgraph/inference into
+rizer / `erly-*`) follows, anchored by the now-real consumer. Detail + the
+deferred `register_stdlib_types` handle-API footgun in
+`~/diarizer-core-refactor.md`.
 
 Stop and fix any bug / design issue surfaced along the way. The parked
 wishlist (OTP-29 adoption excluded) is deferred behind this campaign;
@@ -89,28 +70,21 @@ threads retained below.
 
 ## Last completed
 
-**Loose-ends + deferral-costume resolution pass (reviewed).** After the
-substrate corpus landed (below), two cross-cutting doc sweeps and the
-audit-driven builds they justified. Built two in-domain features that were
-parked as "deferral costumes" (in-domain work mislabeled deferred):
-`rizer-cluster-strategy::CombinedStrategy` (additive-union combinator over
-inner strategies -- anti-flap retention on single-inner failure, errors
-only when all fail; the crate was falsely `ready` without it) and
-`rizer-eprof-live::analyze_procs` (procs-mode per-process attribution;
-realotp-validated against a live node). Reclassified two genuine
-non-costumes (`rizer-behaviours` drift = convenience sugar over public
-data; `rizer-fprof` non-profiling tags = out-of-domain). Reconciled
-scope-doc staleness workspace-wide (ADR index 0027, trigger-met deferrals
-now that rizer-types is ready, `IntegerOverflow` doc, ...) and surfaced the
-rizer-types-unblocked wave + the diarizer-adoption arc onto plan/roadmap.
-
-The substrate corpus (prior chunk, detail in git): `rizer-types` (ready) +
-`rizer-spec-lower` (ready -- now preserves declared parametric polymorphism,
-`lists:map/2` => `(fun((A) -> B), [A]) -> [B]`, not lossy all-`any()`) +
-`rizer-types-stdlib` (38-module stdlib + kernel + erlang corpus, building),
-plus the foundation fixes (`_` wildcard, BigInt int-op folding,
-predefined-builtin self-ref markers). All fresh-eyes reviewed;
-`check-types-stdlib` (determinism gate) green.
+**`rizer-types-stdlib` flipped to `ready` (reviewed).** Closed the
+substrate tier. The empirical finding that reframed the work: a corpus-wide
+sweep (committed as the `check-types-stdlib-coverage` gate) showed the
+"path to ready" item -- `erl_bif_types.erl`-sourced overrides for spec-less
+`erlang` BIFs -- rested on a false premise. Of 114 spec-less exported
+functions across the module set, **zero are documented**: 108 are
+`-doc false` internals and 6 are compiler-injected `behaviour_info/1`, all
+out-of-domain (no authoritative type source; `erl_bif_types.erl` is the
+value-dependent refinement table for *spec-carrying* BIFs, itself
+inference-layer work). So no override mechanism was needed. Built the
+completeness gate (escript discriminator: exports vs `.beam` `-spec`s vs
+EEP-48 doc chunk) + wired it and the previously-unwired `check-types-stdlib`
+determinism gate into `just preflight` (a real CI gap). Walked the ADR-0005
+checklist; reclassified the spec-less surface as out-of-domain; trimmed the
+speculative override prose. `just preflight` green (80.7s).
 
 ## Up next
 

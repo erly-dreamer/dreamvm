@@ -168,9 +168,12 @@ design contract.
   dependency order: `rizer-types` (the set-theoretic BDD lattice,
   **ready (v0.1)** -- ADR 0027), `rizer-spec-lower` (the spec->lattice
   lowering bridge, **ready (v0.1)**), `rizer-types-stdlib` (OTP-faithful
-  signature corpus, **building** -- 38-module stdlib + kernel + `erlang`
-  surface landed; `erl_bif_types`-sourced overrides for spec-less erlang
-  BIFs remain before `ready`). The fan-out drove (and landed) several
+  signature corpus, **ready (v0.1)** -- 38-module stdlib + kernel + `erlang`
+  surface, completeness gate-enforced; an empirical sweep confirmed every
+  documented function carries a `-spec`, so the corpus is complete for its
+  declared domain and the `erl_bif_types`-overrides "gap" was a false
+  premise -- the spec-less surface is all `-doc false` internals). The
+  fan-out drove (and landed) several
   lower-tier fixes: `rizer-spec` accepting the `_` anonymous wildcard type
   variable, `rizer-erl-ast` folding binary compile-time integer expressions
   in type positions (`rand`'s `1 bsl N` range bounds), and `rizer-spec-lower`
@@ -566,7 +569,7 @@ when the crate actually lands. Scope docs at
 | `rizer-xref`                   | 5    | 10    | ready (v0.1, modules-mode) |
 | `rizer-types`                  | 2    | 10    | ready (v0.1) |
 | `rizer-spec-lower`             | 4    | 10    | ready (v0.1) |
-| `rizer-types-stdlib`           | 3    | 10    | building (38-module corpus) |
+| `rizer-types-stdlib`           | 3    | 10    | ready (v0.1) |
 | `rizer-ir`                     | 4    | 10    | anticipated |
 | `rizer-typesig` ...            | 5+   | 10    | anticipated |
 | `rizer-cluster-mutate`         | 6    | --    | anticipated |
