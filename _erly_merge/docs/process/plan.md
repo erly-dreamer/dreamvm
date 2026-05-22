@@ -34,23 +34,36 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**One wishlist item remains (#21).** Earlier this campaign: the rizer-erldist
-honesty chunk, rizer-rpc-live (base + 17-crate migration), rizer-childspec,
-`supervisor:start_child/2`, the encode-direction differential oracle (#18), and
-the anchor-backed safe-destructive-verb primitive (#19 -- `Anchor::dismiss`).
+**The campaign is complete; no in-flight work.** This campaign shipped, in
+order: the rizer-erldist honesty chunk, rizer-rpc-live (base + 17-crate
+migration), rizer-childspec, `supervisor:start_child/2`, the encode-direction
+differential oracle (#18), the anchor-backed safe-destructive-verb primitive
+(#19 -- `Anchor::dismiss`), and the hcr-safety supervisor-child-spec-module
+finding (#21). Plus two cleanups: the handshake `fail_closed` dedup and the
+removal of the unverifiable `api_funs`/`ApiSurface` from rizer-app-resource (no
+provenance in OTP-29 / rebar3 / relx / ecosystem; the cited `xref_parser.erl`
+does not exist -- dropped per no-fabrication, routes via `other` if it ever
+appears).
 
-**Next:**
+**Next:** pull from the roadmap or the re-verified parked threads below. The
+parked items are all deferred-with-trigger (none triggered this session) -- see
+their entries for the unblock condition.
 
-1. **Wire hcr-safety child-spec-module finding** (#21) -- rizer-childspec now
-   gives the finding a home, but the wiring is its own hcr-safety buildout:
-   hcr-safety must ingest the project's SUPERVISOR modules' cerl (a project-wide
-   input it does not currently take -- it diffs one module's old/new BEAM), plus
-   a new `FindingKind` (analogous to `ApplicationCallbackModuleUpgraded`).
-   Design the input-plumbing first.
-
-Excluded by the maintainer this session: the OTP-29 adoption pass.
+Excluded by the maintainer: the OTP-29 adoption pass.
 
 ## Last completed
+
+**hcr-safety supervisor-child-spec-module finding (#21).** Unblocked now that
+rizer-childspec exists. Mirrors Slice 1 (`ApplicationCallbackModuleUpgraded`):
+a `Risky` `SupervisorChildModuleUpgraded { supervisor, module, via }` finding
+fires when the module under upgrade is named in a supervisor's child spec --
+as a child's start MFA module or in its `modules` list. New optional input
+`HcrSafetyInput::supervisor_child_specs: Option<&[SupervisorModuleSpecs]>`
+(consumer extracts via `rizer_childspec::extract_child_specs` per supervisor
+module); absent -> `CheckSkippedMissingInput`. Conservative: `Resolved::Unknown`
+and `Modules::Dynamic` never match. Dedup keyed on `(supervisor, via)` --
+distinct supervisors are never collapsed. Reviewed; review-fix added the
+distinct-supervisor + missing-input-label tests.
 
 **Anchor-backed safe-destructive-verb primitive: `Anchor::dismiss` (#19).**
 Resolved rizer-anchor Open Q4. The dead-man's-switch primitive already existed
@@ -114,12 +127,6 @@ The one remaining wishlist item is in *Now* (hcr-safety child-spec wiring
   but an OTP-peer-dials-in-over-`inet_tls` differential needs TLS-dist
   OTP-node support in `rizer-otp-harness` (its own infra task). Trigger:
   that harness support lands. (In the rizer-node scope doc's Deferred.)
-- **`api_funs` provenance (rizer-app-resource).** The `ApiSurface` typed
-  shape shipped, but `api_funs` was not found anywhere in OTP-29 source
-  (no `xref_parser.erl`, no `.app` references); origin unresolved.
-  Recorded in the crate's Open questions. Low-priority: confirm whether
-  it is a real (older-OTP / rebar3 / third-party) property or should be
-  dropped.
 - **OTP 29 adoption (supported range 26-29).** Policy decision:
   rizer supports OTP 26-29 and fixes whatever surfaces from 29.
   Reactive fixes flow from the BEAM-fidelity audit (which now
