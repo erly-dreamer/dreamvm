@@ -258,7 +258,55 @@ mod tests {
         let mut c = CombinedStrategy::new(vec![a, b]);
         c.poll().expect("ok");
         let p2 = c.poll().expect("ok");
+        assert!(p2.added.is_empty());
         assert_eq!(p2.removed, vec![node("x@h")], "x removed once both drop it");
+    }
+
+    #[test]
+    fn partial_failure_still_flows_healthy_inner_new_nodes() {
+        // Poll 1: A {x}, B {y}. Poll 2: A errors (retains x), B adds z.
+        // The healthy inner's NEW node must surface in `added` even as the
+        // failed inner's peer is retained -- the production anti-flap shape.
+        let a = Scripted::boxed(vec![added(&["x@h"]), err()], Duration::from_secs(5));
+        let b = Scripted::boxed(
+            vec![added(&["y@h"]), added(&["z@h"])],
+            Duration::from_secs(5),
+        );
+        let mut c = CombinedStrategy::new(vec![a, b]);
+        c.poll().expect("ok");
+        let p2 = c.poll().expect("a single failure must not fail the poll");
+        assert_eq!(p2.added, vec![node("z@h")], "B's new node z must surface");
+        assert!(
+            p2.removed.is_empty(),
+            "A's error must not evict its retained peer x"
+        );
+        assert!(!p2.steady, "a failed inner makes the poll non-steady");
+    }
+
+    #[test]
+    fn baseline_untouched_across_all_fail_then_recovers_cleanly() {
+        // Poll 1: both add {x} (baseline advances to {x}). Poll 2: both
+        // error (early return, baseline NOT advanced). Poll 3: both report
+        // {x} again -- because the baseline still reads {x}, the diff is
+        // empty (no spurious re-add of x), proving the all-fail early return
+        // left `known` untouched.
+        let a = Scripted::boxed(
+            vec![added(&["x@h"]), err(), added(&["x@h"])],
+            Duration::from_secs(5),
+        );
+        let b = Scripted::boxed(
+            vec![added(&["x@h"]), err(), added(&["x@h"])],
+            Duration::from_secs(5),
+        );
+        let mut c = CombinedStrategy::new(vec![a, b]);
+        let p1 = c.poll().expect("ok");
+        assert_eq!(p1.added, vec![node("x@h")]);
+        assert!(c.poll().is_err(), "poll 2: all inners fail");
+        let p3 = c.poll().expect("poll 3 recovers");
+        assert!(
+            p3.added.is_empty() && p3.removed.is_empty(),
+            "x must not be re-added: the all-fail poll left the baseline intact"
+        );
     }
 
     #[test]
