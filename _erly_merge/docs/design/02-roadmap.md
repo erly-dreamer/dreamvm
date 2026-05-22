@@ -163,6 +163,21 @@ buildout but anticipated as next-wave work. Each entry is listed
 with its trigger; the scope doc (where one exists) carries the
 design contract.
 
+- **The analysis substrate** (`docs/design/04-analysis-substrate.md`).
+  The reusable, generic type-analysis machinery rizer hosts, in
+  dependency order: `rizer-types` (the set-theoretic BDD lattice,
+  **building now** -- ADR 0027), `rizer-types-stdlib` (OTP-faithful
+  signature corpus, built after the lattice is stable), then -- shaped
+  now, built when a concrete consumer is in view -- a faithful unified
+  IR (`rizer-ir`), a call graph over that IR (generalizing the current
+  Core-Erlang `rizer-callgraph`), and signature inference. The line is
+  fact-computing substrate (rizer / future `erly-*`) vs analysis policy
+  (rule definitions, severities, presentation -- an analyzer's product,
+  not rizer's). The substrate is salsa-free by design. **Trigger** for
+  items past `rizer-types-stdlib`: an analyzer or other concrete consumer
+  being wired onto the substrate, so the IR and inference design is
+  validated against real use rather than guessed.
+
 - **`rizer-cluster-mutate`** -- the mutating sibling of
   `rizer-cluster`. Same `(PendingId, DistMessage, ReplyParser)`
   triple shape, same `Session` ergonomics, covering
@@ -534,7 +549,9 @@ when the crate actually lands. Scope docs at
 | `rizer-callgraph`              | 5    | 10    | ready (v0.1) |
 | `rizer-childspec`              | 5    | 10    | ready (v0.1) |
 | `rizer-xref`                   | 5    | 10    | ready (v0.1, modules-mode) |
-| `rizer-types`                  | 5    | 10    | anticipated |
+| `rizer-types`                  | 2    | 10    | building (v0.1) |
+| `rizer-types-stdlib`           | 3    | 10    | anticipated |
+| `rizer-ir`                     | 4    | 10    | anticipated |
 | `rizer-typesig` ...            | 5+   | 10    | anticipated |
 | `rizer-cluster-mutate`         | 6    | --    | anticipated |
 | `rizer-authorization`          | 6    | --    | anticipated |
@@ -613,12 +630,18 @@ commitments.
 ## Cross-cutting concerns
 
 - **Salsa adapters.** Per ADR 0003, `rizer-<base>-salsa`
-  adapter crates land when the static analysis pipeline
-  (phase 10) or an incremental consumer demands them; they
-  are the natural prerequisite for any IDE-responsiveness
-  work on top of rizer foundations. Candidates:
-  `rizer-beam-format-salsa`, `rizer-source-salsa`,
-  `rizer-erl-ast-salsa`.
+  adapter crates land when an incremental consumer demands
+  them. **No such consumer is in view:** the analysis
+  substrate (`docs/design/04-analysis-substrate.md`) is
+  salsa-free by design, and the analyzer that would have been
+  the consumer is going salsa-free too (its incrementality is
+  content-hash caching + explicit dependency edges, not
+  salsa). ADR 0003 stays valid -- foundations are salsa-free
+  regardless -- but the anticipated `-salsa` adapters
+  (`rizer-beam-format-salsa`, `rizer-source-salsa`,
+  `rizer-erl-ast-salsa`) are not being built; salsa stays out
+  of the workspace. If a future incremental consumer surfaces,
+  the adapters land then.
 - **Test infrastructure.** `rizer-fixtures` (build-time
   xtask) compiles real Erlang / Elixir / Gleam sources to
   BEAMs and captures real ETF blobs and dist sessions, then
@@ -645,10 +668,14 @@ commitment when the relevant work begins.
    `erpc_call`, `server_call`, the direct `gen_server_call`
    shape, and cancellation. Final API surface decides at scope-
    doc finalization.
-2. **Set-theoretic lattice ownership.** When `rizer-types`
-   begins, do we copy the BDD core out of diarizer or share a
-   crate? Probably copy until the design stabilises across
-   both; decide at the start of that work.
+2. ~~**Set-theoretic lattice ownership.**~~ **Resolved
+   (ADR 0027).** Copy the *algorithm* out of diarizer, replace
+   its salsa interner with a self-contained arena BDD-manager
+   (`Type` = `Copy` index into an explicit `TypeCtx`), ship as
+   rizer's own crate. No shared crate; the two diverge. Driven
+   by both ADR 0003 (salsa-free foundations) and hot-path
+   performance. See `docs/crates/rizer-types.md` and
+   `docs/design/04-analysis-substrate.md`.
 3. **Async adapter shape.** Single `AsyncAdapter` re-exported
    from `rizer-erldist` versus a separate async trait family.
    Decide if and when an async consumer materialises.

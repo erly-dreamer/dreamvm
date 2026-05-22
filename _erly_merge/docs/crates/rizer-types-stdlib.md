@@ -1,0 +1,129 @@
+# rizer-types-stdlib
+
+- **Tier:** 3 (depends on `rizer-types` + `rizer-symbols`)
+- **Phase:** 10 (analysis tier)
+- **Status:** anticipated (built after `rizer-types` is stable)
+- **Depends on:** `rizer-types` (tier 2, the lattice + `TypeCtx`),
+  `rizer-symbols` (tier 1, `Mfa` / `Atom` / `ModuleRef`).
+
+## What this crate is
+
+The OTP / Elixir / Gleam standard-library type signature corpus over the
+`rizer-types` lattice. For a tool builder, this is "what does
+`lists:map/2` return given its arguments" -- the built-in knowledge a
+type-aware analysis needs that does not come from the user's own source.
+It is the OTP-faithful half of the type story: `rizer-types` is the pure
+algebra; this crate is the data that pins the algebra to the real BEAM
+standard library.
+
+It is split out from `rizer-types` (ADR 0027) so the algebra crate stays
+lean and the heavy generated data -- with its own size, OTP-version-drift
+lifecycle, and no-fabrication discipline -- has a focused home. (Diarizer
+keeps the analogous `builtins` inside its types crate; rizer separates
+them because the corpus is large generated data with a version lifecycle
+distinct from the algebra.)
+
+## Scope
+
+- A lookup surface: given an `Mfa` (and optionally the lattice types of
+  the actual arguments), return the function's signature as
+  `rizer-types` `Type`s, constructed into a caller-supplied `TypeCtx`.
+- Coverage of the standard library a tool builder expects: `erlang`,
+  `lists`, `maps`, `sets`, `string`, `binary`, `io` / `io_lib`, `ets`,
+  `file`, `inet`, `code`, `gen_server` / `gen_statem` callbacks, and the
+  rest of the kernel / stdlib surface. Elixir `Kernel` / `Enum` / `Map`
+  / etc. and Gleam stdlib as the multi-language story matures.
+- Built-in *type aliases* (e.g. `string()`, `iodata()`, `timeout()`)
+  resolved into lattice types.
+
+### Generation (no fabrication)
+
+The corpus is **generated, never transcribed from memory**. A new
+`cargo xtask gen-types-stdlib` target reads the `mise.toml`-pinned OTP /
+Elixir / Gleam installs -- the `-spec` / `Dbgi` type info in the shipped
+`.beam` files and the documented type aliases -- and emits committed Rust
+source under `src/generated/`. This is the same discipline as the
+oracle / fixture generators: the pinned toolchain is the reference, and
+regeneration is a deliberate, reviewed step. Hand-written *overrides* are
+allowed for signatures the automated extraction cannot express precisely
+(diarizer carries `erlang_overrides` / `stdlib_overrides` for exactly
+this), but each override cites its OTP source and says why the generated
+form was insufficient.
+
+## Out of scope
+
+### Out of domain
+
+- **The lattice algebra.** `rizer-types` owns construction and the
+  operations. This crate only *builds* types using that API.
+- **Inference over user code.** Deriving signatures for the user's own
+  functions is the inference crate's job. This crate covers the
+  standard library only.
+- **Spec parsing of user source.** Lifting a user module's `-spec` is
+  the IR-lift layer's job.
+
+### Deferred (with engineering reason)
+
+- **Full Elixir / Gleam stdlib parity with the Erlang surface.** The
+  Erlang/OTP surface lands first (it is the canonical reference per
+  CLAUDE.md, and Elixir compiles through it). Elixir and Gleam stdlib
+  coverage follows as the multi-language analysis story is exercised.
+  Asymmetric depth is by design, not a gap (per CLAUDE.md). Trigger:
+  Elixir / Gleam analysis consumers in active work.
+- **Multi-OTP-version corpora.** v0.1 generates against the single
+  `mise.toml`-pinned OTP major. Version-tagged corpora ride the
+  multi-OTP fixture infrastructure (`docs/stewardship/multi-otp-fixtures.md`)
+  when it is promoted.
+
+## Definition of done for v0.1
+
+- `cargo xtask gen-types-stdlib` exists and regenerates the corpus
+  against the pinned toolchain reproducibly.
+- The lookup surface resolves the in-scope module set's exported
+  functions to lattice signatures, verified against the generating BEAM
+  metadata (not assumed).
+- Overrides each cite their OTP source.
+- Scope doc matches the shipped surface; layer registered at tier 3;
+  `just preflight` green.
+
+## Differential / correctness posture (ADR 0008)
+
+Unlike the algebra crate, this crate *does* carry an OTP-faithful
+obligation: the signatures must match what OTP actually declares. The
+generator reads the pinned OTP's own type info, so the corpus is
+generated *from* the reference rather than differential-tested against
+it -- the generation step is the fidelity guarantee, and a round-trip
+check (regenerate, diff against committed) is the regression gate.
+Hand-written overrides are the one place fabrication could creep in;
+they are reviewed against cited OTP source.
+
+## Trust model / performance / runtime stance
+
+Pure data + lookup; sans-io, no async, no salsa, no logging. Lookups are
+a map keyed on `Mfa`; signature construction is a handful of `TypeCtx`
+calls. Cold path relative to the inference inner loop (a signature is
+built once and cached by the consumer). "Don't be embarrassing" budget;
+no benchmark gate at v0.1.
+
+## Test strategy
+
+- **Generation round-trip:** regenerate against the pinned toolchain and
+  diff against the committed corpus (the regression gate).
+- **Lookup tests:** a sample of well-known signatures (`lists:map/2`,
+  `maps:get/2,3`, `erlang:'+'/2`, ...) resolve to the expected lattice
+  shapes.
+- **Override provenance:** every override has a citing comment; a test
+  or lint asserts overrides are not silently diverging from the
+  generated set without a documented reason.
+
+## Open questions
+
+- **Argument-dependent signatures.** Some functions (`erlang:element/2`,
+  `lists:keyfind/3`) have return types that depend on argument types /
+  values. Decide how much argument-sensitivity the lookup surface
+  models vs returns a widened result. Diarizer's `erlang_overrides`
+  shows the precedent for the high-value cases.
+- **Exact in-scope module set for v0.1 "complete."** Run the
+  tool-builder test: which modules would a third-party BEAM type tool
+  expect on day one. Finalize when building, against the generated
+  surface rather than a guessed list.

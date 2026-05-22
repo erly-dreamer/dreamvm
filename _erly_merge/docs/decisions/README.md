@@ -153,6 +153,17 @@ one that links the old.
   variants (they carry typed sources used outside closure) nor
   thread the reason through `rizer-rpc` to the `-live` wrappers'
   `NodeDown` (deep ripple, marginal value).
+- [0027](0027-set-theoretic-type-lattice.md) -- `rizer-types` is a
+  sans-io, salsa-free set-theoretic type lattice (Castagna-lineage BDD
+  encoding) implemented as a self-contained BDD manager: `Type` is a
+  `Copy` arena index into an explicitly-passed `TypeCtx` (unique-table +
+  computed-table behind interior mutability), identity from
+  `rizer-symbols`, ops as free functions. Borrows diarizer's lattice
+  algorithm but replaces salsa interning with the arena, for both ADR
+  0003 compliance and hot-path performance. Stdlib signatures split into
+  `rizer-types-stdlib`. No ADR-0008 oracle (not an OTP format);
+  correctness via lattice-law property tests. Resolves roadmap open
+  question #2.
 
 ## Format
 

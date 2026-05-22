@@ -34,13 +34,37 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Buildout campaign in flight: three pullable-now crates, then the parked
-wishlist (OTP-29 adoption excluded).** All three pullable-now crates shipped ready: `rizer-beam-disasm`,
-`rizer-cover-report`, `rizer-cluster-live`. **Now working the parked
-wishlist threads below** (each deferred-with-trigger; the maintainer asked to
-attempt them all bar OTP-29 adoption). For each: confirm whether its trigger
-is now reachable / the work is doable, do it or record why it stays parked.
-Stop and fix any bug / design issue surfaced along the way.
+**Analysis-substrate campaign: building `rizer-types`, the set-theoretic
+type lattice (ADR 0027).** This is the keystone of the reusable analysis
+substrate (`docs/design/04-analysis-substrate.md`) -- the generic BEAM
+type-analysis machinery rizer hosts so any tool (a future analyzer, an
+LSP, a doc generator) composes it. The lattice algorithm is borrowed from
+the sister analyzer project but re-architected: a self-contained arena
+BDD-manager (`Type` = `Copy` index into an explicit `TypeCtx`, unique-table
++ computed-table, interior mutability), **salsa-free** (ADR 0003 + hot-path
+performance). Identity from `rizer-symbols` (tier 2). Stdlib signatures
+split into `rizer-types-stdlib` (tier 3, built after the lattice is
+stable). Scope: `docs/crates/rizer-types.md` / `rizer-types-stdlib.md`.
+
+Build order (chunked for subagent dispatch, fresh-eyes review at chunk
+boundaries):
+1. Skeleton + `TypeCtx` arena + `BddNode` + `Type` index + unique-table +
+   constructors (atoms, ints, tuples, lists, ...).
+2. BDD apply algebra (`sup`/`inf`/`negate`) + computed-table.
+3. Per-kind emptiness + `is_subtype` (gcd integer/bitstring, Frisch arrow
+   tally, tuple/cons/map).
+4. User-types / opaque resolution (D-OPAQUE-VIEW), remaining kinds,
+   substitution.
+5. View / pretty surface; port the lattice-law proptests + diarizer test
+   corpus + `benches/bdd.rs`.
+
+Then `rizer-types-stdlib` (xtask `gen-types-stdlib` generator + corpus).
+Then the substrate tier above is shaped-now, built-at-wiring (see roadmap
++ design doc 04). Stop and fix any bug / design issue surfaced along the
+way.
+
+The parked wishlist (OTP-29 adoption excluded) is deferred behind this
+campaign; threads retained below.
 
 ---
 
