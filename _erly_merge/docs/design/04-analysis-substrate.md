@@ -78,8 +78,20 @@ with no consumer is hard to certify "complete" per
 for the IR and inference is an analyzer we are not yet wiring).
 
 1. **`rizer-types`** -- the set-theoretic BDD lattice. ADR 0027; scope
-   doc `docs/crates/rizer-types.md`. **Building now.** Its companion
-   `rizer-types-stdlib` carries the OTP-faithful signature corpus.
+   doc `docs/crates/rizer-types.md`. **Shipped ready (v0.1).** Its
+   companion `rizer-types-stdlib` carries the OTP-faithful signature
+   corpus.
+
+1b. **`rizer-spec-lower`** -- the semantic bridge from parsed Erlang type
+   syntax (`rizer-erl-ast::TypeExpr` / `rizer-spec::SpecDb`) to lattice
+   `Type`s. The reusable lowering every spec-aware consumer needs: the
+   stdlib generator, the inference layer (lifting declared `-spec`s as
+   upper bounds), an LSP spec-hover, a lattice-based spec-diff. Built as
+   its own crate rather than buried in the stdlib generator, because the
+   lowering (~1k-1.5k lines: a `TypeExpr` walker with type-variable
+   scoping, `when`-constraint binding, user-type/opaque body resolution)
+   is reusable IR-critical machinery. Scope doc
+   `docs/crates/rizer-spec-lower.md`.
 
 2. **A faithful unified IR** (working name `rizer-ir`). A normalized,
    cross-language program representation: modules, functions, clauses,
