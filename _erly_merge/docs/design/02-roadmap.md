@@ -327,26 +327,22 @@ other mutating BIF families (see *Future foundation work*
 below); the pair lands first as the focused crate, the umbrella
 later as the cross-family orchestration.
 
-**`rizer-rpc-live` (candidate) -- the shared `-live` client base.**
-A survey of the 19 `-live` crates found 17 share a byte-identical
+**`rizer-rpc-live` -- the shared `-live` client base. Built.**
+A survey of the 19 `-live` crates found 17 shared a byte-identical
 client core: the struct (`adapter: A`, `rpc: Rpc`,
-`peer_info: PeerInfo`, optional `rpc_timeout`), the `connect` /
-`with_adapter` / `peer` / `close` constructors, and the
-`send_msg` / `drive_pending` / `run_rpc` round-trip helpers --
-differing only in the per-crate typed error. The base would host
-a `LiveClient<A: Adapter>` core generic over a `LiveError` trait
-(`from_connect` / `from_adapter` / `from_rpc_timeout` /
-`from_node_down`), so each crate keeps its own typed error while
-the duplicated plumbing lives once. `rizer-cover-live`
-(borrow-based, different error mapping) and the
-`TraceSession` / `CoverSession` lifecycle wrappers stay separate;
-the connection half is what factors. The base drives over both
-`DistConnection` and `rizer-node`'s `NodePeerHandle` (ADR 0025)
-uniformly, since both are `Adapter`s. **Trigger: met** -- the
-17-crate duplication is measured, not asserted; this is a
-refactoring-extraction pending a design pass, not consumer-gated.
-Per-instance `rpc_timeout` configurability lands here rather than
-as 17 blind field-adds.
+`peer_info: PeerInfo`, `rpc_timeout`), the `connect` /
+`with_adapter` / `peer` / `close` constructors, and the send +
+`drive` round-trip plumbing -- differing only in the per-crate typed
+error. The base hosts a `LiveClient<A, E>` core generic over a
+`LiveError` trait (`from_connect` / `from_adapter` /
+`from_rpc_timeout` / `from_node_down`), so each crate keeps its own
+typed error while the duplicated plumbing lives once. `rizer-cover-live`
+(borrow-based) and the `TraceSession` / `CoverSession` lifecycle
+wrappers stay separate; the connection half is what factors. The base
+drives over both `DistConnection` and `rizer-node`'s `NodePeerHandle`
+(ADR 0025) uniformly, since both are `Adapter`s. Per-instance
+`rpc_timeout` configurability lives here rather than as 17 blind
+field-adds. The 17 uniform wrappers migrate to the base in waves.
 
 ## Foundations laid (done)
 
@@ -514,7 +510,7 @@ when the crate actually lands. Scope docs at
 | `rizer-beam-disasm`            | 2    | 9     | candidate |
 | `rizer-msacc`                  | 3    | 9     | ready (v0.1) |
 | `rizer-instrument`             | 3    | 9     | ready (v0.1) |
-| `rizer-rpc-live`               | 5    | 9.5   | candidate (shared -live base) |
+| `rizer-rpc-live`               | 5    | 9.5   | ready (v0.1) |
 | `rizer-cprof-live`             | 5    | 9.5   | ready (v0.1) |
 | `rizer-eprof-live`             | 5    | 9.5   | ready (v0.1) |
 | `rizer-fprof-live`             | 5    | 9.5   | ready (v0.1) |

@@ -1,0 +1,42 @@
+//! The error contract every `-live` wrapper's error type implements.
+
+use std::error::Error as StdError;
+
+use rizer_erldist_blocking::DistBlockingError;
+
+/// The four live-drive-loop failure modes a [`LiveClient`](crate::LiveClient)
+/// can produce, expressed as constructors so each wrapper crate keeps its own
+/// typed error enum.
+///
+/// Every `-live` wrapper error already carries `Connect` / `Adapter` /
+/// `RpcTimeout` / `NodeDown` variants (alongside its domain-specific decode
+/// errors); implementing this trait lets the shared `LiveClient` build those
+/// variants without knowing the concrete type. The implementation is
+/// mechanical -- one constructor per variant:
+///
+/// ```ignore
+/// impl LiveError for MyLiveError {
+///     fn from_connect(e: DistBlockingError) -> Self { Self::Connect(e) }
+///     fn from_adapter(e: Box<dyn Error + Send + Sync>) -> Self { Self::Adapter(e) }
+///     fn from_rpc_timeout(call: &'static str) -> Self { Self::RpcTimeout { call } }
+///     fn from_node_down(call: &'static str) -> Self { Self::NodeDown { call } }
+/// }
+/// ```
+pub trait LiveError: Sized {
+    /// Connect / dist-handshake failure during [`LiveClient::connect`].
+    ///
+    /// [`LiveClient::connect`]: crate::LiveClient::connect
+    fn from_connect(err: DistBlockingError) -> Self;
+
+    /// A mid-call control-plane error from the underlying adapter (its typed
+    /// error, boxed to keep the wrapper error open over any adapter).
+    fn from_adapter(err: Box<dyn StdError + Send + Sync>) -> Self;
+
+    /// The RPC round-trip exceeded the per-call timeout. `call` names the
+    /// remote operation that was outstanding.
+    fn from_rpc_timeout(call: &'static str) -> Self;
+
+    /// The dist channel went down before the reply arrived. `call` names the
+    /// remote operation that was outstanding.
+    fn from_node_down(call: &'static str) -> Self;
+}

@@ -1,0 +1,131 @@
+//! The shared blocking live-RPC client.
+
+use std::marker::PhantomData;
+use std::time::Duration;
+
+use rizer_erldist::{HandshakeIdentity, PeerInfo};
+use rizer_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
+use rizer_etf::Term;
+use rizer_rpc::{LocalCaller, Rpc, RpcEnvelope};
+use rizer_rpc_blocking::DriveError;
+use rizer_symbols::NodeName;
+
+use crate::LiveError;
+
+/// The default per-call RPC round-trip deadline (5s) a freshly-built
+/// [`LiveClient`] uses until [`LiveClient::set_rpc_timeout`] overrides it.
+pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The blocking live-RPC client shared by the `-live` wrapper crates.
+///
+/// Holds the dist-control-plane adapter, the [`Rpc`] correlation state machine,
+/// the validated peer identity, and the per-call timeout, and drives one
+/// request/reply round-trip per [`run_rpc`](LiveClient::run_rpc) call. A
+/// wrapper crate composes this as `XLive<A>(LiveClient<A, XLiveError>)`,
+/// delegating the lifecycle methods and calling `run_rpc` from each typed
+/// query method.
+///
+/// Generic over the adapter `A` (so tests substitute a recording mock) and the
+/// wrapper's error type `E` (which implements [`LiveError`] so this base can
+/// build the `Connect` / `Adapter` / `RpcTimeout` / `NodeDown` variants).
+pub struct LiveClient<A: Adapter, E: LiveError> {
+    adapter: A,
+    rpc: Rpc,
+    peer_info: PeerInfo,
+    rpc_timeout: Duration,
+    // `E` is used only to build error values in `connect` / `run_rpc`; it is
+    // never stored. `fn() -> E` keeps the marker from imposing Send/Sync
+    // bounds on `E`.
+    _marker: PhantomData<fn() -> E>,
+}
+
+impl<E: LiveError> LiveClient<DistConnection, E> {
+    /// Connect to a remote BEAM node and prepare for RPC.
+    ///
+    /// Performs the full EPMD lookup + dist handshake via
+    /// [`rizer_erldist_blocking::connect`], then synthesises the local caller
+    /// identity for the [`Rpc`] state machine.
+    pub fn connect(
+        local: &HandshakeIdentity,
+        peer: &NodeName,
+        cookie: &str,
+        options: &ConnectOptions,
+    ) -> Result<Self, E> {
+        let conn = rizer_erldist_blocking::connect(local, peer, cookie, options)
+            .map_err(E::from_connect)?;
+        let peer_info = conn.peer().clone();
+        let lc = LocalCaller::try_from(local).expect(
+            "caller-supplied HandshakeIdentity must carry non-zero creation for \
+             distribution-tier RPC",
+        );
+        Ok(Self::with_adapter(conn, Rpc::new(lc, false), peer_info))
+    }
+}
+
+impl<A: Adapter, E: LiveError> LiveClient<A, E> {
+    /// Build a `LiveClient` from caller-supplied parts.
+    ///
+    /// The composition point for non-default adapters: a wrapper's
+    /// `with_adapter` (recording mock) and any Node-bound constructor build the
+    /// adapter + [`Rpc`] themselves, then hand them here.
+    pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
+        Self {
+            adapter,
+            rpc,
+            peer_info,
+            rpc_timeout: DEFAULT_RPC_TIMEOUT,
+            _marker: PhantomData,
+        }
+    }
+
+    /// The validated identity of the remote peer.
+    pub fn peer(&self) -> &PeerInfo {
+        &self.peer_info
+    }
+
+    /// The per-call RPC timeout (the round-trip deadline each query waits for a
+    /// reply before returning a timeout error). Defaults to
+    /// [`DEFAULT_RPC_TIMEOUT`].
+    pub fn rpc_timeout(&self) -> Duration {
+        self.rpc_timeout
+    }
+
+    /// Set the per-call RPC timeout. Applies to every subsequent query.
+    pub fn set_rpc_timeout(&mut self, timeout: Duration) {
+        self.rpc_timeout = timeout;
+    }
+
+    /// Explicit close. Equivalent to dropping the client; surfaced for symmetry
+    /// with `rizer_erldist_blocking::DistConnection`.
+    pub fn close(self) {
+        drop(self);
+    }
+
+    /// Drive one RPC round-trip: encode the call, send it through the adapter,
+    /// and block (up to [`rpc_timeout`](LiveClient::rpc_timeout)) for the
+    /// correlated reply. Returns the raw reply [`Term`]; the wrapper's query
+    /// method decodes it.
+    pub fn run_rpc(&mut self, env: RpcEnvelope) -> Result<Term, E> {
+        let RpcEnvelope {
+            module,
+            function,
+            args,
+            label,
+        } = env;
+        let (pending_id, msg) = self.rpc.call(module, function, args);
+        self.adapter
+            .send(msg)
+            .map_err(|e| E::from_adapter(Box::new(e)))?;
+        rizer_rpc_blocking::drive(
+            &mut self.adapter,
+            &mut self.rpc,
+            pending_id,
+            self.rpc_timeout,
+        )
+        .map_err(|e| match e {
+            DriveError::Timeout => E::from_rpc_timeout(label),
+            DriveError::NodeDown => E::from_node_down(label),
+            DriveError::Adapter(e) => E::from_adapter(Box::new(e)),
+        })
+    }
+}

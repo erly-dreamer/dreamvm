@@ -1001,6 +1001,9 @@ fn layer_map() -> HashMap<&'static str, u32> {
         // Same-layer DAG with the -live client crates (also layer 5) per
         // ADR 0009; depends only on layer-4 crates, so no cycle.
         ("rizer-rpc-blocking", 5),
+        // Shared live-RPC client base; same-layer DAG with rizer-rpc-blocking
+        // and the -live client crates (all layer 5) per ADR 0009.
+        ("rizer-rpc-live", 5),
         ("rizer-code-server-model", 5),
         ("rizer-callgraph", 5),
         ("rizer-xref", 5),
