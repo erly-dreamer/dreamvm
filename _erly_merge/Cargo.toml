@@ -17,6 +17,7 @@ members = [
     "crates/rizer-spec",
     "crates/rizer-spec-diff",
     "crates/rizer-beam-diff",
+    "crates/rizer-beam-disasm",
     "crates/rizer-epmd",
     "crates/rizer-erldist",
     "crates/rizer-rpc",

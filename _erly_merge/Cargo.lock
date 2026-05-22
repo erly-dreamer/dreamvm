@@ -1268,6 +1268,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-beam-disasm"
+version = "0.0.0"
+dependencies = [
+ "rizer-beam-format",
+ "rizer-etf",
+ "rizer-symbols",
+]
+
+[[package]]
 name = "rizer-beam-format"
 version = "0.0.0"
 dependencies = [

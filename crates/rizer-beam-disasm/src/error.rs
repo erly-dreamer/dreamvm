@@ -1,0 +1,211 @@
+//! Disassembler errors.
+//!
+//! Format-crate tier: every malformed or truncated `Code` byte
+//! surfaces as a typed variant here, never a panic and never a
+//! fabricated operand. Each variant carries enough context (byte
+//! offset, opcode number, out-of-range index) to locate the fault.
+//! See the scope doc's trust model.
+
+use std::fmt;
+
+use rizer_beam_format::BeamError;
+
+/// Errors returned by [`crate::disassemble`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DisasmError {
+    /// The `Code` chunk was shorter than the 20-byte sub-header.
+    CodeHeaderTruncated {
+        /// Bytes present in the `Code` chunk.
+        len: usize,
+    },
+    /// `InstructionSet` (`BEAM_FORMAT_NUMBER`) in the sub-header was
+    /// not 0. A non-zero value means a BEAM format this decoder does
+    /// not understand.
+    UnsupportedInstructionSet {
+        /// The `InstructionSet` word read from the sub-header.
+        found: u32,
+    },
+    /// The opcode stream ended in the middle of an operand or a
+    /// multi-byte length; `needed` further bytes were expected at
+    /// `offset` (relative to the start of the opcode stream).
+    Truncated {
+        /// Byte offset into the opcode stream where the read ran out.
+        offset: usize,
+        /// Bytes needed beyond what remained.
+        needed: usize,
+    },
+    /// An opcode byte was 0 or above the supported table range
+    /// (1-184 on the `mise.toml`-pinned OTP 28 toolchain; 185+ is the
+    /// deferred OTP-29 tail). Surfaced as a typed error, not a panic,
+    /// so an OTP-29 `.beam` fails clean.
+    UnknownOpcode {
+        /// The opcode byte read from the stream.
+        num: u8,
+        /// Byte offset of the opcode in the stream.
+        offset: usize,
+    },
+    /// A compact-term operand carried an extended-tag (`z`) sub-type
+    /// outside the known range 0-5.
+    InvalidExtendedTag {
+        /// The sub-type nibble read from the first operand byte.
+        sub: u8,
+        /// Byte offset of the operand in the stream.
+        offset: usize,
+    },
+    /// A `z`-tagged operand's first byte set bit 3 (signalling a
+    /// multi-byte form); the extended tags are single-byte markers,
+    /// so this is a malformed operand.
+    MalformedExtendedTag {
+        /// The first operand byte.
+        byte: u8,
+        /// Byte offset of the operand in the stream.
+        offset: usize,
+    },
+    /// An inline `u`/`i` integer operand's value did not fit the
+    /// representation ([`i64`] for `i`, [`u64`] for `u`). Inline
+    /// integers are small in practice (large ones go via `LitT`); a
+    /// value this wide is either corrupt or a literal that should have
+    /// been routed through the literal table. Truncating would
+    /// fabricate a value, so it is a typed error.
+    IntegerTooWide {
+        /// Number of value bytes the operand declared.
+        byte_len: usize,
+        /// Byte offset of the operand in the stream.
+        offset: usize,
+    },
+    /// The opcode stream did not contain a `func_info` after the
+    /// leading module-level labels, or a `func_info` was not followed
+    /// by its entry `label`. Mirrors `beam_disasm`'s
+    /// `no_func_info_in_code_segment` / chunking invariants.
+    MalformedFunctionStructure {
+        /// Human-readable description of the structural fault.
+        what: &'static str,
+    },
+    /// An atom-table reference (`a` tag) named an index past the end
+    /// of the module's atom table.
+    AtomIndexOutOfRange {
+        /// The 1-based atom index referenced.
+        index: u32,
+    },
+    /// A `z=4` literal operand named an index past the end of the
+    /// `LitT` table (or the module has no `LitT` chunk).
+    LiteralIndexOutOfRange {
+        /// The literal index referenced.
+        index: u64,
+    },
+    /// An external-call / bif operand named an import index past the
+    /// end of the `ImpT` table.
+    ImportIndexOutOfRange {
+        /// The import index referenced.
+        index: u64,
+    },
+    /// A `bs_put_string` / `bs_match_string` operand named a `StrT`
+    /// slice (`offset..offset+len`) that ran past the end of the
+    /// string table.
+    StringRangeOutOfRange {
+        /// Start offset into `StrT`.
+        offset: u64,
+        /// Byte length of the slice.
+        len: u64,
+        /// Total bytes available in `StrT`.
+        available: usize,
+    },
+    /// A `make_fun*` / `call_fun2` operand named a lambda index past
+    /// the end of the `FunT` table.
+    LambdaIndexOutOfRange {
+        /// The lambda index referenced.
+        index: u64,
+    },
+    /// The `FunT` chunk was present but its byte layout was malformed
+    /// (short count word, or a body length not a multiple of the
+    /// 24-byte entry stride).
+    MalformedFunT {
+        /// Human-readable description of the layout fault.
+        what: &'static str,
+    },
+    /// A sibling-chunk decoder in `rizer-beam-format` failed (atom,
+    /// import, literal, or line table). The underlying error is
+    /// preserved as a string for diagnostic; the typed source lives in
+    /// `rizer-beam-format` and the resolution step here cannot proceed
+    /// without it.
+    ChunkDecode {
+        /// Which sibling table failed to decode.
+        table: &'static str,
+        /// Display of the underlying `BeamError`.
+        detail: String,
+    },
+}
+
+impl DisasmError {
+    pub(crate) fn chunk_decode(table: &'static str, err: BeamError) -> Self {
+        DisasmError::ChunkDecode {
+            table,
+            detail: err.to_string(),
+        }
+    }
+}
+
+impl fmt::Display for DisasmError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DisasmError::CodeHeaderTruncated { len } => write!(
+                f,
+                "Code chunk is {len} bytes; needs at least the 20-byte sub-header"
+            ),
+            DisasmError::UnsupportedInstructionSet { found } => write!(
+                f,
+                "unsupported BEAM instruction set {found} (expected 0 = BEAM_FORMAT_NUMBER)"
+            ),
+            DisasmError::Truncated { offset, needed } => write!(
+                f,
+                "opcode stream truncated at offset {offset}: needed {needed} more byte(s)"
+            ),
+            DisasmError::UnknownOpcode { num, offset } => write!(
+                f,
+                "unknown opcode {num} at offset {offset} (supported range 1-184; 185+ is the deferred OTP-29 tail)"
+            ),
+            DisasmError::InvalidExtendedTag { sub, offset } => write!(
+                f,
+                "invalid extended (z) tag sub-type {sub} at offset {offset} (known range 0-5)"
+            ),
+            DisasmError::MalformedExtendedTag { byte, offset } => write!(
+                f,
+                "malformed extended (z) tag byte {byte:#04x} at offset {offset} (bit 3 set on a single-byte marker)"
+            ),
+            DisasmError::IntegerTooWide { byte_len, offset } => write!(
+                f,
+                "inline integer at offset {offset} declared {byte_len} value bytes, exceeding the 64-bit inline representation"
+            ),
+            DisasmError::MalformedFunctionStructure { what } => {
+                write!(f, "malformed function structure: {what}")
+            }
+            DisasmError::AtomIndexOutOfRange { index } => {
+                write!(f, "atom index {index} out of range")
+            }
+            DisasmError::LiteralIndexOutOfRange { index } => {
+                write!(f, "literal index {index} out of range")
+            }
+            DisasmError::ImportIndexOutOfRange { index } => {
+                write!(f, "import index {index} out of range")
+            }
+            DisasmError::StringRangeOutOfRange {
+                offset,
+                len,
+                available,
+            } => write!(
+                f,
+                "string slice {offset}..{} out of range (StrT has {available} bytes)",
+                offset + len
+            ),
+            DisasmError::LambdaIndexOutOfRange { index } => {
+                write!(f, "lambda index {index} out of range")
+            }
+            DisasmError::MalformedFunT { what } => write!(f, "malformed FunT chunk: {what}"),
+            DisasmError::ChunkDecode { table, detail } => {
+                write!(f, "{table} chunk decode failed: {detail}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for DisasmError {}

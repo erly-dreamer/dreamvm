@@ -956,6 +956,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-relup", 3),
         ("rizer-release", 3),
         ("rizer-beam-diff", 3),
+        ("rizer-beam-disasm", 3),
         ("rizer-epmd", 3),
         ("rizer-project", 3),
         ("rizer-spec", 3),
