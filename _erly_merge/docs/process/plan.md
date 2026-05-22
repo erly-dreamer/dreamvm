@@ -34,45 +34,63 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Active campaign (this session): erldist honesty -> rizer-rpc-live ->
-rizer-childspec -> the rest of the parked wishlist (encode oracle, anchor-verb
-wrapper, start_child/2), excluding the OTP-29 pass.** erldist honesty,
-rizer-rpc-live, and rizer-childspec are all DONE (see *Last completed*).
+**The big campaign items are DONE; three wishlist items remain, each needing a
+fresh design pass (scoped below).** This session completed, in order: the
+rizer-erldist honesty chunk, rizer-rpc-live (base + 17-crate migration),
+rizer-childspec, and `supervisor:start_child/2` -- all reviewed and
+preflight-green (git log). The remaining three are deliberately handed off
+rather than rushed at the tail of a long session; each is independent.
 
-**Active item: encode-direction differential oracle (rizer-erldist +
-rizer-rpc)** (#18). The ADR-0008 audit found these are the only live-encoder
-crates whose oracle is decode-direction-only. Build the shared encode-side
-identity canonicalisation (creation/challenge/atom-cache for erldist; Pid/Ref
-for rpc), then an encode-direction oracle that re-encodes the term OTP emitted
-and byte-compares. This ALSO closes the deferred op-37 (`ALTACT_SIG_SEND`)
-oracle scenario (drive an alias `gen_call` reply -> op 37). See *Other active
-threads* for the full description.
+**Next (any order; #18 is the most principled, #19/#21 are independent):**
 
-Then the remaining wishlist: anchor-backed destructive-verb wrapper (#19),
-`supervisor:start_child/2` (#20, reassess now that typed child-spec extraction
-exists via rizer-childspec). Follow-on (no longer blocked): wire the hcr-safety
-child-spec-module finding to consume rizer-childspec (#21 -- its own hcr-safety
-buildout: hcr-safety must ingest supervisor cerl, a project-wide input it does
-not currently take).
+1. **Encode-direction differential oracle (rizer-erldist + rizer-rpc)** (#18) --
+   the deepest. The ADR-0008 audit found these are the only live-encoder crates
+   whose oracle is decode-direction-only. Re-encode the term OTP emitted and
+   byte-compare; needs shared encode-side identity canonicalisation
+   (creation/challenge/atom-cache for erldist -- extend
+   `crates/xtask/src/oracle/erldist_canon.rs`; Pid/Ref for rpc). The atom-cache
+   `'D'`-path byte-match is the hard part (matching OTP's slot-assignment +
+   header layout); the `'p'` pass-through path is more tractable -- consider
+   scoping v0.1 to `'p'` and deferring `'D'` with a named reason. ALSO closes
+   the op-37 (`ALTACT_SIG_SEND`) oracle scenario: drive OTP to emit op 37 via a
+   `$gen_call` with an alias `From` (the erldist oracle probe is a hand-coded
+   escript acceptor -- inducing this is non-trivial). **PM must own the
+   differential debugging** (the iterative debug-against-OTP loop exhausts
+   subagents -- see [[feedback_pm_diagnose_iterative_debug_exhaustion]]).
+   Recorded as erldist Open Q10/Q11 + rpc Open Q5.
+2. **Anchor-backed safe-destructive-verb wrapper** (#19) -- the destructive
+   verbs (`suspend`, `terminate_child`, `purge`, now also `start_child`'s
+   inverse) have no dead-man's-switch: if the caller dies mid-op the peer stays
+   half-mutated. `rizer-anchor`'s linked-anchor pattern is the missing piece.
+   Design pass: does it live on `rizer-anchor` or a sibling crate; what's the
+   API (tie a destructive op to an anchor so caller-death triggers
+   revert/cleanup). Read `rizer-anchor`'s API first.
+3. **Wire hcr-safety child-spec-module finding** (#21) -- rizer-childspec now
+   gives the finding a home, but the wiring is its own hcr-safety buildout:
+   hcr-safety must ingest the project's SUPERVISOR modules' cerl (a project-wide
+   input it does not currently take -- it diffs one module's old/new BEAM), plus
+   a new `FindingKind` (analogous to `ApplicationCallbackModuleUpgraded`).
+   Design the input-plumbing first.
+
+Excluded by the maintainer this session: the OTP-29 adoption pass.
 
 ## Last completed
 
-**rizer-childspec: static supervisor child-spec extractor over Core Erlang.**
-New crate (layer 5) that extracts a supervisor's child specs from its `init/1`
-by analysing the `rizer-core-erlang` cerl Module -- `extract_child_specs(&Module)
--> Option<SupervisorChildSpecs>` surfacing each child's `{id, start MFA, restart,
-shutdown, type, modules}` as typed `Resolved<T>` (Known/Unknown). View over the
-ADR-0010-oracle-validated cerl (like rizer-callgraph), so it inherits that oracle
--- no new differential oracle; macros/records are pre-expanded. Both child-spec
-forms (map + legacy 6-tuple); OTP field defaults; cons-spine extraction keeps
-literal siblings when one spec is dynamic; a non-list inner return disambiguates
-gen_server from supervisor. Fresh-eyes review found 2 blockers (gen_server
-2-tuple false-positive; untested supervisor shutdown default) + a sibling-loss
-correctness gap -- all fixed. 22 tests; full `just preflight` green. The
-forcing-function consumer (hcr-safety's child-spec-module finding) is now
-unblocked but is its own buildout (#21). rizer-rpc-live (base + 17-crate
-migration) and the rizer-erldist honesty chunk are the prior two completions
-(git log).
+**`supervisor:start_child/2` (codec + live verb).** The last un-shipped
+supervisor mutating verb, completing the rizer-supervisor declared domain.
+`rizer-supervisor`: `encode_start_child_call` + `parse_start_child_reply` + a
+typed `StartChildResult` covering all five OTP reply shapes (`{ok, Child}` /
+`{ok, Child, Info}` / `{error, already_present}` / `{error, {already_started,
+Child}}` / `{error, Reason}`, `Child` an `Option<Pid>` for the `undefined`/ignore
+case). `rizer-supervisor-live`: the `start_child` verb over the shared
+`LiveClient`. v0.1 takes the child spec / extra-args as a raw `Term` (the typed
+ChildSpec-builder is the remaining consumer-gated refinement). Realotp test ran
++ passed against a live node (`Started` + `AlreadyStarted`). +7 codec unit
+tests, +1 realotp.
+
+The prior completions (git log): rizer-childspec (static supervisor child-spec
+extractor over Core Erlang, ADR-0010 oracle-inherited, 22 tests),
+rizer-rpc-live (base + 17-crate migration), the rizer-erldist honesty chunk.
 
 ## Up next
 
