@@ -2,14 +2,15 @@
 
 use std::time::Duration;
 
-use rizer_erldist::{DistMessage, HandshakeIdentity, PeerInfo};
+use rizer_erldist::HandshakeIdentity;
+use rizer_erldist::PeerInfo;
 use rizer_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
-use rizer_etf::Term;
 use rizer_file::{
-    FileInfo, RpcEnvelope, encode_list_dir_call, encode_read_file_call, encode_read_file_info_call,
+    FileInfo, encode_list_dir_call, encode_read_file_call, encode_read_file_info_call,
     parse_list_dir_reply, parse_read_file_info_reply, parse_read_file_reply,
 };
-use rizer_rpc::{LocalCaller, PendingId, Rpc};
+use rizer_rpc::Rpc;
+use rizer_rpc_live::LiveClient;
 use rizer_symbols::NodeName;
 
 use crate::error::FileLiveError;
@@ -21,29 +22,24 @@ use crate::error::FileLiveError;
 /// [`FileLive::read_file_with_max`] to override.
 pub const DEFAULT_MAX_BYTES: usize = 16 * 1024 * 1024;
 
-pub(crate) const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
-
 /// A live connection to a remote BEAM node for file-system inspection.
 ///
 /// Wraps `file:read_file/1`, `file:list_dir/1`, and
 /// `file:read_file_info/1` via the BEAM distribution protocol.
 ///
-/// Generic over the control-plane adapter so tests can substitute a
-/// recording mock; production code uses the default [`DistConnection`]
-/// adapter via [`FileLive::connect`].
-pub struct FileLive<A: Adapter = DistConnection> {
-    adapter: A,
-    rpc: Rpc,
-    peer_info: PeerInfo,
-    rpc_timeout: Duration,
-}
+/// A thin newtype over the shared [`LiveClient`] (which owns the adapter,
+/// the RPC correlation state machine, and the per-call timeout); this type
+/// adds the typed file-query surface. Generic over the control-plane adapter
+/// so tests can substitute a recording mock; production code uses the default
+/// [`DistConnection`] adapter via [`FileLive::connect`].
+pub struct FileLive<A: Adapter = DistConnection>(LiveClient<A, FileLiveError>);
 
 impl FileLive<DistConnection> {
     /// Connect to a remote BEAM node and prepare for file-system queries.
     ///
     /// Performs the full EPMD lookup + dist handshake via
     /// [`rizer_erldist_blocking::connect`], then synthesises the local
-    /// caller identity for the [`Rpc`] state machine.
+    /// caller identity for the RPC state machine.
     ///
     /// Entry point: standalone Mode-A consumer per ADR 0022. The identity
     /// is fabricated (`LocalCaller::try_from(local)`); no `rizer-node` needed.
@@ -53,18 +49,7 @@ impl FileLive<DistConnection> {
         cookie: &str,
         options: &ConnectOptions,
     ) -> Result<Self, FileLiveError> {
-        let conn = rizer_erldist_blocking::connect(local, peer, cookie, options)
-            .map_err(FileLiveError::Connect)?;
-        let peer_info = conn.peer().clone();
-        let lc = LocalCaller::try_from(local)
-            .expect("caller-supplied HandshakeIdentity must carry non-zero creation for distribution-tier RPC");
-        let rpc = Rpc::new(lc, false);
-        Ok(Self {
-            adapter: conn,
-            rpc,
-            peer_info,
-            rpc_timeout: DEFAULT_RPC_TIMEOUT,
-        })
+        LiveClient::connect(local, peer, cookie, options).map(Self)
     }
 }
 
@@ -79,37 +64,32 @@ impl<A: Adapter> FileLive<A> {
     /// existing `rizer-node` adapter; `with_adapter` is the current
     /// low-level building block.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
-        Self {
-            adapter,
-            rpc,
-            peer_info,
-            rpc_timeout: DEFAULT_RPC_TIMEOUT,
-        }
+        Self(LiveClient::with_adapter(adapter, rpc, peer_info))
     }
 
     /// The per-call RPC timeout (the round-trip deadline each query waits
     /// for a reply before returning [`FileLiveError::RpcTimeout`]).
-    /// Defaults to [`DEFAULT_RPC_TIMEOUT`] (5s).
+    /// Defaults to 5s.
     pub fn rpc_timeout(&self) -> Duration {
-        self.rpc_timeout
+        self.0.rpc_timeout()
     }
 
     /// Set the per-call RPC timeout. Tool builders tune this to their
     /// deployment: a short timeout for interactive use, a longer one for
     /// slow operations. Applies to every subsequent query on this client.
     pub fn set_rpc_timeout(&mut self, timeout: Duration) {
-        self.rpc_timeout = timeout;
+        self.0.set_rpc_timeout(timeout);
     }
 
     /// The validated identity of the remote peer.
     pub fn peer(&self) -> &PeerInfo {
-        &self.peer_info
+        self.0.peer()
     }
 
     /// Explicit close. Equivalent to letting `FileLive` drop;
     /// surfaced for symmetry with `rizer-erldist-blocking::DistConnection`.
     pub fn close(self) {
-        drop(self);
+        self.0.close();
     }
 
     // ----- read_file -----
@@ -146,8 +126,7 @@ impl<A: Adapter> FileLive<A> {
         path: &str,
         max_bytes: usize,
     ) -> Result<Vec<u8>, FileLiveError> {
-        let env = encode_read_file_call(path);
-        let reply = self.run_rpc(env)?;
+        let reply = self.0.run_rpc(encode_read_file_call(path))?;
         parse_read_file_reply(reply, Some(max_bytes)).map_err(Into::into)
     }
 
@@ -164,8 +143,7 @@ impl<A: Adapter> FileLive<A> {
     ///
     /// Reference: `kernel/src/file.erl:1044-1045`.
     pub fn list_dir(&mut self, path: &str) -> Result<Vec<String>, FileLiveError> {
-        let env = encode_list_dir_call(path);
-        let reply = self.run_rpc(env)?;
+        let reply = self.0.run_rpc(encode_list_dir_call(path))?;
         parse_list_dir_reply(reply).map_err(Into::into)
     }
 
@@ -182,53 +160,7 @@ impl<A: Adapter> FileLive<A> {
     ///
     /// Reference: `kernel/src/file.erl:665-666`.
     pub fn read_file_info(&mut self, path: &str) -> Result<FileInfo, FileLiveError> {
-        let env = encode_read_file_info_call(path);
-        let reply = self.run_rpc(env)?;
+        let reply = self.0.run_rpc(encode_read_file_info_call(path))?;
         parse_read_file_info_reply(reply).map_err(Into::into)
     }
-
-    // ----- internal -----
-
-    /// Drive one RPC round-trip through the adapter.
-    fn run_rpc(&mut self, env: RpcEnvelope) -> Result<Term, FileLiveError> {
-        let RpcEnvelope {
-            module,
-            function,
-            args,
-            label,
-        } = env;
-        let (pending_id, msg) = self.rpc.call(module, function, args);
-        send_msg(&mut self.adapter, msg)?;
-        drive_pending(
-            &mut self.adapter,
-            &mut self.rpc,
-            pending_id,
-            label,
-            self.rpc_timeout,
-        )
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Internal helpers
-// ---------------------------------------------------------------------------
-
-fn send_msg<A: Adapter>(adapter: &mut A, msg: DistMessage) -> Result<(), FileLiveError> {
-    adapter
-        .send(msg)
-        .map_err(|e| FileLiveError::Adapter(Box::new(e)))
-}
-
-fn drive_pending<A: Adapter>(
-    adapter: &mut A,
-    rpc: &mut Rpc,
-    pending_id: PendingId,
-    label: &'static str,
-    rpc_timeout: Duration,
-) -> Result<Term, FileLiveError> {
-    rizer_rpc_blocking::drive(adapter, rpc, pending_id, rpc_timeout).map_err(|e| match e {
-        rizer_rpc_blocking::DriveError::Timeout => FileLiveError::RpcTimeout { call: label },
-        rizer_rpc_blocking::DriveError::NodeDown => FileLiveError::NodeDown { call: label },
-        rizer_rpc_blocking::DriveError::Adapter(e) => FileLiveError::Adapter(Box::new(e)),
-    })
 }

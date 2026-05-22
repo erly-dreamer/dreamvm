@@ -3,11 +3,13 @@
 use std::time::Duration;
 
 use rizer_eprof::{EprofAnalysis, parse};
-use rizer_erldist::{DistMessage, HandshakeIdentity, PeerInfo};
-use rizer_erldist_blocking::{ConnectOptions, DistConnection};
+use rizer_erldist::HandshakeIdentity;
+use rizer_erldist::PeerInfo;
+use rizer_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use rizer_etf::Term;
 use rizer_file::encode_read_file_call;
-use rizer_rpc::{LocalCaller, PendingId, Rpc};
+use rizer_rpc::Rpc;
+use rizer_rpc_live::LiveClient;
 use rizer_symbols::{Atom, NodeName, Pid};
 
 use crate::error::EprofLiveError;
@@ -17,7 +19,6 @@ use crate::wire::{
     encode_eprof_stop_call, encode_erlang_processes_call, encode_log_call, encode_sleep_call,
     encode_start_profiling_call, encode_start_profiling_pids_call, encode_stop_profiling_call,
 };
-use rizer_erldist_blocking::Adapter;
 
 /// Default envelope timeout for eprof BIF calls.
 ///
@@ -53,9 +54,11 @@ pub const EPROF_LOG_PATH: &str = "/tmp/rizer_eprof_live.log";
 /// `eprof:start_profiling/1`, `eprof:stop_profiling/0`,
 /// `eprof:analyze/2`, and `eprof:log/1`.
 ///
-/// Generic over the control-plane adapter so tests can substitute a
-/// recording mock; production code uses the default [`DistConnection`]
-/// adapter via [`EprofLive::connect`].
+/// A thin newtype over the shared [`LiveClient`] (which owns the adapter,
+/// the RPC correlation state machine, and the per-call timeout); this type
+/// adds the typed eprof query surface. Generic over the control-plane adapter
+/// so tests can substitute a recording mock; production code uses the default
+/// [`DistConnection`] adapter via [`EprofLive::connect`].
 ///
 /// ## Lifecycle
 ///
@@ -75,40 +78,53 @@ pub const EPROF_LOG_PATH: &str = "/tmp/rizer_eprof_live.log";
 /// [`stop_profiling`]: EprofLive::stop_profiling
 /// [`analyze`]: EprofLive::analyze
 /// [`stop`]: EprofLive::stop
-pub struct EprofLive<A: Adapter = DistConnection> {
-    adapter: A,
-    rpc: Rpc,
-    peer_info: PeerInfo,
-}
+pub struct EprofLive<A: Adapter = DistConnection>(LiveClient<A, EprofLiveError>);
 
 impl EprofLive<DistConnection> {
     /// Connect to a remote BEAM node and prepare for call-time profiling.
     ///
     /// Performs the full EPMD lookup + dist handshake via
     /// [`rizer_erldist_blocking::connect`], synthesises the local
-    /// caller identity for the [`Rpc`] state machine, and probes the
+    /// caller identity for the RPC state machine, and probes the
     /// peer for its `user` group pid so subsequent calls inherit a
-    /// responsive group leader. See
-    /// [`EprofLive::bootstrap_default_gleader`] for why.
+    /// responsive group leader.
+    ///
+    /// **Why the gleader bootstrap is mandatory for eprof.** The rex worker
+    /// that handles each `rpc:call` sets *its* group leader to the `Gleader`
+    /// slot of the incoming request (`rpc.erl:176`). The default in
+    /// [`rizer_rpc::Rpc::call`] is the synthesised `self_pid`, which has no
+    /// real process behind it. When the worker calls `eprof:start/0` it spawns
+    /// the eprof gen_server, which inherits the worker's GL = `self_pid`
+    /// (Erlang's standard `spawn`-GL-inheritance rule). The gen_server outlives
+    /// the worker; from that point onward every `io:format(Format, Strings)` it
+    /// runs (notably the second call at `eprof.erl:791` during `print_bp_mfa`)
+    /// blocks forever waiting for an `io_reply` from our dead synthesised pid.
+    ///
+    /// `erlang:whereis(user)` returns the peer-side `user` group process pid --
+    /// a real, responsive io server. Setting that as the default `Gleader` makes
+    /// the rex worker's GL real, so the gen_server inherits a real GL, so
+    /// `io:format/2` reaches an io server that replies `{io_reply, _, ok}`
+    /// promptly. This matches the semantics `erpc:call` gets for free (erpc
+    /// spawns the worker on the peer via `spawn`, inheriting the peer's `init`
+    /// proc's GL, which is also `user`).
+    ///
+    /// If `whereis(user)` returns the atom `undefined` (e.g. an embedded BEAM
+    /// without the standard io stack) the default remains `None` and the legacy
+    /// `self_pid` behaviour applies. In that environment the eprof / fprof hangs
+    /// are unavoidable without a real local io server.
+    ///
+    /// References: `rpc.erl:173-200`, `eprof.erl:789-792`.
     pub fn connect(
         local: &HandshakeIdentity,
         peer: &NodeName,
         cookie: &str,
         options: &ConnectOptions,
     ) -> Result<Self, EprofLiveError> {
-        let conn = rizer_erldist_blocking::connect(local, peer, cookie, options)
-            .map_err(EprofLiveError::Connect)?;
-        let peer_info = conn.peer().clone();
-        let lc = LocalCaller::try_from(local)
-            .expect("caller-supplied HandshakeIdentity must carry non-zero creation for distribution-tier RPC");
-        let rpc = Rpc::new(lc, false);
-        let mut live = Self {
-            adapter: conn,
-            rpc,
-            peer_info,
-        };
-        live.bootstrap_default_gleader()?;
-        Ok(live)
+        let mut inner = LiveClient::connect(local, peer, cookie, options)?;
+        // LiveClient defaults to 5s; eprof's default is also 5s so no override
+        // is needed. Bootstrap the default group leader before any profiling RPC.
+        bootstrap_default_gleader(&mut inner)?;
+        Ok(Self(inner))
     }
 }
 
@@ -120,82 +136,37 @@ impl<A: Adapter> EprofLive<A> {
     /// [`EprofLive::connect`].
     #[doc(hidden)]
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
-        Self {
-            adapter,
-            rpc,
-            peer_info,
-        }
+        Self(LiveClient::with_adapter(adapter, rpc, peer_info))
+    }
+
+    /// The per-call RPC timeout (the round-trip deadline each query waits
+    /// for a reply before returning [`EprofLiveError::RpcTimeout`]).
+    /// Defaults to [`DEFAULT_RPC_TIMEOUT`] (5s).
+    ///
+    /// Note: `stop_profiling` and `analyze` always use [`ANALYZE_RPC_TIMEOUT`]
+    /// (30s) regardless of this setting, because their run-time is bounded by
+    /// the size of the traced MFA set rather than the caller's latency budget.
+    pub fn rpc_timeout(&self) -> Duration {
+        self.0.rpc_timeout()
+    }
+
+    /// Set the per-call RPC timeout. Tool builders tune this to their
+    /// deployment. Applies to every subsequent query on this client,
+    /// except `stop_profiling` and `analyze` which always use
+    /// [`ANALYZE_RPC_TIMEOUT`].
+    pub fn set_rpc_timeout(&mut self, timeout: Duration) {
+        self.0.set_rpc_timeout(timeout);
     }
 
     /// The validated identity of the remote peer.
     pub fn peer(&self) -> &PeerInfo {
-        &self.peer_info
+        self.0.peer()
     }
 
     /// Explicit close. Equivalent to letting `EprofLive` drop;
     /// surfaced for symmetry with `rizer-erldist-blocking::DistConnection`.
     pub fn close(self) {
-        drop(self);
-    }
-
-    /// Probe the peer for its `user` group pid and store it as the
-    /// default `Gleader` slot for subsequent `Rpc::call` envelopes.
-    ///
-    /// **Why this is mandatory for eprof.** The rex worker that handles
-    /// each `rpc:call` sets *its* group leader to the `Gleader` slot of
-    /// the incoming request (`rpc.erl:176`). The default in
-    /// [`rizer_rpc::Rpc::call`] is the synthesised `self_pid`, which
-    /// has no real process behind it. When the worker calls
-    /// `eprof:start/0` it spawns the eprof gen_server, which inherits
-    /// the worker's GL = `self_pid` (Erlang's standard
-    /// `spawn`-GL-inheritance rule). The gen_server outlives the
-    /// worker; from that point onward every `io:format(Format,
-    /// Strings)` it runs (notably the second call at `eprof.erl:791`
-    /// during `print_bp_mfa`) blocks forever waiting for an `io_reply`
-    /// from our dead synthesised pid.
-    ///
-    /// `erlang:whereis(user)` returns the peer-side `user` group
-    /// process pid -- a real, responsive io server. Setting that as
-    /// the default `Gleader` makes the rex worker's GL real, so the
-    /// gen_server inherits a real GL, so `io:format/2` reaches an io
-    /// server that replies `{io_reply, _, ok}` promptly. This matches
-    /// the semantics `erpc:call` gets for free (erpc spawns the
-    /// worker on the peer via `spawn`, inheriting the peer's `init`
-    /// proc's GL, which is also `user`).
-    ///
-    /// If `whereis(user)` returns the atom `undefined` (e.g. an
-    /// embedded BEAM without the standard io stack) the default
-    /// remains `None` and the legacy `self_pid` behaviour applies.
-    /// In that environment the eprof / fprof hangs are unavoidable
-    /// without a real local io server.
-    ///
-    /// References: `rpc.erl:173-200`, `eprof.erl:789-792`.
-    fn bootstrap_default_gleader(&mut self) -> Result<(), EprofLiveError> {
-        let env = RpcEnvelope {
-            module: wire::atom("erlang"),
-            function: wire::atom("whereis"),
-            args: Term::List {
-                elements: vec![Term::Atom(wire::atom("user"))],
-                tail: Box::new(Term::Nil),
-            },
-            label: "erlang:whereis(user)",
-        };
-        let reply = self.run_rpc(env, DEFAULT_RPC_TIMEOUT)?;
-        match reply {
-            Term::Pid(p) => {
-                self.rpc.set_default_gleader(Some(p));
-                Ok(())
-            }
-            // Atom `undefined` is the legitimate "user is not registered"
-            // reply on stripped-down BEAMs. Leave the default unset; the
-            // self_pid fallback applies and the consumer accepts the
-            // documented hang risk.
-            Term::Atom(a) if a.as_str() == "undefined" => Ok(()),
-            other => Err(EprofLiveError::UnexpectedReply {
-                call: "erlang:whereis(user)",
-                term: Box::new(other),
-            }),
-        }
+        self.0.close();
     }
 
     /// Round-trip a zero-side-effect RPC (`erlang:node/0`) to verify the
@@ -214,7 +185,7 @@ impl<A: Adapter> EprofLive<A> {
             args: Term::Nil,
             label: "erlang:node/0",
         };
-        let reply = self.run_rpc(env, DEFAULT_RPC_TIMEOUT)?;
+        let reply = self.0.run_rpc(env)?;
         match reply {
             Term::Atom(a) => Ok(a),
             other => Err(EprofLiveError::UnexpectedReply {
@@ -239,8 +210,7 @@ impl<A: Adapter> EprofLive<A> {
     ///
     /// Reference: `eprof.erl` `start/0` (line 93).
     pub fn start(&mut self) -> Result<(), EprofLiveError> {
-        let env = encode_eprof_start_call();
-        let reply = self.run_rpc(env, DEFAULT_RPC_TIMEOUT)?;
+        let reply = self.0.run_rpc(encode_eprof_start_call())?;
         extract_start_reply(reply)
     }
 
@@ -251,8 +221,7 @@ impl<A: Adapter> EprofLive<A> {
     ///
     /// Reference: `eprof.erl` `log/1` (line 323).
     pub fn log(&mut self) -> Result<(), EprofLiveError> {
-        let env = encode_log_call(EPROF_LOG_PATH.as_bytes());
-        let reply = self.run_rpc(env, DEFAULT_RPC_TIMEOUT)?;
+        let reply = self.0.run_rpc(encode_log_call(EPROF_LOG_PATH.as_bytes()))?;
         extract_ok_reply(reply, "eprof:log/1")
     }
 
@@ -284,15 +253,16 @@ impl<A: Adapter> EprofLive<A> {
     ) -> Result<(), EprofLiveError> {
         if matches!(scope, EprofScope::AllProcesses) {
             // Expand AllProcesses: call erlang:processes/0 first.
-            let proc_env = encode_erlang_processes_call();
-            let proc_reply = self.run_rpc(proc_env, DEFAULT_RPC_TIMEOUT)?;
+            let proc_reply = self.0.run_rpc(encode_erlang_processes_call())?;
             let pids = extract_processes_reply(proc_reply)?;
-            let env = encode_start_profiling_pids_call(&pids, pattern);
-            let reply = self.run_rpc(env, DEFAULT_RPC_TIMEOUT)?;
+            let reply = self
+                .0
+                .run_rpc(encode_start_profiling_pids_call(&pids, pattern))?;
             extract_profiling_reply(reply)
         } else {
-            let env = encode_start_profiling_call(scope, pattern);
-            let reply = self.run_rpc(env, DEFAULT_RPC_TIMEOUT)?;
+            let reply = self
+                .0
+                .run_rpc(encode_start_profiling_call(scope, pattern))?;
             extract_profiling_reply(reply)
         }
     }
@@ -307,11 +277,12 @@ impl<A: Adapter> EprofLive<A> {
     ///
     /// Reference: `eprof.erl` `stop_profiling/0` (line 379).
     pub fn stop_profiling(&mut self) -> Result<(), EprofLiveError> {
-        let env = encode_stop_profiling_call();
         // stop_profiling triggers eprof's collect_bpd which queries
         // trace_info for every MFA in every loaded module. Use the longer
         // ANALYZE_RPC_TIMEOUT, not DEFAULT_RPC_TIMEOUT.
-        let reply = self.run_rpc(env, ANALYZE_RPC_TIMEOUT)?;
+        let reply = self
+            .0
+            .run_rpc_with_timeout(encode_stop_profiling_call(), ANALYZE_RPC_TIMEOUT)?;
         extract_stop_profiling_reply(reply)
     }
 
@@ -328,11 +299,12 @@ impl<A: Adapter> EprofLive<A> {
     ///
     /// Reference: `eprof.erl` `analyze/2` (line 145).
     pub fn analyze(&mut self) -> Result<EprofAnalysis, EprofLiveError> {
-        let env = encode_analyze_call();
         // analyze walks the per-MFA Bpd table collected by stop_profiling
         // and writes the full report to the log file. Use the longer
         // ANALYZE_RPC_TIMEOUT for the same reason stop_profiling does.
-        let reply = self.run_rpc(env, ANALYZE_RPC_TIMEOUT)?;
+        let reply = self
+            .0
+            .run_rpc_with_timeout(encode_analyze_call(), ANALYZE_RPC_TIMEOUT)?;
         let analyzed = extract_analyze_reply(reply)?;
         if !analyzed {
             return Err(EprofLiveError::NothingToAnalyze);
@@ -349,8 +321,7 @@ impl<A: Adapter> EprofLive<A> {
     ///
     /// Reference: `eprof.erl` `stop/0` (line 98).
     pub fn stop(&mut self) -> Result<(), EprofLiveError> {
-        let env = encode_eprof_stop_call();
-        let reply = self.run_rpc(env, DEFAULT_RPC_TIMEOUT)?;
+        let reply = self.0.run_rpc(encode_eprof_stop_call())?;
         extract_stopped_reply(reply)
     }
 
@@ -402,26 +373,31 @@ impl<A: Adapter> EprofLive<A> {
         }
 
         // Step 1: ensure gen_server is running.
-        let start_env = encode_eprof_start_call();
-        self.run_rpc(start_env, DEFAULT_RPC_TIMEOUT)?
+        self.0
+            .run_rpc(encode_eprof_start_call())?
             .pipe(extract_start_reply)?;
 
         // Step 2: redirect output to temp file.
-        let log_env = encode_log_call(EPROF_LOG_PATH.as_bytes());
-        self.run_rpc(log_env, DEFAULT_RPC_TIMEOUT)?
+        self.0
+            .run_rpc(encode_log_call(EPROF_LOG_PATH.as_bytes()))?
             .pipe(|r| extract_ok_reply(r, "eprof:log/1"))?;
 
         // Step 3: start profiling (expands AllProcesses if needed).
         self.start_profiling_inner(scope, pattern)?;
 
-        // Step 4: sleep remotely for the measurement window.
+        // Step 4: sleep remotely for the measurement window. The sleep leg
+        // needs a deadline that covers the window itself; pass it per-call.
         let duration_ms = duration_to_ms(duration);
-        let sleep_env = encode_sleep_call(duration_ms);
-        let sleep_result = self.run_rpc(sleep_env, sample_sleep_timeout(duration));
+        let sleep_result = self.0.run_rpc_with_timeout(
+            encode_sleep_call(duration_ms),
+            sample_sleep_timeout(duration),
+        );
 
         // Step 5: stop profiling -- always attempted so tracing is removed.
-        let stop_prof_env = encode_stop_profiling_call();
-        let _stop_prof_reply = self.run_rpc(stop_prof_env, ANALYZE_RPC_TIMEOUT);
+        // ANALYZE_RPC_TIMEOUT matches the fine-grained stop_profiling method.
+        let _stop_prof_reply = self
+            .0
+            .run_rpc_with_timeout(encode_stop_profiling_call(), ANALYZE_RPC_TIMEOUT);
         // Ignore stop_profiling errors; the sleep failure is more informative.
 
         // Propagate sleep error after stop_profiling attempt.
@@ -431,8 +407,7 @@ impl<A: Adapter> EprofLive<A> {
         let analysis_result = self.analyze_and_collect();
 
         // Step 9: stop gen_server -- always attempted.
-        let stop_env = encode_eprof_stop_call();
-        let _stop_reply = self.run_rpc(stop_env, DEFAULT_RPC_TIMEOUT);
+        let _stop_reply = self.0.run_rpc(encode_eprof_stop_call());
         // Ignore stop errors; the analysis result is more informative.
 
         analysis_result
@@ -447,9 +422,10 @@ impl<A: Adapter> EprofLive<A> {
     /// Combines the analyze RPC, file:read_file retrieval, and local parse
     /// into one operation. Does not call stop/0.
     fn analyze_and_collect(&mut self) -> Result<EprofAnalysis, EprofLiveError> {
-        let env = encode_analyze_call();
         // ANALYZE_RPC_TIMEOUT for the same reason as the public analyze().
-        let reply = self.run_rpc(env, ANALYZE_RPC_TIMEOUT)?;
+        let reply = self
+            .0
+            .run_rpc_with_timeout(encode_analyze_call(), ANALYZE_RPC_TIMEOUT)?;
         let analyzed = extract_analyze_reply(reply)?;
         if !analyzed {
             return Err(EprofLiveError::NothingToAnalyze);
@@ -462,12 +438,12 @@ impl<A: Adapter> EprofLive<A> {
     /// `file:delete` is sent unconditionally so the temp file does not
     /// leak on the remote even when the read RPC fails.
     fn read_and_parse_log(&mut self) -> Result<EprofAnalysis, EprofLiveError> {
-        let read_env = encode_read_file_call(EPROF_LOG_PATH);
-        let read_result = self.run_rpc(read_env, DEFAULT_RPC_TIMEOUT);
+        let read_result = self.0.run_rpc(encode_read_file_call(EPROF_LOG_PATH));
 
         // Best-effort cleanup: delete the temp file regardless of read outcome.
-        let del_env = encode_delete_file_call(EPROF_LOG_PATH.as_bytes());
-        let _ = self.run_rpc(del_env, DEFAULT_RPC_TIMEOUT);
+        let _ = self
+            .0
+            .run_rpc(encode_delete_file_call(EPROF_LOG_PATH.as_bytes()));
 
         let bytes = rizer_file::parse_read_file_reply(read_result?, None)
             .map_err(EprofLiveError::FileRead)?;
@@ -478,18 +454,47 @@ impl<A: Adapter> EprofLive<A> {
             source,
         })
     }
+}
 
-    fn run_rpc(&mut self, env: RpcEnvelope, timeout: Duration) -> Result<Term, EprofLiveError> {
-        let RpcEnvelope {
-            module,
-            function,
-            args,
-            label,
-        } = env;
-        let (pending_id, msg) = self.rpc.call(module, function, args);
-        send_msg(&mut self.adapter, msg)?;
-        drive_pending(&mut self.adapter, &mut self.rpc, pending_id, label, timeout)
+// ---------------------------------------------------------------------------
+// Connect-time gleader bootstrap
+// ---------------------------------------------------------------------------
+
+/// Run `erlang:whereis(user)` on the just-connected peer and, if it returns
+/// a pid, install that pid as the [`LiveClient`]'s default group leader.
+///
+/// Called once during `EprofLive::connect`: eprof's gen_server inherits the
+/// rex worker's group leader, which is the `Gleader` slot of our `rpc:call`
+/// envelope. With the synthesised `self_pid` default there is no real io
+/// server behind it; subsequent `io:format` calls in the gen_server block
+/// forever. Setting the peer-side `user` pid here avoids that hang.
+fn bootstrap_default_gleader<A: Adapter>(
+    inner: &mut LiveClient<A, EprofLiveError>,
+) -> Result<(), EprofLiveError> {
+    const WHEREIS_LABEL: &str = "erlang:whereis(user)";
+    let reply = inner.run_rpc(RpcEnvelope {
+        module: wire::atom("erlang"),
+        function: wire::atom("whereis"),
+        args: Term::List {
+            elements: vec![Term::Atom(wire::atom("user"))],
+            tail: Box::new(Term::Nil),
+        },
+        label: WHEREIS_LABEL,
+    })?;
+    match reply {
+        Term::Pid(p) => inner.set_default_gleader(Some(p)),
+        // Atom `undefined` is the legitimate "user is not registered" reply on
+        // stripped-down BEAMs. Leave the default unset; the self_pid fallback
+        // applies and the consumer accepts the documented hang risk.
+        Term::Atom(a) if a.as_str() == "undefined" => {}
+        other => {
+            return Err(EprofLiveError::UnexpectedReply {
+                call: WHEREIS_LABEL,
+                term: Box::new(other),
+            });
+        }
     }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -633,7 +638,7 @@ fn extract_analyze_reply(reply: Term) -> Result<bool, EprofLiveError> {
 }
 
 // ---------------------------------------------------------------------------
-// Internal helpers
+// Timing helpers (pub for _internals)
 // ---------------------------------------------------------------------------
 
 /// Compute the per-call timeout for the `timer:sleep/1` leg of `sample`.
@@ -658,26 +663,6 @@ pub fn duration_to_ms(d: Duration) -> u64 {
     } else {
         ms_u128 as u64
     }
-}
-
-fn send_msg<A: Adapter>(adapter: &mut A, msg: DistMessage) -> Result<(), EprofLiveError> {
-    adapter
-        .send(msg)
-        .map_err(|e| EprofLiveError::Adapter(Box::new(e)))
-}
-
-fn drive_pending<A: Adapter>(
-    adapter: &mut A,
-    rpc: &mut Rpc,
-    pending_id: PendingId,
-    label: &'static str,
-    total_timeout: Duration,
-) -> Result<Term, EprofLiveError> {
-    rizer_rpc_blocking::drive(adapter, rpc, pending_id, total_timeout).map_err(|e| match e {
-        rizer_rpc_blocking::DriveError::Timeout => EprofLiveError::RpcTimeout { call: label },
-        rizer_rpc_blocking::DriveError::NodeDown => EprofLiveError::NodeDown { call: label },
-        rizer_rpc_blocking::DriveError::Adapter(e) => EprofLiveError::Adapter(Box::new(e)),
-    })
 }
 
 /// Trait extension for chaining a closure over a value inline.
