@@ -478,17 +478,10 @@ impl Handshake {
             // MAX_HANDSHAKE_FRAME_LEN before buffering the body.
             // Mirrors the post-handshake MAX_FRAME_LEN guard in Connection.
             if frame_len > MAX_HANDSHAKE_FRAME_LEN {
-                let err = DistError::HandshakeFrameTooLarge {
+                events.extend(self.fail_closed(|| DistError::HandshakeFrameTooLarge {
                     len: frame_len,
                     max: MAX_HANDSHAKE_FRAME_LEN,
-                };
-                self.state = HandshakeState::Failed(DistError::HandshakeFrameTooLarge {
-                    len: frame_len,
-                    max: MAX_HANDSHAKE_FRAME_LEN,
-                });
-                events.push(HandshakeEvent::Closed {
-                    reason: CloseReason::ProtocolError(Box::new(err)),
-                });
+                }));
                 break;
             }
             // Need length prefix + frame body.
@@ -502,17 +495,10 @@ impl Handshake {
 
             if body.is_empty() {
                 // Zero-length handshake frame is unexpected; treat as bad message.
-                let err = DistError::BadHandshakeMessage {
+                events.extend(self.fail_closed(|| DistError::BadHandshakeMessage {
                     tag: 0,
                     expected: b"N/s/r/a",
-                };
-                self.state = HandshakeState::Failed(DistError::BadHandshakeMessage {
-                    tag: 0,
-                    expected: b"N/s/r/a",
-                });
-                events.push(HandshakeEvent::Closed {
-                    reason: CloseReason::ProtocolError(Box::new(err)),
-                });
+                }));
                 break;
             }
 
@@ -692,6 +678,21 @@ impl Handshake {
         self.framing.frame(body)
     }
 
+    /// Transition to [`HandshakeState::Failed`] carrying `make()` and emit a
+    /// single terminal [`HandshakeEvent::Closed`] whose `ProtocolError` boxes
+    /// the same error.
+    ///
+    /// `make` is invoked twice -- once for the stored state, once for the
+    /// boxed `Closed` reason -- because `DistError` is not `Clone`. Both copies
+    /// are identical by construction. This is a cold path (handshake failure),
+    /// so the second construction is not a concern.
+    fn fail_closed(&mut self, make: impl Fn() -> DistError) -> Vec<HandshakeEvent> {
+        self.state = HandshakeState::Failed(make());
+        vec![HandshakeEvent::Closed {
+            reason: CloseReason::ProtocolError(Box::new(make())),
+        }]
+    }
+
     /// Compute the negotiated flags (local AND peer) with
     /// `expand_mandatory_25_flag` normalisation.
     ///
@@ -752,17 +753,10 @@ impl Handshake {
     /// Reference: `dist_util.erl` `recv_status/1` ~line 1033.
     fn handle_status(&mut self, tag: u8, body: &[u8]) -> Vec<HandshakeEvent> {
         if tag != TAG_STATUS {
-            let err = DistError::BadHandshakeMessage {
-                tag,
-                expected: &[TAG_STATUS],
-            };
-            self.state = HandshakeState::Failed(DistError::BadHandshakeMessage {
+            return self.fail_closed(|| DistError::BadHandshakeMessage {
                 tag,
                 expected: &[TAG_STATUS],
             });
-            return vec![HandshakeEvent::Closed {
-                reason: CloseReason::ProtocolError(Box::new(err)),
-            }];
         }
 
         match body {
@@ -773,19 +767,13 @@ impl Handshake {
             b"nok" => {
                 // Acceptor rejected with nok: conflicting pending connection.
                 // Reference: dist_util.erl ~1050-1053, {recv_status_failed, nok}.
-                self.state = HandshakeState::Failed(DistError::PeerStatusNok);
-                vec![HandshakeEvent::Closed {
-                    reason: CloseReason::ProtocolError(Box::new(DistError::PeerStatusNok)),
-                }]
+                self.fail_closed(|| DistError::PeerStatusNok)
             }
             b"not_allowed" => {
                 // Acceptor rejected with not_allowed: initiator lacks mandatory flags
                 // or is denied by policy.
                 // Reference: dist_util.erl ~1055-1057, {recv_status_failed, not_allowed}.
-                self.state = HandshakeState::Failed(DistError::PeerStatusNotAllowed);
-                vec![HandshakeEvent::Closed {
-                    reason: CloseReason::ProtocolError(Box::new(DistError::PeerStatusNotAllowed)),
-                }]
+                self.fail_closed(|| DistError::PeerStatusNotAllowed)
             }
             b"alive" => {
                 // The acceptor reports that a connection from this node is already
@@ -807,40 +795,22 @@ impl Handshake {
                 // -- a `named:` status when we did not request a dynamic name is a
                 // protocol violation. Mirror that guard.
                 if !self.local.dflags.contains(DFlag::NameMe) {
-                    let err = DistError::BadFraming {
-                        reason: "received named: status but DFLAG_NAME_ME was not requested",
-                    };
-                    self.state = HandshakeState::Failed(DistError::BadFraming {
+                    return self.fail_closed(|| DistError::BadFraming {
                         reason: "received named: status but DFLAG_NAME_ME was not requested",
                     });
-                    return vec![HandshakeEvent::Closed {
-                        reason: CloseReason::ProtocolError(Box::new(err)),
-                    }];
                 }
                 // Body after "named:" is: NameLen:16, Name:NameLen, Creation:32
                 let named_body = &rest[6..]; // strip "named:"
                 if named_body.len() < 2 {
-                    let err = DistError::BadFraming {
-                        reason: "named: status too short for NameLen",
-                    };
-                    self.state = HandshakeState::Failed(DistError::BadFraming {
+                    return self.fail_closed(|| DistError::BadFraming {
                         reason: "named: status too short for NameLen",
                     });
-                    return vec![HandshakeEvent::Closed {
-                        reason: CloseReason::ProtocolError(Box::new(err)),
-                    }];
                 }
                 let name_len = u16::from_be_bytes([named_body[0], named_body[1]]) as usize;
                 if named_body.len() < 2 + name_len + 4 {
-                    let err = DistError::BadFraming {
-                        reason: "named: status too short for name + creation",
-                    };
-                    self.state = HandshakeState::Failed(DistError::BadFraming {
+                    return self.fail_closed(|| DistError::BadFraming {
                         reason: "named: status too short for name + creation",
                     });
-                    return vec![HandshakeEvent::Closed {
-                        reason: CloseReason::ProtocolError(Box::new(err)),
-                    }];
                 }
                 let name_bytes = &named_body[2..2 + name_len];
                 let creation_bytes = &named_body[2 + name_len..2 + name_len + 4];
@@ -861,15 +831,9 @@ impl Handshake {
                         // name part. A mismatch means the acceptor rewrote our
                         // host -- a protocol violation, not a name we adopt.
                         if name.host() != self.local.node_name.host() {
-                            let err = DistError::BadFraming {
-                                reason: "named: assigned name's host does not match the host sent",
-                            };
-                            self.state = HandshakeState::Failed(DistError::BadFraming {
+                            return self.fail_closed(|| DistError::BadFraming {
                                 reason: "named: assigned name's host does not match the host sent",
                             });
-                            return vec![HandshakeEvent::Closed {
-                                reason: CloseReason::ProtocolError(Box::new(err)),
-                            }];
                         }
                         // Adopt the assigned identity (the latent-bug fix): OTP
                         // sets `this_node` / `this_creation` here so the
@@ -879,17 +843,9 @@ impl Handshake {
                         self.state = HandshakeState::AwaitingChallenge;
                         vec![HandshakeEvent::DynamicNameAssigned { name, creation }]
                     }
-                    None => {
-                        let err = DistError::BadFraming {
-                            reason: "named: status contained invalid node name",
-                        };
-                        self.state = HandshakeState::Failed(DistError::BadFraming {
-                            reason: "named: status contained invalid node name",
-                        });
-                        vec![HandshakeEvent::Closed {
-                            reason: CloseReason::ProtocolError(Box::new(err)),
-                        }]
-                    }
+                    None => self.fail_closed(|| DistError::BadFraming {
+                        reason: "named: status contained invalid node name",
+                    }),
                 }
             }
             other => {
@@ -919,32 +875,16 @@ impl Handshake {
     /// Reference: `dist_util.erl` `recv_challenge_new/2` ~line 932.
     fn handle_recv_challenge(&mut self, tag: u8, body: &[u8]) -> Vec<HandshakeEvent> {
         if tag != TAG_SEND_CHALLENGE {
-            let err = DistError::BadHandshakeMessage {
-                tag,
-                expected: &[TAG_SEND_CHALLENGE],
-            };
-            self.state = HandshakeState::Failed(DistError::BadHandshakeMessage {
+            return self.fail_closed(|| DistError::BadHandshakeMessage {
                 tag,
                 expected: &[TAG_SEND_CHALLENGE],
             });
-            return vec![HandshakeEvent::Closed {
-                reason: CloseReason::ProtocolError(Box::new(err)),
-            }];
         }
 
         // body = Flags:8bytes + Challenge:4bytes + Creation:4bytes + NameLen:2bytes + Name
         if body.len() < 18 {
-            let err = DistError::Truncated {
-                needed: 18,
-                got: body.len(),
-            };
-            self.state = HandshakeState::Failed(DistError::Truncated {
-                needed: 18,
-                got: body.len(),
-            });
-            return vec![HandshakeEvent::Closed {
-                reason: CloseReason::ProtocolError(Box::new(err)),
-            }];
+            let got = body.len();
+            return self.fail_closed(|| DistError::Truncated { needed: 18, got });
         }
 
         let flags = u64::from_be_bytes(body[0..8].try_into().expect("slice is 8 bytes"));
@@ -954,17 +894,9 @@ impl Handshake {
             u16::from_be_bytes(body[16..18].try_into().expect("slice is 2 bytes")) as usize;
 
         if body.len() < 18 + name_len {
-            let err = DistError::Truncated {
-                needed: 18 + name_len,
-                got: body.len(),
-            };
-            self.state = HandshakeState::Failed(DistError::Truncated {
-                needed: 18 + name_len,
-                got: body.len(),
-            });
-            return vec![HandshakeEvent::Closed {
-                reason: CloseReason::ProtocolError(Box::new(err)),
-            }];
+            let needed = 18 + name_len;
+            let got = body.len();
+            return self.fail_closed(|| DistError::Truncated { needed, got });
         }
 
         let name_bytes = &body[18..18 + name_len];
@@ -983,15 +915,9 @@ impl Handshake {
         let peer_name_str = match std::str::from_utf8(name_bytes) {
             Ok(s) => s.to_owned(),
             Err(_) => {
-                let err = DistError::BadFraming {
+                events.extend(self.fail_closed(|| DistError::BadFraming {
                     reason: "peer name in recv_challenge is not valid UTF-8",
-                };
-                self.state = HandshakeState::Failed(DistError::BadFraming {
-                    reason: "peer name in recv_challenge is not valid UTF-8",
-                });
-                events.push(HandshakeEvent::Closed {
-                    reason: CloseReason::ProtocolError(Box::new(err)),
-                });
+                }));
                 return events;
             }
         };
@@ -1000,17 +926,12 @@ impl Handshake {
         if let Some(ref expected) = self.peer_name
             && expected.to_string() != peer_name_str
         {
-            let err = DistError::NameMismatch {
-                expected: expected.clone(),
-                got: peer_name_str.clone(),
-            };
-            self.state = HandshakeState::Failed(DistError::NameMismatch {
-                expected: expected.clone(),
-                got: peer_name_str,
-            });
-            events.push(HandshakeEvent::Closed {
-                reason: CloseReason::ProtocolError(Box::new(err)),
-            });
+            let expected_clone = expected.clone();
+            let got_clone = peer_name_str.clone();
+            events.extend(self.fail_closed(|| DistError::NameMismatch {
+                expected: expected_clone.clone(),
+                got: got_clone.clone(),
+            }));
             return events;
         }
 
@@ -1044,31 +965,15 @@ impl Handshake {
     /// Reference: `dist_util.erl` `recv_challenge_ack/3` ~line 1011.
     fn handle_challenge_ack(&mut self, tag: u8, body: &[u8]) -> Vec<HandshakeEvent> {
         if tag != TAG_CHALLENGE_ACK {
-            let err = DistError::BadHandshakeMessage {
-                tag,
-                expected: &[TAG_CHALLENGE_ACK],
-            };
-            self.state = HandshakeState::Failed(DistError::BadHandshakeMessage {
+            return self.fail_closed(|| DistError::BadHandshakeMessage {
                 tag,
                 expected: &[TAG_CHALLENGE_ACK],
             });
-            return vec![HandshakeEvent::Closed {
-                reason: CloseReason::ProtocolError(Box::new(err)),
-            }];
         }
 
         if body.len() < 16 {
-            let err = DistError::Truncated {
-                needed: 16,
-                got: body.len(),
-            };
-            self.state = HandshakeState::Failed(DistError::Truncated {
-                needed: 16,
-                got: body.len(),
-            });
-            return vec![HandshakeEvent::Closed {
-                reason: CloseReason::ProtocolError(Box::new(err)),
-            }];
+            let got = body.len();
+            return self.fail_closed(|| DistError::Truncated { needed: 16, got });
         }
 
         let received_digest: [u8; 16] = body[..16].try_into().expect("slice is 16 bytes");
@@ -1138,32 +1043,16 @@ impl Handshake {
         }
 
         if tag != TAG_SEND_NAME {
-            let err = DistError::BadHandshakeMessage {
-                tag,
-                expected: &[TAG_SEND_NAME],
-            };
-            self.state = HandshakeState::Failed(DistError::BadHandshakeMessage {
+            return self.fail_closed(|| DistError::BadHandshakeMessage {
                 tag,
                 expected: &[TAG_SEND_NAME],
             });
-            return vec![HandshakeEvent::Closed {
-                reason: CloseReason::ProtocolError(Box::new(err)),
-            }];
         }
 
         // body = Flags:8bytes + Creation:4bytes + NameLen:2bytes + Name
         if body.len() < 14 {
-            let err = DistError::Truncated {
-                needed: 14,
-                got: body.len(),
-            };
-            self.state = HandshakeState::Failed(DistError::Truncated {
-                needed: 14,
-                got: body.len(),
-            });
-            return vec![HandshakeEvent::Closed {
-                reason: CloseReason::ProtocolError(Box::new(err)),
-            }];
+            let got = body.len();
+            return self.fail_closed(|| DistError::Truncated { needed: 14, got });
         }
 
         let flags = u64::from_be_bytes(body[0..8].try_into().expect("slice is 8 bytes"));
@@ -1172,17 +1061,9 @@ impl Handshake {
             u16::from_be_bytes(body[12..14].try_into().expect("slice is 2 bytes")) as usize;
 
         if body.len() < 14 + name_len {
-            let err = DistError::Truncated {
-                needed: 14 + name_len,
-                got: body.len(),
-            };
-            self.state = HandshakeState::Failed(DistError::Truncated {
-                needed: 14 + name_len,
-                got: body.len(),
-            });
-            return vec![HandshakeEvent::Closed {
-                reason: CloseReason::ProtocolError(Box::new(err)),
-            }];
+            let needed = 14 + name_len;
+            let got = body.len();
+            return self.fail_closed(|| DistError::Truncated { needed, got });
         }
 
         let name_bytes = &body[14..14 + name_len];
@@ -1208,15 +1089,9 @@ impl Handshake {
         let peer_name_str = match std::str::from_utf8(name_bytes) {
             Ok(s) => s.to_owned(),
             Err(_) => {
-                let err = DistError::BadFraming {
+                events.extend(self.fail_closed(|| DistError::BadFraming {
                     reason: "peer name in send_name is not valid UTF-8",
-                };
-                self.state = HandshakeState::Failed(DistError::BadFraming {
-                    reason: "peer name in send_name is not valid UTF-8",
-                });
-                events.push(HandshakeEvent::Closed {
-                    reason: CloseReason::ProtocolError(Box::new(err)),
-                });
+                }));
                 return events;
             }
         };
@@ -1224,15 +1099,9 @@ impl Handshake {
         let peer_node = match NodeName::parse(&peer_name_str) {
             Ok(n) => n,
             Err(_) => {
-                let err = DistError::BadFraming {
+                events.extend(self.fail_closed(|| DistError::BadFraming {
                     reason: "peer name in send_name is not a valid node name",
-                };
-                self.state = HandshakeState::Failed(DistError::BadFraming {
-                    reason: "peer name in send_name is not a valid node name",
-                });
-                events.push(HandshakeEvent::Closed {
-                    reason: CloseReason::ProtocolError(Box::new(err)),
-                });
+                }));
                 return events;
             }
         };
@@ -1265,32 +1134,16 @@ impl Handshake {
     /// Reference: `dist_util.erl` `recv_challenge_reply/3` ~line 987.
     fn handle_challenge_reply(&mut self, tag: u8, body: &[u8]) -> Vec<HandshakeEvent> {
         if tag != TAG_CHALLENGE_REPLY {
-            let err = DistError::BadHandshakeMessage {
-                tag,
-                expected: &[TAG_CHALLENGE_REPLY],
-            };
-            self.state = HandshakeState::Failed(DistError::BadHandshakeMessage {
+            return self.fail_closed(|| DistError::BadHandshakeMessage {
                 tag,
                 expected: &[TAG_CHALLENGE_REPLY],
             });
-            return vec![HandshakeEvent::Closed {
-                reason: CloseReason::ProtocolError(Box::new(err)),
-            }];
         }
 
         // body = Challenge:4bytes + Digest:16bytes
         if body.len() < 20 {
-            let err = DistError::Truncated {
-                needed: 20,
-                got: body.len(),
-            };
-            self.state = HandshakeState::Failed(DistError::Truncated {
-                needed: 20,
-                got: body.len(),
-            });
-            return vec![HandshakeEvent::Closed {
-                reason: CloseReason::ProtocolError(Box::new(err)),
-            }];
+            let got = body.len();
+            return self.fail_closed(|| DistError::Truncated { needed: 20, got });
         }
 
         let peer_challenge = u32::from_be_bytes(body[0..4].try_into().expect("slice is 4 bytes"));
