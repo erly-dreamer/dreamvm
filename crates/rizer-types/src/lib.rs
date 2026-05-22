@@ -46,4 +46,5 @@ pub use ops::{
     arithmetic_promotion, inf, is_empty, is_empty_in, is_subtype, is_subtype_in, negate, sup,
     unary_arithmetic_promotion,
 };
+pub use pretty::render;
 pub use widening::{WideningParams, WideningPreset};

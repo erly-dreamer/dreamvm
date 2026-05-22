@@ -2458,6 +2458,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-types"
+version = "0.0.0"
+dependencies = [
+ "criterion 0.5.1",
+ "proptest",
+ "rizer-symbols",
+]
+
+[[package]]
 name = "rizer-xref"
 version = "0.0.0"
 dependencies = [
