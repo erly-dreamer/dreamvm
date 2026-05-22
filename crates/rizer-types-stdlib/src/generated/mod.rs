@@ -4,7 +4,7 @@
 //! Do not edit by hand; regenerate. The regenerate-and-diff round-trip
 //! (`check-types-stdlib`) is the regression gate for the corpus.
 //!
-//! Coverage: `lists`. Functions without a `-spec` in their
+//! Coverage: `lists`, `maps`. Functions without a `-spec` in their
 //! `.beam` are absent from the corpus and resolve to `None`.
 
 use rizer_symbols::Mfa;
@@ -13,6 +13,7 @@ use rizer_types::TypeCtx;
 use crate::signature::{SigBuilder, Signature};
 
 mod lists;
+mod maps;
 mod types;
 
 /// Look up the signature builder for an [`Mfa`].
@@ -31,6 +32,7 @@ pub fn signature(mfa: &Mfa) -> Option<SigBuilder> {
     let arity = mfa.arity;
     match module {
         "lists" => lists::lookup(name, arity),
+        "maps" => maps::lookup(name, arity),
         _ => None,
     }
 }

@@ -28,4 +28,28 @@ fn tr(module: &str, name: &str, arity: u8) -> rizer_symbols::TypeRef {
 ///
 /// Call this **once** per ctx before resolving stdlib signatures.
 /// It is idempotent but O(corpus) -- do not call per lookup.
-pub(super) fn register(ctx: &rizer_types::TypeCtx) {}
+pub(super) fn register(ctx: &rizer_types::TypeCtx) {
+    ctx.define_body(
+        &tr("maps", "iterator", 0),
+        0,
+        ctx.opaque(tr("maps", "iterator", 2), vec![ctx.any(), ctx.any()]),
+    );
+    ctx.define_body(
+        &tr("maps", "iterator_order", 0),
+        0,
+        ctx.user_type(tr("maps", "iterator_order", 1), vec![ctx.any()]),
+    );
+    ctx.define_body(
+        &tr("maps", "iterator_order", 1),
+        1,
+        ctx.union(vec![
+            ctx.atom_lit(a("ordered")),
+            ctx.atom_lit(a("reversed")),
+            ctx.atom_lit(a("undefined")),
+            ctx.function(
+                vec![ctx.param(0), ctx.param(0)],
+                ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
+            ),
+        ]),
+    );
+}

@@ -48,7 +48,7 @@ use super::shared::xtask_dir;
 
 /// Module set for the corpus. Each entry is a stdlib module whose exported
 /// `-spec`s become builder functions. Fan-out extends this list.
-const MODULES: &[&str] = &["lists"];
+const MODULES: &[&str] = &["lists", "maps"];
 
 // ---------------------------------------------------------------------------
 // Public entry points
