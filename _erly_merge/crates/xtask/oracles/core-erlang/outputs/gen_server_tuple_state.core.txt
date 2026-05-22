@@ -1,0 +1,61 @@
+module 'gen_server_tuple_state' ['init'/1,
+				 'module_info'/0,
+				 'module_info'/1]
+    attributes [%% Line 1
+		'file' =
+		    %% Line 1
+		    [{[47|[104|[111|[109|[101|[47|[100|[101|[118|[117|[115|[101|[114|[47|[112|[114|[111|[106|[101|[99|[116|[115|[47|[114|[105|[122|[101|[114|[47|[99|[114|[97|[116|[101|[115|[47|[120|[116|[97|[115|[107|[47|[111|[114|[97|[99|[108|[101|[115|[47|[99|[111|[114|[101|[45|[101|[114|[108|[97|[110|[103|[47|[105|[110|[112|[117|[116|[115|[47|[103|[101|[110|[95|[115|[101|[114|[118|[101|[114|[95|[116|[117|[112|[108|[101|[95|[115|[116|[97|[116|[101|[46|[101|[114|[108]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]],1}],
+		%% Line 8
+		'behaviour' =
+		    %% Line 8
+		    ['gen_server']]
+'init'/1 =
+    %% Line 11
+    ( fun (_0) ->
+	  ( case ( _0
+		   -| [{'function',{'init',1}}] ) of
+	      <_X_Args> when 'true' ->
+		  %% Line 12
+		  {'ok',{'state_a',0}}
+	      ( <_1> when 'true' ->
+		    ( primop 'match_fail'
+			  (( {'function_clause',_1}
+			     -| [{'function',{'init',1}}] ))
+		      -| [{'function',{'init',1}}] )
+		-| ['compiler_generated'] )
+	    end
+	    -| [{'function',{'init',1}}] )
+      -| [{'function',{'init',1}}] )
+'module_info'/0 =
+    ( fun () ->
+	  ( case ( <>
+		   -| [{'function',{'module_info',0}}] ) of
+	      <> when 'true' ->
+		  call 'erlang':'get_module_info'
+		      ('gen_server_tuple_state')
+	      ( <> when 'true' ->
+		    ( primop 'match_fail'
+			  (( {'function_clause'}
+			     -| [{'function',{'module_info',0}}] ))
+		      -| [{'function',{'module_info',0}}] )
+		-| ['compiler_generated'] )
+	    end
+	    -| [{'function',{'module_info',0}}] )
+      -| [{'function',{'module_info',0}}] )
+'module_info'/1 =
+    ( fun (_0) ->
+	  ( case ( _0
+		   -| [{'function',{'module_info',1}}] ) of
+	      <X> when 'true' ->
+		  call 'erlang':'get_module_info'
+		      ('gen_server_tuple_state', X)
+	      ( <_1> when 'true' ->
+		    ( primop 'match_fail'
+			  (( {'function_clause',_1}
+			     -| [{'function',{'module_info',1}}] ))
+		      -| [{'function',{'module_info',1}}] )
+		-| ['compiler_generated'] )
+	    end
+	    -| [{'function',{'module_info',1}}] )
+      -| [{'function',{'module_info',1}}] )
+end

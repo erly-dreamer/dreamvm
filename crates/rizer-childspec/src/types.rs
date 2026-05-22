@@ -40,6 +40,11 @@ pub enum Completeness {
     Complete,
     /// One or more branches were not fully analysable. The reason
     /// string names the limitation.
+    ///
+    /// When multiple branches or elements in the same `init/1` are partial,
+    /// the most recently set reason wins: each call to `mark_partial` overwrites
+    /// the previous value. The presence of `Partial` is the load-bearing signal;
+    /// the reason string is diagnostic only.
     Partial(&'static str),
 }
 

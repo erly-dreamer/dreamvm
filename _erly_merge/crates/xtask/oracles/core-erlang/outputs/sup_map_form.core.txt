@@ -15,7 +15,7 @@ module 'sup_map_form' ['init'/1,
 	  ( case ( _0
 		   -| [{'function',{'init',1}}] ) of
 	      <_X_Args> when 'true' ->
-		  let <SupFlags> = ~{'intensity'=>5,'period'=>10,'strategy'=>'one_for_one'}~
+		  let <SupFlags> = ~{'strategy'=>'one_for_one','period'=>10,'intensity'=>5}~
 		  in  let <ChildSpecs> =
 			  [~{'id'=>'worker_a','restart'=>'permanent','shutdown'=>5000,'start'=>{'my_worker','start_link',[]},'type'=>'worker','modules'=>['my_worker']}~|[~{'id'=>'worker_b','restart'=>'transient','shutdown'=>'brutal_kill','start'=>{'other_worker','start_link',['arg1']},'type'=>'worker','modules'=>['other_worker']}~]]
 		      in  %% Line 24

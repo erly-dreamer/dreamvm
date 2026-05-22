@@ -1,0 +1,67 @@
+module 'sup_mixed_literal_dynamic' ['init'/1,
+				    'module_info'/0,
+				    'module_info'/1]
+    attributes [%% Line 1
+		'file' =
+		    %% Line 1
+		    [{[47|[104|[111|[109|[101|[47|[100|[101|[118|[117|[115|[101|[114|[47|[112|[114|[111|[106|[101|[99|[116|[115|[47|[114|[105|[122|[101|[114|[47|[99|[114|[97|[116|[101|[115|[47|[120|[116|[97|[115|[107|[47|[111|[114|[97|[99|[108|[101|[115|[47|[99|[111|[114|[101|[45|[101|[114|[108|[97|[110|[103|[47|[105|[110|[112|[117|[116|[115|[47|[115|[117|[112|[95|[109|[105|[120|[101|[100|[95|[108|[105|[116|[101|[114|[97|[108|[95|[100|[121|[110|[97|[109|[105|[99|[46|[101|[114|[108]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]],1}],
+		%% Line 8
+		'behaviour' =
+		    %% Line 8
+		    ['supervisor']]
+'init'/1 =
+    %% Line 11
+    ( fun (_0) ->
+	  ( case ( _0
+		   -| [{'function',{'init',1}}] ) of
+	      <ExtraChild> when 'true' ->
+		  let <SupFlags> = ~{'strategy'=>'one_for_one'}~
+		  in  let <ChildSpecs> =
+			  [%% Line 14
+			   ~{'id'=>'worker_a','restart'=>'permanent','shutdown'=>5000,'start'=>{'my_worker','start_link',[]},'type'=>'worker','modules'=>['my_worker']}~|%% Line 20
+																					 [ExtraChild|%% Line 21
+																						     [~{'id'=>'worker_b','restart'=>'transient','shutdown'=>'brutal_kill','start'=>{'other_worker','start_link',['arg1']},'type'=>'worker','modules'=>['other_worker']}~]]]
+		      in  %% Line 28
+			  {'ok',{SupFlags,ChildSpecs}}
+	      ( <_3> when 'true' ->
+		    ( primop 'match_fail'
+			  (( {'function_clause',_3}
+			     -| [{'function',{'init',1}}] ))
+		      -| [{'function',{'init',1}}] )
+		-| ['compiler_generated'] )
+	    end
+	    -| [{'function',{'init',1}}] )
+      -| [{'function',{'init',1}}] )
+'module_info'/0 =
+    ( fun () ->
+	  ( case ( <>
+		   -| [{'function',{'module_info',0}}] ) of
+	      <> when 'true' ->
+		  call 'erlang':'get_module_info'
+		      ('sup_mixed_literal_dynamic')
+	      ( <> when 'true' ->
+		    ( primop 'match_fail'
+			  (( {'function_clause'}
+			     -| [{'function',{'module_info',0}}] ))
+		      -| [{'function',{'module_info',0}}] )
+		-| ['compiler_generated'] )
+	    end
+	    -| [{'function',{'module_info',0}}] )
+      -| [{'function',{'module_info',0}}] )
+'module_info'/1 =
+    ( fun (_0) ->
+	  ( case ( _0
+		   -| [{'function',{'module_info',1}}] ) of
+	      <X> when 'true' ->
+		  call 'erlang':'get_module_info'
+		      ('sup_mixed_literal_dynamic', X)
+	      ( <_1> when 'true' ->
+		    ( primop 'match_fail'
+			  (( {'function_clause',_1}
+			     -| [{'function',{'module_info',1}}] ))
+		      -| [{'function',{'module_info',1}}] )
+		-| ['compiler_generated'] )
+	    end
+	    -| [{'function',{'module_info',1}}] )
+      -| [{'function',{'module_info',1}}] )
+end

@@ -34,7 +34,8 @@ use crate::types::{
     SupervisorChildSpecs,
 };
 use rizer_core_erlang::{
-    CCase, CClause, CLet, CLiteral, CVar, Cerl, FunctionName, Module, VarName,
+    CCase, CClause, CLet, CLiteral, CMap, CMapPair, CTuple, CVar, Cerl, FunctionName, Module,
+    VarName,
 };
 use rizer_etf::Term;
 
@@ -127,18 +128,16 @@ impl ExtractCtx {
             // case Arg of Clauses end -- analyse each clause body.
             Cerl::Case(CCase { clauses, .. }) => {
                 for clause in clauses {
-                    if let Cerl::Clause(CClause { body, guard, .. }) = clause {
+                    if let Cerl::Clause(CClause { body, .. }) = clause {
                         // Skip compiler-generated failure clauses:
                         // their guard is 'true' and body is a primop match_fail.
                         if is_match_fail_body(body) {
                             continue;
                         }
-                        // Only descend into clauses with trivially-true guards
-                        // (the common case for non-guarded clauses).
-                        if !is_trivially_true_guard(guard) {
-                            // A non-trivial guard means a runtime-conditional
-                            // branch: we can still analyse it for specs.
-                        }
+                        // Descend into all non-failure clauses unconditionally.
+                        // The static extractor cannot evaluate guards, so it
+                        // conservatively surfaces all reachable return shapes
+                        // regardless of whether a runtime guard would fire.
                         self.analyse_with_env(body, env);
                     }
                 }
@@ -146,7 +145,13 @@ impl ExtractCtx {
 
             // The supervisor return: {ok, {SupFlags, ChildList}}.
             // Match a 2-tuple whose first element is the atom `ok` and
-            // second element is a 2-tuple {SupFlags, ChildList}.
+            // second element is a 2-tuple {SupFlags, ChildList}, where
+            // ChildList is a list-shaped node (c_literal Nil/List, or
+            // c_cons spine). This rules out gen_server-style
+            // {ok, {Pid, Ref}} returns where the second element is NOT a
+            // child list -- without the list-shape guard, any gen_server
+            // returning a 2-tuple state would be mis-identified as a
+            // supervisor.
             Cerl::Tuple(t) if t.es.len() == 2 => {
                 let first = resolve(env, &t.es[0]);
                 let second = resolve(env, &t.es[1]);
@@ -160,6 +165,14 @@ impl ExtractCtx {
                 match second {
                     Cerl::Tuple(inner) if inner.es.len() == 2 => {
                         let child_list_node = resolve(env, &inner.es[1]);
+                        // The second element of the inner 2-tuple must be a
+                        // list-shaped node. A non-list (e.g. a pid, ref,
+                        // atom, integer, or plain tuple) means this is NOT
+                        // a supervisor return -- it is some other {ok, {A, B}}
+                        // shape (e.g. gen_server {ok, {Pid, Ref}} state).
+                        if !is_list_shaped(child_list_node) {
+                            return;
+                        }
                         self.found_sup_shape = true;
                         self.extract_child_list(child_list_node);
                     }
@@ -185,6 +198,15 @@ impl ExtractCtx {
                 if let Term::Tuple(inner) = &elems[1]
                     && inner.len() == 2
                 {
+                    // The second element of the inner 2-tuple must be a
+                    // list-shaped term. A non-list term (atom, integer, tuple,
+                    // etc.) means this is a non-supervisor {ok, {A, B}} return
+                    // (e.g. gen_server {ok, {state_a, 0}} state). Without this
+                    // check, any gen_server returning a literal 2-tuple state
+                    // would be mis-identified as a supervisor.
+                    if !is_list_term(&inner[1]) {
+                        return;
+                    }
                     self.found_sup_shape = true;
                     self.extract_child_list_from_term(&inner[1]);
                 }
@@ -196,16 +218,233 @@ impl ExtractCtx {
     }
 
     /// Extract child specs from the cerl node representing the child list.
+    ///
+    /// Three cases:
+    /// - `c_literal(Term::List | Term::Nil)`: the OTP compiler folded the
+    ///   whole list to a single literal (all elements were literals). Fast path.
+    /// - `Cerl::Cons` spine: at least one element was non-literal, so the
+    ///   compiler left the list as a cons-cell tree. Walk the spine: extract
+    ///   literal siblings, mark Partial for any non-literal element, continue.
+    /// - Anything else: the list is entirely non-literal (helper call, variable).
+    ///   Mark Partial and keep the already-extracted specs from other branches.
     fn extract_child_list(&mut self, node: &Cerl) {
         match node {
-            // A c_literal carrying the full child list.
+            // A c_literal carrying the full child list -- all elements were
+            // literal, so the compiler folded them to a single Term::List.
             Cerl::Literal(CLiteral { val, .. }) => {
                 self.extract_child_list_from_term(val);
             }
-            // A non-literal (variable with unresolved binding, apply call, etc.).
+            // A cons-spine: at least one element is non-literal. Walk the spine
+            // extracting literal siblings; non-literal elements mark Partial but
+            // do NOT discard the siblings that are extractable.
+            Cerl::Cons(_) => {
+                self.extract_cons_spine(node);
+            }
+            // A non-literal non-list node: helper call, unresolved variable, etc.
             _ => {
                 self.mark_partial("non-literal child list (helper call or variable)");
             }
+        }
+    }
+
+    /// Walk a `Cerl::Cons` spine and extract specs from each head element.
+    ///
+    /// For each head:
+    /// - If it is a literal map or 6-tuple spec, extract it as a `ChildSpec`.
+    /// - If it is a `Cerl::Map` or `Cerl::Tuple` (partially-literal Cerl node),
+    ///   extract it with per-field Unknown for non-literal values.
+    /// - Otherwise (variable, call, etc.) mark `Partial` and skip that element.
+    ///
+    /// Sibling elements continue to be processed regardless -- a single dynamic
+    /// element does not suppress the literal neighbours.
+    fn extract_cons_spine(&mut self, mut node: &Cerl) {
+        loop {
+            match node {
+                Cerl::Cons(cons) => {
+                    // Try to extract one spec from the head element.
+                    match self.extract_one_spec_from_cerl(&cons.hd) {
+                        Some(spec) => self.specs.push(spec),
+                        None => {
+                            self.mark_partial(
+                                "non-literal element in child list (variable or call)",
+                            );
+                        }
+                    }
+                    node = &cons.tl;
+                }
+                // Proper list ends with a literal nil.
+                Cerl::Literal(CLiteral { val: Term::Nil, .. }) => break,
+                // A literal list tail (unusual but handle gracefully).
+                Cerl::Literal(CLiteral {
+                    val: Term::List { .. },
+                    ..
+                }) => {
+                    self.extract_child_list(node);
+                    break;
+                }
+                // Improper or non-nil tail: mark partial and stop.
+                _ => {
+                    self.mark_partial("improper or non-literal child list tail");
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Try to extract one `ChildSpec` from a cerl node representing a single
+    /// child spec element (the head of a cons-spine or any spec-position node).
+    ///
+    /// Handles:
+    /// - `Cerl::Literal(Term::Map | Term::Tuple)`: fully-literal spec (reuses
+    ///   the `extract_one_child` term-level path).
+    /// - `Cerl::Map(CMap)`: partially-literal map spec; each pair whose value
+    ///   is a literal yields `Known`, a non-literal value yields `Unknown`.
+    /// - `Cerl::Tuple(CTuple)` of length 6: partially-literal 6-tuple spec;
+    ///   each element that is a literal yields `Known`, else `Unknown`.
+    ///
+    /// Returns `None` for any other shape (variable, call, unrecognised node).
+    fn extract_one_spec_from_cerl(&self, node: &Cerl) -> Option<ChildSpec> {
+        match node {
+            // Fully-literal: delegate to the existing term-level extractor.
+            Cerl::Literal(CLiteral { val, .. }) => self.extract_one_child(val).ok(),
+            // Partially-literal map: extract per-pair, Unknown for non-literal values.
+            Cerl::Map(CMap { es, .. }) => Some(self.extract_partial_map_cerl(es)),
+            // Partially-literal 6-tuple: extract per-element.
+            Cerl::Tuple(CTuple { es, .. }) if es.len() == 6 => {
+                Some(self.extract_partial_tuple_cerl(es))
+            }
+            // Variable, call, or other non-spec node.
+            _ => None,
+        }
+    }
+
+    /// Extract a child spec from a partially-literal `Cerl::Map`.
+    ///
+    /// For each `CMapPair`, if the value is a `Cerl::Literal`, use its term
+    /// for field extraction; otherwise the field is `Resolved::Unknown`.
+    /// Missing optional keys still get OTP defaults (same as the fully-literal
+    /// map path).
+    fn extract_partial_map_cerl(&self, pairs: &[Cerl]) -> ChildSpec {
+        // Build a key->Option<&Term> map from the cerl pairs.
+        let mut map: std::collections::HashMap<&str, Option<&Term>> =
+            std::collections::HashMap::new();
+        for pair in pairs {
+            if let Cerl::MapPair(CMapPair { key, val, .. }) = pair {
+                // Key must be a literal atom.
+                if let Cerl::Literal(CLiteral {
+                    val: Term::Atom(key_atom),
+                    ..
+                }) = key.as_ref()
+                {
+                    let val_term = match val.as_ref() {
+                        Cerl::Literal(CLiteral { val: t, .. }) => Some(t),
+                        _ => None,
+                    };
+                    map.insert(key_atom.as_str(), val_term);
+                }
+            }
+        }
+
+        let id = match map.get("id") {
+            Some(Some(v)) => Resolved::Known((*v).clone()),
+            Some(None) => Resolved::Unknown, // non-literal id
+            None => Resolved::Unknown,
+        };
+
+        let start = match map.get("start") {
+            Some(Some(v)) => extract_start_mfa(v),
+            _ => Resolved::Unknown,
+        };
+
+        let restart = match map.get("restart") {
+            Some(Some(v)) => extract_restart(v),
+            Some(None) => Resolved::Unknown,
+            None => Resolved::Known(RestartType::Permanent), // OTP default
+        };
+
+        let child_type = match map.get("type") {
+            Some(Some(v)) => extract_child_type(v),
+            Some(None) => Resolved::Unknown,
+            None => Resolved::Known(ChildType::Worker), // OTP default
+        };
+
+        let is_supervisor = matches!(&child_type, Resolved::Known(ChildType::Supervisor));
+        let shutdown = match map.get("shutdown") {
+            Some(Some(v)) => extract_shutdown(v),
+            Some(None) => Resolved::Unknown,
+            None => {
+                if is_supervisor {
+                    Resolved::Known(Shutdown::Infinity)
+                } else {
+                    Resolved::Known(Shutdown::Timeout(5000))
+                }
+            }
+        };
+
+        let modules = match map.get("modules") {
+            Some(Some(v)) => extract_modules(v),
+            Some(None) => Resolved::Unknown,
+            None => match &start {
+                Resolved::Known(mfa) => Resolved::Known(Modules::List(vec![mfa.module.clone()])),
+                Resolved::Unknown => Resolved::Unknown,
+            },
+        };
+
+        ChildSpec {
+            id,
+            start,
+            restart,
+            shutdown,
+            child_type,
+            modules,
+        }
+    }
+
+    /// Extract a child spec from a partially-literal `Cerl::Tuple` of length 6.
+    ///
+    /// Fields are positional: `{Id, Start, Restart, Shutdown, Type, Modules}`.
+    /// Each element that is a `Cerl::Literal` contributes `Known(value)`;
+    /// a non-literal element contributes `Unknown`.
+    fn extract_partial_tuple_cerl(&self, es: &[Cerl]) -> ChildSpec {
+        fn term_of(node: &Cerl) -> Option<&Term> {
+            match node {
+                Cerl::Literal(CLiteral { val, .. }) => Some(val),
+                _ => None,
+            }
+        }
+
+        let id = match term_of(&es[0]) {
+            Some(t) => Resolved::Known(t.clone()),
+            None => Resolved::Unknown,
+        };
+        let start = match term_of(&es[1]) {
+            Some(t) => extract_start_mfa(t),
+            None => Resolved::Unknown,
+        };
+        let restart = match term_of(&es[2]) {
+            Some(t) => extract_restart(t),
+            None => Resolved::Unknown,
+        };
+        let shutdown = match term_of(&es[3]) {
+            Some(t) => extract_shutdown(t),
+            None => Resolved::Unknown,
+        };
+        let child_type = match term_of(&es[4]) {
+            Some(t) => extract_child_type(t),
+            None => Resolved::Unknown,
+        };
+        let modules = match term_of(&es[5]) {
+            Some(t) => extract_modules(t),
+            None => Resolved::Unknown,
+        };
+
+        ChildSpec {
+            id,
+            start,
+            restart,
+            shutdown,
+            child_type,
+            modules,
         }
     }
 
@@ -393,29 +632,10 @@ fn extract_shutdown(term: &Term) -> Resolved<Shutdown> {
         Term::Atom(a) if a.as_str() == "infinity" => Resolved::Known(Shutdown::Infinity),
         Term::SmallInteger(n) => Resolved::Known(Shutdown::Timeout(u64::from(*n))),
         Term::Integer(n) if *n >= 0 => Resolved::Known(Shutdown::Timeout(*n as u64)),
-        Term::BigInt(b) => {
-            // Rare but valid: a very large timeout. Convert if it fits in u64.
-            // BigInt carries sign + little-endian digits; positive values only.
-            if b.sign == rizer_etf::Sign::Negative {
-                Resolved::Unknown
-            } else {
-                // Accumulate from little-endian digit bytes.
-                let mut val: u64 = 0;
-                let mut overflow = false;
-                for (i, &byte) in b.digits.iter().enumerate() {
-                    if i >= 8 {
-                        overflow = true;
-                        break;
-                    }
-                    val |= (u64::from(byte)) << (i * 8);
-                }
-                if overflow {
-                    Resolved::Unknown
-                } else {
-                    Resolved::Known(Shutdown::Timeout(val))
-                }
-            }
-        }
+        // BigInt shutdown values (>2^31ms) do not occur in real supervisors and
+        // adding conversion logic here is dead-edge complexity. Return Unknown
+        // (honest) rather than carrying a conversion path that cannot be tested
+        // against a real fixture.
         _ => Resolved::Unknown,
     }
 }
@@ -452,6 +672,14 @@ fn extract_modules(term: &Term) -> Resolved<Modules> {
 // ---------------------------------------------------------------------------
 // Term utilities
 // ---------------------------------------------------------------------------
+
+/// True when a `Term` is a proper list (nil or a list with a nil tail).
+///
+/// Used in the B2 shape check for the fully-literal `{ok, {SupFlags, ChildList}}`
+/// path: the second element of the inner 2-tuple must be a list-shaped term.
+fn is_list_term(term: &Term) -> bool {
+    matches!(term, Term::Nil | Term::List { .. })
+}
 
 /// Count the spine length of an ETF term that should be a proper list.
 ///
@@ -492,17 +720,6 @@ fn resolve<'a>(env: &HashMap<&str, &'a Cerl>, node: &'a Cerl) -> &'a Cerl {
     }
 }
 
-/// True when a guard expression is trivially `true` (the literal atom `true`).
-fn is_trivially_true_guard(guard: &Cerl) -> bool {
-    matches!(
-        guard,
-        Cerl::Literal(CLiteral {
-            val: Term::Atom(a),
-            ..
-        }) if a.as_str() == "true"
-    )
-}
-
 /// True when the clause body is a `primop 'match_fail'(...)`.
 ///
 /// The compiler generates these for pattern-match failure clauses. We skip
@@ -530,6 +747,48 @@ fn is_match_fail_primop(name: &Cerl) -> bool {
             ..
         }) if a.as_str() == "match_fail"
     )
+}
+
+/// True when the cerl node is either positively list-shaped or ambiguous
+/// (a call/apply/variable whose runtime type cannot be determined statically).
+///
+/// Returns `false` only when the node is *statically* a non-list:
+/// - A `Cerl::Literal` whose term is not `Term::Nil` or `Term::List`.
+/// - A `Cerl::Tuple` or `Cerl::Map` (syntactically not a list).
+///
+/// For `Cerl::Apply`, `Cerl::Call`, and unresolved `Cerl::Var` nodes we
+/// return `true` (conservative): the runtime value might be a list, so we
+/// treat the branch as a potential supervisor and let `extract_child_list`
+/// mark it `Partial`. This preserves the existing `Partial` behaviour for
+/// helper-function-built child lists while still rejecting cases where the
+/// second element is provably not a list (e.g. `make_ref()` whose return is
+/// a `Cerl::Call` node -- which is NOT this function's false case; we return
+/// true there too). The decisive rejection is for literal non-lists: a
+/// gen_server that returns `{ok, some_atom}` or `{ok, {Pid, Ref}}` where
+/// `Ref` is a literal ref term, etc.
+///
+/// In practice the important distinction is `{ok, {SupFlags, ChildList}}`
+/// (where ChildList is a literal-list or cons-spine) vs. `{ok, non_tuple}`
+/// (gen_server returning `{ok, State}` where State is an atom, map, or
+/// single-element tuple). The Cerl::Tuple(2) guard on the inner element
+/// already enforces the 2-tuple shape; this function enforces the list shape
+/// on the second element.
+fn is_list_shaped(node: &Cerl) -> bool {
+    match node {
+        // Positively a list.
+        Cerl::Literal(CLiteral {
+            val: Term::Nil | Term::List { .. },
+            ..
+        }) => true,
+        Cerl::Cons(_) => true,
+        // Statically a non-list literal (atom, integer, tuple, etc.).
+        Cerl::Literal(_) => false,
+        // Syntactically a tuple or map -- not a list.
+        Cerl::Tuple(_) | Cerl::Map(_) => false,
+        // Call, apply, variable, or anything else: ambiguous. Be conservative
+        // and allow it through; extract_child_list will mark Partial.
+        _ => true,
+    }
 }
 
 /// True when the cerl node is the atom `ok` (a literal).

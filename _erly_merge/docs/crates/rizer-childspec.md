@@ -59,8 +59,10 @@ A single crate exposing a pure extractor function and typed output values.
 /// `init/1` whose return value matches the supervisor shape
 /// `{ok, {SupFlags, ChildList}}`. Returns `None` when there is no
 /// `init/1` or when its return is not the supervisor shape (e.g. a
-/// `gen_server` returning `{ok, State}` -- the shape disambiguates
-/// supervisor from other behaviours).
+/// `gen_server` returning `{ok, State}` or a literal `{ok, {A, B}}` where
+/// the second element of the inner 2-tuple is not a list -- the shape
+/// disambiguates supervisor from other behaviours; see **Classification
+/// rules** for the list-shape requirement).
 ///
 /// When `init/1` branches (a `case`/`if`), specs are unioned across
 /// all branches that match the supervisor shape; branches that do not
@@ -125,18 +127,43 @@ the shutdown fallback.
 
 ### Classification rules
 
+- **Supervisor-shape check.** A branch is accepted as a supervisor return
+  when its body resolves to `{ok, {SupFlags, ChildList}}` where the
+  `ChildList` position is a list-shaped node: a `c_literal` carrying
+  `Term::Nil` or `Term::List`, or a `Cerl::Cons` spine. A statically
+  non-list second element (`Term::Tuple`, `Term::Atom`, `Term::Integer`,
+  etc. in a `c_literal`; or a `Cerl::Tuple` / `Cerl::Map` at the cerl
+  level) is rejected: the branch is NOT counted as a supervisor, and the
+  module returns `None` when no other branch matches. This prevents
+  gen_server `{ok, {A, B}}` literal states from being mis-identified as
+  supervisors. Ambiguous second elements (a variable or call whose runtime
+  type cannot be statically determined) are treated conservatively as
+  potential supervisors: `found_sup_shape = true`, completeness `Partial`.
 - **Map-form.** A `Term::Map` in the `c_literal` value. Keys are
   atom-keyed pairs; non-atom keys produce `Unknown` for the corresponding
   field (not a fabricated value). Missing optional keys take OTP defaults.
   The required `id` and `start` fields produce `Unknown` when absent.
+  A `Cerl::Map` node (partially-literal map) is also handled: literal
+  values yield `Known`, non-literal values yield `Unknown`.
 - **Legacy 6-tuple.** A `Term::Tuple` of length 6 in the `c_literal`
   value. Fields are positional: `{Id, {M,F,Args}, Restart, Shutdown,
-  Type, Modules}`. All six elements are present by definition.
+  Type, Modules}`. All six elements are present by definition. A
+  `Cerl::Tuple` of length 6 (partially-literal) is also handled: each
+  literal element yields `Known`, non-literal yields `Unknown`.
 - **Non-literal child list.** A variable binding whose RHS is a call or
   an unresolved variable (e.g. `ChildSpecs = build_specs()`) produces
   `Completeness::Partial("non-literal child list (helper call or
   variable)")`. The branch still contributes `found_sup_shape = true` so
   the module is identified as a supervisor.
+- **Mixed-literal Cons-spine child list.** When the OTP compiler cannot
+  fold the child list to a single `c_literal` (because at least one
+  element is non-literal), it emits a `Cerl::Cons` spine. The extractor
+  walks the spine: each head that is a literal map, literal 6-tuple,
+  `Cerl::Map`, or `Cerl::Tuple(6)` is extracted as a `ChildSpec`; a
+  non-extractable head (variable, call, other) marks
+  `Completeness::Partial` and is skipped, but sibling elements continue
+  to be processed. A 3-child list with 2 literal + 1 dynamic yields
+  2 `ChildSpec` entries + `Partial`.
 - **Unrecognised child spec shape.** A `c_literal` that is neither a
   6-tuple nor a map produces `Partial("unrecognised child spec shape")`.
 
@@ -218,12 +245,21 @@ matched as a child list).
 - `case` branch iteration with compiler-generated failure-clause skipping
   implemented.
 - `Completeness::Partial` produced when any branch yields a non-literal
-  child list.
-- Real-fixture tests for four supervisor fixture modules:
-  `sup_map_form`, `sup_tuple_form`, `sup_simple_one_for_one`,
-  `sup_partial`. Fixtures are committed to the core-erlang oracle inputs
-  and compiled by `cargo xtask gen-core-erlang-oracle`.
-- Non-supervisor modules (arith, funs, map, records) return `None`.
+  child list or any element in a Cons-spine list is non-extractable.
+- Cons-spine child list walking: literal siblings extracted, dynamic
+  elements mark Partial but do not suppress sibling extraction.
+- Supervisor-shape check tightened: inner 2-tuple's second element must
+  be list-shaped (literal Nil/List or Cons) or ambiguous (call/var);
+  statically non-list literals (`c_literal` with non-list term, or cerl
+  `Tuple`/`Map` node) reject the branch and prevent false supervisor IDs.
+- Real-fixture tests for six supervisor fixture modules plus one
+  non-supervisor: `sup_map_form`, `sup_tuple_form`,
+  `sup_simple_one_for_one`, `sup_partial`, `sup_supervisor_child`,
+  `sup_mixed_literal_dynamic`, `gen_server_tuple_state`. Fixtures are
+  committed to the core-erlang oracle inputs and compiled by
+  `cargo xtask gen-core-erlang-oracle`.
+- Non-supervisor modules (arith, funs, map, records, gen_server_tuple_state)
+  return `None`.
 - `SupervisorChildSpecs`, `ChildSpec`, `Resolved<T>`, `Completeness`,
   `StartMfa`, `RestartType`, `Shutdown`, `ChildType`, `Modules` all
   implement `Debug`, `Clone`, `PartialEq`, `Eq`.
@@ -254,21 +290,35 @@ total over the typed tree.
 
 ## Test strategy
 
-- **Real fixtures (ADR 0010 inheritance).** Four supervisor `.erl` source
+- **Real fixtures (ADR 0010 inheritance).** Six supervisor `.erl` source
   files are committed to `crates/xtask/oracles/core-erlang/inputs/` and
   compiled by the existing `cargo xtask gen-core-erlang-oracle` command.
   Tests in `tests/realfixture.rs` load the ETF outputs, decode them via
   `rizer_core_erlang::from_term`, and assert per-fixture extraction
   results. Expected values are hand-verified against the `.erl` source.
+  The fixture list:
+  - `sup_map_form`: map-form specs with all fields explicit.
+  - `sup_tuple_form`: legacy 6-tuple specs with two children.
+  - `sup_simple_one_for_one`: simple_one_for_one with `modules => dynamic`.
+  - `sup_partial`: one literal branch + one helper-built branch (Partial).
+  - `sup_supervisor_child`: child with `type => supervisor`, shutdown omitted
+    (tests the `infinity` default); sibling child with type omitted (tests
+    the `5000` default).
+  - `sup_mixed_literal_dynamic`: 2 literal children + 1 dynamic (variable)
+    element in a Cons-spine list; tests that literal siblings are extracted
+    with Partial completeness.
+  - `gen_server_tuple_state`: gen_server returning `{ok, {state_a, 0}}`
+    (literal 2-tuple state); asserts `None` (the B2 shape-check rejection).
 - **No new oracle.** Per ADR 0010, this crate inherits the
   rizer-core-erlang oracle: the typed `Module` it consumes is already
   validated against OTP's cerl output. Extraction is structural selection
   over a validated input; no childspec-specific differential is needed.
 - **Non-supervisor gate.** Four existing non-supervisor fixtures (arith,
-  funs, map, records) assert `None` return.
+  funs, map, records) plus `gen_server_tuple_state` assert `None` return.
 - **OTP-defaults coverage.** Separate assertions confirm that omitted
   map-form fields produce the correct OTP defaults (permanent restart,
-  5000ms shutdown for workers, worker type).
+  5000ms shutdown for workers, infinity for supervisor-type children,
+  worker type).
 
 ## Runtime stance
 

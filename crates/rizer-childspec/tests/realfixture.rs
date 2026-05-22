@@ -273,9 +273,8 @@ fn sup_partial_static_branch_child_fields() {
 
 #[test]
 fn non_supervisor_returns_none() {
-    // The `arith` fixture has an init function... actually no, it doesn't.
-    // The `funs` fixture has no init/1. Verify that non-supervisor modules
-    // return None.
+    // None of these fixtures (arith, funs, map, records) export init/1.
+    // Verify that non-supervisor modules return None.
     for name in ["arith", "funs", "map", "records"] {
         let Some(module) = load_module(name) else {
             continue;
@@ -299,6 +298,8 @@ fn all_supervisor_fixtures_load_without_panic() {
         "sup_tuple_form",
         "sup_simple_one_for_one",
         "sup_partial",
+        "sup_supervisor_child",
+        "sup_mixed_literal_dynamic",
     ] {
         let Some(module) = load_module(name) else {
             continue;
@@ -350,10 +351,124 @@ fn map_form_defaults_type_is_worker() {
 }
 
 // ---------------------------------------------------------------------------
-// Supervisor with ChildType::Supervisor should default shutdown to infinity
-// (tested via unit test in unit.rs since we need a constructed module)
+// sup_supervisor_child: shutdown defaults by child type (B1)
 // ---------------------------------------------------------------------------
 
+#[test]
+fn supervisor_child_shutdown_defaults_to_infinity() {
+    let Some(module) = load_module("sup_supervisor_child") else {
+        eprintln!("skipping: oracle outputs absent");
+        return;
+    };
+    let specs = extract_child_specs(&module).expect("expected Some");
+    assert_eq!(
+        specs.children.len(),
+        2,
+        "expected 2 children, got {}",
+        specs.children.len()
+    );
+    let child_a = &specs.children[0];
+    // type => supervisor, shutdown omitted -> OTP default: infinity.
+    assert_eq!(child_a.child_type, Resolved::Known(ChildType::Supervisor));
+    assert_eq!(child_a.shutdown, Resolved::Known(Shutdown::Infinity));
+}
+
+#[test]
+fn worker_child_shutdown_defaults_to_5000() {
+    let Some(module) = load_module("sup_supervisor_child") else {
+        return;
+    };
+    let specs = extract_child_specs(&module).expect("Some");
+    let child_b = &specs.children[1];
+    // type omitted (defaults to worker), shutdown omitted -> OTP default: 5000.
+    assert_eq!(child_b.child_type, Resolved::Known(ChildType::Worker));
+    assert_eq!(child_b.shutdown, Resolved::Known(Shutdown::Timeout(5000)));
+}
+
+// ---------------------------------------------------------------------------
+// gen_server_tuple_state: must return None, not Some (B2)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gen_server_tuple_state_returns_none() {
+    // A gen_server returning {ok, {self(), make_ref()}} must NOT be identified
+    // as a supervisor. The inner {Pid, Ref} 2-tuple has a non-list second
+    // element; the shape check must reject it and return None.
+    let Some(module) = load_module("gen_server_tuple_state") else {
+        eprintln!("skipping: oracle outputs absent");
+        return;
+    };
+    let result = extract_child_specs(&module);
+    assert!(
+        result.is_none(),
+        "gen_server_tuple_state should return None, got Some({result:?})"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// sup_mixed_literal_dynamic: Cons-spine sibling extraction (S2)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sup_mixed_literal_dynamic_extracts_literal_siblings() {
+    // A child list with 2 literal specs + 1 dynamic (variable) element.
+    // The extractor must yield both literal ChildSpecs and mark Partial.
+    let Some(module) = load_module("sup_mixed_literal_dynamic") else {
+        eprintln!("skipping: oracle outputs absent");
+        return;
+    };
+    let specs = extract_child_specs(&module).expect("expected Some");
+    assert_eq!(
+        specs.children.len(),
+        2,
+        "expected 2 literal siblings extracted, got {}: {:?}",
+        specs.children.len(),
+        specs.children
+    );
+    assert!(
+        matches!(specs.completeness, Completeness::Partial(_)),
+        "expected Partial (dynamic element), got {:?}",
+        specs.completeness
+    );
+}
+
+#[test]
+fn sup_mixed_literal_dynamic_worker_a_fields() {
+    let Some(module) = load_module("sup_mixed_literal_dynamic") else {
+        return;
+    };
+    let specs = extract_child_specs(&module).expect("Some");
+    let worker_a = &specs.children[0];
+    assert_eq!(worker_a.id, Resolved::Known(Term::Atom(atom("worker_a"))));
+    assert_eq!(worker_a.start, start_mfa("my_worker", "start_link", 0));
+    assert_eq!(worker_a.restart, Resolved::Known(RestartType::Permanent));
+    assert_eq!(worker_a.shutdown, Resolved::Known(Shutdown::Timeout(5000)));
+    assert_eq!(worker_a.child_type, Resolved::Known(ChildType::Worker));
+    assert_eq!(
+        worker_a.modules,
+        Resolved::Known(Modules::List(vec![atom("my_worker")]))
+    );
+}
+
+#[test]
+fn sup_mixed_literal_dynamic_worker_b_fields() {
+    let Some(module) = load_module("sup_mixed_literal_dynamic") else {
+        return;
+    };
+    let specs = extract_child_specs(&module).expect("Some");
+    let worker_b = &specs.children[1];
+    assert_eq!(worker_b.id, Resolved::Known(Term::Atom(atom("worker_b"))));
+    assert_eq!(worker_b.start, start_mfa("other_worker", "start_link", 1));
+    assert_eq!(worker_b.restart, Resolved::Known(RestartType::Transient));
+    assert_eq!(worker_b.shutdown, Resolved::Known(Shutdown::BrutalKill));
+    assert_eq!(worker_b.child_type, Resolved::Known(ChildType::Worker));
+    assert_eq!(
+        worker_b.modules,
+        Resolved::Known(Modules::List(vec![atom("other_worker")]))
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Verify that the `SupervisorChildSpecs` type implements Debug and Clone.
 #[test]
 fn types_implement_debug_and_clone() {
