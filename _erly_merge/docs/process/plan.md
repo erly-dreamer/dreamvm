@@ -36,16 +36,16 @@ See `loop.md` for how to update this file.
 
 **Buildout campaign in flight: three pullable-now crates, then the parked
 wishlist (OTP-29 adoption excluded).** Order by dependency:
-`rizer-beam-disasm` (DONE, ready) -> **`rizer-cover-report` (next)** ->
-`rizer-cluster-live`. Then work the parked threads below (each
+`rizer-beam-disasm` (DONE, ready) -> `rizer-cover-report` (DONE, ready) ->
+**`rizer-cluster-live` (next)**. Then work the parked threads below (each
 deferred-with-trigger; the maintainer asked to attempt them all bar OTP-29).
 Stop and fix any bug / design issue surfaced along the way.
 
-**Next: `rizer-cover-report`.** Pure consumer of `rizer-cover-live`'s
-`CoverageSnapshot` and `rizer-cover`'s on-disk `CoverData`; renders to lcov /
-cobertura / coveralls JSON / HTML. No live-node dep, oracle-light
-(well-specified target formats). Scope doc first (ADR 0005), then buildout +
-fresh-eyes review + status flip.
+**Next: `rizer-cluster-live`.** The Wave-3 live composition over
+`rizer-cluster` + the live machinery (currently `anticipated` with a scope
+doc at `docs/crates/rizer-cluster-live.md`). Read the existing scope doc,
+finalize the design against what `rizer-cluster` / `rizer-node` actually
+expose, then buildout + fresh-eyes review + status flip.
 
 ---
 
@@ -68,73 +68,25 @@ Excluded by the maintainer: the OTP-29 adoption pass.
 
 ## Last completed
 
-**rizer-beam-disasm -- BEAM Code-chunk disassembler (ready v0.1).** Decodes
-the one structural chunk `rizer-beam-format` left raw: the generic
-instruction stream (opcode table from `genop.tab` 1-184; full compact-term
-operand decode incl. all extended tags; FunT decode; function chunking),
-with operands resolved against the atom / import / literal / string / lambda
-/ line tables. Faithful wire-order operands (rich `Operand` enum) rather than
-`beam_disasm`'s per-instruction tuple regrouping; the ADR-0008 differential
-oracle vs `beam_disasm:file/1` owns the mapping between the two models (266
-instructions across two `+debug_info` corpus modules). Reviewed; review-fix
-added `bs_create_bin` string-segment resolution (tightening the oracle),
-fail-loud on a stray pre-`func_info` instruction, and `SourceLocation`
-export. **Bug found and fixed along the way:** `rizer-beam-format`'s `Line`
-decoder rejected wire file index 0 (the module source) as malformed -- it
-would have failed to decode the `Line` chunk of essentially any normal
-module; the existing fixtures hid it. Now modelled as
-`LineFile::{Source, Named}`; two flipped regression tests; footgun documented.
-
-**hcr-safety supervisor-child-spec-module finding (#21).** Unblocked now that
-rizer-childspec exists. Mirrors Slice 1 (`ApplicationCallbackModuleUpgraded`):
-a `Risky` `SupervisorChildModuleUpgraded { supervisor, module, via }` finding
-fires when the module under upgrade is named in a supervisor's child spec --
-as a child's start MFA module or in its `modules` list. New optional input
-`HcrSafetyInput::supervisor_child_specs: Option<&[SupervisorModuleSpecs]>`
-(consumer extracts via `rizer_childspec::extract_child_specs` per supervisor
-module); absent -> `CheckSkippedMissingInput`. Conservative: `Resolved::Unknown`
-and `Modules::Dynamic` never match. Dedup keyed on `(supervisor, via)` --
-distinct supervisors are never collapsed. Reviewed; review-fix added the
-distinct-supervisor + missing-input-label tests.
-
-**Anchor-backed safe-destructive-verb primitive: `Anchor::dismiss` (#19).**
-Resolved rizer-anchor Open Q4. The dead-man's-switch primitive already existed
-(`Anchor` + `CleanupAction::Apply` reverts run on `{nodedown,_}`); the missing
-piece was a way to terminate the anchor WITHOUT running its actions -- the
-graceful-completion path for asymmetric destructive verbs (e.g.
-`supervisor:start_child`: success keeps the child, caller-death reverts). Added
-the native `dismiss_anchor` companion protocol op (vsn 3->4, beams regenerated
-for OTP 26/27/28), `Anchor::dismiss(self, timeout)` mirroring `cleanup_now`, and
-a "Recipe: anchor-guarded destructive verbs" documenting both the symmetric
-(`suspend`->`resume`, use `cleanup_now`) and asymmetric (use `dismiss`) patterns.
-Symmetric verbs need no new code -- `cleanup_now` already runs the revert.
-Mock + realotp tests (realotp proves dismiss leaves the action un-run). No new
-crate (the primitive belongs on rizer-anchor; a wrapper crate would overlap).
-
-**Encode-direction differential oracle (rizer-erldist + rizer-rpc) (#18).**
-Closed the ADR-0008 decode-only gap. erldist: `erldist_encoder_matches_otp_wire_bytes`
-re-encodes each post-handshake `'p'` frame OTP emitted and byte-compares against
-OTP's bytes (byte-faithful across RegSend / MonitorP / SpawnRequest; `'D'`
-atom-cache path deferred -- run-dependent slot assignment). rpc:
-`our_rpc_envelope_matches_otp_wire_bytes` canonicalises Pid/Ref identities and
-byte-compares `Rpc::call`/`cast`/`server_call`/`erpc_call` envelopes through the
-same encoder. The byte-compare surfaced and handled three findings: rizer-rpc
-emits a 3-word ordinary alias ref where OTP's `gen_server:call` uses a 5-word
-pid-reference (documented + pinned, deferred fidelity gap -- functionally
-correct as caller; rpc Open Q6); GL-defaults-to-self is by-design; and a
-server_call test-input bug the loose structural assertion masked (fixed). op-37
-committed-fixture scenario deferred with engineering reason (decode + encode
-already live-validated via rizer-node realotp; erldist Open Q11). Also did the
-flagged handshake double-`DistError` dedup (-147 lines, fail_closed helper).
-
-The prior completions (git log): `supervisor:start_child/2` (codec + live verb),
-rizer-childspec (static supervisor child-spec extractor over cerl), rizer-rpc-live
-(base + 17-crate migration), the rizer-erldist honesty chunk.
+**rizer-cover-report -- coverage report renderer (ready v0.1).** The
+presentation half of the coverage story: consumes either an on-disk
+`CoverData` (`rizer-cover`) or a live `CoverageSnapshot` (`rizer-cover-live`)
+via two adapters into one input-agnostic `CoverageReport`, then renders lcov /
+Cobertura XML / Coveralls JSON / HTML summary. Source-path and count-vs-hit
+asymmetries between the two inputs handled in the adapters. No ADR-0008 oracle
+(non-OTP tool formats; the OTP boundary is upstream in `rizer-cover`);
+correctness via golden-file tests over real `.coverdata` fixtures +
+non-circular independent-fact cross-checks + serde round-trip. Reviewed;
+review-fix made Cobertura branch rendering per-line with `condition-coverage`,
+widened the Coveralls branches array to u64 (dropped a fabricated u32 clamp),
+removed a dead first-pass, and added multi-module goldens + a branch test.
+Tier 8; snapshot-type relocation to drop tiers recorded as a triggered open
+question (no forcing function yet).
 
 ## Up next
 
-The one remaining wishlist item is in *Now* (hcr-safety child-spec wiring
-#21). Nothing else is queued ahead of it.
+`rizer-cluster-live` (in *Now*), then the parked wishlist threads below
+(OTP-29 adoption excluded by the maintainer).
 
 ### Other active threads (parked behind the buildout)
 

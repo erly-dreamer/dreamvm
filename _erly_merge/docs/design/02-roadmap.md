@@ -267,8 +267,8 @@ design contract.
   snapshot type; no live-node dependency. **Trigger:** the
   coverage primitives are shipped (`rizer-cover` + `rizer-cover-live`
   are `ready`), so this is pullable now; sequence it when a
-  consumer wants rendered output. **Scope doc landed:
-  `docs/crates/rizer-cover-report.md` (anticipated).**
+  consumer wants rendered output. **Shipped: ready (v0.1),
+  `docs/crates/rizer-cover-report.md`.**
 - **`rizer-cover-analyze`** -- coverage diff / delta / baseline
   comparison / per-PR attribution over snapshots. Distinct domain
   from rendering: this computes "what newly executed since the
@@ -464,7 +464,7 @@ when the crate actually lands. Scope docs at
 | `rizer-cluster-fanout`         | 7    | 5     | ready (v0.1) |
 | `rizer-node`                   | 7    | 5     | ready (v0.1) |
 | `rizer-cover-live`             | 7    | 5     | ready (v0.1) |
-| `rizer-cover-report`           | 8    | 9     | anticipated |
+| `rizer-cover-report`           | 8    | 9     | ready (v0.1) |
 | `rizer-erl-rewrite`            | 3    | 6     | ready (v0.1) |
 | `rizer-explorer`               | 9    | 5     | ready (v0.1) |
 | `rizer-spec`                   | 3    | 6     | ready (v0.1) |

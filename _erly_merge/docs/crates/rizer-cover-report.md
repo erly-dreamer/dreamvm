@@ -2,7 +2,7 @@
 
 - **Tier:** 8
 - **Phase:** 9 (coverage story completion)
-- **Status:** anticipated
+- **Status:** ready (v0.1)
 - **Depends on:** `rizer-cover` (tier 3, on-disk `CoverData`),
   `rizer-cover-live` (tier 7, `CoverageSnapshot`), `rizer-symbols`
   (tier 1). `serde` + `serde_json` for the coveralls renderer.
