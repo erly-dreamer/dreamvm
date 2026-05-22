@@ -307,7 +307,13 @@ fn first_unbound_var(body: &TypeExpr, params: &[Atom]) -> Option<Atom> {
 
     match body {
         TypeExpr::Var { name, .. } => {
-            if params.iter().any(|p| p == name) {
+            // `_` is Erlang's anonymous type variable: each occurrence is
+            // independent and unconstrained (it lowers to `any()`), so it
+            // is never "unbound". OTP stdlib leans on it heavily in
+            // parameterised `-type` / `-opaque` bodies (e.g.
+            // `gb_trees:tree(_, _)`); treating it as unbound rejects those
+            // modules wholesale.
+            if name.as_str() == "_" || params.iter().any(|p| p == name) {
                 None
             } else {
                 Some(name.clone())
@@ -702,6 +708,53 @@ mod tests {
             }
             other => panic!("expected UnboundTypeVar, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn anonymous_wildcard_var_is_not_unbound_in_type_body() {
+        // -type t() :: {ok, _}.  `_` is the anonymous wildcard, not an
+        // unbound variable; OTP stdlib (sets, gb_trees, dict, ...) uses it
+        // pervasively. It must be accepted, not rejected.
+        let forms = vec![Form::Type {
+            kind: TypeKind::Type,
+            name: atom("t"),
+            params: Vec::new(),
+            body: TypeExpr::Tuple {
+                elements: vec![
+                    TypeExpr::Atom {
+                        value: atom("ok"),
+                        anno: Anno::default(),
+                    },
+                    TypeExpr::Var {
+                        name: atom("_"),
+                        anno: Anno::default(),
+                    },
+                ],
+                anno: Anno::default(),
+            },
+            anno: Anno::new(7),
+        }];
+        let db = from_forms(module(), &forms).expect("`_` wildcard must be accepted");
+        assert_eq!(db.types.len(), 1, "the -type decl should be recorded");
+    }
+
+    #[test]
+    fn anonymous_wildcard_params_are_accepted() {
+        // -opaque tree(_, _) :: undefined.  Anonymous params occur in real
+        // OTP opaques (e.g. gb_trees); recording them must not error on the
+        // repeated `_` name.
+        let forms = vec![Form::Type {
+            kind: TypeKind::Opaque,
+            name: atom("tree"),
+            params: vec![TypeVar { name: atom("_") }, TypeVar { name: atom("_") }],
+            body: TypeExpr::Atom {
+                value: atom("undefined"),
+                anno: Anno::default(),
+            },
+            anno: Anno::new(8),
+        }];
+        let db = from_forms(module(), &forms).expect("anonymous params must be accepted");
+        assert_eq!(db.types.len(), 1);
     }
 
     #[test]

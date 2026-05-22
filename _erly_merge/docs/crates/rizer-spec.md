@@ -195,7 +195,11 @@ listing a function that has no `-callback f/1.` declaration.
 `UnboundTypeVar` is a soft-validation: if a type body references
 a variable not in `params`, that's a malformed type declaration
 even if the absform decoded cleanly. We surface it because
-`rizer-spec-diff` cannot meaningfully diff malformed types.
+`rizer-spec-diff` cannot meaningfully diff malformed types. The
+anonymous wildcard `_` is exempt: it is Erlang's "any unconstrained
+value" placeholder (each occurrence independent), pervasive in OTP
+stdlib parameterised types (`gb_trees:tree(_, _)`, `sets`, `dict`, ...),
+and is never treated as unbound.
 
 ## Out of scope
 
