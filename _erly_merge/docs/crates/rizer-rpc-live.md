@@ -106,10 +106,12 @@ flagged would otherwise be 17 blind field-adds.
 - Unit tests over a recording mock adapter cover the success path and
   all three drive-failure mappings (adapter error, node-down, timeout)
   plus the timeout-default and peer-exposure invariants. Done.
-- At least one wrapper migrated to the base, proving the newtype shape
-  end-to-end against a real OTP node (the wrapper's own realotp suite).
-  Done (`rizer-process-info-live` is the pilot; the remaining uniform
-  wrappers migrate in waves).
+- The wrappers migrated to the base, proving the newtype shape end-to-end
+  against a real OTP node (each wrapper's own realotp suite). Done: all 17
+  uniform wrappers are thin newtypes over `LiveClient` (pilot
+  `rizer-process-info-live`, then the profilers and the remaining
+  query/lifecycle wrappers). `rizer-cover-live` (borrow-based) and the
+  `rizer-trace-live` lifecycle sessions stay standalone by design.
 
 ## Performance budget
 
