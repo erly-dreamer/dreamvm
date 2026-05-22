@@ -24,29 +24,28 @@ pub fn cmp_atom(a: &AtomKind, b: &AtomKind) -> Ordering {
     }
 }
 
-/// Rank base for `Tuple(elems)` entries: rank = `RANK_TUPLE_BASE + arity`.
-const RANK_TUPLE_BASE: u32 = 6;
-/// Maximum tuple arity reserved a contiguous rank slot.
-const MAX_TUPLE_ARITY: u32 = 255;
-/// Rank for `TupleAny`; strictly above the highest concrete tuple rank.
-const RANK_TUPLE_ANY: u32 = RANK_TUPLE_BASE + MAX_TUPLE_ARITY + 1;
-/// Rank for the unified list-kind slot (`EmptyList` / `Cons` /
-/// `ProperList`); sub-order is decided in `cmp_within_kind`.
-const RANK_LIST: u32 = 1_000_001;
-/// Rank for `Map`.
-const RANK_MAP: u32 = 1_000_004;
-/// Rank base for `Function(domain, _)`; concrete arities offset from
-/// this.
-const RANK_FUNCTION_BASE: u32 = 1_000_006;
-/// Rank for `FunctionAny`; above any concrete function rank.
-const RANK_FUNCTION_ANY: u32 = 2_000_000;
-
-const RANK_PID: u32 = RANK_FUNCTION_ANY + 1;
-const RANK_PORT: u32 = RANK_FUNCTION_ANY + 2;
-const RANK_REFERENCE: u32 = RANK_FUNCTION_ANY + 3;
-const RANK_PARAM: u32 = RANK_FUNCTION_ANY + 4;
-const RANK_USER_TYPE: u32 = RANK_FUNCTION_ANY + 5;
-const RANK_OPAQUE: u32 = RANK_FUNCTION_ANY + 6;
+// Each kind occupies one fixed rank ordinal. Arity is NOT folded into the
+// rank: concrete `Tuple` / `Function` arities are distinguished within
+// their rank slot by `cmp_within_kind` (via `cmp_type_slice`, which
+// orders by length first). Folding arity into the rank arithmetic (an
+// earlier scheme) let a high-arity tuple's rank collide with `TupleAny`
+// or another kind's slot -- a legal-input panic. Fixed ordinals make the
+// rank space non-overlapping by construction; Erlang tuples can carry up
+// to 2^24-1 elements, so arity must never participate in the rank.
+const RANK_TUPLE: u32 = 6;
+const RANK_TUPLE_ANY: u32 = 7;
+/// Unified list-kind slot (`EmptyList` / `Cons` / `ProperList`);
+/// sub-order is decided in `cmp_within_kind`.
+const RANK_LIST: u32 = 8;
+const RANK_MAP: u32 = 9;
+const RANK_FUNCTION: u32 = 10;
+const RANK_FUNCTION_ANY: u32 = 11;
+const RANK_PID: u32 = 12;
+const RANK_PORT: u32 = 13;
+const RANK_REFERENCE: u32 = 14;
+const RANK_PARAM: u32 = 15;
+const RANK_USER_TYPE: u32 = 16;
+const RANK_OPAQUE: u32 = 17;
 
 fn kind_rank(a: &AtomKind) -> u32 {
     use AtomKind as A;
@@ -57,12 +56,12 @@ fn kind_rank(a: &AtomKind) -> u32 {
         A::FloatLit(_) => 3,
         A::Float => 4,
         A::Bitstring { .. } => 5,
-        A::Tuple(elems) => RANK_TUPLE_BASE + elems.len() as u32,
+        A::Tuple(_) => RANK_TUPLE,
         A::TupleAny => RANK_TUPLE_ANY,
         // Unified list-kind slot; cmp_within_kind distinguishes variants.
         A::EmptyList | A::Cons(_, _) | A::ProperList(_) => RANK_LIST,
         A::Map(_) => RANK_MAP,
-        A::Function(d, _) => RANK_FUNCTION_BASE + d.len() as u32,
+        A::Function(_, _) => RANK_FUNCTION,
         A::FunctionAny => RANK_FUNCTION_ANY,
         A::Pid => RANK_PID,
         A::Port => RANK_PORT,

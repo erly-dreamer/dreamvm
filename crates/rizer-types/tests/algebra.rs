@@ -26,6 +26,37 @@ fn any_is_supertype_none_is_subtype() {
     assert!(!ops::is_subtype(&ctx, any, int));
 }
 
+// --- Regression: high-arity tuples must not collide in the BDD order ------
+
+#[test]
+fn large_arity_tuple_against_tuple_any_does_not_panic() {
+    // Regression: an earlier rank scheme folded tuple arity into the BDD
+    // node rank, so a 256-element tuple's rank collided with `TupleAny`'s
+    // (and larger arities could collide with other kinds), descending into
+    // an `unreachable!` in the within-rank comparison. Erlang tuples are
+    // legal up to 2^24-1 elements, so this is a panic on legal input. The
+    // ops below force the order comparison between a concrete high-arity
+    // tuple and `tuple()`; they must complete without panicking.
+    let ctx = TypeCtx::new();
+    let int = ctx.integer();
+    let big = ctx.tuple(vec![int; 256]);
+    let any_tuple = ctx.tuple_any();
+
+    // A concrete tuple is a subtype of tuple(); tuple() is not a subtype of
+    // a specific-arity tuple. Exercising both directions plus union/inter
+    // drives the canonical-order comparison that used to panic.
+    assert!(ops::is_subtype(&ctx, big, any_tuple));
+    assert!(!ops::is_subtype(&ctx, any_tuple, big));
+    let _ = ops::sup(&ctx, big, any_tuple);
+    let _ = ops::inf(&ctx, big, any_tuple);
+
+    // And a tuple whose arity is large enough to have collided with the
+    // list/map slots under the old arithmetic scheme.
+    let huge = ctx.tuple(vec![int; 1024]);
+    assert!(ops::is_subtype(&ctx, huge, any_tuple));
+    let _ = ops::sup(&ctx, huge, ctx.nil());
+}
+
 // --- De Morgan ------------------------------------------------------------
 
 #[test]
