@@ -31,12 +31,6 @@
 //! contexts is a construction bug; debug builds assert against it.
 
 #![forbid(unsafe_code)]
-// The crate is built in staged chunks (ADR 0027 re-architecting). The
-// emptiness walk (`bdd::leaf`), substitution (`bdd::substitute`), and the
-// pretty-printer are stubbed `todo!`s until their chunk lands, so their
-// ctx / body-table / widening collaborators read as dead until wired.
-// This allow is removed once the algebra is fully in place.
-#![allow(dead_code)]
 
 mod bdd;
 pub mod ctx;
@@ -45,6 +39,7 @@ pub mod ops;
 pub mod pretty;
 pub mod widening;
 
+pub use bdd::substitute::{substitute_in_module_opaques, substitute_params};
 pub use ctx::{Type, TypeCtx};
 pub use kind::{AtomKind, FloatLit, IntBound, IntRange, MapShape, ParamId, TypeKind};
 pub use ops::{

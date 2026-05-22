@@ -29,15 +29,3 @@ pub enum BddNode {
         if_out: Type,
     },
 }
-
-impl BddNode {
-    /// `true` if this node is the constant universe.
-    pub fn is_true(&self) -> bool {
-        matches!(self, BddNode::True)
-    }
-
-    /// `true` if this node is the constant empty set.
-    pub fn is_false(&self) -> bool {
-        matches!(self, BddNode::False)
-    }
-}
