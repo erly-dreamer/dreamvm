@@ -1,8 +1,8 @@
 //! Generator for the `rizer-types-stdlib` corpus.
 //!
 //! Runs the full spec-lowering pipeline in-process against the
-//! `mise.toml`-pinned OTP `stdlib` and emits committed Rust builder
-//! source under `crates/rizer-types-stdlib/src/generated/`:
+//! `mise.toml`-pinned OTP (`stdlib` and `kernel`) and emits committed Rust
+//! builder source under `crates/rizer-types-stdlib/src/generated/`:
 //!
 //! ```text
 //! .beam bytes
@@ -36,7 +36,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
 use rizer_beam_format::{DebugInfo, ParsedBeam};
@@ -46,8 +46,13 @@ use rizer_types::{AtomKind, IntBound, Type, TypeCtx, TypeKind};
 
 use super::shared::xtask_dir;
 
-/// Module set for the corpus. Each entry is a stdlib module whose exported
-/// `-spec`s become builder functions. Fan-out extends this list.
+/// Module set for the corpus. Each entry is an OTP module (stdlib or kernel)
+/// whose exported `-spec`s become builder functions. Fan-out extends this list.
+///
+/// Resolution is per-module via `code:which/1`, so both `stdlib` and `kernel`
+/// modules are reachable. The atom `erlang` is preloaded (returns `preloaded`
+/// from `code:which`); its BIF types come from `erl_bif_types.erl` and are a
+/// separate concern.
 const MODULES: &[&str] = &["lists", "maps"];
 
 // ---------------------------------------------------------------------------
@@ -58,9 +63,8 @@ const MODULES: &[&str] = &["lists", "maps"];
 /// shared `TypeCtx`, emit per-module files plus `types.rs` and `mod.rs`.
 pub fn gen_types_stdlib() -> Result<(), String> {
     let out_dir = corpus_generated_dir();
-    let ebin = stdlib_ebin_dir()?;
     let otp = otp_provenance()?;
-    let files = render_corpus(&ebin, &otp)?;
+    let files = render_corpus(&otp)?;
     for (filename, content) in &files {
         let out_path = out_dir.join(filename);
         fs::write(&out_path, content)
@@ -75,9 +79,8 @@ pub fn gen_types_stdlib() -> Result<(), String> {
 /// any drift. This is the corpus equivalent of `check-companion-beams`.
 pub fn check_types_stdlib() -> Result<(), String> {
     let out_dir = corpus_generated_dir();
-    let ebin = stdlib_ebin_dir()?;
     let otp = otp_provenance()?;
-    let files = render_corpus(&ebin, &otp)?;
+    let files = render_corpus(&otp)?;
     for (filename, fresh) in &files {
         let committed_path = out_dir.join(filename);
         let committed = fs::read_to_string(&committed_path)
@@ -107,13 +110,13 @@ struct ModuleData {
 /// Lower all modules in [`MODULES`] into a single shared `TypeCtx`, collect
 /// the transparent body registry, and render every file in
 /// `src/generated/`. Returns `(relative_filename, formatted_content)` pairs.
-fn render_corpus(ebin: &Path, otp: &str) -> Result<Vec<(String, String)>, String> {
+fn render_corpus(otp: &str) -> Result<Vec<(String, String)>, String> {
     let ctx = TypeCtx::new();
 
     let mut module_data: Vec<(&str, ModuleData)> = Vec::with_capacity(MODULES.len());
 
     for &module in MODULES {
-        let beam_path = ebin.join(format!("{module}.beam"));
+        let beam_path = module_beam_path(module)?;
         let bytes =
             fs::read(&beam_path).map_err(|e| format!("reading {}: {e}", beam_path.display()))?;
         let data = lower_module(module, &bytes, &ctx)?;
@@ -754,41 +757,58 @@ fn builder_fn_name(name: &str, arity: u8) -> String {
 // OTP toolchain helpers
 // ---------------------------------------------------------------------------
 
-/// Resolve the pinned OTP `stdlib`'s `ebin` directory by asking the
-/// mise-pinned `erl` itself (`code:lib_dir(stdlib, ebin)`).
-fn stdlib_ebin_dir() -> Result<PathBuf, String> {
+/// Resolve the absolute `.beam` path for a named OTP module using
+/// `code:which/1` on the mise-pinned `erl`.
+///
+/// `code:which/1` returns the path for any loaded module -- both `stdlib`
+/// and `kernel` modules are reachable without knowing which OTP application
+/// they belong to. The atom `preloaded` is returned for the handful of
+/// always-preloaded modules (only `erlang` in practice); `non_existing` is
+/// returned for unknown modules. Both are treated as errors: a module listed
+/// in [`MODULES`] must resolve to a real `.beam` file.
+fn module_beam_path(module: &str) -> Result<PathBuf, String> {
+    // Build the eval string: io:format("~s~n", [code:which(<module>)]), halt().
+    // code:which returns a path string, `preloaded`, or `non_existing`.
+    let eval = format!(
+        "case code:which({module}) of \
+           preloaded -> io:format(\"~s~n\", [\"preloaded\"]), halt(1); \
+           non_existing -> io:format(\"~s~n\", [\"non_existing\"]), halt(1); \
+           Path -> io:format(\"~s~n\", [Path]), halt(0) \
+         end."
+    );
+
     let out = Command::new("mise")
-        .args([
-            "x",
-            "--",
-            "erl",
-            "-noshell",
-            "-eval",
-            "io:format(\"~s~n\", [code:lib_dir(stdlib, ebin)]), halt(0).",
-        ])
+        .args(["x", "--", "erl", "-noshell", "-eval", &eval])
         .output()
-        .map_err(|e| format!("spawning mise/erl to locate stdlib ebin: {e}"))?;
+        .map_err(|e| format!("spawning mise/erl to locate {module}.beam: {e}"))?;
 
     if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!(
-            "erl failed to resolve stdlib ebin (is the mise-pinned OTP installed? \
-             run `mise install`): {}",
-            stderr.trim()
-        ));
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let detail = if stdout == "preloaded" {
+            format!("{module} is preloaded (erlang BIFs); not resolvable via code:which")
+        } else if stdout == "non_existing" {
+            format!("{module} is not known to OTP (non_existing from code:which)")
+        } else {
+            format!("erl exited non-zero: stdout={stdout:?} stderr={stderr:?}")
+        };
+        return Err(format!("module_beam_path({module}): {detail}"));
     }
 
     let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if path.is_empty() {
-        return Err("erl returned an empty stdlib ebin path".to_string());
-    }
-    let dir = PathBuf::from(&path);
-    if !dir.is_dir() {
         return Err(format!(
-            "resolved stdlib ebin {path:?} is not a directory; toolchain not reachable"
+            "module_beam_path({module}): erl returned an empty path"
         ));
     }
-    Ok(dir)
+    let p = PathBuf::from(&path);
+    if !p.is_file() {
+        return Err(format!(
+            "module_beam_path({module}): resolved path {path:?} is not a file; \
+             toolchain not reachable (run `mise install`?)"
+        ));
+    }
+    Ok(p)
 }
 
 /// The committed `src/generated/` directory of the corpus crate.
