@@ -193,6 +193,54 @@ fn full_lifecycle_sends_correct_rpcs() {
     assert_eq!(f6, "cleanup_anchor");
 }
 
+/// Happy path: install -> dismiss sends the correct RPC and returns Ok.
+///
+/// dismiss sends a `rizer_companion:dismiss_anchor` RPC carrying the anchor
+/// pid, and returns Ok on the `ok` reply. Mirrors the cleanup_now lifecycle
+/// test above but verifies the distinct function name and that dismiss is
+/// the only post-install message.
+#[test]
+fn dismiss_sends_correct_rpc_and_returns_ok() {
+    let pid = make_pid();
+    let all_replies = vec![
+        // install: 4 replies
+        charlist("27"),
+        Term::Tuple(vec![atom_term("module"), atom_term("rizer_companion")]),
+        Term::SmallInteger(COMPANION_PROTOCOL_VSN as u8),
+        ok_reply(Term::Pid(pid.clone())),
+        // dismiss -> ok
+        atom_term("ok"),
+    ];
+    let (adapter, sent) = build_with_replies(all_replies);
+    let mut rpc = mock_rpc();
+    let mut adapter = adapter;
+
+    let local_node = NodeName::parse("rizer@127.0.0.1").unwrap();
+    let anchor = Anchor::install(
+        &mut rpc,
+        &mut adapter,
+        local_node,
+        vec![CleanupAction::StopTracer],
+        TIMEOUT,
+    )
+    .expect("install");
+
+    anchor.dismiss(TIMEOUT).expect("dismiss");
+
+    let messages = sent.borrow();
+    // 4 install + 1 dismiss = 5
+    assert_eq!(
+        messages.len(),
+        5,
+        "expected 5 envelopes, got {}",
+        messages.len()
+    );
+
+    let (m4, f4) = extract_call_mf(&messages[4]);
+    assert_eq!(m4, "rizer_companion");
+    assert_eq!(f4, "dismiss_anchor");
+}
+
 /// Drop without cleanup_now does NOT send any additional RPC envelope.
 /// The peer-side process is authoritative; Drop is fire-and-forget.
 #[test]

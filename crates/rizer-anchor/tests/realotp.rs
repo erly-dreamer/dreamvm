@@ -55,6 +55,15 @@ const TABLE_OWNER_EVAL2: &str = "Owner = spawn(fun() -> \
      register(rizer_anchor_table_owner2, Owner), \
      timer:sleep(infinity)";
 
+// Scenario 3: dismiss does NOT fire actions. The table must still exist
+// after dismiss is called.
+const TABLE_OWNER_EVAL3: &str = "Owner = spawn(fun() -> \
+        ets:new(rizer_anchor_test_tbl3, [named_table, public]), \
+        receive stop -> ok end \
+     end), \
+     register(rizer_anchor_table_owner3, Owner), \
+     timer:sleep(infinity)";
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -350,5 +359,81 @@ fn explicit_cleanup_now_runs_synchronously() {
     assert!(
         !ets_table_exists(&fixture, table_name.clone()),
         "ETS table should be deleted synchronously by cleanup_now"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 3: dismiss does NOT run actions
+// ---------------------------------------------------------------------------
+
+/// Install an anchor with a `DeleteEtsTable` action; call `dismiss`; assert
+/// the table STILL EXISTS afterward -- dismiss exits the anchor process
+/// without running its actions.
+///
+/// Contrast with scenario 2 (explicit_cleanup_now_runs_synchronously) which
+/// proves the action DOES run when cleanup_now is called. The two scenarios
+/// together pin both sides of the dismiss/cleanup_now semantic contract.
+#[test]
+fn dismiss_does_not_run_actions() {
+    if !epmd_available() || !erl_available() {
+        return;
+    }
+
+    let fixture = match OtpFixture::start(&OtpNodeSpec::new("anchortest3").eval(TABLE_OWNER_EVAL3))
+    {
+        Some(f) => f,
+        None => return,
+    };
+
+    let table_name = atom("rizer_anchor_test_tbl3");
+
+    // Wait for the eval to complete: the -eval registers the table owner
+    // process as `rizer_anchor_table_owner3`.
+    assert!(
+        fixture.wait_for_registered_name("rizer_anchor_table_owner3", Duration::from_secs(5)),
+        "rizer_anchor_table_owner3 never registered -- eval did not complete"
+    );
+
+    assert!(
+        ets_table_exists(&fixture, table_name.clone()),
+        "table should exist after fixture startup eval"
+    );
+
+    // Connect + install + dismiss. Retry past the transient post-probe
+    // handshake race (see scenario 1).
+    try_with_retry(
+        5,
+        Duration::from_millis(300),
+        |e: &rizer_anchor::AnchorError<rizer_erldist_blocking::DistBlockingError>| {
+            matches!(e, rizer_anchor::AnchorError::Rpc(_))
+        },
+        || {
+            let (mut conn, mut rpc) = connect_to_fixture(&fixture, "anchorclient3");
+            let local_node = NodeName::parse("anchorclient3@127.0.0.1").unwrap();
+            let anchor = Anchor::install(
+                &mut rpc,
+                &mut conn,
+                local_node,
+                vec![CleanupAction::DeleteEtsTable(table_name.clone())],
+                TIMEOUT,
+            )?;
+            eprintln!("anchor installed, calling dismiss");
+            anchor.dismiss(TIMEOUT)?;
+            eprintln!("dismiss returned Ok(())");
+            Ok(())
+        },
+    )
+    .unwrap_or_else(|e| panic!("Anchor::install + dismiss after retries: {e}"));
+
+    // Give the dist connection time to fully close before probing. A small
+    // sleep avoids the transient case where the OTP node is still processing
+    // the previous connection's teardown.
+    std::thread::sleep(Duration::from_millis(500));
+
+    // The table must still exist: dismiss exits the anchor without running
+    // the registered actions.
+    assert!(
+        ets_table_exists(&fixture, table_name.clone()),
+        "ETS table must NOT be deleted by dismiss -- actions should not run"
     );
 }
