@@ -70,6 +70,7 @@ members = [
     "crates/rizer-project-probe",
     "crates/rizer-behaviours",
     "crates/rizer-callgraph",
+    "crates/rizer-childspec",
     "crates/rizer-xref",
     "crates/rizer-config",
     "crates/rizer-dets",

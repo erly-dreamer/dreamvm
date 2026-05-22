@@ -1,0 +1,17 @@
+[package]
+name = "rizer-childspec"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Static extractor of supervisor child specs from Core Erlang Module values."
+
+# Layer 5: analysis-tier model crate (see crates/xtask/src/main.rs::layer_map).
+# Sans-io per ADR 0002. Inherits its differential oracle from
+# rizer-core-erlang per ADR 0010. Public surface declared in
+# docs/crates/rizer-childspec.md.
+
+[dependencies]
+rizer-symbols = { path = "../rizer-symbols" }
+rizer-core-erlang = { path = "../rizer-core-erlang" }
+rizer-etf = { path = "../rizer-etf" }

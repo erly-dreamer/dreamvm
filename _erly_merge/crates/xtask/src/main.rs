@@ -1006,6 +1006,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-rpc-live", 5),
         ("rizer-code-server-model", 5),
         ("rizer-callgraph", 5),
+        ("rizer-childspec", 5),
         ("rizer-xref", 5),
         ("rizer-trace-live", 5),
         ("rizer-instrument-live", 5),

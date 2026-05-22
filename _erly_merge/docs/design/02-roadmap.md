@@ -415,25 +415,23 @@ phase, and its status.
   `rizer-sys`(+live).
 - **Phase 10 -- static analysis (partial).**
   `rizer-diagnostics`, `rizer-callgraph`, `rizer-xref`
-  (modules-mode v0.1). `rizer-types`, `rizer-typesig`,
-  `rizer-dataflow`, `rizer-rules`, `rizer-checker` remain
-  anticipated; `rizer-types` is the most complex crate in the
-  stack and benefits from callgraph and diagnostics arriving
-  first. **`rizer-childspec`** (candidate) is newly anticipated:
-  a focused extractor of supervisor child specs from
-  `supervisor:init/1` source (over `rizer-core-erlang` cerl /
-  `rizer-erl-ast`), surfacing each child's `{id, start MFA,
-  restart, shutdown, type, modules}` as typed values. The
-  forcing function is concrete -- `rizer-hcr-safety`'s
-  "is this module named in a child spec?" finding has no home
-  because child specs live in `init/1` source, not `.app` files
-  (`rizer-app-resource` exposes only `mod_callback`). Named
-  consumers: HCR-safety (child-spec-module findings), dead-code
-  analysis (a child-spec'd module is reachable), and
-  cross-module dependency analysis. Boundary vs `rizer-behaviours`
-  (which records *which* modules are supervisors) settles in the
-  scope doc when built; child-spec extraction is the deeper,
-  init/1-return-shape analysis. Name is provisional.
+  (modules-mode v0.1), and `rizer-childspec`. `rizer-types`,
+  `rizer-typesig`, `rizer-dataflow`, `rizer-rules`,
+  `rizer-checker` remain anticipated; `rizer-types` is the most
+  complex crate in the stack and benefits from callgraph and
+  diagnostics arriving first. `rizer-childspec` was built as a
+  focused extractor of supervisor child specs from
+  `supervisor:init/1` over `rizer-core-erlang` cerl, surfacing
+  each child's `{id, start MFA, restart, shutdown, type, modules}`
+  as typed values. The forcing function is concrete --
+  `rizer-hcr-safety`'s "is this module named in a child spec?"
+  finding has no home because child specs live in `init/1` source,
+  not `.app` files. Named consumers: HCR-safety (child-spec-module
+  findings), dead-code analysis (a child-spec'd module is
+  reachable), and cross-module dependency analysis. Boundary vs
+  `rizer-behaviours` (which records *which* modules are
+  supervisors): `rizer-childspec` is the deeper, init/1-return-
+  shape analysis, ADR 0010 oracle-inheriting view crate.
 
 ### Per-crate at-a-glance
 
@@ -531,7 +529,7 @@ when the crate actually lands. Scope docs at
 | `rizer-file` + `-live`         | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
 | `rizer-diagnostics`            | 2    | 10    | ready (v0.1) |
 | `rizer-callgraph`              | 5    | 10    | ready (v0.1) |
-| `rizer-childspec`              | 5    | 10    | candidate (provisional name) |
+| `rizer-childspec`              | 5    | 10    | ready (v0.1) |
 | `rizer-xref`                   | 5    | 10    | ready (v0.1, modules-mode) |
 | `rizer-types`                  | 5    | 10    | anticipated |
 | `rizer-typesig` ...            | 5+   | 10    | anticipated |

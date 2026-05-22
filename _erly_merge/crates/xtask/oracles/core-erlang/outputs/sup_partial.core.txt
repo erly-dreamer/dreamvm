@@ -1,0 +1,89 @@
+module 'sup_partial' ['init'/1,
+		      'module_info'/0,
+		      'module_info'/1]
+    attributes [%% Line 1
+		'file' =
+		    %% Line 1
+		    [{[47|[104|[111|[109|[101|[47|[100|[101|[118|[117|[115|[101|[114|[47|[112|[114|[111|[106|[101|[99|[116|[115|[47|[114|[105|[122|[101|[114|[47|[99|[114|[97|[116|[101|[115|[47|[120|[116|[97|[115|[107|[47|[111|[114|[97|[99|[108|[101|[115|[47|[99|[111|[114|[101|[45|[101|[114|[108|[97|[110|[103|[47|[105|[110|[112|[117|[116|[115|[47|[115|[117|[112|[95|[112|[97|[114|[116|[105|[97|[108|[46|[101|[114|[108]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]],1}],
+		%% Line 6
+		'behaviour' =
+		    %% Line 6
+		    ['supervisor']]
+'init'/1 =
+    %% Line 9
+    ( fun (_0) ->
+	  ( case ( _0
+		   -| [{'function',{'init',1}}] ) of
+	      <'static'> when 'true' ->
+		  let <SupFlags> = ~{'strategy'=>'one_for_one'}~
+		  in  let <ChildSpecs> =
+			  [~{'id'=>'worker_a','start'=>{'my_worker','start_link',[]}}~]
+		      in  %% Line 14
+			  {'ok',{SupFlags,ChildSpecs}}
+	      %% Line 15
+	      <'dynamic'> when 'true' ->
+		  let <ChildSpecs> =
+		      apply %% Line 18
+			    'build_specs'/0
+			  ()
+		  in  %% Line 19
+		      {'ok',{~{'strategy'=>'one_for_one'}~,ChildSpecs}}
+	      ( <_4> when 'true' ->
+		    ( primop 'match_fail'
+			  (( {'function_clause',_4}
+			     -| [{'function',{'init',1}}] ))
+		      -| [{'function',{'init',1}}] )
+		-| ['compiler_generated'] )
+	    end
+	    -| [{'function',{'init',1}}] )
+      -| [{'function',{'init',1}}] )
+'build_specs'/0 =
+    %% Line 21
+    ( fun () ->
+	  ( case ( <>
+		   -| [{'function',{'build_specs',0}}] ) of
+	      <> when 'true' ->
+		  %% Line 22
+		  [{'worker_x',{'my_worker','start_link',[]},'permanent',5000,'worker',['my_worker']}]
+	      ( <> when 'true' ->
+		    ( primop 'match_fail'
+			  (( {'function_clause'}
+			     -| [{'function',{'build_specs',0}}] ))
+		      -| [{'function',{'build_specs',0}}] )
+		-| ['compiler_generated'] )
+	    end
+	    -| [{'function',{'build_specs',0}}] )
+      -| [{'function',{'build_specs',0}}] )
+'module_info'/0 =
+    ( fun () ->
+	  ( case ( <>
+		   -| [{'function',{'module_info',0}}] ) of
+	      <> when 'true' ->
+		  call 'erlang':'get_module_info'
+		      ('sup_partial')
+	      ( <> when 'true' ->
+		    ( primop 'match_fail'
+			  (( {'function_clause'}
+			     -| [{'function',{'module_info',0}}] ))
+		      -| [{'function',{'module_info',0}}] )
+		-| ['compiler_generated'] )
+	    end
+	    -| [{'function',{'module_info',0}}] )
+      -| [{'function',{'module_info',0}}] )
+'module_info'/1 =
+    ( fun (_0) ->
+	  ( case ( _0
+		   -| [{'function',{'module_info',1}}] ) of
+	      <X> when 'true' ->
+		  call 'erlang':'get_module_info'
+		      ('sup_partial', X)
+	      ( <_1> when 'true' ->
+		    ( primop 'match_fail'
+			  (( {'function_clause',_1}
+			     -| [{'function',{'module_info',1}}] ))
+		      -| [{'function',{'module_info',1}}] )
+		-| ['compiler_generated'] )
+	    end
+	    -| [{'function',{'module_info',1}}] )
+      -| [{'function',{'module_info',1}}] )
+end
