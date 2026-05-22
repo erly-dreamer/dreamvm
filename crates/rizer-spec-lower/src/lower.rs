@@ -332,6 +332,15 @@ fn lower_local_call(
 /// not a real local redefinition. This predicate must cover the **same
 /// set** of `(name, arity)` pairs that `lower_builtin` recognises;
 /// keep the two in sync when adding a new built-in.
+///
+/// Known gap: `record/0` is a predefined type per `erl_internal:is_type`
+/// and `erlang.erl` declares it self-referentially, but neither this
+/// predicate nor `lower_builtin` models it (no `-spec` in the corpus
+/// references bare `record()`; record *types* are written `#name{}`, which
+/// is a different form). If a referenced `record()` ever surfaces, add it
+/// to BOTH functions together -- detection without a `lower_builtin` arm
+/// would still produce a dangling nominal -- after deciding its lattice
+/// meaning against `erl_types` (likely `tuple()`).
 pub(crate) fn is_builtin_type(name: &str, arity: usize) -> bool {
     matches!(
         (name, arity),

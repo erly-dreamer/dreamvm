@@ -983,15 +983,22 @@ mod tests {
         let lowered = lower_spec_db(&ctx, &db);
         let ret = only_spec(&lowered, "h", 0).clauses[0].ret;
 
-        // Must NOT be a user_type: cons(integer(), any_union...) is a
-        // subtype of nonempty_maybe_improper_list(integer(), atom()). A
-        // concrete cons is a subtype of cons_any, which is a subtype of
-        // nonempty_maybe_improper_list_any. Assert it is not bottom (the
-        // builtin is inhabited) and that it is a subtype of any() (it is
-        // real, not a fabricated user_type nominal).
+        // The result must be the *builtin* lattice shape, not a nominal
+        // user_type. `nonempty_maybe_improper_list(integer(), atom())`
+        // lowers (lower.rs) to cons(integer(), proper_list(integer()) |
+        // atom() | []). Assert bidirectional equivalence with that
+        // reconstruction: a broken marker fix would leave a nominal
+        // user_type node here, which is NOT equivalent to this cons shape.
+        let head = ctx.integer();
+        let tail = ctx.union(vec![
+            ctx.proper_list(head),
+            ctx.atom_any(),
+            ctx.empty_list(),
+        ]);
+        let expected = ctx.cons(head, tail);
         assert!(
-            !is_subtype(&ctx, ret, ctx.none()),
-            "builtin nonempty_maybe_improper_list result is not bottom"
+            is_subtype(&ctx, ret, expected) && is_subtype(&ctx, expected, ret),
+            "parameterised builtin marker must resolve to the cons builtin, not a nominal user_type"
         );
         // The marker must not appear in type_bodies.
         assert!(
