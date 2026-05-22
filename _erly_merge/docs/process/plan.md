@@ -34,55 +34,41 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Active campaign (this session): work the erldist honesty chunk -> rizer-rpc-live
--> the parked wishlist (childspec, encode oracle, anchor-verb wrapper,
-start_child/2), excluding the OTP-29 pass.** The erldist honesty chunk is
-DONE (see *Last completed*).
+**Active campaign (this session): erldist honesty -> rizer-rpc-live -> the
+parked wishlist (childspec, encode oracle, anchor-verb wrapper, start_child/2),
+excluding the OTP-29 pass.** erldist honesty and rizer-rpc-live are both DONE
+(see *Last completed*).
 
-**Active item: `rizer-rpc-live`** (phase 9.5 candidate, on the roadmap) --
-extract the shared `-live` client base. The survey measured 17 of 19 `-live`
-crates as byte-identical except their error type: a `LiveClient<A: Adapter>`
-core + a `LiveError` trait (`from_connect`/`from_adapter`/`from_rpc_timeout`/
-`from_node_down`) hosts the duplicated `connect`/`with_adapter`/`peer`/`close`/
-`run_rpc` plumbing while each crate keeps its typed error. Drives
-`DistConnection` and `NodePeerHandle` alike. `cover-live` (borrow-based) and the
-`TraceSession`/`CoverSession` lifecycle wrappers stay separate. Forcing function
-met; needs a design pass, then a 17-crate migration -- its own focused effort.
-Per-instance `rpc_timeout` lands here, not as 17 blind field-adds. NB: the
-ALTACT_SIG reply-shape change just landed in `rizer-rpc::on_event`; the shared
-base inherits it.
+**Active item: `rizer-childspec`** (roadmap phase-10 candidate) -- the
+supervisor child-spec source extractor. Unblocks `rizer-hcr-safety`'s deferred
+child-spec-module finding (slice 2). Design pass first: the data lives in
+*source* (the supervisor's `init/1` return), not in `.beam` / `.app`, so it is a
+source-text extractor -- NOT a view crate, so it does NOT inherit ADR-0010's
+no-oracle carve-out and needs its own test-strategy justification
+([[feedback_adr_0010_is_view_crate_only]]). Then build + scope doc + wire
+hcr-safety slice 2.
 
-Then the parked wishlist (see *Up next* / *Other active threads*):
-`rizer-childspec` (-> unblocks hcr-safety slice 2), encode-direction oracle
-(erldist + rpc, #18), anchor-backed destructive-verb wrapper,
-`supervisor:start_child/2`.
+Then the rest of the wishlist (see *Other active threads*): encode-direction
+oracle (erldist + rpc, #18 -- also closes the op-37 oracle scenario), anchor-
+backed destructive-verb wrapper, `supervisor:start_child/2` (reassess now that
+typed child-spec work exists via rizer-childspec).
 
 ## Last completed
 
-**rizer-erldist honesty chunk (4 must-land items + latent-bug fixes + gate
-hardening).** A *foundational protocol crate* was flying a false `Status:
-ready` with four genuine "must land before ready" items parked under a bold
-subsection the coherence gate's H3 key did not scan. All four built, OTP-
-grounded, each its own gate-green commit + fresh-eyes review:
-- **E1 ALTACT_SIG_SEND (op 37):** typed `DistMessage::AltactSigSend`
-  (`AltactTarget` Pid/Alias/Name + prio/exit/token) decode + encode; added
-  `DFlag::AltactSig` to `DFlags::default()` (OTP's modern default). Once
-  negotiated, OTP-28+ delivers alias replies (every `rpc:call` result) as op 37
-  -- so the reply matchers in `rizer-rpc::on_event`, `rizer-node::is_rpc_reply`,
-  and `rizer-erldist-blocking::health_reply_matches` were taught the new shape.
-  Oracle regenerated; full workspace (6015 tests) green against live OTP 28.3.
-- **E2 DFLAG_NAME_ME initiation + latent bug:** host-only `send_name`,
-  PUBLISHED cleared, creation 0; on `named:` the initiator now ADOPTS the
-  assigned name+creation (was parsed-and-dropped) with host validation. Real-
-  OTP-acceptor differential test in rizer-erldist-blocking.
-- **E3 inflight traffic hook:** `TrafficObserver` (Send+Sync) on `Connection`
-  + both blocking adapters; frame-aligned bytes + decoded event/message.
-- **E4 full DFLAG_DIST_MANDATORY enforcement:** checked after
-  `expand_mandatory_25_flag` (fixed a latent raw-bit check that ignored the
-  OTP-25 digest shorthand); `MandatoryFlagsMissing { missing: DFlags }`.
-- **Gate hardened:** `check-roadmap-status` now also catches the bold-
-  subsection marker-phrase form erldist used to evade it (the
-  enforcement-gate blind spot). Scope doc reconciled; gate passes on 97 crates.
+**rizer-rpc-live: shared `-live` client base + 17-crate migration.** Extracted
+the byte-identical client core the 17 uniform `-live` wrappers each carried into
+one place: `LiveClient<A: Adapter, E: LiveError>` (connect / with_adapter / peer
+/ close / rpc_timeout / set_rpc_timeout / run_rpc) + the `LiveError` trait each
+wrapper error implements. The first migration wave surfaced two earned
+affordances added to the base: `run_rpc_with_timeout(env, timeout)` (per-call
+deadline; cprof/eprof/fprof/msacc) and `set_default_gleader` (the eprof/fprof
+`whereis(user)` bootstrap, replacing a bespoke direct-drive). All 17 wrappers
+(process-info pilot, then waves) are now thin newtypes delegating to the base,
+each dropping its direct `rizer-rpc-blocking` dep; supervisor-live's destructive
+verbs preserved verbatim. `cover-live` (borrow-based) + the trace/cover
+lifecycle sessions stay standalone. New crate at layer 5 with scope doc +
+roadmap reconciled (was a candidate, now built). Full `just preflight` green
+(6002 tests, 0 failures) incl. every realotp suite.
 
 ## Up next
 
