@@ -1364,6 +1364,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-cluster-live"
+version = "0.0.0"
+dependencies = [
+ "rizer-cluster",
+ "rizer-companion-beams",
+ "rizer-erldist",
+ "rizer-erldist-blocking",
+ "rizer-etf",
+ "rizer-net-kernel",
+ "rizer-otp-harness",
+ "rizer-rpc",
+ "rizer-symbols",
+ "thiserror",
+]
+
+[[package]]
 name = "rizer-cluster-strategy"
 version = "0.0.0"
 dependencies = [

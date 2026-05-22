@@ -29,6 +29,7 @@ members = [
     "crates/rizer-anchor",
     "crates/rizer-dist-pool",
     "crates/rizer-cluster",
+    "crates/rizer-cluster-live",
     "crates/rizer-cluster-strategy",
     "crates/rizer-cluster-fanout",
     "crates/rizer-explorer",
