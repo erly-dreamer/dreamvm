@@ -320,4 +320,32 @@ mod tests {
             "dedup: only one finding per (supervisor, via)"
         );
     }
+
+    // The dedup is keyed on (supervisor, via), NOT via alone: two DISTINCT
+    // supervisors that each reference the same module must yield two findings
+    // (one per supervisor). Guards against a future widening of the dedup key
+    // that would collapse distinct supervisors.
+    #[test]
+    fn distinct_supervisors_each_yield_a_finding() {
+        let specs = vec![
+            supervisor_module_specs("sup_a", vec![child_with_start("my_worker")]),
+            supervisor_module_specs("sup_b", vec![child_with_start("my_worker")]),
+        ];
+        let findings = check(&specs, &atom("my_worker"));
+        assert_eq!(
+            findings.len(),
+            2,
+            "distinct supervisors referencing the same module must not collapse"
+        );
+        let supervisors: Vec<&str> = findings
+            .iter()
+            .filter_map(|f| match &f.kind {
+                FindingKind::SupervisorChildModuleUpgraded { supervisor, .. } => {
+                    Some(supervisor.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(supervisors.contains(&"sup_a") && supervisors.contains(&"sup_b"));
+    }
 }

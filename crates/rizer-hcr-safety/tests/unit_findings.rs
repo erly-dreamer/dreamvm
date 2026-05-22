@@ -620,6 +620,30 @@ fn check_skipped_missing_input_finding() {
     assert_eq!(found.severity, Severity::Info);
 }
 
+/// When supervisor_child_specs is None, CheckSkippedMissingInput fires for the
+/// supervisor-child-spec-module check (pins the exact label constants so a
+/// typo in CHECK_CHILD_SPEC / MISSING_SUPERVISOR_CHILD_SPECS is caught).
+#[test]
+fn check_skipped_missing_input_for_child_spec() {
+    let report = analyze_pair(SAFE_RECOMPILE_V1, SAFE_RECOMPILE_V2);
+    let found = report
+        .findings
+        .iter()
+        .find(|f| {
+            matches!(
+                &f.kind,
+                FindingKind::CheckSkippedMissingInput { check, missing }
+                    if *check == "supervisor-child-spec-module"
+                        && *missing == "supervisor_child_specs"
+            )
+        })
+        .expect(
+            "CheckSkippedMissingInput for supervisor-child-spec-module must be present \
+             when supervisor_child_specs is None",
+        );
+    assert_eq!(found.severity, Severity::Info);
+}
+
 // ---------------------------------------------------------------------------
 // Verdict aggregation smoke test
 // ---------------------------------------------------------------------------
