@@ -4,7 +4,7 @@
 //! Do not edit by hand; regenerate. Functions absent here had no
 //! `-spec` in the `.beam` and resolve to `None`.
 #![allow(unused_imports, unused, dead_code)]
-#![allow(clippy::all)]
+#![allow(clippy::all, nonstandard_style)]
 
 use rizer_symbols::Atom;
 use rizer_types::{IntBound, IntRange, MapShape, TypeCtx};
@@ -99,11 +99,11 @@ fn build_children_map_2(ctx: &TypeCtx) -> Signature {
                     ],
                     ctx.union(vec![
                         ctx.atom_lit(a("remove")),
+                        ctx.tuple(vec![ctx.atom_lit(a("abort")), ctx.any()]),
                         ctx.tuple(vec![
                             ctx.atom_lit(a("update")),
                             ctx.user_type(tr("supervisor", "child_rec", 0), vec![]),
                         ]),
-                        ctx.tuple(vec![ctx.atom_lit(a("abort")), ctx.any()]),
                     ]),
                 ),
                 ctx.user_type(tr("supervisor", "children", 0), vec![]),

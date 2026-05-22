@@ -2,10 +2,10 @@
 
 - **Tier:** 3 (depends on `rizer-types` + `rizer-symbols`)
 - **Phase:** 10 (analysis tier)
-- **Status:** building (35-module stdlib + kernel corpus landed; the
-  remaining path to `ready` is `erlang` BIF types via
-  `erl_bif_types.erl`-sourced overrides and the release-readiness
-  checklist walk -- see "Coverage status" below)
+- **Status:** building (36-module stdlib + kernel + erlang corpus landed;
+  the remaining path to `ready` is `erl_bif_types.erl`-sourced overrides
+  for spec-less erlang BIFs and the release-readiness checklist walk --
+  see "Coverage status" below)
 - **Depends on:** `rizer-types` (tier 2, the lattice + `TypeCtx`),
   `rizer-symbols` (tier 1, `Mfa` / `Atom` / `ModuleRef`).
 
@@ -169,16 +169,19 @@ form was insufficient.
 
 ## Coverage status
 
-The corpus covers a **35-module stdlib + kernel surface** generated end
-to end through the pipeline (`.beam` -> abstract code -> `rizer-spec`
+The corpus covers a **36-module stdlib + kernel + erlang surface** generated
+end to end through the pipeline (`.beam` -> abstract code -> `rizer-spec`
 `SpecDb` -> `rizer-spec-lower` lattice types -> emitted builder source):
 `application`, `array`, `base64`, `binary`, `calendar`, `code`, `dict`,
-`erl_anno`, `ets`, `file`, `filename`, `gb_sets`, `gb_trees`,
+`erl_anno`, `erlang`, `ets`, `file`, `filename`, `gb_sets`, `gb_trees`,
 `gen_event`, `gen_server`, `gen_statem`, `inet`, `io`, `io_lib`, `lists`,
 `logger`, `maps`, `math`, `orddict`, `ordsets`, `os`, `proplists`,
 `queue`, `rand`, `re`, `sets`, `string`, `supervisor`, `timer`,
-`unicode` (~1.2k signature builders). Status stays `building`, not
-`ready`: see "Remaining path to ready" below.
+`unicode` (~1.5k signature builders). The `erlang` module is preloaded
+(not in any application ebin); its `.beam` is resolved from the erts ebin
+via `code:lib_dir(erts)/ebin/erlang.beam`. Its 343 `-spec`-declared BIFs
+are included. Status stays `building`, not `ready`: see "Remaining path
+to ready" below.
 
 What is established:
 
@@ -193,8 +196,9 @@ What is established:
   fan-out mechanism; `check-types-stdlib` is the determinism gate.
 - Type references resolve per "Type-reference emission" above: opaque
   refs nominal, transparent refs via `register_stdlib_types`, out-of-
-  corpus refs (`sys`, `proc_lib`, `erlang`, ...) nominal at the declared
-  boundary.
+  corpus refs (`sys`, `proc_lib`, ...) nominal at the declared boundary.
+  The `erlang` module's transparent type aliases (e.g. `term/0`,
+  `boolean/0`, `string/0`) are now included in the corpus body registry.
 - Two lower-tier fixes that the fan-out depended on landed first:
   `rizer-spec` accepting the `_` anonymous wildcard type variable, and
   `rizer-erl-ast` folding binary compile-time integer ops in type
@@ -202,14 +206,13 @@ What is established:
 
 ### Remaining path to ready
 
-- **`erlang` BIF types via `erl_bif_types.erl`-sourced overrides.**
-  `erlang` is preloaded (not in any application's `ebin` reachable via
-  `code:which`), and crucially its BIF types come from the compiler's
-  internal `erl_bif_types.erl` table, *not* from `.beam` `-spec`s -- a
-  different source of truth and extraction pipeline. This is the
-  principal in-domain item before `ready`: a tool builder expects
-  `erlang:element/2`, `erlang:hd/1`, etc. Same mechanism covers any
-  other BIF whose `.beam` `-spec` is absent or weaker than what
+- **`erl_bif_types.erl`-sourced overrides for spec-less erlang BIFs.**
+  `erlang.beam`'s 343 `-spec`-declared BIFs are now in the corpus.
+  However, a subset of erlang BIFs carry no `-spec` in `erlang.beam`
+  (shadowed by `erl_bif_types.erl` comments, or simply spec-less); these
+  resolve to `None` today. The override mechanism (hand-written builders
+  that cite their OTP source) covers this gap. Same mechanism applies to
+  any other BIF whose `.beam` `-spec` is absent or weaker than what
   `erl_bif_types.erl` declares.
 - **Release-readiness checklist walk (ADR 0005).** The `ready` flip is
   held to the full checklist, not a vibe.

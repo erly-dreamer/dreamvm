@@ -4,7 +4,7 @@
 //! Do not edit by hand; regenerate. Functions absent here had no
 //! `-spec` in the `.beam` and resolve to `None`.
 #![allow(unused_imports, unused, dead_code)]
-#![allow(clippy::all)]
+#![allow(clippy::all, nonstandard_style)]
 
 use rizer_symbols::Atom;
 use rizer_types::{IntBound, IntRange, MapShape, TypeCtx};
@@ -275,6 +275,19 @@ fn build_info_1(ctx: &TypeCtx) -> Signature {
                             high: IntBound::PosInf,
                         }),
                     ]),
+                    ctx.tuple(vec![ctx.atom_lit(a("name")), ctx.atom_any()]),
+                    ctx.tuple(vec![
+                        ctx.atom_lit(a("type")),
+                        ctx.user_type(tr("ets", "table_type", 0), vec![]),
+                    ]),
+                    ctx.tuple(vec![ctx.atom_lit(a("node")), ctx.atom_any()]),
+                    ctx.tuple(vec![
+                        ctx.atom_lit(a("memory")),
+                        ctx.int_range(IntRange {
+                            low: IntBound::Value(0),
+                            high: IntBound::PosInf,
+                        }),
+                    ]),
                     ctx.tuple(vec![
                         ctx.atom_lit(a("compressed")),
                         ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
@@ -295,26 +308,13 @@ fn build_info_1(ctx: &TypeCtx) -> Signature {
                         }),
                     ]),
                     ctx.tuple(vec![
-                        ctx.atom_lit(a("memory")),
-                        ctx.int_range(IntRange {
-                            low: IntBound::Value(0),
-                            high: IntBound::PosInf,
-                        }),
-                    ]),
-                    ctx.tuple(vec![ctx.atom_lit(a("name")), ctx.atom_any()]),
-                    ctx.tuple(vec![
                         ctx.atom_lit(a("named_table")),
                         ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
                     ]),
-                    ctx.tuple(vec![ctx.atom_lit(a("node")), ctx.atom_any()]),
                     ctx.tuple(vec![ctx.atom_lit(a("owner")), ctx.pid()]),
                     ctx.tuple(vec![
                         ctx.atom_lit(a("protection")),
                         ctx.user_type(tr("ets", "table_access", 0), vec![]),
-                    ]),
-                    ctx.tuple(vec![
-                        ctx.atom_lit(a("type")),
-                        ctx.user_type(tr("ets", "table_type", 0), vec![]),
                     ]),
                     ctx.tuple(vec![
                         ctx.atom_lit(a("write_concurrency")),
@@ -1084,26 +1084,7 @@ fn build_tabfile_info_1(ctx: &TypeCtx) -> Signature {
                                 high: IntBound::PosInf,
                             }),
                         ]),
-                        ctx.tuple(vec![
-                            ctx.atom_lit(a("keypos")),
-                            ctx.int_range(IntRange {
-                                low: IntBound::Value(0),
-                                high: IntBound::PosInf,
-                            }),
-                        ]),
                         ctx.tuple(vec![ctx.atom_lit(a("name")), ctx.atom_any()]),
-                        ctx.tuple(vec![
-                            ctx.atom_lit(a("named_table")),
-                            ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
-                        ]),
-                        ctx.tuple(vec![
-                            ctx.atom_lit(a("protection")),
-                            ctx.union(vec![
-                                ctx.atom_lit(a("private")),
-                                ctx.atom_lit(a("protected")),
-                                ctx.atom_lit(a("public")),
-                            ]),
-                        ]),
                         ctx.tuple(vec![
                             ctx.atom_lit(a("type")),
                             ctx.union(vec![
@@ -1112,13 +1093,6 @@ fn build_tabfile_info_1(ctx: &TypeCtx) -> Signature {
                                 ctx.atom_lit(a("ordered_set")),
                                 ctx.atom_lit(a("set")),
                             ]),
-                        ]),
-                        ctx.tuple(vec![
-                            ctx.atom_lit(a("extended_info")),
-                            ctx.proper_list(ctx.union(vec![
-                                ctx.atom_lit(a("md5sum")),
-                                ctx.atom_lit(a("object_count")),
-                            ])),
                         ]),
                         ctx.tuple(vec![
                             ctx.atom_lit(a("version")),
@@ -1132,6 +1106,32 @@ fn build_tabfile_info_1(ctx: &TypeCtx) -> Signature {
                                     high: IntBound::PosInf,
                                 }),
                             ]),
+                        ]),
+                        ctx.tuple(vec![
+                            ctx.atom_lit(a("keypos")),
+                            ctx.int_range(IntRange {
+                                low: IntBound::Value(0),
+                                high: IntBound::PosInf,
+                            }),
+                        ]),
+                        ctx.tuple(vec![
+                            ctx.atom_lit(a("named_table")),
+                            ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
+                        ]),
+                        ctx.tuple(vec![
+                            ctx.atom_lit(a("protection")),
+                            ctx.union(vec![
+                                ctx.atom_lit(a("private")),
+                                ctx.atom_lit(a("protected")),
+                                ctx.atom_lit(a("public")),
+                            ]),
+                        ]),
+                        ctx.tuple(vec![
+                            ctx.atom_lit(a("extended_info")),
+                            ctx.proper_list(ctx.union(vec![
+                                ctx.atom_lit(a("md5sum")),
+                                ctx.atom_lit(a("object_count")),
+                            ])),
                         ]),
                     ])),
                 ]),

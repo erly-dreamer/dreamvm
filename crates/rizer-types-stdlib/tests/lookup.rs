@@ -3,7 +3,8 @@
 //! Covers well-known signatures across multiple modules, verified against
 //! the OTP source the corpus is generated from. Module sources checked:
 //! `lib/stdlib/src/{lists,string,binary,queue,calendar}.erl`,
-//! `lib/kernel/src/{os,gen_server,gen_statem,file,inet}.erl`.
+//! `lib/kernel/src/{os,gen_server,gen_statem,file,inet}.erl`,
+//! `erts/preloaded/src/erlang.erl`.
 //!
 //! A note on type variables: lowering substitutes each `when` constraint's
 //! *bound* into the signature. OTP's published stdlib specs constrain
@@ -73,8 +74,6 @@ fn known_signatures_resolve() {
 
 #[test]
 fn unknown_or_unspecced_signatures_resolve_to_none() {
-    // erlang is preloaded -- not in the corpus.
-    assert!(signature(&mfa("erlang", "abs", 1)).is_none());
     // A function name that does not exist.
     assert!(signature(&mfa("lists", "definitely_not_a_function", 1)).is_none());
     // A real function at a wrong arity.
@@ -84,6 +83,9 @@ fn unknown_or_unspecced_signatures_resolve_to_none() {
     // Correct module but arity off by one.
     assert!(signature(&mfa("string", "length", 2)).is_none());
     assert!(signature(&mfa("queue", "new", 1)).is_none());
+    // erlang: a BIF that has no -spec in erlang.beam resolves to None.
+    // (nif_error/2 and a handful of internal shims carry no -spec)
+    assert!(signature(&mfa("erlang", "completely_invented_bif", 99)).is_none());
 }
 
 // ---- Concrete return shapes (monomorphic specs) -----------------------
@@ -359,6 +361,111 @@ fn cross_module_transparent_reference_registered() {
          (body of file:date_time is user_type(calendar:datetime), \
          one expansion step produces the same type)"
     );
+}
+
+// ---- erlang BIF corpus (OTP-28 erts/preloaded/src/erlang.erl) ----------
+
+#[test]
+fn erlang_element_2_args_are_builtins_not_nominal() {
+    // -spec element(N, Tuple) -> term() when N :: pos_integer(), Tuple :: tuple().
+    // Verified against erts/preloaded/src/erlang.erl (OTP-28).
+    // The fix for predefined-builtin markers must cause N and Tuple to lower
+    // to the lattice builtins, NOT to nominal user_type(erlang:pos_integer/0)
+    // / user_type(erlang:tuple/0) tokens.
+    let ctx = TypeCtx::new();
+    register_stdlib_types(&ctx);
+    let clause = only_clause(&ctx, &mfa("erlang", "element", 2));
+    assert_eq!(clause.args.len(), 2, "element/2 takes two args");
+
+    // Arg 1: pos_integer() -- must be a structural subtype of pos_integer(),
+    // not a nominal user_type that never resolves.
+    let pos_int = ctx.pos_integer();
+    assert!(
+        is_subtype(&ctx, clause.args[0], pos_int),
+        "element/2 first arg must be a subtype of pos_integer()"
+    );
+    assert!(
+        is_subtype(&ctx, pos_int, clause.args[0]),
+        "pos_integer() must be a subtype of element/2 first arg"
+    );
+
+    // Arg 2: tuple() -- ctx.tuple_any(). A concrete tuple must be a subtype.
+    let tuple_any = ctx.tuple_any();
+    assert!(
+        is_subtype(&ctx, clause.args[1], tuple_any),
+        "element/2 second arg must be tuple_any()"
+    );
+    assert!(
+        is_subtype(&ctx, tuple_any, clause.args[1]),
+        "tuple_any() must be a subtype of element/2 second arg"
+    );
+    // A concrete fixed tuple is a member of tuple_any().
+    let concrete_tuple = ctx.tuple(vec![ctx.atom_any(), ctx.integer()]);
+    assert!(
+        is_subtype(&ctx, concrete_tuple, clause.args[1]),
+        "a concrete tuple must be a subtype of element/2 second arg"
+    );
+    // Arg 2 is NOT bottom.
+    assert!(
+        !is_subtype(&ctx, clause.args[1], ctx.none()),
+        "element/2 second arg is not bottom"
+    );
+}
+
+#[test]
+fn erlang_atom_to_list_1_returns_string() {
+    // -spec atom_to_list(Atom) -> string() when Atom :: atom().
+    // Verified against erts/preloaded/src/erlang.erl (OTP-28).
+    // atom() arg must be the lattice atom_any(), not user_type(erlang:atom/0).
+    // Return is erlang:string/0, which after registration resolves to
+    // proper_list(char()) = proper_list(0..0x10FFFF).
+    let ctx = TypeCtx::new();
+    register_stdlib_types(&ctx);
+    let clause = only_clause(&ctx, &mfa("erlang", "atom_to_list", 1));
+    assert_eq!(clause.args.len(), 1, "atom_to_list/1 is unary");
+
+    // Arg: atom_any() -- must be structural, not nominal.
+    let atom_any = ctx.atom_any();
+    assert!(
+        is_subtype(&ctx, clause.args[0], atom_any),
+        "atom_to_list/1 arg must be a subtype of atom_any()"
+    );
+    assert!(
+        is_subtype(&ctx, atom_any, clause.args[0]),
+        "atom_any() must be a subtype of atom_to_list/1 arg"
+    );
+
+    // Return: erlang:string/0 after registration resolves to
+    // proper_list(char()), which is a subtype of proper_list(any()).
+    let list_any = ctx.proper_list(ctx.any());
+    assert!(
+        is_subtype(&ctx, clause.ret, list_any),
+        "atom_to_list/1 return must be a subtype of list() (proper string)"
+    );
+    // The return is not bottom.
+    assert!(
+        !is_subtype(&ctx, clause.ret, ctx.none()),
+        "atom_to_list/1 return is not bottom"
+    );
+}
+
+#[test]
+fn erlang_abs_1_has_correct_arity() {
+    // -spec abs(Float) -> float() when Float :: float();
+    //           (Int)   -> non_neg_integer() when Int :: integer().
+    // Verified against erts/preloaded/src/erlang.erl (OTP-28).
+    // Multi-clause spec; each clause takes one argument.
+    let ctx = TypeCtx::new();
+    register_stdlib_types(&ctx);
+    let sig = build_signature(&ctx, &mfa("erlang", "abs", 1)).expect("erlang:abs/1 must resolve");
+    assert_eq!(
+        sig.clauses.len(),
+        2,
+        "erlang:abs/1 is two-clause (float, integer)"
+    );
+    for (i, clause) in sig.clauses.iter().enumerate() {
+        assert_eq!(clause.args.len(), 1, "abs/1 clause {i} must be unary");
+    }
 }
 
 // ---- Helpers -----------------------------------------------------------

@@ -4,7 +4,7 @@
 //! Do not edit by hand; regenerate. Functions absent here had no
 //! `-spec` in the `.beam` and resolve to `None`.
 #![allow(unused_imports, unused, dead_code)]
-#![allow(clippy::all)]
+#![allow(clippy::all, nonstandard_style)]
 
 use rizer_symbols::Atom;
 use rizer_types::{IntBound, IntRange, MapShape, TypeCtx};

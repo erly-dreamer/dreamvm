@@ -823,6 +823,1316 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
             high: IntBound::Value(1114111),
         })),
     );
+    ctx.define_body(&tr("erlang", "binary", 0), 0, ctx.bitstring(8, 0));
+    ctx.define_body(&tr("erlang", "bitstring", 0), 0, ctx.bitstring(1, 0));
+    ctx.define_body(
+        &tr("erlang", "bitstring_list", 0),
+        0,
+        ctx.union(vec![
+            ctx.empty_list(),
+            ctx.cons(
+                ctx.union(vec![
+                    ctx.user_type(tr("erlang", "bitstring", 0), vec![]),
+                    ctx.user_type(tr("erlang", "bitstring_list", 0), vec![]),
+                    ctx.user_type(tr("erlang", "byte", 0), vec![]),
+                ]),
+                ctx.union(vec![
+                    ctx.empty_list(),
+                    ctx.proper_list(ctx.union(vec![
+                        ctx.user_type(tr("erlang", "bitstring", 0), vec![]),
+                        ctx.user_type(tr("erlang", "bitstring_list", 0), vec![]),
+                        ctx.user_type(tr("erlang", "byte", 0), vec![]),
+                    ])),
+                    ctx.user_type(tr("erlang", "bitstring", 0), vec![]),
+                ]),
+            ),
+        ]),
+    );
+    ctx.define_body(
+        &tr("erlang", "bool", 0),
+        0,
+        ctx.user_type(tr("erlang", "boolean", 0), vec![]),
+    );
+    ctx.define_body(
+        &tr("erlang", "boolean", 0),
+        0,
+        ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
+    );
+    ctx.define_body(
+        &tr("erlang", "byte", 0),
+        0,
+        ctx.int_range(IntRange {
+            low: IntBound::Value(0),
+            high: IntBound::Value(255),
+        }),
+    );
+    ctx.define_body(
+        &tr("erlang", "char", 0),
+        0,
+        ctx.int_range(IntRange {
+            low: IntBound::Value(0),
+            high: IntBound::Value(1114111),
+        }),
+    );
+    ctx.define_body(
+        &tr("erlang", "cpu_topology", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("undefined")),
+            ctx.proper_list(ctx.user_type(tr("erlang", "level_entry", 0), vec![])),
+        ]),
+    );
+    ctx.define_body(
+        &tr("erlang", "deprecated_time_unit", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("micro_seconds")),
+            ctx.atom_lit(a("milli_seconds")),
+            ctx.atom_lit(a("nano_seconds")),
+            ctx.atom_lit(a("seconds")),
+        ]),
+    );
+    ctx.define_body(
+        &tr("erlang", "ext_binary", 0),
+        0,
+        ctx.user_type(tr("erlang", "binary", 0), vec![]),
+    );
+    ctx.define_body(
+        &tr("erlang", "ext_iovec", 0),
+        0,
+        ctx.user_type(tr("erlang", "iovec", 0), vec![]),
+    );
+    ctx.define_body(
+        &tr("erlang", "fun_info_item", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("arity")),
+            ctx.atom_lit(a("env")),
+            ctx.atom_lit(a("index")),
+            ctx.atom_lit(a("module")),
+            ctx.atom_lit(a("name")),
+            ctx.atom_lit(a("new_index")),
+            ctx.atom_lit(a("new_uniq")),
+            ctx.atom_lit(a("pid")),
+            ctx.atom_lit(a("type")),
+            ctx.atom_lit(a("uniq")),
+        ]),
+    );
+    ctx.define_body(&tr("erlang", "function", 0), 0, ctx.function_any());
+    ctx.define_body(
+        &tr("erlang", "garbage_collection_defaults", 0),
+        0,
+        ctx.proper_list(ctx.union(vec![
+            ctx.tuple(vec![
+                ctx.atom_lit(a("max_heap_size")),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::PosInf,
+                }),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("min_bin_vheap_size")),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::PosInf,
+                }),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("min_heap_size")),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::PosInf,
+                }),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("fullsweep_after")),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::PosInf,
+                }),
+            ]),
+        ])),
+    );
+    ctx.define_body(
+        &tr("erlang", "halt_options", 0),
+        0,
+        ctx.proper_list(ctx.union(vec![
+            ctx.tuple(vec![
+                ctx.atom_lit(a("flush")),
+                ctx.user_type(tr("erlang", "boolean", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("flush_timeout")),
+                ctx.union(vec![
+                    ctx.atom_lit(a("infinity")),
+                    ctx.int_range(IntRange {
+                        low: IntBound::Value(0),
+                        high: IntBound::Value(2147483647),
+                    }),
+                ]),
+            ]),
+        ])),
+    );
+    ctx.define_body(
+        &tr("erlang", "identifier", 0),
+        0,
+        ctx.union(vec![ctx.pid(), ctx.port(), ctx.reference()]),
+    );
+    ctx.define_body(&tr("erlang", "info_list", 0), 0, ctx.empty_list());
+    ctx.define_body(
+        &tr("erlang", "iodata", 0),
+        0,
+        ctx.union(vec![
+            ctx.user_type(tr("erlang", "binary", 0), vec![]),
+            ctx.user_type(tr("erlang", "iolist", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("erlang", "iolist", 0),
+        0,
+        ctx.union(vec![
+            ctx.empty_list(),
+            ctx.cons(
+                ctx.union(vec![
+                    ctx.user_type(tr("erlang", "binary", 0), vec![]),
+                    ctx.user_type(tr("erlang", "byte", 0), vec![]),
+                    ctx.user_type(tr("erlang", "iolist", 0), vec![]),
+                ]),
+                ctx.union(vec![
+                    ctx.empty_list(),
+                    ctx.proper_list(ctx.union(vec![
+                        ctx.user_type(tr("erlang", "binary", 0), vec![]),
+                        ctx.user_type(tr("erlang", "byte", 0), vec![]),
+                        ctx.user_type(tr("erlang", "iolist", 0), vec![]),
+                    ])),
+                    ctx.user_type(tr("erlang", "binary", 0), vec![]),
+                ]),
+            ),
+        ]),
+    );
+    ctx.define_body(
+        &tr("erlang", "iovec", 0),
+        0,
+        ctx.proper_list(ctx.user_type(tr("erlang", "binary", 0), vec![])),
+    );
+    ctx.define_body(
+        &tr("erlang", "level_entry", 0),
+        0,
+        ctx.union(vec![
+            ctx.tuple(vec![
+                ctx.user_type(tr("erlang", "level_tag", 0), vec![]),
+                ctx.user_type(tr("erlang", "sub_level", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.user_type(tr("erlang", "level_tag", 0), vec![]),
+                ctx.user_type(tr("erlang", "info_list", 0), vec![]),
+                ctx.user_type(tr("erlang", "sub_level", 0), vec![]),
+            ]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("erlang", "level_tag", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("core")),
+            ctx.atom_lit(a("node")),
+            ctx.atom_lit(a("processor")),
+            ctx.atom_lit(a("thread")),
+        ]),
+    );
+    ctx.define_body(
+        &tr("erlang", "link_option", 0),
+        0,
+        ctx.atom_lit(a("priority")),
+    );
+    ctx.define_body(&tr("erlang", "list", 0), 0, ctx.proper_list(ctx.any()));
+    ctx.define_body(&tr("erlang", "list", 1), 1, ctx.proper_list(ctx.param(0)));
+    ctx.define_body(
+        &tr("erlang", "map", 0),
+        0,
+        ctx.map_with_shape(MapShape {
+            required: vec![],
+            optional: vec![],
+            rest: Some((ctx.any(), ctx.any())),
+        }),
+    );
+    ctx.define_body(&tr("erlang", "match_variable", 0), 0, ctx.atom_any());
+    ctx.define_body(
+        &tr("erlang", "max_heap_size", 0),
+        0,
+        ctx.union(vec![
+            ctx.int_range(IntRange {
+                low: IntBound::Value(0),
+                high: IntBound::PosInf,
+            }),
+            ctx.map_with_shape(MapShape {
+                required: vec![],
+                optional: vec![
+                    (
+                        ctx.atom_lit(a("size")),
+                        ctx.int_range(IntRange {
+                            low: IntBound::Value(0),
+                            high: IntBound::PosInf,
+                        }),
+                    ),
+                    (
+                        ctx.atom_lit(a("kill")),
+                        ctx.user_type(tr("erlang", "boolean", 0), vec![]),
+                    ),
+                    (
+                        ctx.atom_lit(a("error_logger")),
+                        ctx.user_type(tr("erlang", "boolean", 0), vec![]),
+                    ),
+                    (
+                        ctx.atom_lit(a("include_shared_binaries")),
+                        ctx.user_type(tr("erlang", "boolean", 0), vec![]),
+                    ),
+                ],
+                rest: None,
+            }),
+        ]),
+    );
+    ctx.define_body(
+        &tr("erlang", "maybe_improper_list", 0),
+        0,
+        ctx.union(vec![ctx.empty_list(), ctx.cons(ctx.any(), ctx.any())]),
+    );
+    ctx.define_body(
+        &tr("erlang", "memory_type", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("atom")),
+            ctx.atom_lit(a("atom_used")),
+            ctx.atom_lit(a("binary")),
+            ctx.atom_lit(a("code")),
+            ctx.atom_lit(a("ets")),
+            ctx.atom_lit(a("processes")),
+            ctx.atom_lit(a("processes_used")),
+            ctx.atom_lit(a("system")),
+            ctx.atom_lit(a("total")),
+        ]),
+    );
+    ctx.define_body(
+        &tr("erlang", "message_queue_data", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("off_heap")),
+            ctx.atom_lit(a("on_heap")),
+        ]),
+    );
+    ctx.define_body(
+        &tr("erlang", "mfa", 0),
+        0,
+        ctx.tuple(vec![
+            ctx.user_type(tr("erlang", "module", 0), vec![]),
+            ctx.atom_any(),
+            ctx.int_range(IntRange {
+                low: IntBound::Value(0),
+                high: IntBound::Value(255),
+            }),
+        ]),
+    );
+    ctx.define_body(&tr("erlang", "module", 0), 0, ctx.atom_any());
+    ctx.define_body(
+        &tr("erlang", "module_info_key", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("attributes")),
+            ctx.atom_lit(a("compile")),
+            ctx.atom_lit(a("exports")),
+            ctx.atom_lit(a("functions")),
+            ctx.atom_lit(a("md5")),
+            ctx.atom_lit(a("module")),
+            ctx.atom_lit(a("native")),
+            ctx.atom_lit(a("native_addresses")),
+            ctx.atom_lit(a("nifs")),
+        ]),
+    );
+    ctx.define_body(
+        &tr("erlang", "monitor_option", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("priority")),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("alias")),
+                ctx.union(vec![
+                    ctx.atom_lit(a("demonitor")),
+                    ctx.atom_lit(a("explicit_unalias")),
+                    ctx.atom_lit(a("reply_demonitor")),
+                ]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("tag")),
+                ctx.user_type(tr("erlang", "term", 0), vec![]),
+            ]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("erlang", "monitor_port_identifier", 0),
+        0,
+        ctx.union(vec![
+            ctx.port(),
+            ctx.user_type(tr("erlang", "registered_name", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("erlang", "monitor_process_identifier", 0),
+        0,
+        ctx.union(vec![
+            ctx.pid(),
+            ctx.user_type(tr("erlang", "registered_process_identifier", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(&tr("erlang", "no_return", 0), 0, ctx.none());
+    ctx.define_body(&tr("erlang", "node", 0), 0, ctx.atom_any());
+    ctx.define_body(&tr("erlang", "nonempty_binary", 0), 0, ctx.bitstring(8, 8));
+    ctx.define_body(
+        &tr("erlang", "nonempty_bitstring", 0),
+        0,
+        ctx.bitstring(1, 1),
+    );
+    ctx.define_body(
+        &tr("erlang", "nonempty_list", 0),
+        0,
+        ctx.intersection(vec![
+            ctx.negation(ctx.empty_list()),
+            ctx.proper_list(ctx.any()),
+        ]),
+    );
+    ctx.define_body(
+        &tr("erlang", "nonempty_list", 1),
+        1,
+        ctx.intersection(vec![
+            ctx.negation(ctx.empty_list()),
+            ctx.proper_list(ctx.param(0)),
+        ]),
+    );
+    ctx.define_body(
+        &tr("erlang", "nonempty_maybe_improper_list", 0),
+        0,
+        ctx.cons(ctx.any(), ctx.any()),
+    );
+    ctx.define_body(
+        &tr("erlang", "nonempty_string", 0),
+        0,
+        ctx.intersection(vec![
+            ctx.negation(ctx.empty_list()),
+            ctx.proper_list(ctx.user_type(tr("erlang", "char", 0), vec![])),
+        ]),
+    );
+    ctx.define_body(
+        &tr("erlang", "number", 0),
+        0,
+        ctx.union(vec![
+            ctx.int_range(IntRange {
+                low: IntBound::NegInf,
+                high: IntBound::PosInf,
+            }),
+            ctx.float(),
+        ]),
+    );
+    ctx.define_body(
+        &tr("erlang", "priority_level", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("high")),
+            ctx.atom_lit(a("low")),
+            ctx.atom_lit(a("max")),
+            ctx.atom_lit(a("normal")),
+        ]),
+    );
+    ctx.define_body(
+        &tr("erlang", "process_info_item", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_any(),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("dictionary")),
+                ctx.user_type(tr("erlang", "term", 0), vec![]),
+            ]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("erlang", "process_info_result_item", 0),
+        0,
+        ctx.union(vec![
+            ctx.tuple(vec![
+                ctx.atom_lit(a("binary")),
+                ctx.proper_list(ctx.tuple(vec![
+                    ctx.int_range(IntRange {
+                        low: IntBound::Value(0),
+                        high: IntBound::PosInf,
+                    }),
+                    ctx.int_range(IntRange {
+                        low: IntBound::Value(0),
+                        high: IntBound::PosInf,
+                    }),
+                    ctx.int_range(IntRange {
+                        low: IntBound::Value(0),
+                        high: IntBound::PosInf,
+                    }),
+                ])),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("max_heap_size")),
+                ctx.user_type(tr("erlang", "max_heap_size", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("min_bin_vheap_size")),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::PosInf,
+                }),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("min_heap_size")),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::PosInf,
+                }),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("priority")),
+                ctx.user_type(tr("erlang", "priority_level", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("async_dist")),
+                ctx.user_type(tr("erlang", "boolean", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("backtrace")),
+                ctx.user_type(tr("erlang", "binary", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("catchlevel")),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::PosInf,
+                }),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("current_function")),
+                ctx.union(vec![
+                    ctx.atom_lit(a("undefined")),
+                    ctx.tuple(vec![
+                        ctx.user_type(tr("erlang", "module", 0), vec![]),
+                        ctx.atom_any(),
+                        ctx.int_range(IntRange {
+                            low: IntBound::Value(0),
+                            high: IntBound::Value(255),
+                        }),
+                    ]),
+                ]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("current_location")),
+                ctx.tuple(vec![
+                    ctx.user_type(tr("erlang", "module", 0), vec![]),
+                    ctx.atom_any(),
+                    ctx.int_range(IntRange {
+                        low: IntBound::Value(0),
+                        high: IntBound::Value(255),
+                    }),
+                    ctx.proper_list(ctx.union(vec![
+                        ctx.tuple(vec![
+                            ctx.atom_lit(a("line")),
+                            ctx.int_range(IntRange {
+                                low: IntBound::Value(1),
+                                high: IntBound::PosInf,
+                            }),
+                        ]),
+                        ctx.tuple(vec![
+                            ctx.atom_lit(a("file")),
+                            ctx.user_type(tr("erlang", "string", 0), vec![]),
+                        ]),
+                    ])),
+                ]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("current_stacktrace")),
+                ctx.proper_list(ctx.user_type(tr("erlang", "stack_item", 0), vec![])),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("dictionary")),
+                ctx.proper_list(ctx.tuple(vec![
+                    ctx.user_type(tr("erlang", "term", 0), vec![]),
+                    ctx.user_type(tr("erlang", "term", 0), vec![]),
+                ])),
+            ]),
+            ctx.tuple(vec![
+                ctx.tuple(vec![
+                    ctx.atom_lit(a("dictionary")),
+                    ctx.user_type(tr("erlang", "term", 0), vec![]),
+                ]),
+                ctx.user_type(tr("erlang", "term", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("error_handler")),
+                ctx.user_type(tr("erlang", "module", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("garbage_collection")),
+                ctx.proper_list(ctx.tuple(vec![
+                    ctx.atom_any(),
+                    ctx.int_range(IntRange {
+                        low: IntBound::Value(0),
+                        high: IntBound::PosInf,
+                    }),
+                ])),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("garbage_collection_info")),
+                ctx.proper_list(ctx.tuple(vec![
+                    ctx.atom_any(),
+                    ctx.int_range(IntRange {
+                        low: IntBound::Value(0),
+                        high: IntBound::PosInf,
+                    }),
+                ])),
+            ]),
+            ctx.tuple(vec![ctx.atom_lit(a("group_leader")), ctx.pid()]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("heap_size")),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::PosInf,
+                }),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("initial_call")),
+                ctx.user_type(tr("erlang", "mfa", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("links")),
+                ctx.proper_list(ctx.union(vec![ctx.pid(), ctx.port()])),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("label")),
+                ctx.user_type(tr("erlang", "term", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("last_calls")),
+                ctx.union(vec![
+                    ctx.atom_lit(a("false")),
+                    ctx.proper_list(ctx.user_type(tr("erlang", "mfa", 0), vec![])),
+                ]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("memory")),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::PosInf,
+                }),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("message_queue_len")),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::PosInf,
+                }),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("messages")),
+                ctx.proper_list(ctx.user_type(tr("erlang", "term", 0), vec![])),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("monitored_by")),
+                ctx.proper_list(ctx.union(vec![
+                    ctx.pid(),
+                    ctx.port(),
+                    ctx.opaque(tr("erlang", "nif_resource", 0), vec![]),
+                ])),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("monitors")),
+                ctx.proper_list(ctx.tuple(vec![
+                    ctx.union(vec![ctx.atom_lit(a("port")), ctx.atom_lit(a("process"))]),
+                    ctx.union(vec![
+                        ctx.tuple(vec![
+                            ctx.atom_any(),
+                            ctx.user_type(tr("erlang", "node", 0), vec![]),
+                        ]),
+                        ctx.pid(),
+                        ctx.port(),
+                    ]),
+                ])),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("message_queue_data")),
+                ctx.user_type(tr("erlang", "message_queue_data", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("parent")),
+                ctx.union(vec![ctx.atom_lit(a("undefined")), ctx.pid()]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("priority_messages")),
+                ctx.user_type(tr("erlang", "boolean", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("reductions")),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::PosInf,
+                }),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("registered_name")),
+                ctx.union(vec![ctx.atom_any(), ctx.empty_list()]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("sequential_trace_token")),
+                ctx.union(vec![
+                    ctx.empty_list(),
+                    ctx.user_type(tr("erlang", "term", 0), vec![]),
+                ]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("stack_size")),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::PosInf,
+                }),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("status")),
+                ctx.union(vec![
+                    ctx.atom_lit(a("exiting")),
+                    ctx.atom_lit(a("garbage_collecting")),
+                    ctx.atom_lit(a("runnable")),
+                    ctx.atom_lit(a("running")),
+                    ctx.atom_lit(a("suspended")),
+                    ctx.atom_lit(a("waiting")),
+                ]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("suspending")),
+                ctx.proper_list(ctx.tuple(vec![
+                    ctx.pid(),
+                    ctx.int_range(IntRange {
+                        low: IntBound::Value(0),
+                        high: IntBound::PosInf,
+                    }),
+                    ctx.int_range(IntRange {
+                        low: IntBound::Value(0),
+                        high: IntBound::PosInf,
+                    }),
+                ])),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("total_heap_size")),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::PosInf,
+                }),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("trace")),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::PosInf,
+                }),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("trap_exit")),
+                ctx.user_type(tr("erlang", "boolean", 0), vec![]),
+            ]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("erlang", "raise_stacktrace", 0),
+        0,
+        ctx.union(vec![
+            ctx.proper_list(ctx.union(vec![
+                ctx.tuple(vec![
+                    ctx.user_type(tr("erlang", "function", 0), vec![]),
+                    ctx.union(vec![
+                        ctx.int_range(IntRange {
+                            low: IntBound::Value(0),
+                            high: IntBound::Value(255),
+                        }),
+                        ctx.proper_list(ctx.user_type(tr("erlang", "term", 0), vec![])),
+                    ]),
+                ]),
+                ctx.tuple(vec![
+                    ctx.user_type(tr("erlang", "module", 0), vec![]),
+                    ctx.atom_any(),
+                    ctx.union(vec![
+                        ctx.int_range(IntRange {
+                            low: IntBound::Value(0),
+                            high: IntBound::Value(255),
+                        }),
+                        ctx.proper_list(ctx.user_type(tr("erlang", "term", 0), vec![])),
+                    ]),
+                ]),
+            ])),
+            ctx.user_type(tr("erlang", "stacktrace", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(&tr("erlang", "registered_name", 0), 0, ctx.atom_any());
+    ctx.define_body(
+        &tr("erlang", "registered_process_identifier", 0),
+        0,
+        ctx.union(vec![
+            ctx.tuple(vec![
+                ctx.user_type(tr("erlang", "registered_name", 0), vec![]),
+                ctx.user_type(tr("erlang", "node", 0), vec![]),
+            ]),
+            ctx.user_type(tr("erlang", "registered_name", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("erlang", "scheduler_bind_type", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("no_node_processor_spread")),
+            ctx.atom_lit(a("no_node_thread_spread")),
+            ctx.atom_lit(a("no_spread")),
+            ctx.atom_lit(a("processor_spread")),
+            ctx.atom_lit(a("spread")),
+            ctx.atom_lit(a("thread_no_node_processor_spread")),
+            ctx.atom_lit(a("thread_spread")),
+            ctx.atom_lit(a("unbound")),
+        ]),
+    );
+    ctx.define_body(
+        &tr("erlang", "send_destination", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_any(),
+            ctx.tuple(vec![
+                ctx.atom_any(),
+                ctx.user_type(tr("erlang", "node", 0), vec![]),
+            ]),
+            ctx.pid(),
+            ctx.port(),
+            ctx.reference(),
+        ]),
+    );
+    ctx.define_body(
+        &tr("erlang", "seq_trace_info_returns", 0),
+        0,
+        ctx.union(vec![
+            ctx.tuple(vec![
+                ctx.atom_lit(a("serial")),
+                ctx.tuple(vec![
+                    ctx.int_range(IntRange {
+                        low: IntBound::Value(0),
+                        high: IntBound::PosInf,
+                    }),
+                    ctx.int_range(IntRange {
+                        low: IntBound::Value(0),
+                        high: IntBound::PosInf,
+                    }),
+                ]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("label")),
+                ctx.user_type(tr("erlang", "term", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.union(vec![
+                    ctx.atom_lit(a("monotonic_timestamp")),
+                    ctx.atom_lit(a("print")),
+                    ctx.atom_lit(a("receive")),
+                    ctx.atom_lit(a("send")),
+                    ctx.atom_lit(a("strict_monotonic_timestamp")),
+                    ctx.atom_lit(a("timestamp")),
+                ]),
+                ctx.user_type(tr("erlang", "boolean", 0), vec![]),
+            ]),
+            ctx.empty_list(),
+        ]),
+    );
+    ctx.define_body(
+        &tr("erlang", "spawn_opt_option", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("link")),
+            ctx.atom_lit(a("monitor")),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("max_heap_size")),
+                ctx.user_type(tr("erlang", "max_heap_size", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("min_bin_vheap_size")),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::PosInf,
+                }),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("min_heap_size")),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::PosInf,
+                }),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("fullsweep_after")),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::PosInf,
+                }),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("priority")),
+                ctx.user_type(tr("erlang", "priority_level", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("async_dist")),
+                ctx.user_type(tr("erlang", "boolean", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("message_queue_data")),
+                ctx.user_type(tr("erlang", "message_queue_data", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("link")),
+                ctx.proper_list(ctx.user_type(tr("erlang", "link_option", 0), vec![])),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("monitor")),
+                ctx.proper_list(ctx.user_type(tr("erlang", "monitor_option", 0), vec![])),
+            ]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("erlang", "stack_item", 0),
+        0,
+        ctx.tuple(vec![
+            ctx.user_type(tr("erlang", "module", 0), vec![]),
+            ctx.atom_any(),
+            ctx.union(vec![
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::Value(255),
+                }),
+                ctx.proper_list(ctx.user_type(tr("erlang", "term", 0), vec![])),
+            ]),
+            ctx.proper_list(ctx.union(vec![
+                ctx.tuple(vec![
+                    ctx.atom_lit(a("line")),
+                    ctx.int_range(IntRange {
+                        low: IntBound::Value(1),
+                        high: IntBound::PosInf,
+                    }),
+                ]),
+                ctx.tuple(vec![
+                    ctx.atom_lit(a("file")),
+                    ctx.user_type(tr("erlang", "string", 0), vec![]),
+                ]),
+            ])),
+        ]),
+    );
+    ctx.define_body(
+        &tr("erlang", "stacktrace", 0),
+        0,
+        ctx.proper_list(ctx.union(vec![
+            ctx.tuple(vec![
+                ctx.user_type(tr("erlang", "function", 0), vec![]),
+                ctx.union(vec![
+                    ctx.int_range(IntRange {
+                        low: IntBound::Value(0),
+                        high: IntBound::Value(255),
+                    }),
+                    ctx.proper_list(ctx.user_type(tr("erlang", "term", 0), vec![])),
+                ]),
+                ctx.proper_list(ctx.user_type(tr("erlang", "stacktrace_extrainfo", 0), vec![])),
+            ]),
+            ctx.tuple(vec![
+                ctx.user_type(tr("erlang", "module", 0), vec![]),
+                ctx.atom_any(),
+                ctx.union(vec![
+                    ctx.int_range(IntRange {
+                        low: IntBound::Value(0),
+                        high: IntBound::Value(255),
+                    }),
+                    ctx.proper_list(ctx.user_type(tr("erlang", "term", 0), vec![])),
+                ]),
+                ctx.proper_list(ctx.user_type(tr("erlang", "stacktrace_extrainfo", 0), vec![])),
+            ]),
+        ])),
+    );
+    ctx.define_body(
+        &tr("erlang", "stacktrace_extrainfo", 0),
+        0,
+        ctx.union(vec![
+            ctx.tuple(vec![
+                ctx.atom_any(),
+                ctx.user_type(tr("erlang", "term", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("line")),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(1),
+                    high: IntBound::PosInf,
+                }),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("file")),
+                ctx.user_type(tr("unicode", "chardata", 0), vec![]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("error_info")),
+                ctx.map_with_shape(MapShape {
+                    required: vec![],
+                    optional: vec![
+                        (
+                            ctx.atom_lit(a("module")),
+                            ctx.user_type(tr("erlang", "module", 0), vec![]),
+                        ),
+                        (ctx.atom_lit(a("function")), ctx.atom_any()),
+                        (
+                            ctx.atom_lit(a("cause")),
+                            ctx.user_type(tr("erlang", "term", 0), vec![]),
+                        ),
+                    ],
+                    rest: None,
+                }),
+            ]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("erlang", "string", 0),
+        0,
+        ctx.proper_list(ctx.user_type(tr("erlang", "char", 0), vec![])),
+    );
+    ctx.define_body(
+        &tr("erlang", "sub_level", 0),
+        0,
+        ctx.union(vec![
+            ctx.tuple(vec![
+                ctx.atom_lit(a("logical")),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::PosInf,
+                }),
+            ]),
+            ctx.proper_list(ctx.user_type(tr("erlang", "level_entry", 0), vec![])),
+        ]),
+    );
+    ctx.define_body(
+        &tr("erlang", "system_monitor_option", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("busy_dist_port")),
+            ctx.atom_lit(a("busy_port")),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("long_gc")),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::PosInf,
+                }),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("long_message_queue")),
+                ctx.tuple(vec![
+                    ctx.int_range(IntRange {
+                        low: IntBound::Value(0),
+                        high: IntBound::PosInf,
+                    }),
+                    ctx.int_range(IntRange {
+                        low: IntBound::Value(1),
+                        high: IntBound::PosInf,
+                    }),
+                ]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("long_schedule")),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::PosInf,
+                }),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("large_heap")),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::PosInf,
+                }),
+            ]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("erlang", "system_profile_option", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("exclusive")),
+            ctx.atom_lit(a("monotonic_timestamp")),
+            ctx.atom_lit(a("runnable_ports")),
+            ctx.atom_lit(a("runnable_procs")),
+            ctx.atom_lit(a("scheduler")),
+            ctx.atom_lit(a("strict_monotonic_timestamp")),
+            ctx.atom_lit(a("timestamp")),
+        ]),
+    );
+    ctx.define_body(&tr("erlang", "term", 0), 0, ctx.any());
+    ctx.define_body(
+        &tr("erlang", "time_unit", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("microsecond")),
+            ctx.atom_lit(a("millisecond")),
+            ctx.atom_lit(a("nanosecond")),
+            ctx.atom_lit(a("native")),
+            ctx.atom_lit(a("perf_counter")),
+            ctx.atom_lit(a("second")),
+            ctx.int_range(IntRange {
+                low: IntBound::Value(1),
+                high: IntBound::PosInf,
+            }),
+            ctx.user_type(tr("erlang", "deprecated_time_unit", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("erlang", "timeout", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("infinity")),
+            ctx.int_range(IntRange {
+                low: IntBound::Value(0),
+                high: IntBound::PosInf,
+            }),
+        ]),
+    );
+    ctx.define_body(
+        &tr("erlang", "timestamp", 0),
+        0,
+        ctx.tuple(vec![
+            ctx.int_range(IntRange {
+                low: IntBound::Value(0),
+                high: IntBound::PosInf,
+            }),
+            ctx.int_range(IntRange {
+                low: IntBound::Value(0),
+                high: IntBound::PosInf,
+            }),
+            ctx.int_range(IntRange {
+                low: IntBound::Value(0),
+                high: IntBound::PosInf,
+            }),
+        ]),
+    );
+    ctx.define_body(
+        &tr("erlang", "trace_flag", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("all")),
+            ctx.atom_lit(a("arity")),
+            ctx.atom_lit(a("call")),
+            ctx.atom_lit(a("cpu_timestamp")),
+            ctx.atom_lit(a("exiting")),
+            ctx.atom_lit(a("garbage_collection")),
+            ctx.atom_lit(a("monotonic_timestamp")),
+            ctx.atom_lit(a("ports")),
+            ctx.atom_lit(a("procs")),
+            ctx.atom_lit(a("receive")),
+            ctx.atom_lit(a("return_to")),
+            ctx.atom_lit(a("running")),
+            ctx.atom_lit(a("running_ports")),
+            ctx.atom_lit(a("running_procs")),
+            ctx.atom_lit(a("send")),
+            ctx.atom_lit(a("set_on_first_link")),
+            ctx.atom_lit(a("set_on_first_spawn")),
+            ctx.atom_lit(a("set_on_link")),
+            ctx.atom_lit(a("set_on_spawn")),
+            ctx.atom_lit(a("silent")),
+            ctx.atom_lit(a("strict_monotonic_timestamp")),
+            ctx.atom_lit(a("timestamp")),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("tracer")),
+                ctx.union(vec![ctx.pid(), ctx.port()]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("tracer")),
+                ctx.user_type(tr("erlang", "module", 0), vec![]),
+                ctx.user_type(tr("erlang", "term", 0), vec![]),
+            ]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("erlang", "trace_info_flag", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("arity")),
+            ctx.atom_lit(a("call")),
+            ctx.atom_lit(a("garbage_collection")),
+            ctx.atom_lit(a("monotonic_timestamp")),
+            ctx.atom_lit(a("procs")),
+            ctx.atom_lit(a("receive")),
+            ctx.atom_lit(a("return_to")),
+            ctx.atom_lit(a("running")),
+            ctx.atom_lit(a("send")),
+            ctx.atom_lit(a("set_on_first_spawn")),
+            ctx.atom_lit(a("set_on_link")),
+            ctx.atom_lit(a("set_on_spawn")),
+            ctx.atom_lit(a("strict_monotonic_timestamp")),
+            ctx.atom_lit(a("timestamp")),
+        ]),
+    );
+    ctx.define_body(
+        &tr("erlang", "trace_info_item_result", 0),
+        0,
+        ctx.union(vec![
+            ctx.tuple(vec![
+                ctx.atom_lit(a("traced")),
+                ctx.union(vec![
+                    ctx.atom_lit(a("false")),
+                    ctx.atom_lit(a("global")),
+                    ctx.atom_lit(a("local")),
+                    ctx.atom_lit(a("undefined")),
+                ]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("match_spec")),
+                ctx.union(vec![
+                    ctx.atom_lit(a("false")),
+                    ctx.atom_lit(a("undefined")),
+                    ctx.user_type(tr("erlang", "trace_match_spec", 0), vec![]),
+                ]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("meta")),
+                ctx.union(vec![
+                    ctx.atom_lit(a("false")),
+                    ctx.atom_lit(a("undefined")),
+                    ctx.empty_list(),
+                    ctx.pid(),
+                    ctx.port(),
+                ]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("meta_match_spec")),
+                ctx.union(vec![
+                    ctx.atom_lit(a("false")),
+                    ctx.atom_lit(a("undefined")),
+                    ctx.user_type(tr("erlang", "trace_match_spec", 0), vec![]),
+                ]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("call_count")),
+                ctx.union(vec![
+                    ctx.atom_lit(a("undefined")),
+                    ctx.int_range(IntRange {
+                        low: IntBound::Value(0),
+                        high: IntBound::PosInf,
+                    }),
+                    ctx.user_type(tr("erlang", "boolean", 0), vec![]),
+                ]),
+            ]),
+            ctx.tuple(vec![
+                ctx.union(vec![
+                    ctx.atom_lit(a("call_memory")),
+                    ctx.atom_lit(a("call_time")),
+                ]),
+                ctx.union(vec![
+                    ctx.atom_lit(a("undefined")),
+                    ctx.proper_list(ctx.tuple(vec![
+                        ctx.pid(),
+                        ctx.int_range(IntRange {
+                            low: IntBound::Value(0),
+                            high: IntBound::PosInf,
+                        }),
+                        ctx.int_range(IntRange {
+                            low: IntBound::Value(0),
+                            high: IntBound::PosInf,
+                        }),
+                        ctx.int_range(IntRange {
+                            low: IntBound::Value(0),
+                            high: IntBound::PosInf,
+                        }),
+                    ])),
+                    ctx.user_type(tr("erlang", "boolean", 0), vec![]),
+                ]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("meta")),
+                ctx.user_type(tr("erlang", "module", 0), vec![]),
+                ctx.user_type(tr("erlang", "term", 0), vec![]),
+            ]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("erlang", "trace_info_return", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("undefined")),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("all")),
+                ctx.union(vec![
+                    ctx.atom_lit(a("false")),
+                    ctx.atom_lit(a("undefined")),
+                    ctx.proper_list(
+                        ctx.user_type(tr("erlang", "trace_info_item_result", 0), vec![]),
+                    ),
+                ]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("tracer")),
+                ctx.union(vec![ctx.empty_list(), ctx.pid(), ctx.port()]),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("flags")),
+                ctx.proper_list(ctx.user_type(tr("erlang", "trace_info_flag", 0), vec![])),
+            ]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("tracer")),
+                ctx.user_type(tr("erlang", "module", 0), vec![]),
+                ctx.user_type(tr("erlang", "term", 0), vec![]),
+            ]),
+            ctx.user_type(tr("erlang", "trace_info_item_result", 0), vec![]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("erlang", "trace_match_spec", 0),
+        0,
+        ctx.proper_list(ctx.tuple(vec![
+            ctx.union(vec![
+                ctx.atom_lit(a("_")),
+                ctx.proper_list(ctx.user_type(tr("erlang", "term", 0), vec![])),
+                ctx.user_type(tr("erlang", "match_variable", 0), vec![]),
+            ]),
+            ctx.proper_list(ctx.user_type(tr("erlang", "term", 0), vec![])),
+            ctx.proper_list(ctx.user_type(tr("erlang", "term", 0), vec![])),
+        ])),
+    );
+    ctx.define_body(
+        &tr("erlang", "trace_pattern_flag", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("call_count")),
+            ctx.atom_lit(a("call_memory")),
+            ctx.atom_lit(a("call_time")),
+            ctx.atom_lit(a("global")),
+            ctx.atom_lit(a("local")),
+            ctx.atom_lit(a("meta")),
+            ctx.tuple(vec![ctx.atom_lit(a("meta")), ctx.pid()]),
+            ctx.tuple(vec![
+                ctx.atom_lit(a("meta")),
+                ctx.user_type(tr("erlang", "module", 0), vec![]),
+                ctx.user_type(tr("erlang", "term", 0), vec![]),
+            ]),
+        ]),
+    );
+    ctx.define_body(
+        &tr("erlang", "trace_pattern_mfa", 0),
+        0,
+        ctx.union(vec![
+            ctx.atom_lit(a("on_load")),
+            ctx.tuple(vec![
+                ctx.atom_any(),
+                ctx.atom_any(),
+                ctx.union(vec![
+                    ctx.atom_lit(a("_")),
+                    ctx.int_range(IntRange {
+                        low: IntBound::Value(0),
+                        high: IntBound::Value(255),
+                    }),
+                ]),
+            ]),
+        ]),
+    );
     ctx.define_body(
         &tr("ets", "comp_match_spec", 0),
         0,
@@ -992,6 +2302,13 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                 high: IntBound::PosInf,
             }),
             ctx.tuple(vec![
+                ctx.atom_lit(a("eof")),
+                ctx.int_range(IntRange {
+                    low: IntBound::NegInf,
+                    high: IntBound::PosInf,
+                }),
+            ]),
+            ctx.tuple(vec![
                 ctx.atom_lit(a("bof")),
                 ctx.int_range(IntRange {
                     low: IntBound::NegInf,
@@ -1000,13 +2317,6 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
             ]),
             ctx.tuple(vec![
                 ctx.atom_lit(a("cur")),
-                ctx.int_range(IntRange {
-                    low: IntBound::NegInf,
-                    high: IntBound::PosInf,
-                }),
-            ]),
-            ctx.tuple(vec![
-                ctx.atom_lit(a("eof")),
                 ctx.int_range(IntRange {
                     low: IntBound::NegInf,
                     high: IntBound::PosInf,

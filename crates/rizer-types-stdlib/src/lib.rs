@@ -29,12 +29,13 @@
 //!
 //! The corpus covers the OTP stdlib + kernel surface a tool builder
 //! expects on day one: `application`, `array`, `base64`, `binary`,
-//! `calendar`, `code`, `dict`, `erl_anno`, `ets`, `file`, `filename`,
-//! `gb_sets`, `gb_trees`, `gen_event`, `gen_server`, `gen_statem`,
-//! `inet`, `io`, `io_lib`, `lists`, `logger`, `maps`, `math`, `orddict`,
-//! `ordsets`, `os`, `proplists`, `queue`, `rand`, `re`, `sets`, `string`,
-//! `supervisor`, `timer`, `unicode`. Functions with no `-spec` in their
-//! `.beam` resolve to `None`; the corpus never invents a signature.
+//! `calendar`, `code`, `dict`, `erl_anno`, `erlang`, `ets`, `file`,
+//! `filename`, `gb_sets`, `gb_trees`, `gen_event`, `gen_server`,
+//! `gen_statem`, `inet`, `io`, `io_lib`, `lists`, `logger`, `maps`,
+//! `math`, `orddict`, `ordsets`, `os`, `proplists`, `queue`, `rand`,
+//! `re`, `sets`, `string`, `supervisor`, `timer`, `unicode`. The `erlang`
+//! module is preloaded (erts ebin); its ~343 `-spec`-declared BIFs are
+//! included. BIFs with no `-spec` in `erlang.beam` resolve to `None`.
 //! Elixir / Gleam stdlib coverage follows as the multi-language analysis
 //! story matures (see `docs/crates/rizer-types-stdlib.md`).
 //!

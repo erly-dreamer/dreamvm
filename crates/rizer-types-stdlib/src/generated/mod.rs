@@ -4,7 +4,7 @@
 //! Do not edit by hand; regenerate. The regenerate-and-diff round-trip
 //! (`check-types-stdlib`) is the regression gate for the corpus.
 //!
-//! Coverage: the OTP stdlib + kernel surface (35 modules: `application`, `array`, `base64`, `binary`, `calendar`, `code`, `dict`, `erl_anno`, `ets`, `file`, `filename`, `gb_sets`, `gb_trees`, `gen_event`, `gen_server`, `gen_statem`, `inet`, `io`, `io_lib`, `lists`, `logger`, `maps`, `math`, `orddict`, `ordsets`, `os`, `proplists`, `queue`, `rand`, `re`, `sets`, `string`, `supervisor`, `timer`, `unicode`).
+//! Coverage: the OTP stdlib + kernel surface (36 modules: `application`, `array`, `base64`, `binary`, `calendar`, `code`, `dict`, `erl_anno`, `erlang`, `ets`, `file`, `filename`, `gb_sets`, `gb_trees`, `gen_event`, `gen_server`, `gen_statem`, `inet`, `io`, `io_lib`, `lists`, `logger`, `maps`, `math`, `orddict`, `ordsets`, `os`, `proplists`, `queue`, `rand`, `re`, `sets`, `string`, `supervisor`, `timer`, `unicode`).
 //! Functions without a `-spec` in their `.beam` are absent from the
 //! corpus and resolve to `None`.
 
@@ -21,6 +21,7 @@ mod calendar;
 mod code;
 mod dict;
 mod erl_anno;
+mod erlang;
 mod ets;
 mod file;
 mod filename;
@@ -73,6 +74,7 @@ pub fn signature(mfa: &Mfa) -> Option<SigBuilder> {
         "code" => code::lookup(name, arity),
         "dict" => dict::lookup(name, arity),
         "erl_anno" => erl_anno::lookup(name, arity),
+        "erlang" => erlang::lookup(name, arity),
         "ets" => ets::lookup(name, arity),
         "file" => file::lookup(name, arity),
         "filename" => filename::lookup(name, arity),

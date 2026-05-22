@@ -50,9 +50,9 @@ use super::shared::xtask_dir;
 /// whose exported `-spec`s become builder functions. Fan-out extends this list.
 ///
 /// Resolution is per-module via `code:which/1`, so both `stdlib` and `kernel`
-/// modules are reachable. The atom `erlang` is preloaded (returns `preloaded`
-/// from `code:which`); its BIF types come from `erl_bif_types.erl` and are a
-/// separate concern.
+/// modules are reachable. Preloaded modules (those that return `preloaded` from
+/// `code:which`) are handled by resolving their `.beam` from the erts ebin
+/// directly; see `module_beam_path`.
 ///
 /// Sorted. Exclusions noted inline.
 const MODULES: &[&str] = &[
@@ -64,6 +64,7 @@ const MODULES: &[&str] = &[
     "code",        // kernel
     "dict",        // stdlib
     "erl_anno",    // stdlib
+    "erlang",      // erts (preloaded; ~343 -spec'd BIFs)
     "ets",         // stdlib
     "file",        // kernel
     "filename",    // stdlib
@@ -272,8 +273,10 @@ fn render_module_file(module: &str, otp: &str, entries: &BTreeMap<(String, u8), 
     // module may not exercise every constructor (e.g. a module with no
     // map signatures never names MapShape). Silence the resulting unused-
     // import / lint noise rather than computing a per-module import set.
+    // nonstandard_style covers erlang BIF operators whose Rust name starts
+    // with two underscores (e.g. build__x21_2 for !/2).
     let _ = writeln!(out, "#![allow(unused_imports, unused, dead_code)]");
-    let _ = writeln!(out, "#![allow(clippy::all)]");
+    let _ = writeln!(out, "#![allow(clippy::all, nonstandard_style)]");
     let _ = writeln!(out);
     let _ = writeln!(out, "use rizer_symbols::Atom;");
     let _ = writeln!(
@@ -802,16 +805,22 @@ fn builder_fn_name(name: &str, arity: u8) -> String {
 ///
 /// `code:which/1` returns the path for any loaded module -- both `stdlib`
 /// and `kernel` modules are reachable without knowing which OTP application
-/// they belong to. The atom `preloaded` is returned for the handful of
-/// always-preloaded modules (only `erlang` in practice); `non_existing` is
-/// returned for unknown modules. Both are treated as errors: a module listed
-/// in [`MODULES`] must resolve to a real `.beam` file.
+/// they belong to. Preloaded modules (e.g. `erlang`) return `preloaded` from
+/// `code:which`; these are resolved from the erts ebin via
+/// `code:lib_dir(erts)/ebin/<module>.beam`. `non_existing` is returned for
+/// unknown modules and is treated as an error.
 fn module_beam_path(module: &str) -> Result<PathBuf, String> {
-    // Build the eval string: io:format("~s~n", [code:which(<module>)]), halt().
-    // code:which returns a path string, `preloaded`, or `non_existing`.
+    // Build the eval string. For preloaded modules, resolve the .beam from the
+    // erts ebin. non_existing is an error. Outputs the path then halts 0, or
+    // outputs a sentinel string then halts 1.
     let eval = format!(
         "case code:which({module}) of \
-           preloaded -> io:format(\"~s~n\", [\"preloaded\"]), halt(1); \
+           preloaded -> \
+             B = filename:join([code:lib_dir(erts), \"ebin\", \"{module}.beam\"]), \
+             case filelib:is_file(B) of \
+               true -> io:format(\"~s~n\", [B]), halt(0); \
+               false -> io:format(\"~s~n\", [\"preloaded_no_beam\"]), halt(1) \
+             end; \
            non_existing -> io:format(\"~s~n\", [\"non_existing\"]), halt(1); \
            Path -> io:format(\"~s~n\", [Path]), halt(0) \
          end."
@@ -825,8 +834,8 @@ fn module_beam_path(module: &str) -> Result<PathBuf, String> {
     if !out.status.success() {
         let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        let detail = if stdout == "preloaded" {
-            format!("{module} is preloaded (erlang BIFs); not resolvable via code:which")
+        let detail = if stdout == "preloaded_no_beam" {
+            format!("{module} is preloaded but no .beam found under erts ebin")
         } else if stdout == "non_existing" {
             format!("{module} is not known to OTP (non_existing from code:which)")
         } else {
