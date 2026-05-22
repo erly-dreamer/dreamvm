@@ -2,59 +2,42 @@
 
 use std::time::Duration;
 
-use rizer_erldist::{DistMessage, HandshakeIdentity, PeerInfo};
-use rizer_erldist_blocking::{ConnectOptions, DistConnection};
+use rizer_erldist::HandshakeIdentity;
+use rizer_erldist::PeerInfo;
+use rizer_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use rizer_etf::Term;
 use rizer_msacc::{MsaccData, parse_term};
-use rizer_rpc::{LocalCaller, PendingId, Rpc};
+use rizer_rpc::Rpc;
+use rizer_rpc_live::{DEFAULT_RPC_TIMEOUT, LiveClient};
 use rizer_symbols::NodeName;
 
 use crate::error::MsaccLiveError;
-use crate::wire::{RpcEnvelope, encode_available_call, encode_start_call, encode_stats_call};
-use rizer_erldist_blocking::Adapter;
-
-/// Default envelope timeout for `available` and `stats` calls.
-///
-/// For `sample(duration)` the per-call deadline is
-/// `DEFAULT_RPC_TIMEOUT + duration`.
-pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
+use crate::wire::{encode_available_call, encode_start_call, encode_stats_call};
 
 /// A live connection to a remote BEAM node that snapshots microstate
 /// accounting via `msacc:available/0`, `msacc:start/1`, and
 /// `msacc:stats/0`.
 ///
-/// Generic over the control-plane adapter so tests can substitute a
-/// recording mock; production code uses the default
-/// [`DistConnection`] adapter via [`MsaccLive::connect`].
-pub struct MsaccLive<A: Adapter = DistConnection> {
-    adapter: A,
-    rpc: Rpc,
-    peer_info: PeerInfo,
-}
+/// A thin newtype over the shared [`LiveClient`] (which owns the adapter,
+/// the RPC correlation state machine, and the per-call timeout); this type
+/// adds the typed msacc query surface. Generic over the control-plane
+/// adapter so tests can substitute a recording mock; production code uses
+/// the default [`DistConnection`] adapter via [`MsaccLive::connect`].
+pub struct MsaccLive<A: Adapter = DistConnection>(LiveClient<A, MsaccLiveError>);
 
 impl MsaccLive<DistConnection> {
     /// Connect to a remote BEAM node and prepare for snapshots.
     ///
     /// Performs the full EPMD lookup + dist handshake via
     /// [`rizer_erldist_blocking::connect`], then synthesises the local
-    /// caller identity for the [`Rpc`] state machine.
+    /// caller identity for the RPC state machine.
     pub fn connect(
         local: &HandshakeIdentity,
         peer: &NodeName,
         cookie: &str,
         options: &ConnectOptions,
     ) -> Result<Self, MsaccLiveError> {
-        let conn = rizer_erldist_blocking::connect(local, peer, cookie, options)
-            .map_err(MsaccLiveError::Connect)?;
-        let peer_info = conn.peer().clone();
-        let lc = LocalCaller::try_from(local)
-            .expect("caller-supplied HandshakeIdentity must carry non-zero creation for distribution-tier RPC");
-        let rpc = Rpc::new(lc, false);
-        Ok(Self {
-            adapter: conn,
-            rpc,
-            peer_info,
-        })
+        LiveClient::connect(local, peer, cookie, options).map(Self)
     }
 }
 
@@ -66,22 +49,35 @@ impl<A: Adapter> MsaccLive<A> {
     /// [`MsaccLive::connect`].
     #[doc(hidden)]
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
-        Self {
-            adapter,
-            rpc,
-            peer_info,
-        }
+        Self(LiveClient::with_adapter(adapter, rpc, peer_info))
+    }
+
+    /// The per-call RPC timeout (the round-trip deadline each query waits
+    /// for a reply before returning [`MsaccLiveError::RpcTimeout`]).
+    /// Defaults to 5s. For `sample(duration)` the effective deadline is
+    /// this value plus `duration`.
+    pub fn rpc_timeout(&self) -> Duration {
+        self.0.rpc_timeout()
+    }
+
+    /// Set the per-call RPC timeout. Tool builders tune this to their
+    /// deployment: a short timeout for interactive use, a longer one for
+    /// slow operations. Applies to every subsequent query on this client.
+    /// For `sample(duration)` the effective deadline is this value plus
+    /// `duration`.
+    pub fn set_rpc_timeout(&mut self, timeout: Duration) {
+        self.0.set_rpc_timeout(timeout);
     }
 
     /// The validated identity of the remote peer.
     pub fn peer(&self) -> &PeerInfo {
-        &self.peer_info
+        self.0.peer()
     }
 
     /// Explicit close. Equivalent to letting `MsaccLive` drop;
     /// surfaced for symmetry with `rizer-erldist-blocking::DistConnection`.
     pub fn close(self) {
-        drop(self);
+        self.0.close();
     }
 
     /// Probe `msacc:available/0`.
@@ -91,8 +87,7 @@ impl<A: Adapter> MsaccLive<A> {
     /// a stats call against a node where microstate accounting was disabled
     /// at boot.
     pub fn available(&mut self) -> Result<bool, MsaccLiveError> {
-        let env = encode_available_call();
-        let reply = self.run_rpc(env, DEFAULT_RPC_TIMEOUT)?;
+        let reply = self.0.run_rpc(encode_available_call())?;
         match &reply {
             Term::Atom(a) if a.as_str() == "true" => Ok(true),
             Term::Atom(a) if a.as_str() == "false" => Ok(false),
@@ -120,9 +115,15 @@ impl<A: Adapter> MsaccLive<A> {
         }
 
         let duration_ms = duration_to_ms(duration);
-        let start_env = encode_start_call(duration_ms);
 
-        let start_reply = self.run_rpc(start_env, sample_start_timeout(duration))?;
+        // The start/1 leg blocks on the remote for `duration`; extend the
+        // deadline accordingly (per-call) so any non-trivial window does not
+        // trip RpcTimeout before the remote has finished.
+        let start_reply = self.0.run_rpc_with_timeout(
+            encode_start_call(duration_ms),
+            sample_start_timeout(duration),
+        )?;
+
         match &start_reply {
             Term::Atom(a) if a.as_str() == "true" => {}
             _ => {
@@ -134,8 +135,7 @@ impl<A: Adapter> MsaccLive<A> {
         }
 
         // Follow with a stats() call to collect the results.
-        let stats_env = encode_stats_call();
-        let stats_reply = self.run_rpc(stats_env, DEFAULT_RPC_TIMEOUT)?;
+        let stats_reply = self.0.run_rpc(encode_stats_call())?;
         decode_stats_reply(stats_reply)
     }
 
@@ -146,23 +146,8 @@ impl<A: Adapter> MsaccLive<A> {
     /// consumer just wants a snapshot. Returns [`MsaccData`] of kind
     /// [`MsaccKind::Data`].
     pub fn stats(&mut self) -> Result<MsaccData, MsaccLiveError> {
-        let env = encode_stats_call();
-        let reply = self.run_rpc(env, DEFAULT_RPC_TIMEOUT)?;
+        let reply = self.0.run_rpc(encode_stats_call())?;
         decode_stats_reply(reply)
-    }
-
-    /// Drive one RPC round-trip through the adapter with a caller-supplied
-    /// deadline extension.
-    fn run_rpc(&mut self, env: RpcEnvelope, timeout: Duration) -> Result<Term, MsaccLiveError> {
-        let RpcEnvelope {
-            module,
-            function,
-            args,
-            label,
-        } = env;
-        let (pending_id, msg) = self.rpc.call(module, function, args);
-        send_msg(&mut self.adapter, msg)?;
-        drive_pending(&mut self.adapter, &mut self.rpc, pending_id, label, timeout)
     }
 }
 
@@ -194,13 +179,13 @@ fn decode_stats_reply(reply: Term) -> Result<MsaccData, MsaccLiveError> {
 }
 
 // ---------------------------------------------------------------------------
-// Internal helpers
+// Timeout helpers (public for _internals)
 // ---------------------------------------------------------------------------
 
 /// Compute the per-call `run_rpc` timeout for the `msacc:start/1` leg
 /// of a `sample(duration)` call. The remote BIF blocks for `duration`,
 /// so the deadline must include it on top of the base envelope budget;
-/// otherwise any window above `DEFAULT_RPC_TIMEOUT` would always trip
+/// otherwise any window above the current `rpc_timeout` would always trip
 /// `RpcTimeout`.
 ///
 /// Used both by `sample()` (production) and by the window-arithmetic
@@ -225,24 +210,4 @@ pub fn duration_to_ms(d: Duration) -> u64 {
     } else {
         ms_u128 as u64
     }
-}
-
-fn send_msg<A: Adapter>(adapter: &mut A, msg: DistMessage) -> Result<(), MsaccLiveError> {
-    adapter
-        .send(msg)
-        .map_err(|e| MsaccLiveError::Adapter(Box::new(e)))
-}
-
-fn drive_pending<A: Adapter>(
-    adapter: &mut A,
-    rpc: &mut Rpc,
-    pending_id: PendingId,
-    label: &'static str,
-    total_timeout: Duration,
-) -> Result<Term, MsaccLiveError> {
-    rizer_rpc_blocking::drive(adapter, rpc, pending_id, total_timeout).map_err(|e| match e {
-        rizer_rpc_blocking::DriveError::Timeout => MsaccLiveError::RpcTimeout { call: label },
-        rizer_rpc_blocking::DriveError::NodeDown => MsaccLiveError::NodeDown { call: label },
-        rizer_rpc_blocking::DriveError::Adapter(e) => MsaccLiveError::Adapter(Box::new(e)),
-    })
 }

@@ -71,8 +71,9 @@ pub use rizer_erldist_blocking::ConnectOptions;
 /// signatures may change without notice.
 #[doc(hidden)]
 pub mod _internals {
-    pub use crate::client::{DEFAULT_RPC_TIMEOUT, duration_to_ms, sample_start_timeout};
+    pub use crate::client::{duration_to_ms, sample_start_timeout};
     pub use crate::wire::{
         RpcEnvelope, encode_available_call, encode_start_call, encode_stats_call,
     };
+    pub use rizer_rpc_live::DEFAULT_RPC_TIMEOUT;
 }

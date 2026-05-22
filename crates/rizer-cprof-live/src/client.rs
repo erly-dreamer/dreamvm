@@ -3,19 +3,20 @@
 use std::time::Duration;
 
 use rizer_cprof::{CprofAnalysis, parse_term};
-use rizer_erldist::{DistMessage, HandshakeIdentity, PeerInfo};
-use rizer_erldist_blocking::{ConnectOptions, DistConnection};
+use rizer_erldist::HandshakeIdentity;
+use rizer_erldist::PeerInfo;
+use rizer_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use rizer_etf::Term;
-use rizer_rpc::{LocalCaller, PendingId, Rpc};
+use rizer_rpc::Rpc;
+use rizer_rpc_live::LiveClient;
 use rizer_symbols::NodeName;
 
 use crate::error::CprofLiveError;
 use crate::scope::CprofScope;
 use crate::wire::{
-    RpcEnvelope, encode_analyse0_call, encode_analyse1_call, encode_analyse2_call,
-    encode_restart_call, encode_sleep_call, encode_start_call, encode_stop_call,
+    encode_analyse0_call, encode_analyse1_call, encode_analyse2_call, encode_restart_call,
+    encode_sleep_call, encode_start_call, encode_stop_call,
 };
-use rizer_erldist_blocking::Adapter;
 use rizer_symbols::Atom;
 
 /// Default envelope timeout for cprof BIF calls.
@@ -28,9 +29,11 @@ pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 /// `cprof:start/*`, `cprof:analyse/*`, `cprof:stop/0`, and
 /// `cprof:restart/0`.
 ///
-/// Generic over the control-plane adapter so tests can substitute a
-/// recording mock; production code uses the default [`DistConnection`]
-/// adapter via [`CprofLive::connect`].
+/// A thin newtype over the shared [`LiveClient`] (which owns the adapter,
+/// the RPC correlation state machine, and the per-call timeout); this type
+/// adds the typed `cprof` query surface. Generic over the control-plane
+/// adapter so tests can substitute a recording mock; production code uses the
+/// default [`DistConnection`] adapter via [`CprofLive::connect`].
 ///
 /// ## Lifecycle
 ///
@@ -44,35 +47,21 @@ pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 /// [`analyse`]: CprofLive::analyse
 /// [`stop`]: CprofLive::stop
 /// [`restart`]: CprofLive::restart
-pub struct CprofLive<A: Adapter = DistConnection> {
-    adapter: A,
-    rpc: Rpc,
-    peer_info: PeerInfo,
-}
+pub struct CprofLive<A: Adapter = DistConnection>(LiveClient<A, CprofLiveError>);
 
 impl CprofLive<DistConnection> {
     /// Connect to a remote BEAM node and prepare for call-count profiling.
     ///
     /// Performs the full EPMD lookup + dist handshake via
     /// [`rizer_erldist_blocking::connect`], then synthesises the local
-    /// caller identity for the [`Rpc`] state machine.
+    /// caller identity for the RPC state machine.
     pub fn connect(
         local: &HandshakeIdentity,
         peer: &NodeName,
         cookie: &str,
         options: &ConnectOptions,
     ) -> Result<Self, CprofLiveError> {
-        let conn = rizer_erldist_blocking::connect(local, peer, cookie, options)
-            .map_err(CprofLiveError::Connect)?;
-        let peer_info = conn.peer().clone();
-        let lc = LocalCaller::try_from(local)
-            .expect("caller-supplied HandshakeIdentity must carry non-zero creation for distribution-tier RPC");
-        let rpc = Rpc::new(lc, false);
-        Ok(Self {
-            adapter: conn,
-            rpc,
-            peer_info,
-        })
+        LiveClient::connect(local, peer, cookie, options).map(Self)
     }
 }
 
@@ -84,22 +73,32 @@ impl<A: Adapter> CprofLive<A> {
     /// [`CprofLive::connect`].
     #[doc(hidden)]
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
-        Self {
-            adapter,
-            rpc,
-            peer_info,
-        }
+        Self(LiveClient::with_adapter(adapter, rpc, peer_info))
     }
 
     /// The validated identity of the remote peer.
     pub fn peer(&self) -> &PeerInfo {
-        &self.peer_info
+        self.0.peer()
+    }
+
+    /// The per-call RPC timeout (the round-trip deadline each query waits
+    /// for a reply before returning [`CprofLiveError::RpcTimeout`]).
+    /// Defaults to 5s.
+    pub fn rpc_timeout(&self) -> Duration {
+        self.0.rpc_timeout()
+    }
+
+    /// Set the per-call RPC timeout. Tool builders tune this to their
+    /// deployment: a short timeout for interactive use, a longer one for
+    /// slow operations. Applies to every subsequent query on this client.
+    pub fn set_rpc_timeout(&mut self, timeout: Duration) {
+        self.0.set_rpc_timeout(timeout);
     }
 
     /// Explicit close. Equivalent to letting `CprofLive` drop;
     /// surfaced for symmetry with `rizer-erldist-blocking::DistConnection`.
     pub fn close(self) {
-        drop(self);
+        self.0.close();
     }
 
     // -------------------------------------------------------------------------
@@ -122,7 +121,7 @@ impl<A: Adapter> CprofLive<A> {
     pub fn start(&mut self, scope: &CprofScope) -> Result<u64, CprofLiveError> {
         let env = encode_start_call(scope)?;
         let label = env.label;
-        let reply = self.run_rpc(env, DEFAULT_RPC_TIMEOUT)?;
+        let reply = self.0.run_rpc(env)?;
         extract_count(reply, label)
     }
 
@@ -134,8 +133,7 @@ impl<A: Adapter> CprofLive<A> {
     ///
     /// Reference: `cprof.erl` `analyse/0` (line 310).
     pub fn analyse(&mut self) -> Result<CprofAnalysis, CprofLiveError> {
-        let env = encode_analyse0_call();
-        let reply = self.run_rpc(env, DEFAULT_RPC_TIMEOUT)?;
+        let reply = self.0.run_rpc(encode_analyse0_call())?;
         decode_analyse_reply(reply, "cprof:analyse/0")
     }
 
@@ -149,8 +147,7 @@ impl<A: Adapter> CprofLive<A> {
     ///
     /// [`analyse`]: CprofLive::analyse
     pub fn analyse_limit(&mut self, limit: u32) -> Result<CprofAnalysis, CprofLiveError> {
-        let env = encode_analyse1_call(limit);
-        let reply = self.run_rpc(env, DEFAULT_RPC_TIMEOUT)?;
+        let reply = self.0.run_rpc(encode_analyse1_call(limit))?;
         decode_analyse_reply(reply, "cprof:analyse/1")
     }
 
@@ -166,8 +163,7 @@ impl<A: Adapter> CprofLive<A> {
         module: &Atom,
         limit: u32,
     ) -> Result<CprofAnalysis, CprofLiveError> {
-        let env = encode_analyse2_call(module, limit);
-        let reply = self.run_rpc(env, DEFAULT_RPC_TIMEOUT)?;
+        let reply = self.0.run_rpc(encode_analyse2_call(module, limit))?;
         decode_analyse_reply(reply, "cprof:analyse/2")
     }
 
@@ -178,8 +174,7 @@ impl<A: Adapter> CprofLive<A> {
     ///
     /// Reference: `cprof.erl` `stop/0` (line 133).
     pub fn stop(&mut self) -> Result<u64, CprofLiveError> {
-        let env = encode_stop_call();
-        let reply = self.run_rpc(env, DEFAULT_RPC_TIMEOUT)?;
+        let reply = self.0.run_rpc(encode_stop_call())?;
         extract_count(reply, "cprof:stop/0")
     }
 
@@ -191,8 +186,7 @@ impl<A: Adapter> CprofLive<A> {
     ///
     /// Reference: `cprof.erl` `restart/0` (line 187).
     pub fn restart(&mut self) -> Result<u64, CprofLiveError> {
-        let env = encode_restart_call();
-        let reply = self.run_rpc(env, DEFAULT_RPC_TIMEOUT)?;
+        let reply = self.0.run_rpc(encode_restart_call())?;
         extract_count(reply, "cprof:restart/0")
     }
 
@@ -233,49 +227,35 @@ impl<A: Adapter> CprofLive<A> {
         // Step 1: start
         let start_env = encode_start_call(scope)?;
         let start_label = start_env.label;
-        let start_reply = self.run_rpc(start_env, DEFAULT_RPC_TIMEOUT)?;
+        let start_reply = self.0.run_rpc(start_env)?;
         // start/* returns the count of instrumented functions as a non-neg int.
         // Any non-integer reply is unexpected.
         extract_count(start_reply, start_label)?;
 
         // Step 2: sleep remotely for the measurement window.
+        // The sleep step needs a larger timeout (base + window) so the deadline
+        // is not exhausted by the window itself; pass it per-call.
         let duration_ms = duration_to_ms(duration);
         let sleep_env = encode_sleep_call(duration_ms);
-        let sleep_result = self.run_rpc(sleep_env, sample_sleep_timeout(duration));
+        let sleep_result = self
+            .0
+            .run_rpc_with_timeout(sleep_env, sample_sleep_timeout(duration));
 
         // Step 3: analyse only if sleep succeeded; stop is still attempted
         // regardless of analyse outcome.
         let analyse_result = match sleep_result {
             Ok(_) => {
-                let env = encode_analyse0_call();
-                let reply = self.run_rpc(env, DEFAULT_RPC_TIMEOUT);
+                let reply = self.0.run_rpc(encode_analyse0_call());
                 reply.and_then(|r| decode_analyse_reply(r, "cprof:analyse/0"))
             }
             Err(e) => Err(e),
         };
 
         // Step 4: stop -- always attempted so breakpoints are removed.
-        let stop_env = encode_stop_call();
-        let _stop_reply = self.run_rpc(stop_env, DEFAULT_RPC_TIMEOUT);
+        let _stop_reply = self.0.run_rpc(encode_stop_call());
         // Ignore stop errors; the original failure is more informative.
 
         analyse_result
-    }
-
-    // -------------------------------------------------------------------------
-    // Internal
-    // -------------------------------------------------------------------------
-
-    fn run_rpc(&mut self, env: RpcEnvelope, timeout: Duration) -> Result<Term, CprofLiveError> {
-        let RpcEnvelope {
-            module,
-            function,
-            args,
-            label,
-        } = env;
-        let (pending_id, msg) = self.rpc.call(module, function, args);
-        send_msg(&mut self.adapter, msg)?;
-        drive_pending(&mut self.adapter, &mut self.rpc, pending_id, label, timeout)
     }
 }
 
@@ -340,7 +320,7 @@ fn decode_analyse_reply(reply: Term, call: &'static str) -> Result<CprofAnalysis
 }
 
 // ---------------------------------------------------------------------------
-// Internal helpers
+// Internal helpers (also exported via _internals for tests)
 // ---------------------------------------------------------------------------
 
 /// Compute the per-call timeout for the `timer:sleep/1` leg of `sample`.
@@ -365,24 +345,4 @@ pub fn duration_to_ms(d: Duration) -> u64 {
     } else {
         ms_u128 as u64
     }
-}
-
-fn send_msg<A: Adapter>(adapter: &mut A, msg: DistMessage) -> Result<(), CprofLiveError> {
-    adapter
-        .send(msg)
-        .map_err(|e| CprofLiveError::Adapter(Box::new(e)))
-}
-
-fn drive_pending<A: Adapter>(
-    adapter: &mut A,
-    rpc: &mut Rpc,
-    pending_id: PendingId,
-    label: &'static str,
-    total_timeout: Duration,
-) -> Result<Term, CprofLiveError> {
-    rizer_rpc_blocking::drive(adapter, rpc, pending_id, total_timeout).map_err(|e| match e {
-        rizer_rpc_blocking::DriveError::Timeout => CprofLiveError::RpcTimeout { call: label },
-        rizer_rpc_blocking::DriveError::NodeDown => CprofLiveError::NodeDown { call: label },
-        rizer_rpc_blocking::DriveError::Adapter(e) => CprofLiveError::Adapter(Box::new(e)),
-    })
 }
