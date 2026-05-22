@@ -18,7 +18,9 @@
 //! `~/github/erlang/otp` clone (OTP-28):
 //!
 //! ```erlang
-//! -opaque iterator(Key, Value) :: {Key, Value, iterator(Key, Value)} | none
+//! %% iterator/2's body has further improper-list branches, elided here;
+//! %% it is hidden by D-OPAQUE-VIEW in every context these tests exercise.
+//! -opaque iterator(Key, Value) :: {Key, Value, iterator(Key, Value)} | none | ...
 //! -type iterator() :: iterator(term(), term()).
 //! -type iterator_order(Key) :: undefined | ordered | reversed
 //!     | fun((Key, Key) -> boolean()).
@@ -135,9 +137,10 @@ fn maps_iterator_2_order_arg_resolves_through_transparent_alias() {
     let clause = only_clause(&ctx, &mfa("maps", "iterator", 2));
     assert_eq!(clause.args.len(), 2, "iterator/2 should have 2 args");
     let order_arg = clause.args[1];
-    // After registration the order arg is not none().
+    // After registration the order arg is not none() (bottom): the
+    // user_type resolves to a real, inhabited type.
     assert!(
-        !is_subtype(&ctx, ctx.any(), order_arg) || is_subtype(&ctx, order_arg, ctx.any()),
+        !is_subtype(&ctx, order_arg, ctx.none()),
         "iterator/2 Order arg is not bottom -- it resolves"
     );
 }
@@ -200,17 +203,15 @@ fn maps_iterator_return_is_nominal_opaque() {
     assert!(
         !is_subtype(&ctx, none_atom, ret),
         "atom_lit(none) must not be a subtype of opaque iterator() -- \
-         the body {{Key,Value,iterator(Key,Value)}}|none is hidden from outside \
+         the body (a tuple/none/improper-list union) is hidden from outside \
          the maps module (D-OPAQUE-VIEW)"
     );
 
-    // The opaque return is the same type as constructing opaque(iterator/2, ...)
-    // with any() args (since Key=Param, Value=Param, and the opaque node is
-    // parameterised by those Params -- they are different param IDs per clause,
-    // so we cannot check structural equality directly, but we CAN check that
-    // the iterator/1 return is not none()).
+    // The return is parameterised by per-clause Param IDs, so we cannot
+    // check structural equality directly, but we CAN check that the
+    // opaque iterator() return is inhabited (not bottom).
     assert!(
-        !is_subtype(&ctx, ctx.any(), ret) || is_subtype(&ctx, ret, ctx.any()),
+        !is_subtype(&ctx, ret, ctx.none()),
         "opaque iterator() return type is not bottom"
     );
 }

@@ -27,11 +27,20 @@
 //!
 //! # Coverage
 //!
-//! This is a **pilot** over `lists` only -- enough to prove
-//! the full pipeline end to end. Fan-out to the complete OTP / Elixir /
-//! Gleam stdlib surface is the next step (see
-//! `docs/crates/rizer-types-stdlib.md`). A function with no `-spec` in
-//! its `.beam` resolves to `None`; the corpus never invents a signature.
+//! The corpus is still **building**: it currently covers `lists` and
+//! `maps`. Fan-out to the complete OTP / Elixir / Gleam stdlib surface is
+//! in progress (see `docs/crates/rizer-types-stdlib.md`). A function with
+//! no `-spec` in its `.beam` resolves to `None`; the corpus never invents
+//! a signature.
+//!
+//! # Type references
+//!
+//! A signature may reference a named `-type` (transparent alias) or
+//! `-opaque` type. Opaque references stay nominal (their body is hidden
+//! outside the defining module, per D-OPAQUE-VIEW). Transparent aliases
+//! resolve to their body only after the consumer calls
+//! [`register_stdlib_types`] once on its `TypeCtx`; until then they remain
+//! unresolved nominal references.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
