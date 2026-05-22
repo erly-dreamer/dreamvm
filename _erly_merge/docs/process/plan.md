@@ -36,17 +36,16 @@ See `loop.md` for how to update this file.
 
 **Buildout campaign in flight: three pullable-now crates, then the parked
 wishlist (OTP-29 adoption excluded).** Order by dependency:
-`rizer-beam-disasm` (in progress -- scope doc landed) ->
-`rizer-cover-report` -> `rizer-cluster-live`. Then work the parked threads
-below (each deferred-with-trigger; the maintainer asked to attempt them all
-bar OTP-29). Stop and fix any bug / design issue surfaced along the way.
+`rizer-beam-disasm` (DONE, ready) -> **`rizer-cover-report` (next)** ->
+`rizer-cluster-live`. Then work the parked threads below (each
+deferred-with-trigger; the maintainer asked to attempt them all bar OTP-29).
+Stop and fix any bug / design issue surfaced along the way.
 
-`rizer-beam-disasm`: decoder for the one `Code` chunk `rizer-beam-format`
-leaves raw. Design contract in `docs/crates/rizer-beam-disasm.md`; reference
-is OTP `beam_disasm.erl` + `genop.tab`; ADR-0008 oracle vs
-`beam_disasm:file/1`. Faithful wire-order operands (rich `Operand` enum) over
-`beam_disasm`'s per-instruction tuple regrouping -- the oracle test owns the
-mapping between the two models.
+**Next: `rizer-cover-report`.** Pure consumer of `rizer-cover-live`'s
+`CoverageSnapshot` and `rizer-cover`'s on-disk `CoverData`; renders to lcov /
+cobertura / coveralls JSON / HTML. No live-node dep, oracle-light
+(well-specified target formats). Scope doc first (ADR 0005), then buildout +
+fresh-eyes review + status flip.
 
 ---
 
@@ -68,6 +67,23 @@ their entries for the unblock condition.
 Excluded by the maintainer: the OTP-29 adoption pass.
 
 ## Last completed
+
+**rizer-beam-disasm -- BEAM Code-chunk disassembler (ready v0.1).** Decodes
+the one structural chunk `rizer-beam-format` left raw: the generic
+instruction stream (opcode table from `genop.tab` 1-184; full compact-term
+operand decode incl. all extended tags; FunT decode; function chunking),
+with operands resolved against the atom / import / literal / string / lambda
+/ line tables. Faithful wire-order operands (rich `Operand` enum) rather than
+`beam_disasm`'s per-instruction tuple regrouping; the ADR-0008 differential
+oracle vs `beam_disasm:file/1` owns the mapping between the two models (266
+instructions across two `+debug_info` corpus modules). Reviewed; review-fix
+added `bs_create_bin` string-segment resolution (tightening the oracle),
+fail-loud on a stray pre-`func_info` instruction, and `SourceLocation`
+export. **Bug found and fixed along the way:** `rizer-beam-format`'s `Line`
+decoder rejected wire file index 0 (the module source) as malformed -- it
+would have failed to decode the `Line` chunk of essentially any normal
+module; the existing fixtures hid it. Now modelled as
+`LineFile::{Source, Named}`; two flipped regression tests; footgun documented.
 
 **hcr-safety supervisor-child-spec-module finding (#21).** Unblocked now that
 rizer-childspec exists. Mirrors Slice 1 (`ApplicationCallbackModuleUpgraded`):

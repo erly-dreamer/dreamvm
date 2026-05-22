@@ -2,7 +2,7 @@
 
 - **Tier:** 3
 - **Phase:** 9
-- **Status:** anticipated
+- **Status:** ready (v0.1)
 - **Depends on:** `rizer-beam-format` (tier 2), `rizer-etf` (tier 2),
   `rizer-symbols` (tier 1).
 
@@ -290,8 +290,15 @@ disassembles a whole release tree in a latency-sensitive loop.
   (4-bit / 11-bit / multi-byte / `n==7` nested-length) and each
   extended tag, on constructed bytes the corpus does not pin precisely.
 - **Corrupt-input tests:** truncated operand, opcode past table, arity
-  overrun, out-of-range string/literal/lambda index -> each its typed
-  error.
+  overrun, out-of-range string/literal/lambda index, non-label/line
+  instruction before the first `func_info` -> each its typed error.
+- **Fuzz target.** Deferred (engineering reason: fuzz harness and
+  corpus infrastructure are not yet in the workspace -- the same honest
+  deferral as `rizer-beam-format` and `rizer-etf`; per
+  `test-discipline.md` "no fuzz infra in the workspace yet" is
+  acceptable). In the interim the operand decoder's reject cases are
+  covered by named corrupt-input unit tests and the decode is pinned by
+  the differential oracle. Lands with the workspace fuzz infra.
 
 ## Runtime stance
 

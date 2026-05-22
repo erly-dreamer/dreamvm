@@ -253,8 +253,7 @@ design contract.
 - **Live-family extensions and candidates.**
   `rizer-crashdump-trigger` (safe trigger + capture for remote
   crash dumps; result feeds through `rizer-crashdump`) is a
-  candidate; `rizer-beam-disasm` (anticipated; scope doc landed at
-  `docs/crates/rizer-beam-disasm.md`) decodes the `Code`
+  candidate; `rizer-beam-disasm` (ready (v0.1)) decodes the `Code`
   chunk that `rizer-beam-format` exposes as raw bytes;
   `rizer-elixir-spec` is a candidate sibling of `rizer-spec`
   on the Elixir side once `rizer-elixir-dbgi` lands.
@@ -506,7 +505,7 @@ when the crate actually lands. Scope docs at
 | `rizer-project-probe`          | 4    | 9     | ready (v0.1) |
 | `rizer-cover`                  | 3    | 9     | anticipated (widened scope) |
 | `rizer-app-src`                | --   | 9     | declined |
-| `rizer-beam-disasm`            | 3    | 9     | anticipated |
+| `rizer-beam-disasm`            | 3    | 9     | ready (v0.1) |
 | `rizer-msacc`                  | 3    | 9     | ready (v0.1) |
 | `rizer-instrument`             | 3    | 9     | ready (v0.1) |
 | `rizer-rpc-live`               | 5    | 9.5   | ready (v0.1) |
