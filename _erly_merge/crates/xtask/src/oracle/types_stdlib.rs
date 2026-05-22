@@ -14,7 +14,7 @@
 //!      calls as Rust source
 //! ```
 //!
-//! Pilot module set: `lists`, `maps`. Adding a module to [`MODULES`] and
+//! Pilot module set: `lists`. Adding a module to [`MODULES`] and
 //! rerunning is the fan-out mechanism. The emitted code reconstructs each
 //! signature using nothing but the public `rizer-types` / `rizer-symbols`
 //! constructor surface, so the corpus stays free of a runtime dependency
@@ -39,7 +39,7 @@ use super::shared::xtask_dir;
 
 /// Pilot module set. Each entry is a stdlib module whose exported
 /// `-spec`s become builder functions. Fan-out extends this list.
-const MODULES: &[&str] = &["lists", "maps"];
+const MODULES: &[&str] = &["lists"];
 
 /// Generate the stdlib corpus: for each module in [`MODULES`], read its
 /// `.beam`, lower its specs, and write `src/generated/<module>.rs`.

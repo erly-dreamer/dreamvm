@@ -1,9 +1,9 @@
 //! Lookup tests for the pilot stdlib corpus.
 //!
-//! These assert that a sample of well-known `lists` / `maps` signatures
-//! resolve and build into the expected lattice shapes. The expected
-//! shapes are verified against the OTP `stdlib` source the corpus is
-//! generated from (`lib/stdlib/src/{lists,maps}.erl`), not assumed.
+//! These assert that a sample of well-known `lists` signatures resolve
+//! and build into the expected lattice shapes. The expected shapes are
+//! verified against the OTP `stdlib` source the corpus is generated from
+//! (`lib/stdlib/src/lists.erl`), not assumed.
 //!
 //! A note on type variables: a `-spec` whose argument / return type is a
 //! `when`-constrained variable (`reverse(List1) -> List2 when List1 ::
@@ -48,10 +48,6 @@ fn known_signatures_resolve() {
         mfa("lists", "map", 2),
         mfa("lists", "all", 2),
         mfa("lists", "concat", 1),
-        mfa("maps", "get", 2),
-        mfa("maps", "get", 3),
-        mfa("maps", "find", 2),
-        mfa("maps", "foreach", 2),
     ] {
         assert!(signature(&m).is_some(), "{m} should resolve to a builder");
     }
@@ -110,46 +106,6 @@ fn lists_concat_returns_string() {
     // And it is a subtype of list() (proper_list(any())).
     let list_any = ctx.proper_list(ctx.any());
     assert!(is_subtype(&ctx, clause.ret, list_any));
-}
-
-#[test]
-fn maps_foreach_returns_ok() {
-    // -spec foreach(Fun, MapOrIter) -> ok.
-    let ctx = TypeCtx::new();
-    let clause = only_clause(&ctx, &mfa("maps", "foreach", 2));
-    let ok = ctx.atom_lit(atom("ok"));
-    assert!(same(&ctx, clause.ret, ok), "maps:foreach/2 must return ok");
-}
-
-#[test]
-fn maps_find_returns_ok_tuple_or_error() {
-    // -spec find(Key, Map) -> {ok, Value} | error.
-    let ctx = TypeCtx::new();
-    let clause = only_clause(&ctx, &mfa("maps", "find", 2));
-    // `error` (a bare atom) inhabits the return.
-    let error = ctx.atom_lit(atom("error"));
-    assert!(
-        is_subtype(&ctx, error, clause.ret),
-        "error must inhabit maps:find/2's return"
-    );
-    // A concrete `{ok, V}` tuple inhabits it too.
-    let ok_tuple = ctx.tuple(vec![ctx.atom_lit(atom("ok")), ctx.integer()]);
-    assert!(
-        is_subtype(&ctx, ok_tuple, clause.ret),
-        "{{ok, V}} must inhabit maps:find/2's return"
-    );
-    // A bare unrelated atom does not.
-    let nope = ctx.atom_lit(atom("nope"));
-    assert!(!is_subtype(&ctx, nope, clause.ret));
-}
-
-#[test]
-fn maps_get_2_and_3_have_expected_arity() {
-    let ctx = TypeCtx::new();
-    let two = only_clause(&ctx, &mfa("maps", "get", 2));
-    assert_eq!(two.args.len(), 2, "maps:get/2 takes two args");
-    let three = only_clause(&ctx, &mfa("maps", "get", 3));
-    assert_eq!(three.args.len(), 3, "maps:get/3 takes three args");
 }
 
 // ---- Type-variable (polymorphic) shapes -------------------------------

@@ -2,7 +2,7 @@
 
 - **Tier:** 3 (depends on `rizer-types` + `rizer-symbols`)
 - **Phase:** 10 (analysis tier)
-- **Status:** building (vertical-slice pilot over `lists` + `maps`;
+- **Status:** building (vertical-slice pilot over `lists`;
   the full module set is the fan-out step -- see "Pilot status" below)
 - **Depends on:** `rizer-types` (tier 2, the lattice + `TypeCtx`),
   `rizer-symbols` (tier 1, `Mfa` / `Atom` / `ModuleRef`).
@@ -115,9 +115,9 @@ form was insufficient.
 The crate currently ships a **vertical-slice pilot** that proves the
 full generation pipeline (`.beam` -> abstract code -> `rizer-spec`
 `SpecDb` -> `rizer-spec-lower` lattice types -> emitted builder source)
-on a small module set: **`lists`** and **`maps`**. Status stays
-`building`, not `ready` -- a two-module corpus is not "complete and fit
-for production use within its declared domain."
+on a small module set: **`lists`**. Status stays `building`, not
+`ready` -- a single-module corpus is not "complete and fit for
+production use within its declared domain."
 
 What the pilot establishes and what remains:
 
@@ -128,11 +128,21 @@ What the pilot establishes and what remains:
   `mise.toml`-pinned OTP and emits committed builder source under
   `src/generated/`. Adding a module to the pilot's module list and
   rerunning is the fan-out mechanism.
+- **Emitter type-reference support (fan-out prerequisite).** The
+  `Type -> Rust source` emitter currently fails loud on `Opaque` /
+  `UserType` references. Fan-out past `lists` needs the emitter to
+  (a) emit opaque references as nominal `ctx.opaque(TypeRef, args)`
+  (the body is not needed by external consumers -- opaques are nominal
+  outside their defining module), and (b) handle transparent user-type
+  aliases faithfully -- either resolve/inline them at generation time,
+  or emit `define_body` registrations -- so a referenced alias is not
+  left dangling. `maps` was deferred from the pilot precisely because
+  `maps:filter/2` references the opaque `maps:iterator/2`.
 - **Fan-out (next step):** extend the generator's module list to the
-  full in-scope stdlib / kernel surface (`erlang`, `sets`, `string`,
-  `binary`, `io` / `io_lib`, `ets`, `file`, `inet`, `code`, the
-  `gen_*` callbacks, ...). The exact "complete" set is finalised against
-  the generated surface per the Open Question below.
+  full in-scope stdlib / kernel surface (`erlang`, `maps`, `sets`,
+  `string`, `binary`, `io` / `io_lib`, `ets`, `file`, `inet`, `code`,
+  the `gen_*` callbacks, ...). The exact "complete" set is finalised
+  against the generated surface per the Open Question below.
 - **Hand-written argument-dependent overrides** (`erlang:element/2`,
   `lists:keyfind/3`, `lists:nth/2` element-typing, ...) are **not** in
   the pilot. The pilot proves the spec-derived path only; overrides are
@@ -171,11 +181,10 @@ no benchmark gate at v0.1.
 - **Lookup tests** (`tests/lookup.rs`): a sample of well-known
   signatures resolve and build into the expected lattice shapes,
   asserted by subtyping against shapes verified from the OTP source
-  (`lib/stdlib/src/{lists,maps}.erl`):
+  (`lib/stdlib/src/lists.erl`):
   - monomorphic returns checked directly -- `lists:all/2 ->
     boolean()`, `lists:flatlength/1 -> non_neg_integer()`,
-    `lists:concat/1 -> string()`, `maps:foreach/2 -> ok`,
-    `maps:find/2 -> {ok, V} | error`;
+    `lists:concat/1 -> string()`;
   - polymorphic specs (a `when`-constrained variable lowers to a
     `ParamId` residue, not the substituted body) checked via
     `substitute_params` -- e.g. `lists:reverse/1`'s arg becomes

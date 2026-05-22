@@ -27,7 +27,7 @@
 //!
 //! # Coverage
 //!
-//! This is a **pilot** over `lists` and `maps` only -- enough to prove
+//! This is a **pilot** over `lists` only -- enough to prove
 //! the full pipeline end to end. Fan-out to the complete OTP / Elixir /
 //! Gleam stdlib surface is the next step (see
 //! `docs/crates/rizer-types-stdlib.md`). A function with no `-spec` in
