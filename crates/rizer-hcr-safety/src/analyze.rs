@@ -17,11 +17,13 @@ const CHECK_APPUP: &str = "appup alignment";
 const CHECK_RELUP: &str = "relup instruction alignment";
 const CHECK_RELEASE: &str = "release app-graph analysis";
 const CHECK_APP_CALLBACK: &str = "application callback module detection";
+const CHECK_CHILD_SPEC: &str = "supervisor-child-spec-module";
 const MISSING_CODE_SERVER: &str = "code_server snapshot";
 const MISSING_APPUP: &str = "appup";
 const MISSING_RELUP: &str = "relup";
 const MISSING_RELEASE: &str = "release";
 const MISSING_APP_RESOURCE: &str = "app resource";
+const MISSING_SUPERVISOR_CHILD_SPECS: &str = "supervisor_child_specs";
 
 /// Run the full HCR safety analysis over the given inputs.
 ///
@@ -169,6 +171,16 @@ pub fn analyze(input: &HcrSafetyInput<'_>) -> SafetyReport {
         }
     } else {
         findings.push(skipped_finding(CHECK_APP_CALLBACK, MISSING_APP_RESOURCE));
+    }
+
+    // -- Supervisor child-spec module detection ------------------------------
+    if let Some(scs) = input.supervisor_child_specs {
+        findings.extend(detect::child_spec::check(scs, &module_atom));
+    } else {
+        findings.push(skipped_finding(
+            CHECK_CHILD_SPEC,
+            MISSING_SUPERVISOR_CHILD_SPECS,
+        ));
     }
 
     // -- Attribute / compile-info findings -----------------------------------

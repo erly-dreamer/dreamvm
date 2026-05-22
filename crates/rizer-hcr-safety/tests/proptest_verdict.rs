@@ -180,6 +180,7 @@ proptest! {
             release: None,
             code_server: None,
             app_resource: None,
+            supervisor_child_specs: None,
         });
     }
 
@@ -195,6 +196,7 @@ proptest! {
             release: None,
             code_server: None,
             app_resource: None,
+            supervisor_child_specs: None,
         });
     }
 }

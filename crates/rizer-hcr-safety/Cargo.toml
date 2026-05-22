@@ -24,6 +24,7 @@ rizer-relup = { path = "../rizer-relup" }
 rizer-release = { path = "../rizer-release" }
 rizer-code-server-model = { path = "../rizer-code-server-model" }
 rizer-app-resource = { path = "../rizer-app-resource" }
+rizer-childspec = { path = "../rizer-childspec" }
 
 [dev-dependencies]
 proptest = "1.11.0"

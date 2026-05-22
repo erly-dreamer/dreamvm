@@ -81,6 +81,7 @@ fn analyze_pair(old: &[u8], new: &[u8]) -> rizer_hcr_safety::SafetyReport {
         release: None,
         code_server: None,
         app_resource: None,
+        supervisor_child_specs: None,
     })
 }
 
@@ -352,6 +353,7 @@ fn load_would_kill_finding() {
         release: None,
         code_server: Some(&snap),
         app_resource: None,
+        supervisor_child_specs: None,
     });
     let found = report
         .findings
@@ -411,6 +413,7 @@ fn soft_purge_would_block_finding() {
         release: None,
         code_server: Some(&snap),
         app_resource: None,
+        supervisor_child_specs: None,
     });
     let found = report
         .findings
@@ -457,6 +460,7 @@ fn appup_action_without_diff_finding() {
         release: None,
         code_server: None,
         app_resource: None,
+        supervisor_child_specs: None,
     });
     let found = report
         .findings
@@ -497,6 +501,7 @@ fn diff_without_appup_action_finding() {
         release: None,
         code_server: None,
         app_resource: None,
+        supervisor_child_specs: None,
     });
     let found = report
         .findings
@@ -543,6 +548,7 @@ fn soft_update_with_state_change_finding() {
         release: None,
         code_server: None,
         app_resource: None,
+        supervisor_child_specs: None,
     });
     let found = report
         .findings

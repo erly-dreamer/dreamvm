@@ -113,6 +113,20 @@ pub enum ChangeConfidence {
 }
 
 // ---------------------------------------------------------------------------
+// ChildSpecRef
+// ---------------------------------------------------------------------------
+
+/// How an upgraded module is referenced by a supervisor child spec.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChildSpecRef {
+    /// The module is a child's start MFA module (the behaviour module).
+    StartModule,
+    /// The module appears in a child's `modules` list (release_handler
+    /// code_change scope).
+    ModulesList,
+}
+
+// ---------------------------------------------------------------------------
 // FindingKind
 // ---------------------------------------------------------------------------
 
@@ -331,6 +345,20 @@ pub enum FindingKind {
         app: Atom,
         /// The module name (as the BEAM atom).
         module: Atom,
+    },
+
+    // ----- Supervisor child-spec ------------------------------------------
+    /// The module under upgrade is named in a supervisor's child spec --
+    /// either as a child's start module or in a child's `modules` list.
+    /// Risky (review-this): the upgrade touches a supervised process, so
+    /// the child's restart strategy and code_change ordering are in play.
+    SupervisorChildModuleUpgraded {
+        /// The supervisor module whose child spec names the module.
+        supervisor: Atom,
+        /// The module under upgrade.
+        module: Atom,
+        /// How the module is referenced in the child spec.
+        via: ChildSpecRef,
     },
 
     // ----- Meta ------------------------------------------------------------

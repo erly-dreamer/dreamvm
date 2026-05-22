@@ -8,6 +8,7 @@ pub(crate) mod app_callback;
 pub(crate) mod appup_diff;
 pub(crate) mod attributes;
 pub(crate) mod behaviour;
+pub(crate) mod child_spec;
 pub(crate) mod code_server;
 pub(crate) mod export;
 pub(crate) mod gen_server_state;

@@ -1,5 +1,17 @@
 //! Input shape: HcrSafetyInput.
 
+/// One supervisor module's extracted child specs, paired with the
+/// supervisor's module name (so a finding can name the supervisor).
+///
+/// The consumer extracts child specs from each supervisor module via
+/// `rizer_childspec::extract_child_specs` and collects the results here.
+pub struct SupervisorModuleSpecs {
+    /// The supervisor module these specs were extracted from.
+    pub supervisor: rizer_symbols::Atom,
+    /// The child specs extracted from that supervisor's `init/1`.
+    pub specs: rizer_childspec::SupervisorChildSpecs,
+}
+
 /// All inputs to the HCR safety analyzer.
 ///
 /// The two required fields are `old_module` and `new_module`. Every other
@@ -34,4 +46,12 @@ pub struct HcrSafetyInput<'a> {
     /// even though the input was provided. When this field is `None` the
     /// check is skipped with a `CheckSkippedMissingInput` finding.
     pub app_resource: Option<&'a rizer_app_resource::App>,
+
+    /// The project's supervisor child specs, extracted from each supervisor
+    /// module's Core Erlang via `rizer_childspec::extract_child_specs`. When
+    /// present, the analyzer checks whether the module under upgrade is named
+    /// in any supervisor's child spec (as a child's start module, or in a
+    /// child's `modules` list). When `None` the check is skipped with a
+    /// `CheckSkippedMissingInput` finding.
+    pub supervisor_child_specs: Option<&'a [SupervisorModuleSpecs]>,
 }

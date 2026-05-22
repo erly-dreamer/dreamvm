@@ -95,6 +95,7 @@ fn finding_slug(kind: &FindingKind) -> &'static str {
         FindingKind::ApplicationCallbackModuleUpgraded { .. } => {
             "application-callback-module-upgraded"
         }
+        FindingKind::SupervisorChildModuleUpgraded { .. } => "supervisor-child-module-upgraded",
         FindingKind::CheckSkippedMissingInput { .. } => "check-skipped-missing-input",
     }
 }
