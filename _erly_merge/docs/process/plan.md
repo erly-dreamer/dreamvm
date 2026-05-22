@@ -41,40 +41,31 @@ policy: rizer hosts fact-computing (lattice, IR, callgraph, inference);
 analysis policy (rules, severities, presentation) stays in an analyzer.
 Salsa-free by design (ADR 0003 + hot-path performance).
 
-**Shipped this session:** `rizer-types` (ready), `rizer-spec-lower`
-(ready), and the `rizer-types-stdlib` generator + a **`lists`-only
-vertical pilot** (status `building`) that proves the full pipeline
-(`.beam` -> Dbgi -> forms -> `SpecDb` -> `rizer-spec-lower` -> emitted
-builder source). See Last completed.
+**Substrate state:** `rizer-types` (ready), `rizer-spec-lower` (ready),
+`rizer-types-stdlib` (**building** -- 35-module stdlib + kernel corpus
+landed, ~1.2k builders). The fan-out drove four landed fixes:
+`rizer-spec` `_` wildcard, `rizer-spec-lower` body exposure
+(`type_bodies`), the emitter type-reference support (opaque->nominal,
+transparent->`register_stdlib_types`, shared-`TypeCtx` generation owning
+the whole `src/generated/` tree), and `rizer-erl-ast` folding binary
+compile-time integer ops in type positions (BigInt; unblocked `rand`).
+All reviewed.
 
-**Now: `rizer-types-stdlib` fan-out.** A candidate-surface sweep (~22
-modules, ~800 clauses) resolved the design and surfaced two foundation
-bugs. Sequenced work (single stream; design detail in the scope doc's
-"Type-reference emission (resolved)" section):
+**Now: `rizer-types-stdlib` path to `ready`.** Two items (scope doc
+"Remaining path to ready"):
+1. **`erlang` BIF types via `erl_bif_types.erl`-sourced overrides.**
+   `erlang` is preloaded and its BIF types come from the compiler's
+   internal type table, not `.beam` `-spec`s -- a different source of
+   truth. This is the principal in-domain item a tool builder expects
+   (`erlang:element/2`, `hd/1`, ...). Same mechanism covers any BIF whose
+   `.beam` `-spec` is absent/weaker than `erl_bif_types.erl`. (Resolved:
+   argument-dependent return *refinement* like `element(2,{a,b})->b` is
+   the inference layer's job, out of corpus domain.)
+2. **Release-readiness checklist walk (ADR 0005)**, then flip to `ready`.
 
-1. **Bug A -- `rizer-spec` `_` wildcard. DONE.** `first_unbound_var` now
-   accepts `_` (Erlang's anonymous wildcard); unblocks ~10 stdlib modules.
-2. **`rizer-spec-lower` body exposure. DONE.** `LoweredSpecs.type_bodies:
-   Vec<LoweredTypeBody>` surfaces lowered local `-type` bodies for the
-   re-emitting generator.
-3. **Emitter type-reference support. DONE (reviewed).** Opaque refs emit
-   nominal (`ctx.opaque`, no body); transparent refs emit `ctx.user_type`
-   plus a generated whole-corpus `register_stdlib_types(ctx)` body
-   registry (single shared `TypeCtx` pass). Generator now owns the whole
-   `src/generated/` tree (per-module + `types.rs` + `mod.rs`). Validated
-   on `maps` (`iterator/2` local opaque -> nominal; transparent
-   `iterator_order` resolves through `register_stdlib_types`).
-4. **Bug B -- `rizer-erl-ast` binary integer ops in type positions.**
-   `rand` hits `UnknownTypeTag { tag: "-" }` from `1 bsl N`-style range
-   bounds (the *documented* out-of-scope case; only unary-minus folds).
-   Disposition decided during fan-out: const-folder vs defer `rand`.
-5. **Module-set fan-out + overrides + ready flip (Now).** Extend `MODULES`
-   to the full in-scope stdlib/kernel surface; resolve the overrides-scope
-   question (argument-dependent *refinement* is the inference layer's job
-   = out of corpus domain; `erl_bif_types.erl`-sourced overrides apply
-   only where a `.beam` `-spec` is absent/weaker than what OTP's own type
-   table declares). Then flip to `ready` against the release-readiness
-   checklist.
+Then the substrate tier above stays **shaped-now, built-at-wiring**
+(roadmap + design doc 04): faithful unified IR (`rizer-ir`), IR-callgraph,
+inference -- built when a concrete analyzer consumer anchors the design.
 
 After stdlib, the tier above is **shaped-now, built-at-wiring** (roadmap +
 design doc 04): a faithful unified IR (`rizer-ir`), an IR-callgraph
@@ -107,25 +98,28 @@ Excluded by the maintainer: the OTP-29 adoption pass.
 
 ## Last completed
 
-**stdlib emitter type-reference support + shared-ctx generation
-(reviewed).** The `Type -> Rust` emitter now handles `Opaque` / `UserType`
-references, and the generator lowers the whole corpus into one shared
-`TypeCtx` and owns the entire `src/generated/` tree. Opaque refs emit
-`ctx.opaque(tr, args)` nominally (no body); transparent refs emit
-`ctx.user_type(tr, args)` plus a generated public `register_stdlib_types(
-ctx)` that `define_body`-registers every transparent local `-type` body
-across the corpus (TypeRef-keyed, sorted, deterministic). Consumer calls
-it once per ctx; not auto-called per lookup. Prerequisites landed first:
-**Bug A** (`rizer-spec` now accepts the `_` anonymous wildcard type var,
-unblocking ~10 modules) and **`rizer-spec-lower` body exposure**
-(`LoweredSpecs.type_bodies`). Validated by adding `maps`: `iterator/2`
-(local opaque) -> nominal and excluded from the registry; transparent
-`iterator_order` resolves through `register_stdlib_types`. Fresh-eyes
-review fixed two tautological "not bottom" assertions (`any` is top, so
-they could not fail) and doc drift. 11 corpus tests; `check-types-stdlib`
-covers all four generated files; gates green. The handle-based API that
-would make the once-call precondition unforgeable is noted as future
-ergonomics (no consumer yet to anchor it).
+**`rizer-types-stdlib` fanned out to the 35-module stdlib + kernel
+surface (~1.2k builders, reviewed).** The generator resolves each
+module's `.beam` via `code:which/1` (reaching stdlib *and* kernel) and
+lowers the full `MODULES` set into one shared `TypeCtx`. Zero modules
+excluded -- the two prerequisite fixes (`rizer-spec` `_` wildcard;
+`rizer-erl-ast` BigInt-based folding of binary compile-time integer ops,
+which unblocked `rand`'s `1 bsl N` range bounds) cleared the whole
+candidate set. The 320-entry `register_stdlib_types` body registry
+resolves same- and cross-module transparent refs (e.g.
+`file::date_time -> calendar::datetime`); out-of-corpus refs (`sys`,
+`proc_lib`, `erlang`) stay nominal at the declared boundary. Fresh-eyes
+review + a fidelity dig corrected a misconception now captured durably:
+OTP stdlib specs constrain their type variables to `term()` (`reverse/1`
+has `T :: term()`, `map/2` has `A,B :: term()`), so the corpus's
+all-`any()` polymorphic signatures are *faithful to the declared spec*,
+not a collapse -- Dialyzer's precision for these comes from inferred
+success typings (inference's job, not the corpus's). The Bug B fold runs
+on `num_bigint::BigInt` (new single-consumer workspace dep, base64
+precedent) after a review caught an i128 `checked_shl` value-overflow
+that silently produced negative singletons for `1 bsl 127`. 18 corpus
+tests + 70 `rizer-erl-ast` parse tests; `check-types-stdlib` (determinism
+gate) green across all 37 generated files.
 
 <details><summary>rizer-types keystone (shipped ready earlier)</summary>
 
