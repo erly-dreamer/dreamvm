@@ -161,11 +161,13 @@ fn expr_inhabited(expr: &TypeExpr, known: &HashMap<&TypeRef, bool>) -> bool {
         // Nonempty list `[T, ...]`: needs at least one element of type `T`,
         // so inhabited iff `T` is.
         //
-        // Note: `maybe_improper_list` / `nonempty_improper_list` from
-        // `rizer-erl-ast` come through as `List { list_kind: Proper }`
-        // (possibly with a tail element) after parsing. The conservative
-        // treatment (Proper -> always inhabited) is correct there too because
-        // `maybe_improper_list(T, U)` includes the empty list.
+        // Note: `maybe_improper_list` / `nonempty_improper_list` do NOT come
+        // through here -- `rizer-erl-ast` routes them to `TypeExpr::Call`
+        // (preserving the tail type), so they hit the `Call` arm and resolve
+        // via `builtin_inhabited` -> inhabited. That is sound:
+        // `maybe_improper_list` includes the empty list (genuinely inhabited),
+        // and `nonempty_improper_list(none(), _)` is the only imprecise case --
+        // reported inhabited when it is not, a safe false-negative.
         // ------------------------------------------------------------------
         TypeExpr::List {
             element, list_kind, ..
@@ -211,16 +213,13 @@ fn expr_inhabited(expr: &TypeExpr, known: &HashMap<&TypeRef, bool>) -> bool {
                     // Could be a builtin or a locally-declared type.
                     let name_str = name.as_str();
 
-                    // Check whether this name resolves to a locally-declared
-                    // type.  We use the arity (number of args) and the module
-                    // from `known`'s keys.
-                    //
-                    // `known` is keyed on `&TypeRef`.  We need to find a
-                    // TypeRef whose (name, arity) match this call site.  We
-                    // cannot construct a TypeRef from just a name + arity
-                    // here without knowing the module, but all keys in `known`
-                    // share the same module (the SpecDb's module).  So we
-                    // search by name + arity across the map.
+                    // Resolve whether this name is a locally-declared type.
+                    // Every key in `known` shares the SpecDb's single module,
+                    // so a (name, arity) pair uniquely identifies at most one
+                    // local `TypeRef`. We scan by (name, arity) rather than
+                    // reconstructing the `TypeRef`: the type-decl set is small
+                    // and this is a cold validation path, so the linear scan
+                    // is the right shape (no profile justifies a by-name index).
                     let arity = args.len();
                     let local_match = known.iter().find(|(tr, _)| {
                         tr.name().as_str() == name_str && usize::from(tr.arity()) == arity
