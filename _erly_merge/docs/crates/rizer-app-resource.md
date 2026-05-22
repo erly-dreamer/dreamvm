@@ -138,11 +138,6 @@ pub struct App {
     /// (AppName, Version) pairs is deferred.
     pub runtime_dependencies: Vec<String>,
 
-    /// Per-call surface declarations (`api_funs` property),
-    /// if present. Each entry is a `(Name, Arity)` pair.
-    /// Yields an empty `ApiSurface` when the property is absent.
-    pub api_funs: ApiSurface,
-
     /// All other properties not pulled into a typed field. Keys
     /// are atoms, values are arbitrary `rizer_etf::Term` values.
     /// Order is preserved from the source. Vendor-specific keys
@@ -162,13 +157,6 @@ pub struct StartPhase {
     /// Phase arguments passed to `Mod:start_phase/3`.
     pub args: Vec<rizer_etf::Term>,
 }
-
-/// The declared external-call surface from the `api_funs` property.
-/// Wraps `Vec<(Atom, u8)>` with `is_empty`, `len`, `iter`, and
-/// `into_vec` accessors. Constructed via `ApiSurface::new(pairs)`;
-/// `ApiSurface::default()` yields the empty surface. See Open
-/// question 2 for the OTP provenance status.
-pub struct ApiSurface(/* ... */);
 
 /// Application `vsn` slot. Mix-style files use [`Vsn::Literal`];
 /// rebar3 ecosystem files use directive shapes per
@@ -266,11 +254,6 @@ Ok(app.clone())`. Atom quoting follows `rizer_symbols::push_atom_name`.
 ### Must build before ready
 
 (None outstanding.)
-
-`api_funs` now carries a typed `ApiSurface` newtype (shipped).
-The structural intent -- a `[{Name, Arity}]` list naming a stable
-external-call surface -- is captured; OTP provenance is documented
-in Open question 2 below.
 
 ### Deferred (with engineering reason)
 
@@ -391,19 +374,7 @@ input.
    v0.1 carries the declaration verbatim; later analysis (in
    `rizer-hcr-safety` or a static checker) decides whether the
    referenced module exists.
-2. **`api_funs` property provenance.** The property is absent from
-   OTP-29's canonical property catalogue (`lib/kernel/doc/references/
-   app.md` does not list it; no reference appears in `lib/tools/src/`
-   including the xref files or `lib/kernel/src/application_controller.
-   erl`; exhaustive grep of the OTP-29 tree returns nothing). The
-   `xref_parser.erl` file cited in the original scope doc does not
-   exist in OTP-29. The property may have been introduced in a
-   post-29 OTP commit, may originate from a non-OTP ecosystem tool,
-   or may be a draft feature not yet merged. `ApiSurface` preserves
-   the structural shape faithfully; the semantic contract remains
-   unresolved until an upstream OTP commit or RFC surfaces. Cite:
-   OTP-29.0 at `~/github/erlang/otp/`, branch `OTP-29.0`.
-3. **Round-trip stability of comments and whitespace.** The
+2. **Round-trip stability of comments and whitespace.** The
    `render` function emits canonical output; it does not
    preserve source comments or original whitespace. A
    formatter-friendly `render_with_layout` lands when an LSP-
@@ -436,3 +407,18 @@ Three load-bearing decisions:
   handles every atom shape). If round-trip parsing of the
   rendered output fails, that is a parser bug, not a renderer
   bug.
+- **`api_funs`/`ApiSurface` removed (no OTP provenance).** An
+  `api_funs` property was once typed as `ApiSurface(Vec<(Atom,
+  u8)>)`. It was removed: the property is absent from the OTP-29
+  canonical property catalogue (`lib/kernel/doc/references/app.md`),
+  absent from `lib/tools/src/` (including xref files) and
+  `lib/kernel/src/`, and absent from rebar3/relx/diarizer and
+  every repo under `~/github/`. The `xref_parser.erl` file cited
+  in the original scope doc does not exist in OTP-29, indicating
+  the property's typed shape was fabricated. Removed per the
+  no-fabrication and simplicity disciplines. An `api_funs` key
+  in a real `.app` file still round-trips cleanly via `App.other`
+  (the wildcard parse arm routes it there; the key is not in the
+  reserved-key filter so the renderer emits it through the `other`
+  renderer). If a real `api_funs` property surfaces upstream with
+  a citable OTP source, re-add the typed shape then.
