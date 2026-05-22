@@ -7,19 +7,15 @@
 //!
 //! A note on type variables: a `-spec` whose argument / return type is a
 //! `when`-constrained variable (`reverse(List1) -> List2 when List1 ::
-//! [T], ...`) lowers to a [`rizer_types::ParamId`] residue, *not* to the
-//! constraint's substituted body. Substituting the constraint bodies is a
-//! consumer step (the lattice exposes `substitute_params` for it); the
-//! corpus faithfully carries the polymorphic shape the OTP spec declares.
-//! So the concrete-shape assertions below target functions whose return
-//! type is monomorphic (`boolean()`, `non_neg_integer()`, `string()`,
-//! `ok`, a fixed union), and the type-variable behaviour is checked
-//! explicitly via substitution.
-
-use std::collections::HashMap;
+//! [T], List2 :: [T]`) lowers with the constraint *bound* substituted in,
+//! so `reverse/1` carries `[T]` (a proper list) for both arg and return,
+//! linked through the shared element variable `T` (which stays a
+//! polymorphic `Param`). A bare element variable with no concrete
+//! constraint stays a `Param`; the lattice exposes `substitute_params`
+//! for a consumer that wants to monomorphise it further.
 
 use rizer_symbols::{Atom, Mfa};
-use rizer_types::{IntBound, IntRange, ParamId, Type, TypeCtx, is_subtype, substitute_params};
+use rizer_types::{IntBound, IntRange, Type, TypeCtx, is_subtype};
 use rizer_types_stdlib::{build_signature, signature};
 
 fn atom(s: &str) -> Atom {
@@ -159,31 +155,32 @@ fn maps_get_2_and_3_have_expected_arity() {
 // ---- Type-variable (polymorphic) shapes -------------------------------
 
 #[test]
-fn lists_reverse_arg_is_a_type_variable_resolvable_by_substitution() {
-    // -spec reverse(List1) -> List2 when List1 :: [T], List2 :: [T].
-    // The arg lowers to a Param residue (the constrained variable), not
-    // the substituted body. Substituting the param with a concrete list
-    // type yields that list type back.
+fn lists_reverse_carries_substituted_list_bound() {
+    // -spec reverse(List1) -> List2
+    //     when List1 :: [T], List2 :: [T], T :: term().
+    // The constraint bounds are substituted in: arg and return both lower
+    // to a proper list directly (no manual substitute_params step). The
+    // element variable T is itself constrained to term() (== any()), so
+    // each is exactly proper_list(any()) -- list(). The shared T links arg
+    // and return: they are the SAME type.
     let ctx = TypeCtx::new();
     let clause = only_clause(&ctx, &mfa("lists", "reverse", 1));
     assert_eq!(clause.args.len(), 1);
 
     let arg = clause.args[0];
-    // The raw arg is a bare param (an unconstrained-at-lower-time
-    // variable), so before substitution it is NOT yet a concrete list.
-    let int_list = ctx.proper_list(ctx.integer());
+    let list_any = ctx.proper_list(ctx.any());
     assert!(
-        !is_subtype(&ctx, arg, int_list),
-        "the raw param must not already be a concrete list (it is polymorphic)"
+        same(&ctx, arg, list_any),
+        "reverse/1 arg is list() (the substituted [T], T :: term() bound)"
     );
-
-    // Substitute every param in the arg with a concrete [integer()]. The
-    // arg is a single param, so the result is exactly [integer()].
-    let subst = param_subst(&ctx, arg, int_list);
-    let substituted = substitute_params(&ctx, arg, &subst);
     assert!(
-        same(&ctx, substituted, int_list),
-        "substituting the param with [integer()] yields [integer()]"
+        same(&ctx, clause.ret, list_any),
+        "reverse/1 return is list() (the substituted [T] bound)"
+    );
+    // The shared element variable T links arg and return.
+    assert!(
+        same(&ctx, arg, clause.ret),
+        "arg and return share the element variable T -- same type"
     );
 }
 
@@ -192,11 +189,4 @@ fn lists_reverse_arg_is_a_type_variable_resolvable_by_substitution() {
 // Mutual subtyping is lattice set-equality.
 fn same(ctx: &TypeCtx, a: Type, b: Type) -> bool {
     is_subtype(ctx, a, b) && is_subtype(ctx, b, a)
-}
-
-// Map every ParamId(0..=n) that could appear in `t` to `replacement`.
-// The signatures here use at most a couple of params; covering 0..8 is
-// ample for the single-param case under test.
-fn param_subst(_ctx: &TypeCtx, _t: Type, replacement: Type) -> HashMap<ParamId, Type> {
-    (0..8).map(|i| (ParamId(i), replacement)).collect()
 }

@@ -20,7 +20,13 @@ fn a(name: &str) -> Atom {
 fn build_all_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1)],
+            args: vec![
+                ctx.function(
+                    vec![ctx.any()],
+                    ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
+                ),
+                ctx.proper_list(ctx.any()),
+            ],
             ret: ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
         }],
     }
@@ -30,7 +36,13 @@ fn build_all_2(ctx: &TypeCtx) -> Signature {
 fn build_any_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1)],
+            args: vec![
+                ctx.function(
+                    vec![ctx.any()],
+                    ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
+                ),
+                ctx.proper_list(ctx.any()),
+            ],
             ret: ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
         }],
     }
@@ -40,8 +52,8 @@ fn build_any_2(ctx: &TypeCtx) -> Signature {
 fn build_append_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0)],
-            ret: ctx.param(2),
+            args: vec![ctx.proper_list(ctx.proper_list(ctx.any()))],
+            ret: ctx.proper_list(ctx.any()),
         }],
     }
 }
@@ -50,8 +62,8 @@ fn build_append_1(ctx: &TypeCtx) -> Signature {
 fn build_append_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1)],
-            ret: ctx.param(2),
+            args: vec![ctx.proper_list(ctx.any()), ctx.proper_list(ctx.any())],
+            ret: ctx.proper_list(ctx.any()),
         }],
     }
 }
@@ -60,7 +72,18 @@ fn build_append_2(ctx: &TypeCtx) -> Signature {
 fn build_concat_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0)],
+            args: vec![ctx.proper_list(ctx.union(vec![
+                ctx.atom_any(),
+                ctx.int_range(IntRange {
+                    low: IntBound::NegInf,
+                    high: IntBound::PosInf,
+                }),
+                ctx.float(),
+                ctx.proper_list(ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::Value(1114111),
+                })),
+            ]))],
             ret: ctx.proper_list(ctx.int_range(IntRange {
                 low: IntBound::Value(0),
                 high: IntBound::Value(1114111),
@@ -73,8 +96,8 @@ fn build_concat_1(ctx: &TypeCtx) -> Signature {
 fn build_delete_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1)],
-            ret: ctx.param(2),
+            args: vec![ctx.any(), ctx.proper_list(ctx.any())],
+            ret: ctx.proper_list(ctx.any()),
         }],
     }
 }
@@ -83,8 +106,11 @@ fn build_delete_2(ctx: &TypeCtx) -> Signature {
 fn build_droplast_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0)],
-            ret: ctx.param(1),
+            args: vec![ctx.intersection(vec![
+                ctx.negation(ctx.empty_list()),
+                ctx.proper_list(ctx.any()),
+            ])],
+            ret: ctx.proper_list(ctx.any()),
         }],
     }
 }
@@ -93,8 +119,14 @@ fn build_droplast_1(ctx: &TypeCtx) -> Signature {
 fn build_dropwhile_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1)],
-            ret: ctx.param(2),
+            args: vec![
+                ctx.function(
+                    vec![ctx.any()],
+                    ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
+                ),
+                ctx.proper_list(ctx.any()),
+            ],
+            ret: ctx.proper_list(ctx.any()),
         }],
     }
 }
@@ -103,8 +135,14 @@ fn build_dropwhile_2(ctx: &TypeCtx) -> Signature {
 fn build_duplicate_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1)],
-            ret: ctx.param(2),
+            args: vec![
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::PosInf,
+                }),
+                ctx.any(),
+            ],
+            ret: ctx.proper_list(ctx.any()),
         }],
     }
 }
@@ -113,8 +151,14 @@ fn build_duplicate_2(ctx: &TypeCtx) -> Signature {
 fn build_enumerate_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0)],
-            ret: ctx.param(1),
+            args: vec![ctx.proper_list(ctx.any())],
+            ret: ctx.proper_list(ctx.tuple(vec![
+                ctx.int_range(IntRange {
+                    low: IntBound::NegInf,
+                    high: IntBound::PosInf,
+                }),
+                ctx.any(),
+            ])),
         }],
     }
 }
@@ -123,8 +167,20 @@ fn build_enumerate_1(ctx: &TypeCtx) -> Signature {
 fn build_enumerate_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(2), ctx.param(0)],
-            ret: ctx.param(1),
+            args: vec![
+                ctx.int_range(IntRange {
+                    low: IntBound::NegInf,
+                    high: IntBound::PosInf,
+                }),
+                ctx.proper_list(ctx.any()),
+            ],
+            ret: ctx.proper_list(ctx.tuple(vec![
+                ctx.int_range(IntRange {
+                    low: IntBound::NegInf,
+                    high: IntBound::PosInf,
+                }),
+                ctx.any(),
+            ])),
         }],
     }
 }
@@ -133,8 +189,24 @@ fn build_enumerate_2(ctx: &TypeCtx) -> Signature {
 fn build_enumerate_3(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(2), ctx.param(3), ctx.param(0)],
-            ret: ctx.param(1),
+            args: vec![
+                ctx.int_range(IntRange {
+                    low: IntBound::NegInf,
+                    high: IntBound::PosInf,
+                }),
+                ctx.int_range(IntRange {
+                    low: IntBound::NegInf,
+                    high: IntBound::PosInf,
+                }),
+                ctx.proper_list(ctx.any()),
+            ],
+            ret: ctx.proper_list(ctx.tuple(vec![
+                ctx.int_range(IntRange {
+                    low: IntBound::NegInf,
+                    high: IntBound::PosInf,
+                }),
+                ctx.any(),
+            ])),
         }],
     }
 }
@@ -143,8 +215,14 @@ fn build_enumerate_3(ctx: &TypeCtx) -> Signature {
 fn build_filter_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1)],
-            ret: ctx.param(2),
+            args: vec![
+                ctx.function(
+                    vec![ctx.any()],
+                    ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
+                ),
+                ctx.proper_list(ctx.any()),
+            ],
+            ret: ctx.proper_list(ctx.any()),
         }],
     }
 }
@@ -153,8 +231,18 @@ fn build_filter_2(ctx: &TypeCtx) -> Signature {
 fn build_filtermap_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1)],
-            ret: ctx.param(2),
+            args: vec![
+                ctx.function(
+                    vec![ctx.any()],
+                    ctx.union(vec![
+                        ctx.atom_lit(a("false")),
+                        ctx.atom_lit(a("true")),
+                        ctx.tuple(vec![ctx.atom_lit(a("true")), ctx.any()]),
+                    ]),
+                ),
+                ctx.proper_list(ctx.any()),
+            ],
+            ret: ctx.proper_list(ctx.any()),
         }],
     }
 }
@@ -163,7 +251,7 @@ fn build_filtermap_2(ctx: &TypeCtx) -> Signature {
 fn build_flatlength_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0)],
+            args: vec![ctx.proper_list(ctx.any())],
             ret: ctx.int_range(IntRange {
                 low: IntBound::Value(0),
                 high: IntBound::PosInf,
@@ -176,8 +264,11 @@ fn build_flatlength_1(ctx: &TypeCtx) -> Signature {
 fn build_flatmap_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1)],
-            ret: ctx.param(2),
+            args: vec![
+                ctx.function(vec![ctx.any()], ctx.proper_list(ctx.any())),
+                ctx.proper_list(ctx.any()),
+            ],
+            ret: ctx.proper_list(ctx.any()),
         }],
     }
 }
@@ -186,8 +277,8 @@ fn build_flatmap_2(ctx: &TypeCtx) -> Signature {
 fn build_flatten_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0)],
-            ret: ctx.param(1),
+            args: vec![ctx.proper_list(ctx.any())],
+            ret: ctx.proper_list(ctx.any()),
         }],
     }
 }
@@ -196,8 +287,8 @@ fn build_flatten_1(ctx: &TypeCtx) -> Signature {
 fn build_flatten_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1)],
-            ret: ctx.param(2),
+            args: vec![ctx.proper_list(ctx.any()), ctx.proper_list(ctx.any())],
+            ret: ctx.proper_list(ctx.any()),
         }],
     }
 }
@@ -206,8 +297,12 @@ fn build_flatten_2(ctx: &TypeCtx) -> Signature {
 fn build_foldl_3(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1), ctx.param(5)],
-            ret: ctx.param(2),
+            args: vec![
+                ctx.function(vec![ctx.any(), ctx.any()], ctx.any()),
+                ctx.any(),
+                ctx.proper_list(ctx.any()),
+            ],
+            ret: ctx.any(),
         }],
     }
 }
@@ -216,8 +311,12 @@ fn build_foldl_3(ctx: &TypeCtx) -> Signature {
 fn build_foldr_3(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1), ctx.param(5)],
-            ret: ctx.param(2),
+            args: vec![
+                ctx.function(vec![ctx.any(), ctx.any()], ctx.any()),
+                ctx.any(),
+                ctx.proper_list(ctx.any()),
+            ],
+            ret: ctx.any(),
         }],
     }
 }
@@ -226,7 +325,10 @@ fn build_foldr_3(ctx: &TypeCtx) -> Signature {
 fn build_foreach_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1)],
+            args: vec![
+                ctx.function(vec![ctx.any()], ctx.any()),
+                ctx.proper_list(ctx.any()),
+            ],
             ret: ctx.atom_lit(a("ok")),
         }],
     }
@@ -236,8 +338,8 @@ fn build_foreach_2(ctx: &TypeCtx) -> Signature {
 fn build_join_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1)],
-            ret: ctx.param(2),
+            args: vec![ctx.any(), ctx.proper_list(ctx.any())],
+            ret: ctx.proper_list(ctx.any()),
         }],
     }
 }
@@ -246,8 +348,15 @@ fn build_join_2(ctx: &TypeCtx) -> Signature {
 fn build_keydelete_3(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1), ctx.param(2)],
-            ret: ctx.param(3),
+            args: vec![
+                ctx.any(),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(1),
+                    high: IntBound::PosInf,
+                }),
+                ctx.proper_list(ctx.tuple_any()),
+            ],
+            ret: ctx.proper_list(ctx.tuple_any()),
         }],
     }
 }
@@ -256,8 +365,15 @@ fn build_keydelete_3(ctx: &TypeCtx) -> Signature {
 fn build_keyfind_3(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1), ctx.param(2)],
-            ret: ctx.union(vec![ctx.atom_lit(a("false")), ctx.param(3)]),
+            args: vec![
+                ctx.any(),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(1),
+                    high: IntBound::PosInf,
+                }),
+                ctx.proper_list(ctx.tuple_any()),
+            ],
+            ret: ctx.union(vec![ctx.atom_lit(a("false")), ctx.tuple_any()]),
         }],
     }
 }
@@ -266,8 +382,15 @@ fn build_keyfind_3(ctx: &TypeCtx) -> Signature {
 fn build_keymap_3(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1), ctx.param(2)],
-            ret: ctx.param(3),
+            args: vec![
+                ctx.function(vec![ctx.any()], ctx.any()),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(1),
+                    high: IntBound::PosInf,
+                }),
+                ctx.proper_list(ctx.tuple_any()),
+            ],
+            ret: ctx.proper_list(ctx.tuple_any()),
         }],
     }
 }
@@ -276,7 +399,14 @@ fn build_keymap_3(ctx: &TypeCtx) -> Signature {
 fn build_keymember_3(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1), ctx.param(2)],
+            args: vec![
+                ctx.any(),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(1),
+                    high: IntBound::PosInf,
+                }),
+                ctx.proper_list(ctx.tuple_any()),
+            ],
             ret: ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
         }],
     }
@@ -286,8 +416,15 @@ fn build_keymember_3(ctx: &TypeCtx) -> Signature {
 fn build_keymerge_3(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1), ctx.param(2)],
-            ret: ctx.param(3),
+            args: vec![
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(1),
+                    high: IntBound::PosInf,
+                }),
+                ctx.proper_list(ctx.tuple_any()),
+                ctx.proper_list(ctx.tuple_any()),
+            ],
+            ret: ctx.proper_list(ctx.tuple_any()),
         }],
     }
 }
@@ -296,8 +433,16 @@ fn build_keymerge_3(ctx: &TypeCtx) -> Signature {
 fn build_keyreplace_4(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1), ctx.param(2), ctx.param(4)],
-            ret: ctx.param(3),
+            args: vec![
+                ctx.any(),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(1),
+                    high: IntBound::PosInf,
+                }),
+                ctx.proper_list(ctx.tuple_any()),
+                ctx.tuple_any(),
+            ],
+            ret: ctx.proper_list(ctx.tuple_any()),
         }],
     }
 }
@@ -306,10 +451,17 @@ fn build_keyreplace_4(ctx: &TypeCtx) -> Signature {
 fn build_keysearch_3(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1), ctx.param(2)],
+            args: vec![
+                ctx.any(),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(1),
+                    high: IntBound::PosInf,
+                }),
+                ctx.proper_list(ctx.tuple_any()),
+            ],
             ret: ctx.union(vec![
                 ctx.atom_lit(a("false")),
-                ctx.tuple(vec![ctx.atom_lit(a("value")), ctx.param(3)]),
+                ctx.tuple(vec![ctx.atom_lit(a("value")), ctx.tuple_any()]),
             ]),
         }],
     }
@@ -319,8 +471,14 @@ fn build_keysearch_3(ctx: &TypeCtx) -> Signature {
 fn build_keysort_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1)],
-            ret: ctx.param(2),
+            args: vec![
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(1),
+                    high: IntBound::PosInf,
+                }),
+                ctx.proper_list(ctx.tuple_any()),
+            ],
+            ret: ctx.proper_list(ctx.tuple_any()),
         }],
     }
 }
@@ -329,8 +487,19 @@ fn build_keysort_2(ctx: &TypeCtx) -> Signature {
 fn build_keystore_4(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1), ctx.param(2), ctx.param(4)],
-            ret: ctx.param(3),
+            args: vec![
+                ctx.any(),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(1),
+                    high: IntBound::PosInf,
+                }),
+                ctx.proper_list(ctx.tuple_any()),
+                ctx.tuple_any(),
+            ],
+            ret: ctx.intersection(vec![
+                ctx.negation(ctx.empty_list()),
+                ctx.proper_list(ctx.tuple_any()),
+            ]),
         }],
     }
 }
@@ -339,10 +508,21 @@ fn build_keystore_4(ctx: &TypeCtx) -> Signature {
 fn build_keytake_3(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1), ctx.param(2)],
+            args: vec![
+                ctx.any(),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(1),
+                    high: IntBound::PosInf,
+                }),
+                ctx.proper_list(ctx.tuple_any()),
+            ],
             ret: ctx.union(vec![
                 ctx.atom_lit(a("false")),
-                ctx.tuple(vec![ctx.atom_lit(a("value")), ctx.param(4), ctx.param(3)]),
+                ctx.tuple(vec![
+                    ctx.atom_lit(a("value")),
+                    ctx.tuple_any(),
+                    ctx.proper_list(ctx.tuple_any()),
+                ]),
             ]),
         }],
     }
@@ -352,8 +532,11 @@ fn build_keytake_3(ctx: &TypeCtx) -> Signature {
 fn build_last_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0)],
-            ret: ctx.param(1),
+            args: vec![ctx.intersection(vec![
+                ctx.negation(ctx.empty_list()),
+                ctx.proper_list(ctx.any()),
+            ])],
+            ret: ctx.any(),
         }],
     }
 }
@@ -362,8 +545,11 @@ fn build_last_1(ctx: &TypeCtx) -> Signature {
 fn build_map_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1)],
-            ret: ctx.param(2),
+            args: vec![
+                ctx.function(vec![ctx.any()], ctx.any()),
+                ctx.proper_list(ctx.any()),
+            ],
+            ret: ctx.proper_list(ctx.any()),
         }],
     }
 }
@@ -372,8 +558,15 @@ fn build_map_2(ctx: &TypeCtx) -> Signature {
 fn build_mapfoldl_3(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1), ctx.param(5)],
-            ret: ctx.tuple(vec![ctx.param(6), ctx.param(2)]),
+            args: vec![
+                ctx.function(
+                    vec![ctx.any(), ctx.any()],
+                    ctx.tuple(vec![ctx.any(), ctx.any()]),
+                ),
+                ctx.any(),
+                ctx.proper_list(ctx.any()),
+            ],
+            ret: ctx.tuple(vec![ctx.proper_list(ctx.any()), ctx.any()]),
         }],
     }
 }
@@ -382,8 +575,15 @@ fn build_mapfoldl_3(ctx: &TypeCtx) -> Signature {
 fn build_mapfoldr_3(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1), ctx.param(5)],
-            ret: ctx.tuple(vec![ctx.param(6), ctx.param(2)]),
+            args: vec![
+                ctx.function(
+                    vec![ctx.any(), ctx.any()],
+                    ctx.tuple(vec![ctx.any(), ctx.any()]),
+                ),
+                ctx.any(),
+                ctx.proper_list(ctx.any()),
+            ],
+            ret: ctx.tuple(vec![ctx.proper_list(ctx.any()), ctx.any()]),
         }],
     }
 }
@@ -392,8 +592,11 @@ fn build_mapfoldr_3(ctx: &TypeCtx) -> Signature {
 fn build_max_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0)],
-            ret: ctx.param(1),
+            args: vec![ctx.intersection(vec![
+                ctx.negation(ctx.empty_list()),
+                ctx.proper_list(ctx.any()),
+            ])],
+            ret: ctx.any(),
         }],
     }
 }
@@ -402,7 +605,7 @@ fn build_max_1(ctx: &TypeCtx) -> Signature {
 fn build_member_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1)],
+            args: vec![ctx.any(), ctx.proper_list(ctx.any())],
             ret: ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
         }],
     }
@@ -412,8 +615,8 @@ fn build_member_2(ctx: &TypeCtx) -> Signature {
 fn build_merge_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0)],
-            ret: ctx.param(2),
+            args: vec![ctx.proper_list(ctx.proper_list(ctx.any()))],
+            ret: ctx.proper_list(ctx.any()),
         }],
     }
 }
@@ -422,8 +625,8 @@ fn build_merge_1(ctx: &TypeCtx) -> Signature {
 fn build_merge_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1)],
-            ret: ctx.param(2),
+            args: vec![ctx.proper_list(ctx.any()), ctx.proper_list(ctx.any())],
+            ret: ctx.proper_list(ctx.any()),
         }],
     }
 }
@@ -432,8 +635,15 @@ fn build_merge_2(ctx: &TypeCtx) -> Signature {
 fn build_merge_3(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1), ctx.param(2)],
-            ret: ctx.param(3),
+            args: vec![
+                ctx.function(
+                    vec![ctx.any(), ctx.any()],
+                    ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
+                ),
+                ctx.proper_list(ctx.any()),
+                ctx.proper_list(ctx.any()),
+            ],
+            ret: ctx.proper_list(ctx.any()),
         }],
     }
 }
@@ -442,8 +652,12 @@ fn build_merge_3(ctx: &TypeCtx) -> Signature {
 fn build_merge3_3(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1), ctx.param(2)],
-            ret: ctx.param(3),
+            args: vec![
+                ctx.proper_list(ctx.any()),
+                ctx.proper_list(ctx.any()),
+                ctx.proper_list(ctx.any()),
+            ],
+            ret: ctx.proper_list(ctx.any()),
         }],
     }
 }
@@ -452,8 +666,11 @@ fn build_merge3_3(ctx: &TypeCtx) -> Signature {
 fn build_min_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0)],
-            ret: ctx.param(1),
+            args: vec![ctx.intersection(vec![
+                ctx.negation(ctx.empty_list()),
+                ctx.proper_list(ctx.any()),
+            ])],
+            ret: ctx.any(),
         }],
     }
 }
@@ -462,8 +679,17 @@ fn build_min_1(ctx: &TypeCtx) -> Signature {
 fn build_nth_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1)],
-            ret: ctx.param(2),
+            args: vec![
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(1),
+                    high: IntBound::PosInf,
+                }),
+                ctx.intersection(vec![
+                    ctx.negation(ctx.empty_list()),
+                    ctx.proper_list(ctx.any()),
+                ]),
+            ],
+            ret: ctx.any(),
         }],
     }
 }
@@ -472,8 +698,17 @@ fn build_nth_2(ctx: &TypeCtx) -> Signature {
 fn build_nthtail_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1)],
-            ret: ctx.param(2),
+            args: vec![
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::PosInf,
+                }),
+                ctx.intersection(vec![
+                    ctx.negation(ctx.empty_list()),
+                    ctx.proper_list(ctx.any()),
+                ]),
+            ],
+            ret: ctx.proper_list(ctx.any()),
         }],
     }
 }
@@ -482,8 +717,14 @@ fn build_nthtail_2(ctx: &TypeCtx) -> Signature {
 fn build_partition_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1)],
-            ret: ctx.tuple(vec![ctx.param(2), ctx.param(3)]),
+            args: vec![
+                ctx.function(
+                    vec![ctx.any()],
+                    ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
+                ),
+                ctx.proper_list(ctx.any()),
+            ],
+            ret: ctx.tuple(vec![ctx.proper_list(ctx.any()), ctx.proper_list(ctx.any())]),
         }],
     }
 }
@@ -492,7 +733,7 @@ fn build_partition_2(ctx: &TypeCtx) -> Signature {
 fn build_prefix_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1)],
+            args: vec![ctx.proper_list(ctx.any()), ctx.proper_list(ctx.any())],
             ret: ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
         }],
     }
@@ -502,8 +743,8 @@ fn build_prefix_2(ctx: &TypeCtx) -> Signature {
 fn build_reverse_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0)],
-            ret: ctx.param(1),
+            args: vec![ctx.proper_list(ctx.any())],
+            ret: ctx.proper_list(ctx.any()),
         }],
     }
 }
@@ -512,8 +753,8 @@ fn build_reverse_1(ctx: &TypeCtx) -> Signature {
 fn build_reverse_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1)],
-            ret: ctx.param(2),
+            args: vec![ctx.proper_list(ctx.any()), ctx.any()],
+            ret: ctx.proper_list(ctx.any()),
         }],
     }
 }
@@ -527,10 +768,10 @@ fn build_rkeymerge_3(ctx: &TypeCtx) -> Signature {
                     low: IntBound::Value(1),
                     high: IntBound::PosInf,
                 }),
-                ctx.proper_list(ctx.param(0)),
-                ctx.proper_list(ctx.param(1)),
+                ctx.proper_list(ctx.tuple_any()),
+                ctx.proper_list(ctx.tuple_any()),
             ],
-            ret: ctx.proper_list(ctx.param(2)),
+            ret: ctx.proper_list(ctx.tuple_any()),
         }],
     }
 }
@@ -585,10 +826,10 @@ fn build_rukeymerge_3(ctx: &TypeCtx) -> Signature {
                     low: IntBound::Value(1),
                     high: IntBound::PosInf,
                 }),
-                ctx.proper_list(ctx.param(0)),
-                ctx.proper_list(ctx.param(1)),
+                ctx.proper_list(ctx.tuple_any()),
+                ctx.proper_list(ctx.tuple_any()),
             ],
-            ret: ctx.proper_list(ctx.union(vec![ctx.param(0), ctx.param(1)])),
+            ret: ctx.proper_list(ctx.tuple_any()),
         }],
     }
 }
@@ -638,10 +879,16 @@ fn build_rumerge3_3(ctx: &TypeCtx) -> Signature {
 fn build_search_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1)],
+            args: vec![
+                ctx.function(
+                    vec![ctx.param(3)],
+                    ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
+                ),
+                ctx.proper_list(ctx.param(3)),
+            ],
             ret: ctx.union(vec![
                 ctx.atom_lit(a("false")),
-                ctx.tuple(vec![ctx.atom_lit(a("value")), ctx.param(2)]),
+                ctx.tuple(vec![ctx.atom_lit(a("value")), ctx.param(3)]),
             ]),
         }],
     }
@@ -651,8 +898,20 @@ fn build_search_2(ctx: &TypeCtx) -> Signature {
 fn build_seq_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1)],
-            ret: ctx.param(2),
+            args: vec![
+                ctx.int_range(IntRange {
+                    low: IntBound::NegInf,
+                    high: IntBound::PosInf,
+                }),
+                ctx.int_range(IntRange {
+                    low: IntBound::NegInf,
+                    high: IntBound::PosInf,
+                }),
+            ],
+            ret: ctx.proper_list(ctx.int_range(IntRange {
+                low: IntBound::NegInf,
+                high: IntBound::PosInf,
+            })),
         }],
     }
 }
@@ -661,8 +920,24 @@ fn build_seq_2(ctx: &TypeCtx) -> Signature {
 fn build_seq_3(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1), ctx.param(2)],
-            ret: ctx.param(3),
+            args: vec![
+                ctx.int_range(IntRange {
+                    low: IntBound::NegInf,
+                    high: IntBound::PosInf,
+                }),
+                ctx.int_range(IntRange {
+                    low: IntBound::NegInf,
+                    high: IntBound::PosInf,
+                }),
+                ctx.int_range(IntRange {
+                    low: IntBound::NegInf,
+                    high: IntBound::PosInf,
+                }),
+            ],
+            ret: ctx.proper_list(ctx.int_range(IntRange {
+                low: IntBound::NegInf,
+                high: IntBound::PosInf,
+            })),
         }],
     }
 }
@@ -671,8 +946,8 @@ fn build_seq_3(ctx: &TypeCtx) -> Signature {
 fn build_sort_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0)],
-            ret: ctx.param(1),
+            args: vec![ctx.proper_list(ctx.any())],
+            ret: ctx.proper_list(ctx.any()),
         }],
     }
 }
@@ -681,8 +956,14 @@ fn build_sort_1(ctx: &TypeCtx) -> Signature {
 fn build_sort_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1)],
-            ret: ctx.param(2),
+            args: vec![
+                ctx.function(
+                    vec![ctx.any(), ctx.any()],
+                    ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
+                ),
+                ctx.proper_list(ctx.any()),
+            ],
+            ret: ctx.proper_list(ctx.any()),
         }],
     }
 }
@@ -691,8 +972,14 @@ fn build_sort_2(ctx: &TypeCtx) -> Signature {
 fn build_split_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1)],
-            ret: ctx.tuple(vec![ctx.param(2), ctx.param(3)]),
+            args: vec![
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::PosInf,
+                }),
+                ctx.proper_list(ctx.any()),
+            ],
+            ret: ctx.tuple(vec![ctx.proper_list(ctx.any()), ctx.proper_list(ctx.any())]),
         }],
     }
 }
@@ -701,8 +988,14 @@ fn build_split_2(ctx: &TypeCtx) -> Signature {
 fn build_splitwith_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1)],
-            ret: ctx.tuple(vec![ctx.param(2), ctx.param(3)]),
+            args: vec![
+                ctx.function(
+                    vec![ctx.any()],
+                    ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
+                ),
+                ctx.proper_list(ctx.any()),
+            ],
+            ret: ctx.tuple(vec![ctx.proper_list(ctx.any()), ctx.proper_list(ctx.any())]),
         }],
     }
 }
@@ -711,8 +1004,14 @@ fn build_splitwith_2(ctx: &TypeCtx) -> Signature {
 fn build_sublist_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(2)],
-            ret: ctx.param(1),
+            args: vec![
+                ctx.proper_list(ctx.any()),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::PosInf,
+                }),
+            ],
+            ret: ctx.proper_list(ctx.any()),
         }],
     }
 }
@@ -721,8 +1020,18 @@ fn build_sublist_2(ctx: &TypeCtx) -> Signature {
 fn build_sublist_3(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(2), ctx.param(3)],
-            ret: ctx.param(1),
+            args: vec![
+                ctx.proper_list(ctx.any()),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(1),
+                    high: IntBound::PosInf,
+                }),
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(0),
+                    high: IntBound::PosInf,
+                }),
+            ],
+            ret: ctx.proper_list(ctx.any()),
         }],
     }
 }
@@ -731,8 +1040,8 @@ fn build_sublist_3(ctx: &TypeCtx) -> Signature {
 fn build_subtract_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1)],
-            ret: ctx.param(2),
+            args: vec![ctx.proper_list(ctx.any()), ctx.proper_list(ctx.any())],
+            ret: ctx.proper_list(ctx.any()),
         }],
     }
 }
@@ -741,7 +1050,7 @@ fn build_subtract_2(ctx: &TypeCtx) -> Signature {
 fn build_suffix_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1)],
+            args: vec![ctx.proper_list(ctx.any()), ctx.proper_list(ctx.any())],
             ret: ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
         }],
     }
@@ -751,7 +1060,13 @@ fn build_suffix_2(ctx: &TypeCtx) -> Signature {
 fn build_sum_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0)],
+            args: vec![ctx.proper_list(ctx.union(vec![
+                ctx.int_range(IntRange {
+                    low: IntBound::NegInf,
+                    high: IntBound::PosInf,
+                }),
+                ctx.float(),
+            ]))],
             ret: ctx.union(vec![
                 ctx.int_range(IntRange {
                     low: IntBound::NegInf,
@@ -767,8 +1082,14 @@ fn build_sum_1(ctx: &TypeCtx) -> Signature {
 fn build_takewhile_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1)],
-            ret: ctx.param(2),
+            args: vec![
+                ctx.function(
+                    vec![ctx.any()],
+                    ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
+                ),
+                ctx.proper_list(ctx.any()),
+            ],
+            ret: ctx.proper_list(ctx.any()),
         }],
     }
 }
@@ -777,8 +1098,15 @@ fn build_takewhile_2(ctx: &TypeCtx) -> Signature {
 fn build_ukeymerge_3(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1), ctx.param(2)],
-            ret: ctx.param(3),
+            args: vec![
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(1),
+                    high: IntBound::PosInf,
+                }),
+                ctx.proper_list(ctx.tuple_any()),
+                ctx.proper_list(ctx.tuple_any()),
+            ],
+            ret: ctx.proper_list(ctx.tuple_any()),
         }],
     }
 }
@@ -787,8 +1115,14 @@ fn build_ukeymerge_3(ctx: &TypeCtx) -> Signature {
 fn build_ukeysort_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1)],
-            ret: ctx.param(2),
+            args: vec![
+                ctx.int_range(IntRange {
+                    low: IntBound::Value(1),
+                    high: IntBound::PosInf,
+                }),
+                ctx.proper_list(ctx.tuple_any()),
+            ],
+            ret: ctx.proper_list(ctx.tuple_any()),
         }],
     }
 }
@@ -797,8 +1131,8 @@ fn build_ukeysort_2(ctx: &TypeCtx) -> Signature {
 fn build_umerge_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0)],
-            ret: ctx.param(2),
+            args: vec![ctx.proper_list(ctx.proper_list(ctx.any()))],
+            ret: ctx.proper_list(ctx.any()),
         }],
     }
 }
@@ -807,8 +1141,8 @@ fn build_umerge_1(ctx: &TypeCtx) -> Signature {
 fn build_umerge_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1)],
-            ret: ctx.param(2),
+            args: vec![ctx.proper_list(ctx.any()), ctx.proper_list(ctx.any())],
+            ret: ctx.proper_list(ctx.any()),
         }],
     }
 }
@@ -817,8 +1151,15 @@ fn build_umerge_2(ctx: &TypeCtx) -> Signature {
 fn build_umerge_3(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1), ctx.param(2)],
-            ret: ctx.param(3),
+            args: vec![
+                ctx.function(
+                    vec![ctx.any(), ctx.any()],
+                    ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
+                ),
+                ctx.proper_list(ctx.any()),
+                ctx.proper_list(ctx.any()),
+            ],
+            ret: ctx.proper_list(ctx.any()),
         }],
     }
 }
@@ -827,8 +1168,12 @@ fn build_umerge_3(ctx: &TypeCtx) -> Signature {
 fn build_umerge3_3(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1), ctx.param(2)],
-            ret: ctx.param(3),
+            args: vec![
+                ctx.proper_list(ctx.any()),
+                ctx.proper_list(ctx.any()),
+                ctx.proper_list(ctx.any()),
+            ],
+            ret: ctx.proper_list(ctx.any()),
         }],
     }
 }
@@ -837,8 +1182,8 @@ fn build_umerge3_3(ctx: &TypeCtx) -> Signature {
 fn build_uniq_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0)],
-            ret: ctx.param(1),
+            args: vec![ctx.proper_list(ctx.any())],
+            ret: ctx.proper_list(ctx.any()),
         }],
     }
 }
@@ -847,8 +1192,11 @@ fn build_uniq_1(ctx: &TypeCtx) -> Signature {
 fn build_uniq_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1)],
-            ret: ctx.param(2),
+            args: vec![
+                ctx.function(vec![ctx.any()], ctx.any()),
+                ctx.proper_list(ctx.any()),
+            ],
+            ret: ctx.proper_list(ctx.any()),
         }],
     }
 }
@@ -857,8 +1205,8 @@ fn build_uniq_2(ctx: &TypeCtx) -> Signature {
 fn build_unzip_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0)],
-            ret: ctx.tuple(vec![ctx.param(1), ctx.param(2)]),
+            args: vec![ctx.proper_list(ctx.tuple(vec![ctx.any(), ctx.any()]))],
+            ret: ctx.tuple(vec![ctx.proper_list(ctx.any()), ctx.proper_list(ctx.any())]),
         }],
     }
 }
@@ -867,8 +1215,12 @@ fn build_unzip_1(ctx: &TypeCtx) -> Signature {
 fn build_unzip3_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0)],
-            ret: ctx.tuple(vec![ctx.param(1), ctx.param(2), ctx.param(3)]),
+            args: vec![ctx.proper_list(ctx.tuple(vec![ctx.any(), ctx.any(), ctx.any()]))],
+            ret: ctx.tuple(vec![
+                ctx.proper_list(ctx.any()),
+                ctx.proper_list(ctx.any()),
+                ctx.proper_list(ctx.any()),
+            ]),
         }],
     }
 }
@@ -877,8 +1229,8 @@ fn build_unzip3_1(ctx: &TypeCtx) -> Signature {
 fn build_usort_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0)],
-            ret: ctx.param(1),
+            args: vec![ctx.proper_list(ctx.any())],
+            ret: ctx.proper_list(ctx.any()),
         }],
     }
 }
@@ -887,8 +1239,14 @@ fn build_usort_1(ctx: &TypeCtx) -> Signature {
 fn build_usort_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1)],
-            ret: ctx.param(2),
+            args: vec![
+                ctx.function(
+                    vec![ctx.any(), ctx.any()],
+                    ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
+                ),
+                ctx.proper_list(ctx.any()),
+            ],
+            ret: ctx.proper_list(ctx.any()),
         }],
     }
 }
@@ -917,8 +1275,8 @@ fn build_zf_2(ctx: &TypeCtx) -> Signature {
 fn build_zip_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1)],
-            ret: ctx.param(2),
+            args: vec![ctx.proper_list(ctx.any()), ctx.proper_list(ctx.any())],
+            ret: ctx.proper_list(ctx.tuple(vec![ctx.any(), ctx.any()])),
         }],
     }
 }
@@ -927,8 +1285,19 @@ fn build_zip_2(ctx: &TypeCtx) -> Signature {
 fn build_zip_3(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1), ctx.param(5)],
-            ret: ctx.param(2),
+            args: vec![
+                ctx.proper_list(ctx.any()),
+                ctx.proper_list(ctx.any()),
+                ctx.union(vec![
+                    ctx.atom_lit(a("fail")),
+                    ctx.atom_lit(a("trim")),
+                    ctx.tuple(vec![
+                        ctx.atom_lit(a("pad")),
+                        ctx.tuple(vec![ctx.any(), ctx.any()]),
+                    ]),
+                ]),
+            ],
+            ret: ctx.proper_list(ctx.tuple(vec![ctx.any(), ctx.any()])),
         }],
     }
 }
@@ -937,8 +1306,12 @@ fn build_zip_3(ctx: &TypeCtx) -> Signature {
 fn build_zip3_3(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1), ctx.param(2)],
-            ret: ctx.param(3),
+            args: vec![
+                ctx.proper_list(ctx.any()),
+                ctx.proper_list(ctx.any()),
+                ctx.proper_list(ctx.any()),
+            ],
+            ret: ctx.proper_list(ctx.tuple(vec![ctx.any(), ctx.any(), ctx.any()])),
         }],
     }
 }
@@ -947,8 +1320,20 @@ fn build_zip3_3(ctx: &TypeCtx) -> Signature {
 fn build_zip3_4(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1), ctx.param(2), ctx.param(7)],
-            ret: ctx.param(3),
+            args: vec![
+                ctx.proper_list(ctx.any()),
+                ctx.proper_list(ctx.any()),
+                ctx.proper_list(ctx.any()),
+                ctx.union(vec![
+                    ctx.atom_lit(a("fail")),
+                    ctx.atom_lit(a("trim")),
+                    ctx.tuple(vec![
+                        ctx.atom_lit(a("pad")),
+                        ctx.tuple(vec![ctx.any(), ctx.any(), ctx.any()]),
+                    ]),
+                ]),
+            ],
+            ret: ctx.proper_list(ctx.tuple(vec![ctx.any(), ctx.any(), ctx.any()])),
         }],
     }
 }
@@ -957,8 +1342,12 @@ fn build_zip3_4(ctx: &TypeCtx) -> Signature {
 fn build_zipwith_3(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1), ctx.param(2)],
-            ret: ctx.param(3),
+            args: vec![
+                ctx.function(vec![ctx.any(), ctx.any()], ctx.any()),
+                ctx.proper_list(ctx.any()),
+                ctx.proper_list(ctx.any()),
+            ],
+            ret: ctx.proper_list(ctx.any()),
         }],
     }
 }
@@ -967,8 +1356,20 @@ fn build_zipwith_3(ctx: &TypeCtx) -> Signature {
 fn build_zipwith_4(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1), ctx.param(2), ctx.param(6)],
-            ret: ctx.param(3),
+            args: vec![
+                ctx.function(vec![ctx.any(), ctx.any()], ctx.any()),
+                ctx.proper_list(ctx.any()),
+                ctx.proper_list(ctx.any()),
+                ctx.union(vec![
+                    ctx.atom_lit(a("fail")),
+                    ctx.atom_lit(a("trim")),
+                    ctx.tuple(vec![
+                        ctx.atom_lit(a("pad")),
+                        ctx.tuple(vec![ctx.any(), ctx.any()]),
+                    ]),
+                ]),
+            ],
+            ret: ctx.proper_list(ctx.any()),
         }],
     }
 }
@@ -977,8 +1378,13 @@ fn build_zipwith_4(ctx: &TypeCtx) -> Signature {
 fn build_zipwith3_4(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.param(0), ctx.param(1), ctx.param(2), ctx.param(3)],
-            ret: ctx.param(4),
+            args: vec![
+                ctx.function(vec![ctx.any(), ctx.any(), ctx.any()], ctx.any()),
+                ctx.proper_list(ctx.any()),
+                ctx.proper_list(ctx.any()),
+                ctx.proper_list(ctx.any()),
+            ],
+            ret: ctx.proper_list(ctx.any()),
         }],
     }
 }
@@ -988,13 +1394,20 @@ fn build_zipwith3_5(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![
-                ctx.param(0),
-                ctx.param(1),
-                ctx.param(2),
-                ctx.param(3),
-                ctx.param(8),
+                ctx.function(vec![ctx.any(), ctx.any(), ctx.any()], ctx.any()),
+                ctx.proper_list(ctx.any()),
+                ctx.proper_list(ctx.any()),
+                ctx.proper_list(ctx.any()),
+                ctx.union(vec![
+                    ctx.atom_lit(a("fail")),
+                    ctx.atom_lit(a("trim")),
+                    ctx.tuple(vec![
+                        ctx.atom_lit(a("pad")),
+                        ctx.tuple(vec![ctx.any(), ctx.any(), ctx.any()]),
+                    ]),
+                ]),
             ],
-            ret: ctx.param(4),
+            ret: ctx.proper_list(ctx.any()),
         }],
     }
 }
