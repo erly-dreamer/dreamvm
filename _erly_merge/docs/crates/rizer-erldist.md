@@ -1510,18 +1510,31 @@ rather than kept for history.
     encoder work until it lands: a hand-asserted OTP-byte test
     pinning the exact wire shape, not just a round-trip.
 
-11. **`AltactSigSend` (op 37) encode-direction oracle scenarios**
-    (deferred; gates the encode-direction oracle work in Q10).
-    `AltactSigSend` decode is real-OTP-validated via
-    `rizer-node`'s realotp suite -- every `rpc:call` reply from
-    an OTP-28+ peer arrives as op 37. The encode-direction
-    oracle scenario requires the probe to drive OTP to *emit*
-    op 37 by initiating a `$gen_call` with an alias `From`
-    (so OTP routes the reply via `ALTACT_SIG_SEND` rather than
-    `ALIAS_SEND`), which in turn needs Pid/Ref canonicalisation
-    on the encode side -- the same infrastructure Q10 builds.
-    These scenarios land alongside the encode-direction oracle
-    work; they are not blocked on a named consumer.
+11. **`AltactSigSend` (op 37) committed-fixture oracle scenario:
+    deferred with engineering reason.** Op-37 is validated in
+    *both* directions already: encode by six round-trip unit tests
+    in `connection_unit.rs` (every target variant -- Pid, Alias,
+    Name, Exit, Prio, plus the both-alias-and-name BadFrame guard)
+    *plus* live acceptance (a `rizer`-emitted op-37 reply is
+    accepted by a live OTP peer in `rizer-node`'s realotp suite);
+    decode by the same round-trips *plus* a live differential --
+    `rizer-node`'s `start_rpc_drives_node_hosted_call` drives a real
+    `erlang:node/0` RPC against an OTP-28 peer whose reply arrives
+    as op 37, which `rizer` decodes and split-routes. What is *not*
+    present is a committed `erldist_oracle.toml` capture of OTP
+    emitting op 37 (reproducible without a live node). Adding it
+    requires the hand-coded acceptor probe to induce OTP to *emit*
+    op 37 by sending OTP a `$gen_call` whose `From` is an alias on
+    the fake node -- which means hand-ETF-encoding a fake-node pid
+    and alias reference plus the REG_SEND envelope in the escript
+    (the probe has no term-level fake-node identity to hand to
+    `term_to_binary`). That is substantial, error-prone escript
+    work for a wire shape already validated both directions against
+    live OTP. **Deferred**, not skipped: trigger is a need for
+    reproducible op-37 capture without a live node (e.g. a
+    CI lane without the OTP toolchain) or a new op-37 sub-shape the
+    live path does not exercise. The `'p'`-path encode oracle (Q10)
+    does not depend on this.
 
 ## Notes on design choices
 
