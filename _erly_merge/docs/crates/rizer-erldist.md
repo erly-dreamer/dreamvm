@@ -1473,30 +1473,42 @@ rather than kept for history.
    bytes-from-OTP; lands alongside the SPAWN reply-side
    probe fabrication when that work happens.
 
-10. **Oracle is decode-direction only; encoder OTP-fidelity is
-    not differentially tested.** The differential oracle drives
-    OTP's captured bytes through our *decoder* and asserts the
-    decoded shape (`wire_from_peer_hex` -> `Handshake`/`Connection`);
-    it never compares our *encoder*'s output to OTP's
-    (`wire_to_peer_hex` is the Erlang probe's bytes, not ours).
-    Encoder fidelity therefore rests on round-trip property tests
-    -- which cannot catch joint encode/decode errors (see
-    `docs/stewardship/test-discipline.md`'s wire-roundtrip-not-
-    sufficient note) -- plus hand-asserted OTP-byte unit tests.
-    This is a real ADR-0008 gap: a decode-only oracle under-
-    delivers for a codec. It surfaced concretely as two encoder
-    divergences that both round-trip and the oracle missed --
-    SEND/REG_SEND encoding `Term::Nil` instead of `am_Empty`, and
-    atom-cache eviction-on-collision producing dist headers OTP
-    never emits. The ADR-0008-faithful close is an encode-
-    direction oracle: re-encode the same logical term OTP emitted
-    (with matching canonical creation / challenge / atom-cache
-    state) and byte-compare. Engineering-bounded: it needs encode-
-    side canonicalization, and the atom-cache encode path is the
-    same stateful path behind the Q8 residual variance. Interim
-    discipline until it lands: every new or changed encoder path
-    ships a hand-asserted OTP-byte test pinning the exact wire
-    shape, not just a round-trip.
+10. **Encode-direction oracle: `'p'` pass-through path resolved;
+    `'D'` atom-cache path deferred.** The original gap: the
+    differential oracle drove OTP's captured bytes through our
+    *decoder* and asserted the decoded shape, but never compared
+    our *encoder*'s output to OTP's bytes. A decode-only oracle
+    under-delivers for a codec (ADR 0008); it let two encoder
+    divergences survive round-trip + the oracle -- SEND/REG_SEND
+    encoding `Term::Nil` instead of `am_Empty`, and atom-cache
+    eviction-on-collision producing dist headers OTP never emits.
+    **Resolved for the pass-through path:**
+    `erldist_encoder_matches_otp_wire_bytes`
+    (`tests/erldist_oracle.rs`) decodes each post-handshake `'p'`
+    frame OTP emitted, re-encodes the `DistMessage` via
+    `Connection::send`, and byte-compares against OTP's original
+    frame. This catches what round-trip cannot: the control-message
+    structural fields our encoder synthesises (the REG_SEND `Unused`
+    cookie slot, fixed atoms) never appear in the decoded message,
+    so round-trip can't see them; byte-comparison against OTP's real
+    frame does. The pass-through encoder is confirmed byte-faithful
+    across RegSend (features_request / init_connect / hello),
+    MonitorP, and SpawnRequest control + ETF payload (8 messages
+    over 4 scenarios; the no-atom-cache acceptor forces the `'p'`
+    path, matching the probe's `PROBE_FLAGS`). No re-encode
+    divergence was found -- the re-encoded bytes are byte-identical
+    to OTP's because identities are preserved from the decode, so no
+    canonicalisation is needed on this path.
+    **Deferred (engineering-bounded) for the `'D'` atom-cache path:**
+    OTP's distribution-header slot assignment is run-dependent (it
+    reflects the message-ordering OTP picked that run -- the same
+    cause as the Q8 residual variance). Byte-matching it requires
+    replicating OTP's cache-eviction policy or canonicalising the
+    header slots, which is the substantial follow-on the Q8 note
+    already scopes. The `atom_cache_*` scenarios keep their
+    decode-direction coverage. Interim discipline for new `'D'`-path
+    encoder work until it lands: a hand-asserted OTP-byte test
+    pinning the exact wire shape, not just a round-trip.
 
 11. **`AltactSigSend` (op 37) encode-direction oracle scenarios**
     (deferred; gates the encode-direction oracle work in Q10).
