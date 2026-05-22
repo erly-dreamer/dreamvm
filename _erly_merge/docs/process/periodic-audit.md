@@ -100,9 +100,13 @@ template-propagated classes surface; prune ones that stop recurring.
    etf/rpc/erldist layer, and their call correctness is a *functional*
    differential (the realotp suite proves a live OTP server accepts the
    call) plus structural unit tests -- a per-BIF byte oracle would be
-   redundant. The one residual is erldist's `'D'` atom-cache encode path
-   (Open Q10), deferred for run-dependent slot assignment (Q8). Re-sweep
-   if a new protocol-owning encoder crate lands.
+   redundant. erldist's `'D'` atom-cache encode path (Open Q10) is also
+   covered, *functionally* not byte-exact: slot assignment is
+   encoder-private (the decoder learns slots from the wire), so a byte
+   compare against OTP's `'D'` header is the wrong tool -- the realotp
+   `connect_and_rpc_call_returns_node_name` test asserts live OTP decodes
+   rizer's `'D'` frame instead. No residual. Re-sweep if a new
+   protocol-owning encoder crate lands.
 
 4. **Deferral-discipline costumes.** Sweep every scope doc's *Deferred*
    / *Out of scope* sections for "no consumer yet", "shape uncertain",

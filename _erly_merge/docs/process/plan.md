@@ -118,9 +118,12 @@ The one remaining wishlist item is in *Now* (hcr-safety child-spec wiring
   (Encode-direction oracle #18, the rizer-erldist honesty chunk, and the
   rizer-rpc-live base are all resolved/done. The erldist FRAGMENTS deferral +
   the typed-TraceToken out-of-domain note live in the erldist scope-doc Open
-  questions; the encode oracle's `'p'`-resolved / `'D'`-deferred state in
-  erldist Open Q10, the op-37 fixture deferral in Q11, and the rpc alias-ref
-  fidelity gap in rpc Open Q6.)
+  questions; the encode oracle's `'p'`-byte-exact + `'D'`-functional
+  coverage in erldist Open Q10 (byte-exact `'D'` is the wrong tool --
+  encoder-private slots -- so a live-OTP-decodes-our-`'D'` realotp assertion
+  covers it), the op-37 fixture deferral in Q11, and the rpc alias-ref
+  fidelity gap in rpc Open Q6 (researched: byte-faithful pid-ref alias is
+  unachievable for a non-VM peer; the 3-word ref is the terminal answer).)
 - **OTP-`inet_tls` inbound differential test (rizer-node).** Deferred:
   the TLS-accept path is proven by a real rizer-TLS-client loopback test
   and the TLS/dist protocol is OTP-validated in `rizer-erldist-tls-blocking`,
