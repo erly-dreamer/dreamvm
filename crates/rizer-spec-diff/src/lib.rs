@@ -27,9 +27,8 @@
 //! [`type_expr_eq`] (chosen approach 1: walk both sides recursively,
 //! compare every field except `anno`). The walk avoids the allocation
 //! that an "anno-normalised clone" approach would require, and is
-//! clearer about intent at every callsite. Every comparison inside
-//! the diff flows through this helper (or through the per-shape
-//! helpers in the [`equality`] module).
+//! clearer about intent at every callsite. The structural-equality
+//! fast path in every comparison flows through this helper.
 //!
 //! # Subtyping predicate
 //!
@@ -55,11 +54,9 @@
 
 mod diff;
 mod equality;
-mod subtype;
 mod types;
 
 pub use equality::type_expr_eq;
-pub use subtype::is_subtype;
 pub use types::{
     CallbackDiff, ExportedTypesDiff, FunctionSpecDiff, ModuleRefDiff, OptionalCallbacksDiff,
     SpecDiff, TypeDeclDiff,

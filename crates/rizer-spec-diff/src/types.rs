@@ -54,9 +54,9 @@ pub enum ModuleRefDiff {
 }
 
 /// Per-function spec classification. The narrow / widen / ambiguous
-/// verdict is produced by the simple subtyping predicate
-/// ([`crate::is_subtype`]) walking each parameter pair and the result
-/// pair, then aggregating per the matrix in the scope doc.
+/// verdict is produced by comparing each parameter pair and the result
+/// pair through the set-theoretic lattice (`rizer-types`, lowered via
+/// `rizer-spec-lower`), then aggregating per the matrix in the scope doc.
 ///
 /// `Added(Spec)` / `Removed(Spec)` carry the surviving side's value so
 /// consumers do not need to look it up in the originating `SpecDb`.
@@ -85,9 +85,9 @@ pub enum FunctionSpecDiff {
     /// widening (or otherwise does not align with one of the named
     /// patterns above).
     Mixed,
-    /// The simple predicate gave up: at least one parameter or the
-    /// result was [`Comparison::Incomparable`] under the predicate.
-    /// Consumers can route this to a manual review pipeline.
+    /// The lattice could not order the types: at least one parameter
+    /// or the result was incomparable (neither side a subtype of the
+    /// other). Consumers can route this to a manual review pipeline.
     Ambiguous,
     /// Function present only on the right-hand side.
     Added(Spec),

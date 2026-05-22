@@ -27,10 +27,11 @@ answers "what, at the signature surface, changed?"; the policy
 above decides whether the change is upgrade-safe.
 
 Reference: `lib/dialyzer/src/erl_types.erl` for OTP's own
-subtyping predicates (the spiritual ancestor of the simple
-predicate this crate ships at v0.1), and
-`lib/stdlib/src/erl_pp.erl` for the
+subtyping predicates, and `lib/stdlib/src/erl_pp.erl` for the
 canonical type-expression rendering this crate's reports lean on.
+The narrow / widen / ambiguous classification rests on the
+`rizer-types` set-theoretic lattice (lowered via
+`rizer-spec-lower`), not a hand-rolled predicate.
 
 Nothing in this crate is wire-format; ADR 0008's differential-
 oracle discipline does not apply (the upstream `rizer-spec`
@@ -86,7 +87,7 @@ pub enum FunctionSpecDiff {
     BothNarrowed,
     BothWidened,
     Mixed,           // some narrowed, some widened
-    Ambiguous,       // simple predicate gave up
+    Ambiguous,       // lattice could not order the types
     Added(Spec),
     Removed(Spec),
     Changed { left: Spec, right: Spec },  // structural change
@@ -252,6 +253,20 @@ for both paths; see the Deferred section.
   with different names are incomparable (Ambiguous), two with
   the same name are reflexively equal (Same). Full structural
   comparison of recursive types is out of domain.
+- **Opaque-type body change inside `FunctionSpecDiff`.**
+  `-opaque token() :: integer().` on left, `-opaque token() ::
+  binary().` on right. The function `-spec f() -> token().` is
+  *unchanged* across the two versions, so `FunctionSpecDiff`
+  correctly reports `Same` -- it compares specs nominally, by
+  `TypeRef`, and the spec text did not move. The opaque body
+  change is real, but it is already surfaced by `TypeDeclDiff`
+  (the `-opaque` declaration's `BodyChanged` verdict). Surfacing
+  it a second time inside `FunctionSpecDiff` would duplicate
+  `TypeDeclDiff` and require piercing opacity in the spec diff,
+  which is `TypeDeclDiff`'s responsibility by design. A consumer
+  that wants "the function returns a type whose body changed"
+  joins this crate's `FunctionSpecDiff` with its `TypeDeclDiff`
+  on the shared `TypeRef`.
 - **Bidirectional / refinement / dependent types.** Not in OTP's
   type system; not a diff question.
 - **Salsa, async runtimes, logging.** Sans-io per ADR 0002.
@@ -262,16 +277,6 @@ for both paths; see the Deferred section.
 
 ### Deferred (with engineering reason)
 
-- **Opaque-type semantic comparison.** Tool-builder test:
-  `-opaque token() :: integer().` on left, `-opaque token() ::
-  binary().` on right -- both opaque, so the body change is
-  invisible to consumers but the diff should still surface it.
-  Engineering reason: opaque-type policy requires registering
-  opaque bodies and deciding structural subtyping across the
-  opacity boundary; the lattice infrastructure is in place
-  (`rizer-types` carries opaque atoms), but the policy for
-  when to pierce opacity needs a real consumer to anchor it.
-  Deferred pending that consumer.
 - **`exported_types`-only mode.** Tool-builder test: a consumer
   cares only about externally-visible API surface (not internal
   specs). Engineering reason: a 3-line filter on the input,
@@ -281,17 +286,25 @@ for both paths; see the Deferred section.
   rename a type variable (`A` -> `T`), v0.1 surfaces a
   structural change. Alpha-equivalence canonicalisation lifts
   later.
-- **Per-position consumer-facing data in `ParameterNarrowed`
-  and related variants.** Tool-builder test: an HCR consumer
-  wants to know *which* parameter narrowed, not just that some
-  parameter narrowed. Engineering reason: the internal
-  classification already compares per-position; exposing the
-  per-position vector in the variant requires carrying the
-  `Type` value from the lattice through to the public enum
-  variant, which ties the public surface to `rizer-types`.
-  That coupling is reasonable but the public-API shape and
-  versioning story needs a real consumer to anchor it.
-  Deferred pending prioritisation.
+- **Per-position *type* detail in `ParameterNarrowed` and
+  related variants.** Tool-builder test: an HCR consumer wants
+  to know not just that *some* parameter narrowed, but *which*
+  one and *to what type*. Engineering reason (a real blocker,
+  not an API-shape stall): the lattice `Type` is an arena index
+  valid only against the `TypeCtx` that minted it, and
+  `diff_specs` creates that ctx internally and drops it at
+  return -- so a `Type` cannot be carried out in a public
+  variant; it would dangle. The bare position *index* is
+  trivially exposable (the internal classification already
+  walks per-position), but the useful which-type-narrowed-to-
+  what payload requires first choosing an *escaped*
+  representation that outlives the ctx: an owned `TypeExpr`
+  echo, a rendered string (via `rizer-types`'s `render`), or a
+  `PrimedType`-style serializable projection -- and `rizer-types`
+  itself defers that owned/serializable projection (its own
+  Deferred "serde on `Type` / `TypeCtx`" entry, ADR 0014). The
+  blocker is that representation choice (and its upstream in
+  `rizer-types`), not a missing consumer.
   The rizer-hcr-safety `SpecParameterNarrowed` finding documents
   this boundary explicitly.
 

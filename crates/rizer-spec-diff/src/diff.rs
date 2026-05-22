@@ -163,7 +163,16 @@ fn collect_var_names<'a>(expr: &'a TypeExpr, names: &mut Vec<&'a str>) {
             collect_var_names(low, names);
             collect_var_names(high, names);
         }
-        // Leaves that cannot contain Var nodes.
+        // Not walked. `Atom` / `Integer` / `BigInteger` / `Char` are true
+        // leaves. `Binary` and `Record` *can* structurally hold `Var`
+        // children (binary size/unit bounds, record field overrides), but
+        // the lowerer never promotes a var in those positions to a `Param`:
+        // binary bounds go through `eval_int_literal` (a non-literal widens
+        // the bitstring, it does not become a param) and record field
+        // overrides are dropped entirely (records lower to `tuple()`). So a
+        // shared-scope binding for a var found there would never be
+        // consulted -- recursing would only mint a dead `ParamId`. Do not
+        // "fix" this by adding recursion.
         TypeExpr::Atom { .. }
         | TypeExpr::Integer { .. }
         | TypeExpr::BigInteger { .. }
