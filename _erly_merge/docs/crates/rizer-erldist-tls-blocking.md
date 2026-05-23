@@ -424,9 +424,13 @@ clean way to surface "the allow-list the consumer has
 configured" through the operator's `ClientCertVerifier`
 trait impl.
 
-`allowed_versions` defaults to `[TLSv1_2, TLSv1_3]`. Operators
-constraining to a single version, or testing against an older
-OTP that only does TLS 1.2, can override.
+`allowed_versions` defaults to `[TLSv1_2, TLSv1_3]`. OTP's
+`inet_tls_dist.erl:dist_defaults/1` (see `~/github/erlang/otp/lib/ssl/src/inet_tls_dist.erl`
+around the `dist_defaults` function) defaults to `['tlsv1.2']` only when the
+operator has not configured `versions`; rizer is intentionally more permissive
+because TLS version negotiation makes the broader set safe -- a TLS 1.2-only
+peer will simply negotiate TLS 1.2. Operators constraining to a single version,
+or testing against an older OTP that only does TLS 1.2, can override.
 
 ### Handler panic semantics
 

@@ -25,7 +25,7 @@ use crate::config::{
     TlsAcceptOptions, TlsConnectOptions, build_client_config, build_server_config,
 };
 use crate::connection::{TlsDistConnection, TlsStream};
-use crate::error::{TimeoutStage, TlsDistBlockingError};
+use crate::error::{TimeoutStage, TlsDistBlockingError, VerifyError};
 
 // ---------------------------------------------------------------------------
 // connect -- full initiator flow
@@ -149,9 +149,9 @@ fn connect_over_tcp(
 
     let mut tls_stream = rustls::StreamOwned::new(conn, tcp);
 
-    // Drive TLS handshake to completion by writing 0 bytes (forces handshake).
-    // rustls defers the handshake until the first I/O operation; a write of 0
-    // bytes triggers it without sending application data.
+    // Drive the TLS handshake to completion. rustls defers the handshake until
+    // the first I/O operation; complete_tls_handshake_client loops on
+    // complete_io until is_handshaking() is false.
     complete_tls_handshake_client(&mut tls_stream)?;
 
     // Step 4: additional cert verifier hook.
@@ -165,12 +165,34 @@ fn connect_over_tcp(
     run_initiator_dist_handshake(stream, local, peer, cookie, options)
 }
 
+/// Attempt to recover a typed [`VerifyError`] from an `io::Error` produced by
+/// `rustls`'s `complete_io`.
+///
+/// `complete_io` wraps `rustls::Error` values as
+/// `io::Error::new(InvalidData, rustls_error)`. When the source rustls error is
+/// `Error::Other(OtherError(arc))` and the `arc` is a `VerifyError` placed there
+/// by our `verify_err_to_rustls` helper, this function recovers it and returns
+/// `TlsDistBlockingError::TlsCertVerification`. For all other shapes it returns
+/// `None` so the caller falls through to the generic error path.
+fn try_extract_verify_error(e: &std::io::Error) -> Option<TlsDistBlockingError> {
+    use rustls::{Error as RustlsError, OtherError};
+
+    // The io::Error source is the rustls::Error passed to io::Error::new.
+    let rustls_err = e.get_ref()?.downcast_ref::<RustlsError>()?;
+
+    if let RustlsError::Other(OtherError(arc)) = rustls_err
+        && let Some(ve) = arc.downcast_ref::<VerifyError>()
+    {
+        return Some(TlsDistBlockingError::TlsCertVerification { source: ve.clone() });
+    }
+    None
+}
+
 /// Drive the TLS handshake to completion on the client side.
 ///
-/// `rustls::StreamOwned::read()` internally calls `complete_io` which drives
-/// both the write and read halves of the TLS handshake. We issue a zero-byte
-/// read to trigger handshake completion; once `is_handshaking()` is false
-/// the stream is ready for application data.
+/// rustls defers the handshake until the first I/O operation; we loop on
+/// `complete_io` until `is_handshaking()` is false rather than piggybacking
+/// on a real read/write.
 fn complete_tls_handshake_client(
     stream: &mut rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
 ) -> Result<(), TlsDistBlockingError> {
@@ -185,6 +207,9 @@ fn complete_tls_handshake_client(
                 });
             }
             Err(e) => {
+                if let Some(cert_err) = try_extract_verify_error(&e) {
+                    return Err(cert_err);
+                }
                 return Err(TlsDistBlockingError::TlsHandshakeIo { source: e });
             }
         }
@@ -205,6 +230,9 @@ fn complete_tls_handshake_server(
                 });
             }
             Err(e) => {
+                if let Some(cert_err) = try_extract_verify_error(&e) {
+                    return Err(cert_err);
+                }
                 return Err(TlsDistBlockingError::TlsHandshakeIo { source: e });
             }
         }

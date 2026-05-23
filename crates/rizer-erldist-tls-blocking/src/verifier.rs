@@ -22,7 +22,7 @@ use std::sync::Arc;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
-use rustls::{DigitallySignedStruct, DistinguishedName, Error, SignatureScheme};
+use rustls::{DigitallySignedStruct, DistinguishedName, Error, OtherError, SignatureScheme};
 
 use crate::config::{
     ClientCertVerifier as ConsumerClientVerifier, ServerCertVerifier as ConsumerServerVerifier,
@@ -45,9 +45,16 @@ fn payload_to_string(payload: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
-/// Render a [`VerifyError`] as `rustls::Error::General`.
+/// Wrap a [`VerifyError`] as `rustls::Error::Other` so the typed error survives
+/// the `rustls::Error` -> `io::Error` wrapping that `complete_io` performs.
+///
+/// `Error::Other(OtherError(Arc<dyn Error + ...>))` preserves the concrete type
+/// through `io::Error::new(InvalidData, rustls_error)`. The handshake drivers
+/// walk the source chain to recover the `VerifyError` and surface it as
+/// `TlsDistBlockingError::TlsCertVerification` rather than the generic
+/// `TlsHandshakeIo` variant.
 fn verify_err_to_rustls(err: VerifyError) -> Error {
-    Error::General(format!("cert verification failed: {}", err.reason))
+    Error::Other(OtherError(std::sync::Arc::new(err)))
 }
 
 /// Call the closure under `catch_unwind`. The closure receives the hook and
@@ -77,7 +84,9 @@ fn call_server_hook_catching_panic(
         Ok(Err(e)) => Err(verify_err_to_rustls(e)),
         Err(payload) => {
             let msg = payload_to_string(payload.as_ref());
-            Err(Error::General(format!("verifier panicked: {msg}")))
+            Err(verify_err_to_rustls(VerifyError {
+                reason: format!("verifier panicked: {msg}"),
+            }))
         }
     }
 }
@@ -100,7 +109,9 @@ fn call_client_hook_catching_panic(
         Ok(Err(e)) => Err(verify_err_to_rustls(e)),
         Err(payload) => {
             let msg = payload_to_string(payload.as_ref());
-            Err(Error::General(format!("verifier panicked: {msg}")))
+            Err(verify_err_to_rustls(VerifyError {
+                reason: format!("verifier panicked: {msg}"),
+            }))
         }
     }
 }

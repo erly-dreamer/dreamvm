@@ -415,12 +415,21 @@ fn server_verifier_rejection_surfaces_as_tls_cert_verification_error() {
     };
 
     let result = connect_at(addr, &local_id, &peer, COOKIE, &connect_opts);
-    // The TLS handshake itself fails because our verifier hook returned Err,
-    // which rustls converts to a General error that surfaces as TlsHandshake.
-    assert!(
-        result.is_err(),
-        "expected connect to fail with verifier rejection"
-    );
+    // The typed VerifyError must survive the rustls -> io::Error -> TlsDistBlockingError
+    // chain and surface as TlsCertVerification with the original reason, not as the
+    // generic TlsHandshakeIo variant. This is the CLAUDE.md "Stringifying a typed error
+    // into io::Error to make it fit a too-narrow slot" pitfall.
+    match result {
+        Err(TlsDistBlockingError::TlsCertVerification { source }) => {
+            assert_eq!(
+                source.reason, "test rejection",
+                "expected VerifyError reason to be preserved verbatim"
+            );
+        }
+        other => {
+            panic!("expected TlsCertVerification with reason 'test rejection', got: {other:?}")
+        }
+    }
 }
 
 /// A verifier that panics.
@@ -482,13 +491,217 @@ fn server_verifier_panic_does_not_propagate_to_caller() {
         tls: client_tls,
     };
 
-    // The panic must be caught internally; no panic should propagate to this thread.
+    // The panic must be caught internally and surface as TlsCertVerification with a
+    // reason starting with "verifier panicked:", not as a process-aborting panic and
+    // not as the generic TlsHandshakeIo variant.
     let result = connect_at(addr, &local_id, &peer, COOKIE, &connect_opts);
-    assert!(
-        result.is_err(),
-        "expected connect to fail due to verifier panic"
-    );
+    match result {
+        Err(TlsDistBlockingError::TlsCertVerification { source }) => {
+            assert!(
+                source.reason.starts_with("verifier panicked:"),
+                "expected reason to start with 'verifier panicked:', got: {:?}",
+                source.reason
+            );
+        }
+        other => {
+            panic!("expected TlsCertVerification with 'verifier panicked:' reason, got: {other:?}")
+        }
+    }
     // Thread still alive -- test didn't panic.
+}
+
+/// A client cert verifier that always returns Err (for the acceptor-side path).
+struct RejectAllClientVerifier;
+
+impl ClientCertVerifier for RejectAllClientVerifier {
+    fn verify(
+        &self,
+        _peer_cert: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _peer_node: Option<&NodeName>,
+    ) -> Result<(), VerifyError> {
+        Err(VerifyError {
+            reason: "client cert rejected".to_owned(),
+        })
+    }
+}
+
+/// A client cert verifier that panics (for the acceptor-side panic path).
+struct PanicClientVerifier;
+
+impl ClientCertVerifier for PanicClientVerifier {
+    fn verify(
+        &self,
+        _peer_cert: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _peer_node: Option<&NodeName>,
+    ) -> Result<(), VerifyError> {
+        panic!("client verifier boom")
+    }
+}
+
+/// Acceptor-side `ClientCertVerifier` rejection must surface as
+/// `TlsCertVerification` with the original reason, not the generic
+/// `TlsHandshakeIo` variant.
+#[test]
+fn client_verifier_rejection_surfaces_as_tls_cert_verification_error() {
+    let certs = generate_test_certs();
+
+    let mut client_root_store = rustls::RootCertStore::empty();
+    client_root_store
+        .add(CertificateDer::from(certs.ca_cert_der.clone()))
+        .expect("add CA cert");
+    let mut server_client_cert_store = rustls::RootCertStore::empty();
+    server_client_cert_store
+        .add(CertificateDer::from(certs.ca_cert_der.clone()))
+        .expect("add CA cert to client trust store");
+
+    let client_tls = TlsConfig {
+        mode: TlsClientMode::MutualAuth {
+            root_store: Arc::new(client_root_store),
+            client_cert_chain: vec![CertificateDer::from(certs.client_cert_der.clone())],
+            client_private_key: rustls::pki_types::PrivateKeyDer::Pkcs8(
+                rustls::pki_types::PrivatePkcs8KeyDer::from(certs.client_key_der.clone()),
+            ),
+            additional_verifier: None,
+        },
+        server_name_override: Some(
+            rustls::pki_types::ServerName::try_from("localhost".to_owned()).expect("valid SNI"),
+        ),
+        allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        require_ocsp_staple: false,
+    };
+
+    let server_tls = TlsServerConfig {
+        mode: TlsServerMode::MutualAuth {
+            client_cert_store: Arc::new(server_client_cert_store),
+            client_cert_verifier: Arc::new(RejectAllClientVerifier),
+        },
+        server_cert_chain: vec![CertificateDer::from(certs.server_cert_der.clone())],
+        server_private_key: rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(certs.server_key_der.clone()),
+        ),
+        allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        ocsp_response: None,
+    };
+
+    let port = free_port();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let acceptor_id = acceptor_identity("server@127.0.0.1");
+    let opts = accept_opts(server_tls);
+    let mut listener =
+        TlsListener::bind(addr, acceptor_id, COOKIE.to_owned(), opts).expect("TlsListener::bind");
+
+    // The server's accept() should return TlsCertVerification.
+    let server_handle = thread::spawn(move || listener.accept());
+
+    let (local_id, _) = local_identity("client@127.0.0.1");
+    let peer = NodeName::parse("server@127.0.0.1").expect("valid node name");
+    let connect_opts = rizer_erldist_tls_blocking::TlsConnectOptions {
+        epmd: Default::default(),
+        connect_timeout: Duration::from_secs(5),
+        address_family: rizer_erldist_tls_blocking::AddressFamily::V4,
+        address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        tick: Default::default(),
+        tls: client_tls,
+    };
+
+    // Client side may fail (server drops the connection); that's expected.
+    let _ = connect_at(addr, &local_id, &peer, COOKIE, &connect_opts);
+
+    let server_result = server_handle.join().expect("server thread panicked");
+    match server_result {
+        Err(TlsDistBlockingError::TlsCertVerification { source }) => {
+            assert_eq!(
+                source.reason, "client cert rejected",
+                "expected VerifyError reason preserved verbatim on acceptor side"
+            );
+        }
+        other => panic!(
+            "expected TlsCertVerification with reason 'client cert rejected', got: {other:?}"
+        ),
+    }
+}
+
+/// Acceptor-side `ClientCertVerifier` panic must be caught and surface as
+/// `TlsCertVerification` with a "verifier panicked:" reason.
+#[test]
+fn client_verifier_panic_surfaces_as_tls_cert_verification_error() {
+    let certs = generate_test_certs();
+
+    let mut client_root_store = rustls::RootCertStore::empty();
+    client_root_store
+        .add(CertificateDer::from(certs.ca_cert_der.clone()))
+        .expect("add CA cert");
+    let mut server_client_cert_store = rustls::RootCertStore::empty();
+    server_client_cert_store
+        .add(CertificateDer::from(certs.ca_cert_der.clone()))
+        .expect("add CA cert to client trust store");
+
+    let client_tls = TlsConfig {
+        mode: TlsClientMode::MutualAuth {
+            root_store: Arc::new(client_root_store),
+            client_cert_chain: vec![CertificateDer::from(certs.client_cert_der.clone())],
+            client_private_key: rustls::pki_types::PrivateKeyDer::Pkcs8(
+                rustls::pki_types::PrivatePkcs8KeyDer::from(certs.client_key_der.clone()),
+            ),
+            additional_verifier: None,
+        },
+        server_name_override: Some(
+            rustls::pki_types::ServerName::try_from("localhost".to_owned()).expect("valid SNI"),
+        ),
+        allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        require_ocsp_staple: false,
+    };
+
+    let server_tls = TlsServerConfig {
+        mode: TlsServerMode::MutualAuth {
+            client_cert_store: Arc::new(server_client_cert_store),
+            client_cert_verifier: Arc::new(PanicClientVerifier),
+        },
+        server_cert_chain: vec![CertificateDer::from(certs.server_cert_der.clone())],
+        server_private_key: rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(certs.server_key_der.clone()),
+        ),
+        allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        ocsp_response: None,
+    };
+
+    let port = free_port();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let acceptor_id = acceptor_identity("server@127.0.0.1");
+    let opts = accept_opts(server_tls);
+    let mut listener =
+        TlsListener::bind(addr, acceptor_id, COOKIE.to_owned(), opts).expect("TlsListener::bind");
+
+    let server_handle = thread::spawn(move || listener.accept());
+
+    let (local_id, _) = local_identity("client@127.0.0.1");
+    let peer = NodeName::parse("server@127.0.0.1").expect("valid node name");
+    let connect_opts = rizer_erldist_tls_blocking::TlsConnectOptions {
+        epmd: Default::default(),
+        connect_timeout: Duration::from_secs(5),
+        address_family: rizer_erldist_tls_blocking::AddressFamily::V4,
+        address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        tick: Default::default(),
+        tls: client_tls,
+    };
+
+    let _ = connect_at(addr, &local_id, &peer, COOKIE, &connect_opts);
+
+    let server_result = server_handle.join().expect("server thread panicked");
+    match server_result {
+        Err(TlsDistBlockingError::TlsCertVerification { source }) => {
+            assert!(
+                source.reason.starts_with("verifier panicked:"),
+                "expected reason to start with 'verifier panicked:', got: {:?}",
+                source.reason
+            );
+        }
+        other => panic!(
+            "expected TlsCertVerification with 'verifier panicked:' reason on acceptor, got: {other:?}"
+        ),
+    }
 }
 
 // ---------------------------------------------------------------------------
