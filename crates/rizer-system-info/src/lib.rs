@@ -34,8 +34,9 @@ pub use encoding::{
 };
 pub use error::{ErrorKey, SystemInfoError, TermDescription};
 pub use keys::{
-    MemoryType, MicrostateAccountingAction, MultiSchedulingBlockState, MultiSchedulingState,
-    NodeFilter, NodesInfoOptions, StatisticsKey, SystemFlag, SystemFlagPrevious, SystemInfoKey,
+    CpuTopologyVariant, MemoryType, MicrostateAccountingAction, MultiSchedulingBlockState,
+    MultiSchedulingState, NodeFilter, NodesInfoOptions, StatisticsKey, SystemFlag,
+    SystemFlagPrevious, SystemInfoKey,
 };
 pub use types::{
     BuildKind, DynamicTrace, EmuFlavor, MemorySnapshot, MultiSchedulingStatus, NodeInfo,

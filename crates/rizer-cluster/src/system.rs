@@ -67,7 +67,7 @@ pub fn system_info(
     rpc: &mut Rpc,
     key: SystemInfoKey,
 ) -> Result<(PendingId, DistMessage, ReplyParser<SystemInfoValue>), ClusterError> {
-    let env = encode_system_info_call(key);
+    let env = encode_system_info_call(key.clone());
     let label = env.label;
     let (id, msg) = rpc.call(env.module, env.function, env.args);
     let parser = ReplyParser::new(move |t| {

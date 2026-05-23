@@ -96,7 +96,7 @@ impl<A: Adapter> SystemInfoLive<A> {
         &mut self,
         key: SystemInfoKey,
     ) -> Result<SystemInfoValue, SystemInfoLiveError> {
-        let reply = self.0.run_rpc(encode_system_info_call(key))?;
+        let reply = self.0.run_rpc(encode_system_info_call(key.clone()))?;
         parse_system_info_reply(reply, key, "erlang:system_info").map_err(Into::into)
     }
 
@@ -113,9 +113,9 @@ impl<A: Adapter> SystemInfoLive<A> {
         keys: &[SystemInfoKey],
     ) -> Result<SystemInfo, SystemInfoLiveError> {
         let mut info = SystemInfo::default();
-        for &key in keys {
-            let val = self.system_info(key)?;
-            apply_system_info_value(&mut info, key, val);
+        for key in keys {
+            let val = self.system_info(key.clone())?;
+            apply_system_info_value(&mut info, key.clone(), val);
         }
         Ok(info)
     }

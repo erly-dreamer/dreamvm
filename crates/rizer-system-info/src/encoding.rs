@@ -34,7 +34,7 @@ pub fn encode_system_info_call(key: SystemInfoKey) -> RpcEnvelope {
     RpcEnvelope {
         module: known_atom("erlang"),
         function: known_atom("system_info"),
-        args: list1(Term::Atom(known_atom(key.atom_name()))),
+        args: list1(key.key_term()),
         label: "erlang:system_info",
     }
 }

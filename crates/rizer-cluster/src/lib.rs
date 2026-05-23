@@ -391,9 +391,9 @@ impl<'a, A: Adapter> Session<'a, A> {
         timeout: Duration,
     ) -> Result<system::SystemInfo, SessionError<A::Error>> {
         let mut info = system::SystemInfo::default();
-        for &key in keys {
-            let value = self.system_info_one(key, timeout)?;
-            rizer_system_info::apply_system_info_value(&mut info, key, value);
+        for key in keys {
+            let value = self.system_info_one(key.clone(), timeout)?;
+            rizer_system_info::apply_system_info_value(&mut info, key.clone(), value);
         }
         Ok(info)
     }

@@ -17,6 +17,30 @@ pub(crate) fn known_atom(s: &str) -> Atom {
 // SystemInfoKey
 // ---------------------------------------------------------------------------
 
+/// The variant argument for `system_info({cpu_topology, Variant})`.
+///
+/// Reference: `erts/preloaded/src/erlang.erl::system_info/1` spec line 10433;
+/// C handler at `erl_bif_info.c:2541-2545`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CpuTopologyVariant {
+    /// `defined` -- the topology as configured at startup.
+    Defined,
+    /// `detected` -- the topology detected by ERTS at startup.
+    Detected,
+    /// `used` -- the subset of the topology currently in use.
+    Used,
+}
+
+impl CpuTopologyVariant {
+    pub(crate) fn atom_name(self) -> &'static str {
+        match self {
+            Self::Defined => "defined",
+            Self::Detected => "detected",
+            Self::Used => "used",
+        }
+    }
+}
+
 /// A single key for `erlang:system_info/1`.
 ///
 /// Reference: `erts/preloaded/src/erlang.erl::system_info/1` spec,
@@ -25,7 +49,7 @@ pub(crate) fn known_atom(s: &str) -> Atom {
 /// The set is closed at v0.1; the long-tail keys (`allocator`,
 /// `cpu_topology`, `dist_ctrl`, `procs`, etc.) are deferred -- each has
 /// a non-trivial reply shape worth typing properly when a consumer surfaces.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SystemInfoKey {
     // ----- Identity / version -----
     /// `system_version` -- `string()`.
@@ -88,8 +112,17 @@ pub enum SystemInfoKey {
     SmpSupport,
 
     // ----- GC defaults / limits -----
-    /// `wordsize` -- `4 | 8`.
+    /// `wordsize` -- `4 | 8` (external wordsize; same as `{wordsize, external}`).
     Wordsize,
+    /// `{wordsize, internal}` -- `4 | 8` (internal word size; may differ from
+    /// external on some specialty builds).
+    ///
+    /// Reference: `erlang.erl:10505`; C handler `erl_bif_info.c:2520-2527`.
+    WordsizeInternal,
+    /// `{wordsize, external}` -- `4 | 8` (external/ABI word size).
+    ///
+    /// Reference: `erlang.erl:10505`; C handler `erl_bif_info.c:2520-2527`.
+    WordsizeExternal,
     /// `heap_sizes` -- `[non_neg_integer()]`.
     HeapSizes,
     /// `creation` -- `integer()`.
@@ -124,6 +157,16 @@ pub enum SystemInfoKey {
     /// `allocator` -- `{Allocator, Version, Features, Settings}`. Decoded as
     /// `OpaqueTerm`; nested proplist shape deferred.
     Allocator,
+    /// `{allocator, Alloc}` -- per-instance allocator info. Decoded as
+    /// `OpaqueTerm`; allocator sub-shape is consumer-specific.
+    ///
+    /// Reference: `erlang.erl:10419`; C handler `erl_bif_info.c:2528-2537`.
+    AllocatorInfo(rizer_symbols::Atom),
+    /// `{allocator_sizes, Alloc}` -- per-allocator size breakdown. Decoded as
+    /// `OpaqueTerm`; no atom-only equivalent exists for this key.
+    ///
+    /// Reference: `erlang.erl:10423`; C handler `erl_bif_info.c:2508-2518`.
+    AllocatorSizes(rizer_symbols::Atom),
     /// `alloc_util_allocators` -- `[atom()]`.
     AllocUtilAllocators,
     /// `c_compiler_used` -- `{atom(), term()}`. Decoded as `OpaqueTerm`.
@@ -132,6 +175,11 @@ pub enum SystemInfoKey {
     CheckIo,
     /// `cpu_topology` -- nested topology term. Decoded as `OpaqueTerm`.
     CpuTopology,
+    /// `{cpu_topology, defined | detected | used}` -- topology variant
+    /// selection. Decoded as `OpaqueTerm`; topology sub-shape is complex.
+    ///
+    /// Reference: `erlang.erl:10433`; C handler `erl_bif_info.c:2541-2545`.
+    CpuTopologyVariant(CpuTopologyVariant),
     /// `cpu_quota` -- `pos_integer() | unknown`.
     CpuQuota,
     /// `delayed_node_table_gc` -- `infinity | non_neg_integer()`.
@@ -299,6 +347,11 @@ impl SystemInfoKey {
     ];
 
     /// The atom name OTP expects for this key.
+    ///
+    /// Only valid for atom-keyed variants (all of `ALL`). Parameterized
+    /// variants (`WordsizeInternal`, `WordsizeExternal`, `AllocatorInfo`,
+    /// `AllocatorSizes`, `CpuTopologyVariant`) encode as 2-tuples; use
+    /// `key_term` for encoding.
     pub fn atom_name(self) -> &'static str {
         match self {
             Self::SystemVersion => "system_version",
@@ -329,6 +382,9 @@ impl SystemInfoKey {
             Self::DirtyIoSchedulers => "dirty_io_schedulers",
             Self::SmpSupport => "smp_support",
             Self::Wordsize => "wordsize",
+            Self::WordsizeInternal | Self::WordsizeExternal => {
+                panic!("WordsizeInternal/WordsizeExternal are tuple-form keys; use key_term()")
+            }
             Self::HeapSizes => "heap_sizes",
             Self::Creation => "creation",
             Self::StartTime => "start_time",
@@ -342,6 +398,11 @@ impl SystemInfoKey {
             Self::ThreadPoolSize => "thread_pool_size",
             Self::AllocatedAreas => "allocated_areas",
             Self::Allocator => "allocator",
+            Self::AllocatorInfo(_) | Self::AllocatorSizes(_) | Self::CpuTopologyVariant(_) => {
+                panic!(
+                    "AllocatorInfo/AllocatorSizes/CpuTopologyVariant are tuple-form keys; use key_term()"
+                )
+            }
             Self::AllocUtilAllocators => "alloc_util_allocators",
             Self::CCompilerUsed => "c_compiler_used",
             Self::CheckIo => "check_io",
@@ -382,6 +443,36 @@ impl SystemInfoKey {
             Self::TolerantTimeofday => "tolerant_timeofday",
             Self::TraceControlWord => "trace_control_word",
             Self::UpdateCpuInfo => "update_cpu_info",
+        }
+    }
+
+    /// The wire term for this key as an argument to `system_info/1`.
+    ///
+    /// Atom-keyed variants produce `Term::Atom`; parameterized variants
+    /// produce a 2-tuple `{KeyAtom, ArgAtom}`.
+    pub(crate) fn key_term(self) -> rizer_etf::Term {
+        use rizer_etf::Term;
+        match self {
+            Self::WordsizeInternal => Term::Tuple(vec![
+                Term::Atom(known_atom("wordsize")),
+                Term::Atom(known_atom("internal")),
+            ]),
+            Self::WordsizeExternal => Term::Tuple(vec![
+                Term::Atom(known_atom("wordsize")),
+                Term::Atom(known_atom("external")),
+            ]),
+            Self::AllocatorInfo(alloc) => {
+                Term::Tuple(vec![Term::Atom(known_atom("allocator")), Term::Atom(alloc)])
+            }
+            Self::AllocatorSizes(alloc) => Term::Tuple(vec![
+                Term::Atom(known_atom("allocator_sizes")),
+                Term::Atom(alloc),
+            ]),
+            Self::CpuTopologyVariant(v) => Term::Tuple(vec![
+                Term::Atom(known_atom("cpu_topology")),
+                Term::Atom(known_atom(v.atom_name())),
+            ]),
+            other => Term::Atom(known_atom(other.atom_name())),
         }
     }
 }

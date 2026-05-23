@@ -12,11 +12,11 @@ use rizer_etf::Term;
 use rizer_otp_harness::mock::atom_term;
 
 use rizer_system_info::{
-    BuildKind, DynamicTrace, EmuFlavor, MemoryType, MultiSchedulingStatus, NodeFilter,
-    NodesInfoOptions, StatisticsKey, SystemFlag, SystemInfo, SystemInfoError, SystemInfoKey,
-    SystemInfoValue, TimeOffset, TimeWarpMode, apply_system_info_value, parse_memory_one_reply,
-    parse_memory_reply, parse_nodes_reply, parse_nodes_with_info_reply, parse_statistics_reply,
-    parse_system_flag_reply, parse_system_info_reply,
+    BuildKind, CpuTopologyVariant, DynamicTrace, EmuFlavor, MemoryType, MultiSchedulingStatus,
+    NodeFilter, NodesInfoOptions, StatisticsKey, SystemFlag, SystemInfo, SystemInfoError,
+    SystemInfoKey, SystemInfoValue, TimeOffset, TimeWarpMode, apply_system_info_value,
+    parse_memory_one_reply, parse_memory_reply, parse_nodes_reply, parse_nodes_with_info_reply,
+    parse_statistics_reply, parse_system_flag_reply, parse_system_info_reply,
 };
 
 const SYSTEM_INFO: &str = "erlang:system_info";
@@ -1560,6 +1560,132 @@ fn system_info_update_cpu_info_unchanged() {
         ),
         "{val:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// system_info: parameterized tuple-form keys (F-0003)
+//
+// WordsizeInternal and WordsizeExternal return 4|8 (typed integer).
+// AllocatorInfo / AllocatorSizes / CpuTopologyVariant return OpaqueTerm
+// (typed reply decoder deferred; the allocator sub-shape is rich).
+//
+// Reference: erlang.erl:10419-10510; erl_bif_info.c:2508-2545.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn system_info_wordsize_internal_decodes_as_integer() {
+    // system_info({wordsize, internal}) returns 4 or 8 (internal word size).
+    // Decoder returns UnsignedInteger matching the atom-only Wordsize key.
+    let val =
+        parse_system_info_reply(uint(8), SystemInfoKey::WordsizeInternal, SYSTEM_INFO).unwrap();
+    assert!(
+        matches!(val, rizer_system_info::SystemInfoValue::UnsignedInteger(8)),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn system_info_wordsize_external_decodes_as_integer() {
+    // system_info({wordsize, external}) returns 4 or 8 (external word size).
+    let val =
+        parse_system_info_reply(uint(4), SystemInfoKey::WordsizeExternal, SYSTEM_INFO).unwrap();
+    assert!(
+        matches!(val, rizer_system_info::SystemInfoValue::UnsignedInteger(4)),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn system_info_wordsize_internal_malformed() {
+    let err = parse_system_info_reply(
+        atom_term("big"),
+        SystemInfoKey::WordsizeInternal,
+        SYSTEM_INFO,
+    )
+    .unwrap_err();
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }), "{err:?}");
+}
+
+#[test]
+fn system_info_wordsize_external_malformed() {
+    let err = parse_system_info_reply(
+        atom_term("huge"),
+        SystemInfoKey::WordsizeExternal,
+        SYSTEM_INFO,
+    )
+    .unwrap_err();
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }), "{err:?}");
+}
+
+#[test]
+fn system_info_allocator_info_passthrough_as_opaque() {
+    // {allocator, binary_alloc} reply is a complex nested term; decoder
+    // returns OpaqueTerm (typed reply decoder deferred -- allocator sub-shape
+    // is rich and consumer-specific). This is the same deferral pattern as
+    // the atom-only Allocator key.
+    let reply = Term::List {
+        elements: vec![Term::Tuple(vec![
+            atom_term("vsn"),
+            Term::List {
+                elements: vec![uint(1), uint(2), uint(3)],
+                tail: Box::new(Term::Nil),
+            },
+        ])],
+        tail: Box::new(Term::Nil),
+    };
+    let val = parse_system_info_reply(
+        reply.clone(),
+        SystemInfoKey::AllocatorInfo(rizer_symbols::Atom::from_utf8(b"binary_alloc").unwrap()),
+        SYSTEM_INFO,
+    )
+    .unwrap();
+    assert!(
+        matches!(&val, rizer_system_info::SystemInfoValue::OpaqueTerm(t) if *t == reply),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn system_info_allocator_sizes_passthrough_as_opaque() {
+    // {allocator_sizes, binary_alloc} -- no atom-only equivalent exists.
+    // Decoder returns OpaqueTerm (typed reply decoder deferred).
+    let reply = Term::List {
+        elements: vec![Term::Tuple(vec![atom_term("mbcs"), uint(1024)])],
+        tail: Box::new(Term::Nil),
+    };
+    let val = parse_system_info_reply(
+        reply.clone(),
+        SystemInfoKey::AllocatorSizes(rizer_symbols::Atom::from_utf8(b"binary_alloc").unwrap()),
+        SYSTEM_INFO,
+    )
+    .unwrap();
+    assert!(
+        matches!(&val, rizer_system_info::SystemInfoValue::OpaqueTerm(t) if *t == reply),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn system_info_cpu_topology_variant_passthrough_as_opaque() {
+    // {cpu_topology, defined|detected|used} returns a complex topology term.
+    // Decoder returns OpaqueTerm for all three variants.
+    for variant in [
+        CpuTopologyVariant::Defined,
+        CpuTopologyVariant::Detected,
+        CpuTopologyVariant::Used,
+    ] {
+        let reply = atom_term("undefined");
+        let val = parse_system_info_reply(
+            reply.clone(),
+            SystemInfoKey::CpuTopologyVariant(variant),
+            SYSTEM_INFO,
+        )
+        .unwrap();
+        assert!(
+            matches!(&val, rizer_system_info::SystemInfoValue::OpaqueTerm(t) if *t == reply),
+            "variant {variant:?}: {val:?}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

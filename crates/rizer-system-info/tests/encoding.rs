@@ -7,9 +7,9 @@
 use rizer_etf::Term;
 use rizer_symbols::Atom;
 use rizer_system_info::{
-    MemoryType, MicrostateAccountingAction, MultiSchedulingBlockState, NodeFilter,
-    NodesInfoOptions, RpcEnvelope, StatisticsKey, SystemFlag, SystemInfoError, SystemInfoKey,
-    SystemInfoValue, encode_memory_call, encode_memory_one_call, encode_nodes_call,
+    CpuTopologyVariant, MemoryType, MicrostateAccountingAction, MultiSchedulingBlockState,
+    NodeFilter, NodesInfoOptions, RpcEnvelope, StatisticsKey, SystemFlag, SystemInfoError,
+    SystemInfoKey, SystemInfoValue, encode_memory_call, encode_memory_one_call, encode_nodes_call,
     encode_nodes_filtered_call, encode_nodes_with_info_call, encode_statistics_call,
     encode_system_flag_call, encode_system_info_call, parse_system_info_reply,
 };
@@ -1346,4 +1346,82 @@ fn nodes_with_info_nested_multi_is_err_not_panic() {
         matches!(result, Err(SystemInfoError::NestedMultiFilter)),
         "expected Err(NestedMultiFilter), got {result:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// system_info: parameterized tuple-form keys
+//
+// These keys encode as {KeyAtom, ArgAtom} 2-tuples, not bare atoms.
+// OTP spec: erlang.erl:10419-10505; C dispatch: erl_bif_info.c:2508-2545.
+// ---------------------------------------------------------------------------
+
+fn system_info_tuple_arg(key: SystemInfoKey) -> (Term, Term) {
+    let env = encode_system_info_call(key);
+    assert_eq!(env.module.as_str(), "erlang");
+    assert_eq!(env.function.as_str(), "system_info");
+    assert_eq!(env.label, "erlang:system_info");
+    // The single arg is a 2-tuple {KeyAtom, ArgAtom}.
+    match single_arg(&env) {
+        Term::Tuple(elems) => {
+            assert_eq!(elems.len(), 2, "expected 2-tuple, got {elems:?}");
+            (elems[0].clone(), elems[1].clone())
+        }
+        other => panic!("expected Tuple arg for parameterized key, got {other:?}"),
+    }
+}
+
+#[test]
+fn system_info_key_wordsize_internal_encodes_tuple() {
+    let (key, arg) = system_info_tuple_arg(SystemInfoKey::WordsizeInternal);
+    assert_eq!(key, atom_term("wordsize"));
+    assert_eq!(arg, atom_term("internal"));
+}
+
+#[test]
+fn system_info_key_wordsize_external_encodes_tuple() {
+    let (key, arg) = system_info_tuple_arg(SystemInfoKey::WordsizeExternal);
+    assert_eq!(key, atom_term("wordsize"));
+    assert_eq!(arg, atom_term("external"));
+}
+
+#[test]
+fn system_info_key_allocator_info_encodes_tuple() {
+    let alloc_atom = rizer_symbols::Atom::from_utf8(b"binary_alloc").unwrap();
+    let (key, arg) = system_info_tuple_arg(SystemInfoKey::AllocatorInfo(alloc_atom.clone()));
+    assert_eq!(key, atom_term("allocator"));
+    assert_eq!(arg, Term::Atom(alloc_atom));
+}
+
+#[test]
+fn system_info_key_allocator_sizes_encodes_tuple() {
+    let alloc_atom = rizer_symbols::Atom::from_utf8(b"binary_alloc").unwrap();
+    let (key, arg) = system_info_tuple_arg(SystemInfoKey::AllocatorSizes(alloc_atom.clone()));
+    assert_eq!(key, atom_term("allocator_sizes"));
+    assert_eq!(arg, Term::Atom(alloc_atom));
+}
+
+#[test]
+fn system_info_key_cpu_topology_defined_encodes_tuple() {
+    let (key, arg) = system_info_tuple_arg(SystemInfoKey::CpuTopologyVariant(
+        CpuTopologyVariant::Defined,
+    ));
+    assert_eq!(key, atom_term("cpu_topology"));
+    assert_eq!(arg, atom_term("defined"));
+}
+
+#[test]
+fn system_info_key_cpu_topology_detected_encodes_tuple() {
+    let (key, arg) = system_info_tuple_arg(SystemInfoKey::CpuTopologyVariant(
+        CpuTopologyVariant::Detected,
+    ));
+    assert_eq!(key, atom_term("cpu_topology"));
+    assert_eq!(arg, atom_term("detected"));
+}
+
+#[test]
+fn system_info_key_cpu_topology_used_encodes_tuple() {
+    let (key, arg) =
+        system_info_tuple_arg(SystemInfoKey::CpuTopologyVariant(CpuTopologyVariant::Used));
+    assert_eq!(key, atom_term("cpu_topology"));
+    assert_eq!(arg, atom_term("used"));
 }

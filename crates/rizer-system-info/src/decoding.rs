@@ -67,6 +67,10 @@ pub fn parse_system_info_reply(
         | SystemInfoKey::DirtyCpuSchedulersOnline
         | SystemInfoKey::DirtyIoSchedulers
         | SystemInfoKey::Wordsize
+        // {wordsize, internal} and {wordsize, external} both return `4 | 8`.
+        // Reference: erlang.erl:10505; erl_bif_info.c:2520-2527.
+        | SystemInfoKey::WordsizeInternal
+        | SystemInfoKey::WordsizeExternal
         | SystemInfoKey::EndTime
         | SystemInfoKey::ThreadPoolSize => {
             let n = expect_nonneg_integer(&term, ErrorKey::SystemInfo(key), call)?;
@@ -91,7 +95,7 @@ pub fn parse_system_info_reply(
 
         // emu_flavor
         SystemInfoKey::EmuFlavor => {
-            let a = expect_atom_str(&term, ErrorKey::SystemInfo(key), call)?;
+            let a = expect_atom_str(&term, ErrorKey::SystemInfo(key.clone()), call)?;
             let f = match a {
                 "emu" => EmuFlavor::Emu,
                 "jit" => EmuFlavor::Jit,
@@ -108,7 +112,7 @@ pub fn parse_system_info_reply(
 
         // emu_type / build_type
         SystemInfoKey::EmuType | SystemInfoKey::BuildType => {
-            let a = expect_atom_str(&term, ErrorKey::SystemInfo(key), call)?;
+            let a = expect_atom_str(&term, ErrorKey::SystemInfo(key.clone()), call)?;
             let bk = decode_build_kind(a, key, call)?;
             Ok(SystemInfoValue::BuildKind(bk))
         }
@@ -121,7 +125,7 @@ pub fn parse_system_info_reply(
                 Ok(SystemInfoValue::LogicalProcessors(None))
             }
             _ => {
-                let n = expect_nonneg_integer(&term, ErrorKey::SystemInfo(key), call)?;
+                let n = expect_nonneg_integer(&term, ErrorKey::SystemInfo(key.clone()), call)?;
                 let n32 = u32::try_from(n).map_err(|_| SystemInfoError::DecodeKey {
                     call,
                     key: ErrorKey::SystemInfo(key),
@@ -133,7 +137,7 @@ pub fn parse_system_info_reply(
 
         // time_offset
         SystemInfoKey::TimeOffset => {
-            let a = expect_atom_str(&term, ErrorKey::SystemInfo(key), call)?;
+            let a = expect_atom_str(&term, ErrorKey::SystemInfo(key.clone()), call)?;
             let to = match a {
                 "preliminary" => TimeOffset::Preliminary,
                 "final" => TimeOffset::Final,
@@ -151,7 +155,7 @@ pub fn parse_system_info_reply(
 
         // time_warp_mode
         SystemInfoKey::TimeWarpMode => {
-            let a = expect_atom_str(&term, ErrorKey::SystemInfo(key), call)?;
+            let a = expect_atom_str(&term, ErrorKey::SystemInfo(key.clone()), call)?;
             let twm = match a {
                 "no_time_warp" => TimeWarpMode::NoTimeWarp,
                 "single_time_warp" => TimeWarpMode::SingleTimeWarp,
@@ -169,10 +173,10 @@ pub fn parse_system_info_reply(
 
         // heap_sizes: list of non-neg integers
         SystemInfoKey::HeapSizes => {
-            let elems = expect_list_ref(&term, ErrorKey::SystemInfo(key), call)?;
+            let elems = expect_list_ref(&term, ErrorKey::SystemInfo(key.clone()), call)?;
             let mut sizes = Vec::with_capacity(elems.len());
             for e in elems {
-                sizes.push(expect_nonneg_integer(e, ErrorKey::SystemInfo(key), call)?);
+                sizes.push(expect_nonneg_integer(e, ErrorKey::SystemInfo(key.clone()), call)?);
             }
             Ok(SystemInfoValue::HeapSizes(sizes))
         }
@@ -182,9 +186,18 @@ pub fn parse_system_info_reply(
         // OpaqueTerm: complex sub-shapes deferred to consumer-side decoders.
         SystemInfoKey::AllocatedAreas
         | SystemInfoKey::Allocator
+        // {allocator, Alloc} and {allocator_sizes, Alloc} return allocator-specific
+        // proplists. Typed reply decoder deferred; sub-shape is consumer-specific.
+        // Reference: erlang.erl:10419-10424; erl_bif_info.c:2508-2537.
+        | SystemInfoKey::AllocatorInfo(_)
+        | SystemInfoKey::AllocatorSizes(_)
         | SystemInfoKey::CCompilerUsed
         | SystemInfoKey::CheckIo
         | SystemInfoKey::CpuTopology
+        // {cpu_topology, defined|detected|used} returns a nested topology term.
+        // Typed reply decoder deferred; topology sub-shape is complex.
+        // Reference: erlang.erl:10433; erl_bif_info.c:2541-2545.
+        | SystemInfoKey::CpuTopologyVariant(_)
         | SystemInfoKey::DistCtrl
         | SystemInfoKey::Embedded3pps
         | SystemInfoKey::FullsweepAfter
@@ -216,7 +229,7 @@ pub fn parse_system_info_reply(
         SystemInfoKey::CpuQuota => match &term {
             Term::Atom(a) if a.as_str() == "unknown" => Ok(SystemInfoValue::CpuQuota(None)),
             _ => {
-                let n = expect_nonneg_integer(&term, ErrorKey::SystemInfo(key), call)?;
+                let n = expect_nonneg_integer(&term, ErrorKey::SystemInfo(key.clone()), call)?;
                 let n32 = u32::try_from(n).map_err(|_| SystemInfoError::DecodeKey {
                     call,
                     key: ErrorKey::SystemInfo(key),
@@ -245,7 +258,7 @@ pub fn parse_system_info_reply(
 
         // dynamic_trace: none | dtrace | systemtap
         SystemInfoKey::DynamicTrace => {
-            let a = expect_atom_str(&term, ErrorKey::SystemInfo(key), call)?;
+            let a = expect_atom_str(&term, ErrorKey::SystemInfo(key.clone()), call)?;
             let dt = match a {
                 "none" => DynamicTrace::None,
                 "dtrace" => DynamicTrace::DTrace,
@@ -283,7 +296,7 @@ pub fn parse_system_info_reply(
 
         // multi_scheduling: disabled | blocked | blocked_normal | enabled
         SystemInfoKey::MultiScheduling => {
-            let a = expect_atom_str(&term, ErrorKey::SystemInfo(key), call)?;
+            let a = expect_atom_str(&term, ErrorKey::SystemInfo(key.clone()), call)?;
             let ms = match a {
                 "disabled" => MultiSchedulingStatus::Disabled,
                 "blocked" => MultiSchedulingStatus::Blocked,
@@ -327,7 +340,7 @@ pub fn parse_system_info_reply(
 
         // tolerant_timeofday: enabled | disabled
         SystemInfoKey::TolerantTimeofday => {
-            let a = expect_atom_str(&term, ErrorKey::SystemInfo(key), call)?;
+            let a = expect_atom_str(&term, ErrorKey::SystemInfo(key.clone()), call)?;
             let enabled = match a {
                 "enabled" => true,
                 "disabled" => false,
@@ -344,7 +357,7 @@ pub fn parse_system_info_reply(
 
         // update_cpu_info: changed | unchanged
         SystemInfoKey::UpdateCpuInfo => {
-            let a = expect_atom_str(&term, ErrorKey::SystemInfo(key), call)?;
+            let a = expect_atom_str(&term, ErrorKey::SystemInfo(key.clone()), call)?;
             let changed = match a {
                 "changed" => true,
                 "unchanged" => false,
@@ -667,10 +680,13 @@ pub fn apply_system_info_value(info: &mut SystemInfo, key: SystemInfoKey, val: S
         // from the per-key parse_system_info_reply result directly.
         SystemInfoKey::AllocatedAreas
         | SystemInfoKey::Allocator
+        | SystemInfoKey::AllocatorInfo(_)
+        | SystemInfoKey::AllocatorSizes(_)
         | SystemInfoKey::AllocUtilAllocators
         | SystemInfoKey::CCompilerUsed
         | SystemInfoKey::CheckIo
         | SystemInfoKey::CpuTopology
+        | SystemInfoKey::CpuTopologyVariant(_)
         | SystemInfoKey::Dist
         | SystemInfoKey::DistCtrl
         | SystemInfoKey::Embedded3pps
@@ -690,9 +706,12 @@ pub fn apply_system_info_value(info: &mut SystemInfo, key: SystemInfoKey, val: S
         | SystemInfoKey::OsSystemTimeSource
         | SystemInfoKey::Procs
         | SystemInfoKey::SchedulerBindType
-        | SystemInfoKey::SchedulerBindings => {
-            // OpaqueTerm keys are not projected into SystemInfo fields.
-            // Access the value directly from parse_system_info_reply.
+        | SystemInfoKey::SchedulerBindings
+        // Parameterized wordsize variants are per-call; not projected into SystemInfo.
+        | SystemInfoKey::WordsizeInternal
+        | SystemInfoKey::WordsizeExternal => {
+            // OpaqueTerm keys and parameterized keys are not projected into
+            // SystemInfo fields. Access the value directly from parse_system_info_reply.
         }
     }
 }

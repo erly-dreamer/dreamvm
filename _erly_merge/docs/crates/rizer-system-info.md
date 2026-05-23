@@ -98,10 +98,18 @@ pub fn apply_system_info_value(info: &mut SystemInfo, key: SystemInfoKey, val: S
 
 ### Typed keys + values
 
-- `SystemInfoKey` -- 30+ closed variants covering OTP 28's
+- `SystemInfoKey` -- closed variants covering OTP 28's
   `system_info(Key)` surface. Includes integer counts,
-  strings, atom enumerations, and `logical_processors`'
-  `integer | unknown` shape.
+  strings, atom enumerations, `logical_processors`'
+  `integer | unknown` shape, and the tuple-form parameterized
+  keys: `WordsizeInternal`, `WordsizeExternal`,
+  `AllocatorInfo(Atom)`, `AllocatorSizes(Atom)`, and
+  `CpuTopologyVariant(CpuTopologyVariant)`. Atom-only keys
+  encode as bare atoms; parameterized keys encode as
+  `{KeyAtom, ArgAtom}` 2-tuples per OTP dispatch at
+  `erl_bif_info.c:2508-2545`.
+- `CpuTopologyVariant` -- helper enum (`Defined`, `Detected`,
+  `Used`) for the `{cpu_topology, Variant}` key arg.
 - `StatisticsKey` -- 19 variants covering the public surface
   of `statistics/1`.
 - `MemoryType` -- 9 variants covering memory categories.
@@ -112,7 +120,9 @@ pub fn apply_system_info_value(info: &mut SystemInfo, key: SystemInfoKey, val: S
 - `SystemInfoValue` -- typed union per key: `String`,
   `UnsignedInteger`, `Integer`, `Boolean`, `EmuFlavor`,
   `BuildKind`, `LogicalProcessors`, `TimeOffset`,
-  `TimeWarpMode`, `HeapSizes`.
+  `TimeWarpMode`, `HeapSizes`, `OpaqueTerm` (for keys whose
+  reply shape is complex and deferred to consumer-side
+  decoding).
 - `StatisticsValue` -- typed union per statistics key.
 - `MemorySnapshot` -- 9 typed `Option<u64>` fields for the
   full `memory()` proplist.
@@ -182,6 +192,16 @@ re-surfaces these variants and adds the four live-only variants
 
 ### Deferred (with engineering reason)
 
+- **Typed reply decoder for `AllocatorInfo`, `AllocatorSizes`,
+  and `CpuTopologyVariant`.** The keys are in-scope and
+  encode correctly; the reply term is passed through as
+  `OpaqueTerm`. *Engineering reason:* the allocator sub-shape
+  (`{Alloc, Version, Features, Settings}` for
+  `{allocator, Alloc}` and a blocks proplist for
+  `{allocator_sizes, Alloc}`) and the nested topology record
+  shape (`{cpu_topology, Variant}`) are rich consumer-specific
+  structures with no single canonical typing. Typed decoding
+  earns its place when a consumer profile surfaces.
 - **`memory(Type)` typed enum coverage for newer OTP
   releases.** *Engineering reason:* `MemoryType` enumerates
   the OTP-28 categories; newer atoms surface as `DecodeKey`

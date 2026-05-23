@@ -184,7 +184,7 @@ where
         key: SystemInfoKey,
         timeout: Duration,
     ) -> FleetResult<SystemInfoValue> {
-        self.fan_out(move |s| s.system_info_one(key, timeout))
+        self.fan_out(move |s| s.system_info_one(key.clone(), timeout))
     }
 
     /// Call `erlang:memory()` on every peer.
