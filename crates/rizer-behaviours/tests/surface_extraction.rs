@@ -350,8 +350,14 @@ fn malformed_optional_callbacks_non_list_skipped() {
 }
 
 #[test]
-fn malformed_optional_callbacks_bad_element_skipped() {
-    // A list with a non-2-tuple element: bad element skipped, valid ones kept.
+fn malformed_optional_callbacks_bad_element_drops_whole_list() {
+    // OTP-faithful: `erl_lint:optional_callbacks/3` and
+    // `erl_internal:get_optional_callbacks/1` gate on `is_fa_list/1`. Any
+    // single bad element causes the whole `-optional_callbacks` attribute
+    // to be discarded (`% ignore others`, no warning). The previous
+    // per-element-skip behaviour was wrong on two counts (OTP atomically
+    // rejects, and OTP does not warn). See
+    // ~/github/erlang/otp/lib/stdlib/src/erl_lint.erl:4278-4285 and :4301-4303.
     use rizer_etf::Term;
     let m = module_with_forms(
         "partially_malformed_behaviour",
@@ -387,9 +393,14 @@ fn malformed_optional_callbacks_bad_element_skipped() {
         ],
     );
     let surface = extract_callback_surface(&m);
-    // The valid entry survives; the malformed one is skipped.
-    assert_eq!(surface.optional.len(), 1);
-    assert_eq!(surface.optional[0].name.as_str(), "terminate");
+    // Atomic drop: the bad element invalidates the whole list.
+    assert!(
+        surface.optional.is_empty(),
+        "expected empty optional set; got {:?}",
+        surface.optional
+    );
+    // Callback declarations are unaffected (they live in separate forms).
+    assert_eq!(surface.callbacks.len(), 2);
 }
 
 // ----------------------------------------------------------------

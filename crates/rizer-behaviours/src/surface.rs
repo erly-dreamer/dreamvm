@@ -11,7 +11,9 @@ use crate::types::{CallbackDecl, CallbackSurface};
 /// Walks `Form::Spec { target: SpecTarget::Callback, .. }` entries for
 /// the declared callbacks, and `Form::WildAttribute { name: "optional_callbacks", .. }`
 /// for the optional set. Multiple `-optional_callbacks` declarations are merged.
-/// Malformed entries in an `-optional_callbacks` list are skipped silently.
+/// A malformed `-optional_callbacks` list (any element not a `{Atom, NonNegInt}`
+/// 2-tuple, or the value itself not a list) is dropped wholesale, mirroring
+/// OTP's `erl_lint:optional_callbacks/3` (`% ignore others`).
 pub(crate) fn extract(behaviour_module: &Module) -> CallbackSurface {
     let mut callbacks: Vec<CallbackDecl> = Vec::new();
     let mut optional: Vec<FunRef> = Vec::new();
@@ -48,20 +50,27 @@ pub(crate) fn extract(behaviour_module: &Module) -> CallbackSurface {
 /// Decode the value term from `-optional_callbacks([Name/Arity, ...])`.
 ///
 /// The value is a `Term::List` of `{Atom, Integer}` 2-tuples in the canonical
-/// fun-reference shape used by OTP. Malformed entries are skipped silently;
-/// valid entries are appended to `out`.
+/// fun-reference shape used by OTP. If any element fails to decode, the entire
+/// list is dropped (nothing appended to `out`). This mirrors OTP's
+/// `erl_lint:optional_callbacks/3` and `erl_internal:get_optional_callbacks/1`,
+/// which both gate on `is_fa_list/1` and atomically reject the whole list on
+/// any bad element (`% ignore others`, no warning). See
+/// `~/github/erlang/otp/lib/stdlib/src/erl_lint.erl:4278-4285` and `:4301-4303`.
 fn decode_optional_callbacks(value: &Term, out: &mut Vec<FunRef>) {
     let elements = match value {
         Term::List { elements, .. } => elements,
         Term::Nil => return,
-        _ => return, // malformed: not a list; skip entirely
+        _ => return, // malformed: not a list; drop wholesale
     };
 
-    for elem in elements {
-        if let Some(fun_ref) = decode_fun_ref_tuple(elem) {
-            out.push(fun_ref);
-        }
-        // Malformed elements are silently skipped per scope doc.
+    // Atomic decode: short-circuits to None on first bad element; only
+    // append to `out` if every element decoded successfully.
+    if let Some(decoded) = elements
+        .iter()
+        .map(decode_fun_ref_tuple)
+        .collect::<Option<Vec<FunRef>>>()
+    {
+        out.extend(decoded);
     }
 }
 
@@ -87,4 +96,62 @@ fn decode_fun_ref_tuple(term: &Term) -> Option<FunRef> {
         name: name.clone(),
         arity,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rizer_symbols::Atom;
+
+    fn a(s: &str) -> Atom {
+        s.parse().expect("valid atom")
+    }
+
+    fn valid_funref_tuple(name: &str, arity: u8) -> Term {
+        Term::Tuple(vec![Term::Atom(a(name)), Term::SmallInteger(arity)])
+    }
+
+    /// OTP-faithful: `erl_lint:optional_callbacks/3` and
+    /// `erl_internal:get_optional_callbacks/1` both gate on `is_fa_list/1`,
+    /// which returns false the moment any element fails. The whole list is
+    /// then discarded (`% ignore others`). A list of [valid, bad, valid]
+    /// produces an empty optional set, not `[valid, valid]`.
+    /// See `~/github/erlang/otp/lib/stdlib/src/erl_lint.erl:4278-4285` and
+    /// `:4301-4303`.
+    #[test]
+    fn decode_optional_callbacks_drops_entire_list_on_malformed_element() {
+        let value = Term::List {
+            elements: vec![
+                valid_funref_tuple("init", 1),
+                Term::Atom(a("not_a_funref")), // malformed
+                valid_funref_tuple("terminate", 2),
+            ],
+            tail: Box::new(Term::Nil),
+        };
+        let mut out: Vec<FunRef> = Vec::new();
+        decode_optional_callbacks(&value, &mut out);
+        assert!(
+            out.is_empty(),
+            "malformed element must drop the whole list (got {} entries)",
+            out.len()
+        );
+    }
+
+    #[test]
+    fn decode_optional_callbacks_accepts_fully_valid_list() {
+        let value = Term::List {
+            elements: vec![
+                valid_funref_tuple("init", 1),
+                valid_funref_tuple("terminate", 2),
+                valid_funref_tuple("handle_info", 2),
+            ],
+            tail: Box::new(Term::Nil),
+        };
+        let mut out: Vec<FunRef> = Vec::new();
+        decode_optional_callbacks(&value, &mut out);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].name.as_str(), "init");
+        assert_eq!(out[1].name.as_str(), "terminate");
+        assert_eq!(out[2].name.as_str(), "handle_info");
+    }
 }

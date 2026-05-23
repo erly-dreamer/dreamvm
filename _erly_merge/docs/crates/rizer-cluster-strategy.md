@@ -346,6 +346,27 @@ common case, and adding optional reverse-resolution would
 trade correctness in the common case for a feature few
 deployments need.
 
+**IPv4 vs IPv6 caveat.** `DnsStrategy` produces structurally-
+valid node names from whatever IP family the system resolver
+returns. IPv6 node names like `node@::1` parse cleanly: OTP's
+`is_node_name` (erts/emulator/beam/dist.c:802-812) validates
+only that exactly one `@` is present and does not inspect the
+host part. Reaching such a peer is a different question. The
+default dist transport `inet_tcp_dist` calls
+`inet:ipv4strict_address` on the host portion of the node name
+at TCP setup (lib/kernel/src/inet_tcp_dist.erl:506-522, via
+`inet_tcp:parse_address`, lib/kernel/src/inet_tcp.erl:59-60)
+and rejects IPv6 literals with `?shutdown(Node)`. IPv6
+deployments need the non-default `inet6_tcp_dist`
+(`ipv6strict_address`, lib/kernel/src/inet6_tcp.erl:61-62) or
+the family-agnostic `inet_epmd_dist`. `DnsStrategy` does not
+choose the dist module; that selection belongs to the consumer
+(typically via `-proto_dist` on the BEAM command line or the
+`net_kernel:start/2` options). Producing `node@::1` from an
+AAAA result is therefore correct at the discovery layer; the
+operator decides whether the rest of the stack can talk to
+that address.
+
 DNS SRV record lookup is not part of v0.1; the implementation
 requires a real DNS resolver (`trust-dns` or similar) which is
 not a workspace dependency yet. See Out of scope / Deferred and

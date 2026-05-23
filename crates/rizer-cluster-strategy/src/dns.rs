@@ -201,8 +201,18 @@ mod tests {
         assert_eq!(u.added, vec![nn("app@10.0.0.7.cluster")]);
     }
 
+    /// IPv6 node names like `my-app@::1` are structurally valid: OTP's
+    /// `is_node_name` (erts/emulator/beam/dist.c:802-812) only checks
+    /// for exactly one `@` and does not inspect the host part, and
+    /// `NodeName::parse` matches that contract. Reaching such a peer
+    /// requires a non-default dist transport (`inet6_tcp_dist` or
+    /// `inet_epmd_dist`); the default `inet_tcp_dist` calls
+    /// `ipv4strict_address` on the host and rejects IPv6 literals at
+    /// TCP setup (lib/kernel/src/inet_tcp_dist.erl:506-522). Brackets
+    /// around the literal are not added because `is_node_name` would
+    /// reject them.
     #[test]
-    fn ipv6_addresses_round_trip() {
+    fn ipv6_node_names_are_structurally_valid() {
         let mut s = fresh();
         let v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0);
         let u = s.apply_addresses([v6]);

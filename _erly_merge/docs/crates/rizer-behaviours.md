@@ -438,8 +438,14 @@ no logging.
   also depend on `rizer-erl-ast` to get the basic types
   is unnecessary friction. Re-exports keep the consumer
   surface narrow.
-- **`-optional_callbacks` parsing tolerates malformed
-  entries.** A list with non-FunRef elements skips the
-  bad ones rather than failing the whole extraction.
-  OTP's compiler accepts the well-formed entries and
-  warns on the rest; we mirror that posture.
+- **`-optional_callbacks` parsing drops malformed lists
+  wholesale.** A list whose elements are not all
+  `{Atom, NonNegInt}` 2-tuples is discarded in its
+  entirety; no entries are appended to `optional`. OTP's
+  `erl_lint:optional_callbacks/3` and
+  `erl_internal:get_optional_callbacks/1` both gate on
+  `is_fa_list/1`, which atomically rejects the entire
+  list if any element fails (`% ignore others`, no
+  warning). We mirror that posture: malformed lists are
+  dropped wholesale, not partially preserved. See
+  `erl_lint.erl:4278-4285` and `:4301-4303`.
