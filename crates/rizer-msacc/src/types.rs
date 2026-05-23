@@ -110,6 +110,12 @@ pub enum MsaccState {
     /// Time spent in incremental garbage collection.
     Gc,
     /// Time spent in a fullsweep garbage collection.
+    ///
+    /// Wire atom is `"gc_full"` (from `erts/emulator/beam/erl_msacc.h:119`
+    /// C string table entry at index 8). The Erlang type spec in
+    /// `msacc.erl:138` documents `gc_fullsweep`, which is a doc-layer
+    /// artifact and disagrees with the C source; the C source is
+    /// authoritative for wire data.
     GcFullsweep,
     /// Time inside a NIF (native implemented function).
     Nif,

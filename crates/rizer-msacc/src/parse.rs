@@ -200,7 +200,7 @@ fn decode_state(atom: Atom) -> MsaccState {
         "emulator" => MsaccState::Emulator,
         "ets" => MsaccState::Ets,
         "gc" => MsaccState::Gc,
-        "gc_fullsweep" => MsaccState::GcFullsweep,
+        "gc_full" => MsaccState::GcFullsweep,
         "nif" => MsaccState::Nif,
         "other" => MsaccState::Other,
         "port" => MsaccState::Port,

@@ -375,3 +375,23 @@ fn data_accessors_smoke_test() {
     assert!(data.threads().is_empty());
     assert_eq!(data.kind(), MsaccKind::Data);
 }
+
+// F-0001: the C wire atom for fullsweep GC is "gc_full" (erl_msacc.h:119),
+// not the documented "gc_fullsweep" that appears in the Erlang type spec at
+// msacc.erl:138 (a doc artifact).  A capture with extended states enabled
+// will carry "gc_full"; it must decode to MsaccState::GcFullsweep, not
+// MsaccState::Unknown.
+#[test]
+fn gc_full_wire_atom_decodes_to_gc_fullsweep() {
+    let term = proper_list(vec![data_thread_term(
+        "scheduler",
+        0,
+        vec![("gc_full", 4321)],
+    )]);
+    let data = rizer_msacc::parse_term(term).unwrap();
+    let t = &data.threads()[0];
+    match &t.counters[0].0 {
+        MsaccState::GcFullsweep => {}
+        other => panic!("expected GcFullsweep for wire atom 'gc_full', got {other:?}"),
+    }
+}
