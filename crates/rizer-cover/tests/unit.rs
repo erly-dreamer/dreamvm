@@ -365,6 +365,59 @@ fn neither_two_nor_three_tuple_is_invalid() {
     assert!(matches!(err, CoverError::InvalidItemShape { .. }));
 }
 
+#[test]
+fn classify_item_rejects_otp26_clause_data_shape() {
+    // OTP 26 cover.erl::write_module_data/2 wrote a third
+    // `{Module, Clauses}` shape backed by COLLECTION_CLAUSE_TABLE
+    // (cover.erl:3018-3026 at tag OTP-26.0). OTP 27 removed both
+    // the write and the matching import case (cover.erl:2904-2952
+    // at tag OTP-27.0); OTP 27+ `cover:import/1` itself crashes
+    // with function_clause on these files. rizer-cover surfaces a
+    // typed error rather than misclassifying the term as a
+    // bump-pair whose count failed integer decode.
+    let clauses_list = Term::List {
+        elements: vec![Term::Tuple(vec![
+            Term::Atom(atom("m")),
+            Term::Atom(atom("f")),
+            Term::Integer(0),
+            Term::Integer(1),
+        ])],
+        tail: Box::new(Term::Nil),
+    };
+    let term = Term::Tuple(vec![Term::Atom(atom("some_module")), clauses_list]);
+    let blob = encode_with_prefix(&term);
+    let bytes = frame_byte_prefix(&blob);
+    let err = rizer_cover::parse(&bytes).unwrap_err();
+    match err {
+        CoverError::Otp26ClauseDataNotSupported { item_index } => {
+            assert_eq!(item_index, 0);
+        }
+        other => panic!("expected Otp26ClauseDataNotSupported, got {other:?}"),
+    }
+}
+
+#[test]
+fn bump_pair_still_decodes_after_otp26_guard() {
+    // Regression guard: the {Atom, _} discriminator added for the
+    // OTP 26 clause-data shape must not swallow the canonical
+    // bump-pair shape (whose outer first element is a tuple, not
+    // an atom).
+    let bytes = frame_byte_prefix(&bump_blob("m", "f", 0, 1, 42, 7));
+    let data = rizer_cover::parse(&bytes).unwrap();
+    assert_eq!(data.items().len(), 1);
+    match &data.items()[0] {
+        CoverItem::Bump(bump) => {
+            assert_eq!(bump.module.as_str(), "m");
+            assert_eq!(bump.function.as_str(), "f");
+            assert_eq!(bump.arity, 0);
+            assert_eq!(bump.clause, 1);
+            assert_eq!(bump.line, 42);
+            assert_eq!(bump.count, 7);
+        }
+        other => panic!("expected Bump item, got {other:?}"),
+    }
+}
+
 // ----- integer-overflow surfacing -----------------------------------
 
 #[test]
@@ -478,18 +531,23 @@ fn size_indirection_with_non_integer_size_yields_framing_error() {
 #[test]
 fn dollar_size_lookalike_atom_falls_through_to_classifier() {
     // A 2-tuple whose first element is the atom `$size_other` (not
-    // `$size`) must NOT be treated as an indirection wrapper. It also
-    // is not a valid bump record, so the classifier should reject it
-    // with InvalidItemShape rather than Framing.
+    // `$size`) must NOT be treated as an indirection wrapper. It is
+    // also not the canonical bump-pair shape (whose first element is
+    // a tuple, not an atom), so it lands in the OTP 26 clause-data
+    // arm of `classify_item`: any 2-tuple `{Atom, _}` matches the
+    // OTP 26 `{Module, Clauses}` discriminator and is surfaced as
+    // `Otp26ClauseDataNotSupported`. The point of this test is to
+    // pin down that the `$size_*` lookalike does NOT escape as a
+    // framing error -- the classifier owns the rejection.
     let lookalike = Term::Tuple(vec![Term::Atom(atom("$size_other")), Term::Integer(42)]);
     let blob = encode_with_prefix(&lookalike);
     let bytes = frame_byte_prefix(&blob);
 
     let err = rizer_cover::parse(&bytes).unwrap_err();
-    // 2-tuple where the second element isn't a tuple-record falls
-    // through to InvalidItemShape (bump record arity check fails
-    // because Integer(42) is not a tuple).
-    assert!(matches!(err, CoverError::InvalidItemShape { .. }));
+    assert!(matches!(
+        err,
+        CoverError::Otp26ClauseDataNotSupported { .. }
+    ));
 }
 
 // ----- ETF errors ----------------------------------------------------

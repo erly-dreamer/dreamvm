@@ -201,6 +201,17 @@ fn decode_size_indirection(term: &Term, prefix_offset: usize) -> Result<Option<u
 /// - `{{bump, Module, Function, Arity, Clause, Line}, Count}` (the
 ///   on-the-wire form of `{#bump{...}, Count}`)
 ///
+/// A third shape -- `{Module, Clauses}` -- was written by OTP 26's
+/// `cover.erl::write_module_data/2` (backed by
+/// `COLLECTION_CLAUSE_TABLE`) and removed in OTP 27. OTP 27+
+/// `cover:import/1` itself crashes with `function_clause` on
+/// OTP 26 files; rizer-cover matches that decision and surfaces
+/// [`CoverError::Otp26ClauseDataNotSupported`]. Detecting it
+/// before [`decode_bump_pair`] runs avoids a misleading
+/// `InvalidInteger { field: "bump.count", .. }` (the bump-pair
+/// decoder would otherwise try to read the clauses list as a
+/// non-negative integer count).
+///
 /// Everything else is an `InvalidItemShape` error.
 fn classify_item(term: Term, item_index: usize) -> Result<CoverItem, CoverError> {
     let outer = match term {
@@ -215,7 +226,18 @@ fn classify_item(term: Term, item_index: usize) -> Result<CoverItem, CoverError>
 
     match outer.len() {
         3 => decode_file_decl(outer, item_index),
-        2 => decode_bump_pair(outer, item_index),
+        2 => {
+            // The canonical bump-pair shape always has a tuple
+            // (`{bump, M, F, A, C, L}`) as its first element. An
+            // atom first element identifies the OTP 26 clause-data
+            // shape (`{Module, Clauses}`); reject it with a typed
+            // error rather than coercing the second element as a
+            // bump count.
+            if matches!(outer.first(), Some(Term::Atom(_))) {
+                return Err(CoverError::Otp26ClauseDataNotSupported { item_index });
+            }
+            decode_bump_pair(outer, item_index)
+        }
         n => Err(CoverError::InvalidItemShape {
             item_index,
             detail: format!("outer tuple arity {n} is neither 2 (bump) nor 3 (file)"),

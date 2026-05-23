@@ -338,7 +338,21 @@ handles this transparently.
 
 Any decoded term that does not match either shape is an
 `InvalidItemShape` error -- cover does not write any other
-shape and forward-compat tolerance is not warranted.
+shape (on the supported OTP range) and forward-compat tolerance
+is not warranted.
+
+OTP 26 wrote a third `{Module, Clauses}` clause-data shape
+backed by `COLLECTION_CLAUSE_TABLE`
+(`cover.erl::write_module_data/2` lines 3018-3026 at tag
+OTP-26.0; matching `do_import_to_table/4` fourth case at lines
+3066-3073). OTP 27 removed both the write and the import case
+(`cover.erl` lines 2904-2952 at tag OTP-27.0); OTP 27+
+`cover:import/1` itself crashes with `function_clause` on
+OTP 26 files. rizer-cover matches OTP's upstream
+breaking-change decision and surfaces the typed error
+`CoverError::Otp26ClauseDataNotSupported { item_index }` rather
+than coercing the second element as a bump count -- see the
+*Out of domain* entry below.
 
 **`'$size'` indirection.** The 1-byte prefix can address up to
 255 bytes per blob. Compressed cover items in real exports
@@ -529,6 +543,21 @@ All four BIFs live in the `code` module, so every envelope has
   crate exposes the raw bumps; the consumer aggregates.
 - **Salsa, async.** ADR 0002 / 0003.
 - **Logging.** Foundation crates return data; they do not log.
+- **OTP 26 `.coverdata` files.** OTP 26's
+  `cover.erl::write_module_data/2` wrote an additional
+  `{Module, Clauses}` shape backed by `COLLECTION_CLAUSE_TABLE`
+  (`lib/tools/src/cover.erl:3018-3026` at tag OTP-26.0,
+  matching import case at lines 3066-3073). OTP 27 removed the
+  table and the corresponding import case
+  (`lib/tools/src/cover.erl:2904-2952` at tag OTP-27.0); OTP
+  27+ `cover:import/1` itself crashes with `function_clause` on
+  OTP 26 files. rizer-cover matches OTP's upstream
+  breaking-change decision and surfaces
+  `CoverError::Otp26ClauseDataNotSupported { item_index }`
+  rather than parsing the legacy shape. Consumers needing
+  OTP 26 coverage data must run them through
+  `cover:export/2` on OTP 26 itself; rizer-cover does not
+  bridge the format.
 
 ### Deferred (with engineering reason)
 
