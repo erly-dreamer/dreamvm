@@ -67,6 +67,13 @@ fn classify(result: Result<rizer_cookie::Cookie, CookieError>) -> (&'static str,
             // any committed input.
             ("atom_construction", None)
         }
+        Err(CookieError::NoHomeAndNoXdg) => {
+            // The oracle tests read_from_path directly and always
+            // supply a real path, so this variant can never be
+            // produced from an oracle entry. If it appears something
+            // is wrong with the oracle runner.
+            ("no_home_and_no_xdg", None)
+        }
     }
 }
 

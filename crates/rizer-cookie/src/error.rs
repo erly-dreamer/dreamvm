@@ -49,6 +49,12 @@ pub enum CookieError {
         /// Underlying atom-construction error.
         source: rizer_symbols::AtomError,
     },
+    /// Neither `$HOME` nor `$XDG_CONFIG_HOME` is set, so no cookie
+    /// path can be derived. Mirrors OTP's `"No home for cookie file"`
+    /// at `auth.erl:475` for the case where path resolution itself
+    /// fails (distinct from `NotFound`, which means the file is
+    /// absent at a known path).
+    NoHomeAndNoXdg,
 }
 
 /// Diagnostic enum for the [`CookieError::NotRegularFile`] variant.
@@ -86,6 +92,9 @@ impl fmt::Display for CookieError {
             ),
             Self::AtomConstruction { source } => {
                 write!(f, "cookie body rejected by Atom constructor: {source}")
+            }
+            Self::NoHomeAndNoXdg => {
+                f.write_str("cannot locate cookie file: neither $HOME nor $XDG_CONFIG_HOME is set")
             }
         }
     }

@@ -7,7 +7,7 @@
 use std::io::Write as _;
 use std::path::Path;
 
-use rizer_cookie::{CookieError, create_at_path, read_from_path};
+use rizer_cookie::{CookieError, create_at_path, read_default, read_from_path};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -247,91 +247,183 @@ fn read_mode_with_group_bit_rejected() {
 // read_default test
 // ---------------------------------------------------------------------------
 
-/// Single test exercising every `HOME`-mutating path: `read_default`
-/// with a valid cookie, `read_default` with HOME unset, and the two
-/// `ensure_default` branches (file absent then file present).
+/// All `HOME`- and `XDG_CONFIG_HOME`-mutating tests are funnelled into
+/// this single sequential function to avoid process-global env-var races
+/// when cargo schedules tests in parallel.
 ///
-/// Combined into one test because all phases mutate the process-global
-/// `HOME` env var; running them as separate `#[test]`s would race when
-/// cargo schedules them in parallel. The phases run sequentially with
-/// the original HOME restored at the end.
+/// Phases:
+///  1. HOME set, file at HOME -> reads HOME path.
+///  2. HOME set, missing at HOME, file at $XDG_CONFIG_HOME/erlang -> reads XDG.
+///  3. HOME set, missing at both, ensure_default -> creates at HOME.
+///  4. HOME set, existing file, ensure_default -> returns existing.
+///  5. HOME unset, XDG_CONFIG_HOME set, file at XDG -> reads XDG.
+///  6. HOME unset, XDG_CONFIG_HOME set, missing -> ensure_default creates at XDG.
+///  7. HOME unset, XDG_CONFIG_HOME unset -> NoHomeAndNoXdg from both read_default
+///     and ensure_default.
 #[test]
 fn home_dependent_entry_points() {
     use rizer_cookie::ensure_default;
 
     let saved_home = std::env::var_os("HOME");
+    let saved_xdg = std::env::var_os("XDG_CONFIG_HOME");
 
-    // Phase 1: read_default finds and decodes a pre-existing cookie.
-    {
-        let dir = tempfile::tempdir().expect("create temp dir");
-        let cookie_path = dir.path().join(".erlang.cookie");
-        {
-            let mut f = std::fs::File::create(&cookie_path).expect("create cookie file");
-            f.write_all(b"testcookie").expect("write cookie");
-        }
+    // Helper: write a cookie file with owner-read-write permissions.
+    let write_cookie = |path: &std::path::Path, content: &[u8]| {
+        let mut f = std::fs::File::create(path).expect("create cookie file");
+        f.write_all(content).expect("write cookie");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&cookie_path, std::fs::Permissions::from_mode(0o600))
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
                 .expect("set mode");
         }
-        // SAFETY: set_var is process-global and not thread-safe. We
-        // accept the risk because every HOME-touching test in this
-        // binary is funnelled into this one sequential function.
-        unsafe { std::env::set_var("HOME", dir.path()) };
-        let cookie = rizer_cookie::read_default().expect("read_default should succeed");
-        assert_eq!(atom_value(&cookie), "testcookie");
-    }
+    };
 
-    // Phase 2: read_default with HOME unset returns NotFound.
-    unsafe { std::env::remove_var("HOME") };
-    let err = rizer_cookie::read_default().expect_err("should fail without HOME");
-    assert!(
-        matches!(err, CookieError::NotFound),
-        "expected NotFound when HOME unset, got {err:?}"
-    );
+    // SAFETY: set_var / remove_var are process-global and not thread-safe.
+    // Every HOME- and XDG_CONFIG_HOME-touching test is funnelled here to
+    // avoid parallel-test races.
 
-    // Phase 3: ensure_default creates the file when it is absent.
+    // Phase 1: HOME set, file at HOME -> reads HOME path.
     {
         let dir = tempfile::tempdir().expect("create temp dir");
         let cookie_path = dir.path().join(".erlang.cookie");
-        assert!(!cookie_path.exists(), "sanity: cookie should not exist yet");
-        unsafe { std::env::set_var("HOME", dir.path()) };
-        let cookie = ensure_default().expect("ensure_default should create and return a cookie");
-        let value = atom_value(&cookie);
-        assert!(
-            cookie_path.exists(),
-            "cookie file should exist after ensure_default"
+        write_cookie(&cookie_path, b"testcookie");
+        unsafe {
+            std::env::set_var("HOME", dir.path());
+            std::env::remove_var("XDG_CONFIG_HOME");
+        }
+        let cookie = read_default().expect("phase 1: read_default should succeed");
+        assert_eq!(atom_value(&cookie), "testcookie", "phase 1");
+    }
+
+    // Phase 2: HOME set, missing at HOME, file at $XDG_CONFIG_HOME/erlang ->
+    // reads XDG path.  This is the core new behavior: before the fix, the
+    // XDG fallback did not exist, so this path was not reachable.
+    {
+        let home_dir = tempfile::tempdir().expect("create home temp dir");
+        let xdg_dir = tempfile::tempdir().expect("create xdg temp dir");
+        let xdg_erlang_dir = xdg_dir.path().join("erlang");
+        std::fs::create_dir_all(&xdg_erlang_dir).expect("create erlang subdir");
+        let xdg_cookie = xdg_erlang_dir.join(".erlang.cookie");
+        write_cookie(&xdg_cookie, b"xdgcookie");
+        // HOME points to home_dir (no .erlang.cookie there).
+        unsafe {
+            std::env::set_var("HOME", home_dir.path());
+            std::env::set_var("XDG_CONFIG_HOME", xdg_dir.path());
+        }
+        let cookie = read_default()
+            .expect("phase 2: read_default should fall through to XDG when HOME cookie absent");
+        assert_eq!(
+            atom_value(&cookie),
+            "xdgcookie",
+            "phase 2: should read XDG cookie"
         );
-        assert_eq!(value.len(), 20);
-        assert!(value.chars().all(|c| c.is_ascii_uppercase()));
     }
 
-    // Phase 4: ensure_default returns the existing cookie when present.
+    // Phase 3: HOME set, missing at both, ensure_default -> creates at HOME.
+    {
+        let home_dir = tempfile::tempdir().expect("create home temp dir");
+        let xdg_dir = tempfile::tempdir().expect("create xdg temp dir");
+        // XDG erlang dir exists but has no cookie file.
+        let xdg_erlang_dir = xdg_dir.path().join("erlang");
+        std::fs::create_dir_all(&xdg_erlang_dir).expect("create erlang subdir");
+        let home_cookie = home_dir.path().join(".erlang.cookie");
+        unsafe {
+            std::env::set_var("HOME", home_dir.path());
+            std::env::set_var("XDG_CONFIG_HOME", xdg_dir.path());
+        }
+        assert!(!home_cookie.exists(), "phase 3 sanity: HOME cookie absent");
+        let cookie = ensure_default().expect("phase 3: ensure_default should create at HOME");
+        assert!(home_cookie.exists(), "phase 3: cookie created at HOME path");
+        let value = atom_value(&cookie);
+        assert_eq!(value.len(), 20, "phase 3: 20 chars");
+        assert!(
+            value.chars().all(|c| c.is_ascii_uppercase()),
+            "phase 3: uppercase"
+        );
+    }
+
+    // Phase 4: HOME set, existing cookie, ensure_default -> returns existing.
     {
         let dir = tempfile::tempdir().expect("create temp dir");
         let cookie_path = dir.path().join(".erlang.cookie");
-        {
-            let mut f = std::fs::File::create(&cookie_path).expect("create cookie file");
-            std::io::Write::write_all(&mut f, b"EXISTINGCOOKIE").expect("write");
+        write_cookie(&cookie_path, b"EXISTINGCOOKIE");
+        unsafe {
+            std::env::set_var("HOME", dir.path());
+            std::env::remove_var("XDG_CONFIG_HOME");
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&cookie_path, std::fs::Permissions::from_mode(0o600))
-                .expect("set mode");
-        }
-        unsafe { std::env::set_var("HOME", dir.path()) };
-        let cookie = ensure_default().expect("ensure_default should return existing cookie");
-        assert_eq!(atom_value(&cookie), "EXISTINGCOOKIE");
+        let cookie = ensure_default().expect("phase 4: ensure_default should return existing");
+        assert_eq!(atom_value(&cookie), "EXISTINGCOOKIE", "phase 4");
     }
 
-    // Restore the original HOME so subsequent tests / processes are
-    // unaffected.
+    // Phase 5: HOME unset, XDG_CONFIG_HOME set, file at XDG -> reads XDG.
+    {
+        let xdg_dir = tempfile::tempdir().expect("create xdg temp dir");
+        let xdg_erlang_dir = xdg_dir.path().join("erlang");
+        std::fs::create_dir_all(&xdg_erlang_dir).expect("create erlang subdir");
+        let xdg_cookie = xdg_erlang_dir.join(".erlang.cookie");
+        write_cookie(&xdg_cookie, b"xdgonly");
+        unsafe {
+            std::env::remove_var("HOME");
+            std::env::set_var("XDG_CONFIG_HOME", xdg_dir.path());
+        }
+        let cookie = read_default()
+            .expect("phase 5: read_default with HOME unset + XDG file should succeed");
+        assert_eq!(atom_value(&cookie), "xdgonly", "phase 5");
+    }
+
+    // Phase 6: HOME unset, XDG_CONFIG_HOME set, missing -> ensure_default
+    // creates at XDG path.
+    {
+        let xdg_dir = tempfile::tempdir().expect("create xdg temp dir");
+        let xdg_erlang_dir = xdg_dir.path().join("erlang");
+        std::fs::create_dir_all(&xdg_erlang_dir).expect("create erlang subdir");
+        let xdg_cookie = xdg_erlang_dir.join(".erlang.cookie");
+        unsafe {
+            std::env::remove_var("HOME");
+            std::env::set_var("XDG_CONFIG_HOME", xdg_dir.path());
+        }
+        assert!(!xdg_cookie.exists(), "phase 6 sanity: XDG cookie absent");
+        let cookie =
+            ensure_default().expect("phase 6: ensure_default with HOME unset should create at XDG");
+        assert!(xdg_cookie.exists(), "phase 6: cookie created at XDG path");
+        let value = atom_value(&cookie);
+        assert_eq!(value.len(), 20, "phase 6: 20 chars");
+        assert!(
+            value.chars().all(|c| c.is_ascii_uppercase()),
+            "phase 6: uppercase"
+        );
+    }
+
+    // Phase 7: HOME unset, XDG_CONFIG_HOME unset -> NoHomeAndNoXdg.
+    {
+        unsafe {
+            std::env::remove_var("HOME");
+            std::env::remove_var("XDG_CONFIG_HOME");
+        }
+        let err =
+            read_default().expect_err("phase 7: read_default should fail with no HOME or XDG");
+        assert!(
+            matches!(err, CookieError::NoHomeAndNoXdg),
+            "phase 7: expected NoHomeAndNoXdg from read_default, got {err:?}"
+        );
+        let err =
+            ensure_default().expect_err("phase 7: ensure_default should fail with no HOME or XDG");
+        assert!(
+            matches!(err, CookieError::NoHomeAndNoXdg),
+            "phase 7: expected NoHomeAndNoXdg from ensure_default, got {err:?}"
+        );
+    }
+
+    // Restore the original env vars so subsequent tests / processes are unaffected.
     unsafe {
         match saved_home {
             Some(v) => std::env::set_var("HOME", v),
             None => std::env::remove_var("HOME"),
+        }
+        match saved_xdg {
+            Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
         }
     }
 }

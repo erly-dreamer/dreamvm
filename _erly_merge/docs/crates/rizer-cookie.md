@@ -7,12 +7,13 @@ Layer: 2 (see xtask layer map; depends on `rizer-symbols`)
 ## What this crate is
 
 The Erlang authentication-cookie reader and creator. Locates
-`~/.erlang.cookie`, validates owner-only permissions, parses the
-cookie text, and exposes the result as an [`Atom`]. Creates a fresh
-random cookie file when none exists, matching OTP's `auth:read_cookie`
-read-or-create semantics. Two consumers (the EPMD client and the
-distribution protocol crate) need the same path-and-permission rules;
-centralising them here prevents drift.
+the cookie using OTP's two-tier path search (`$HOME/.erlang.cookie`,
+falling back to the XDG config path on Linux), validates owner-only
+permissions, parses the cookie text, and exposes the result as an
+[`Atom`]. Creates a fresh random cookie file when none exists, matching
+OTP's `auth:read_cookie` read-or-create semantics. Two consumers (the
+EPMD client and the distribution protocol crate) need the same
+path-and-permission rules; centralising them here prevents drift.
 
 Reference: `lib/kernel/src/auth.erl::read_cookie/1`,
 `create_cookie/1`, and the surrounding `check_attributes/4` and
@@ -27,17 +28,31 @@ rules rather than approximations.
 A `Cookie` newtype wrapping `Atom`, plus four entry points:
 
 - `pub fn read_default() -> Result<Cookie, CookieError>` -- reads
-  `$HOME/.erlang.cookie`, validates permissions and content,
-  returns the cookie. Honest about being I/O at the public
-  surface (this crate is the file-reader; sans-io does not apply
-  to auth-helper crates per ADR 0002).
+  the cookie using OTP's two-tier path search (`auth.erl:432-477`,
+  Linux only; macOS and Windows are deferred -- see Deferred
+  section):
+  1. If `$HOME` is set, try `$HOME/.erlang.cookie`. On `enoent`
+     only, fall through; on other errors, surface immediately.
+  2. Try `$XDG_CONFIG_HOME/erlang/.erlang.cookie`, falling back
+     to `$HOME/.config/erlang/.erlang.cookie` when
+     `$XDG_CONFIG_HOME` is unset but `$HOME` is set.
+  3. If `$HOME` is unset and `$XDG_CONFIG_HOME` is also unset,
+     returns `CookieError::NoHomeAndNoXdg`.
+  Validates permissions and content at each path tried.
+  Honest about being I/O at the public surface (this crate is
+  the file-reader; sans-io does not apply to auth-helper crates
+  per ADR 0002).
 - `pub fn read_from_path(path: &Path) -> Result<Cookie, CookieError>`
   -- reads from an arbitrary path. Used by tests and by callers
   that already have the path (release deployments, container
   setups, override flags).
 - `pub fn ensure_default() -> Result<Cookie, CookieError>` -- reads
-  `$HOME/.erlang.cookie`; if it does not exist, creates it first
-  and then re-reads. Matches OTP's `auth:read_cookie/0`
+  using the same two-tier search as `read_default`; if no cookie
+  is found, creates one at the preferred location: `$HOME/.erlang.cookie`
+  when `$HOME` is set, otherwise at the XDG path when
+  `$XDG_CONFIG_HOME` is resolvable (OTP `auth.erl:447` and
+  `auth.erl:466`). Returns `CookieError::NoHomeAndNoXdg` when
+  neither path can be derived. Matches OTP's `auth:read_cookie/0`
   read-or-create semantics. Generated cookies are 20 uppercase
   ASCII letters (`A-Z`), produced by the thread-local CSPRNG
   (`rand::rng()`). File mode is set to `0o400` (owner read-only),
@@ -79,6 +94,10 @@ from the type):
 - `AtomConstruction { source: rizer_symbols::AtomError }` --
   cookie body validates per OTP rules but `Atom::from_utf8`
   rejects (atom-name length cap from `rizer-symbols`).
+- `NoHomeAndNoXdg` -- neither `$HOME` nor `$XDG_CONFIG_HOME` is
+  set, so no cookie path can be derived. Mirrors OTP's
+  `"No home for cookie file"` string at `auth.erl:475`. Distinct
+  from `NotFound` (which means the file is absent at a known path).
 
 The `FileKind` type is a small enum with variants `Directory`,
 `Fifo`, `Other(String)` -- enough for the error message without
@@ -120,23 +139,20 @@ pulling in a full `std::fs::FileType` re-export. There is no
 
 ### Deferred (with engineering reason)
 
-- **XDG fallback path.** OTP's `read_cookie/0` honours
-  `<user_config>/erlang/.erlang.cookie` (per `filename:basedir/2`)
-  as a secondary path when `$HOME/.erlang.cookie` returns `enoent`,
-  and as the primary path when `$HOME` itself is unset. The
-  OTP-faithful path resolution requires platform-specific logic:
-  `$XDG_CONFIG_HOME` or `~/.config` on Linux, `%APPDATA%` on
-  Windows, `~/Library/Application Support` on macOS. Engineering
-  reason: the three-platform matrix needs CI fixtures (a Linux
-  run with `XDG_CONFIG_HOME` overridden, a Windows run, a macOS
-  run), and the path-resolution helpers that exist in the
-  workspace today (`dirs` / `dirs-sys` crate family or equivalent)
-  need evaluation before adoption. Without the test matrix the
-  path resolution is untested on Windows and macOS. This is a
-  concrete test-infrastructure cost, not a "wait for a consumer"
-  gap; it should land before the crate ships ready unless the
-  test infrastructure cost is judged too high to absorb now, in
-  which case re-document with the infrastructure gap named.
+- **macOS and Windows XDG-equivalent path resolution.** Linux path
+  resolution is implemented (`$XDG_CONFIG_HOME` or `~/.config`).
+  OTP's `filename:basedir(user_config, "erlang")` resolves to
+  `~/Library/Application Support/erlang` on macOS and `%APPDATA%/erlang`
+  on Windows. Engineering reason: the cross-platform resolution
+  requires per-OS conditional logic or evaluation of the `dirs` /
+  `dirs-sys` crate family; the Linux-only implementation uses a
+  small inline env-var helper that does not generalise to macOS
+  or Windows without new OS-specific branches and a CI test matrix
+  that covers those targets. Deferred until a deployment surface
+  on macOS or Windows surfaces a failing test or a filed issue.
+  The `NoHomeAndNoXdg` error variant provides a typed signal in the
+  meantime; macOS/Windows callers that encounter it can fall back
+  to `read_from_path` with a manually computed platform path.
 
 ## Definition of done
 
@@ -234,10 +250,9 @@ for any runtime.
 
 ## Open questions
 
-1. **XDG fallback path.** See Deferred section. Trigger for
-   revisiting: a consumer's deployment surface where `$HOME`
-   is unset (containers, CI, sandboxed runtimes) surfaces a
-   failing test or a filed issue.
+1. **macOS and Windows XDG-equivalent path.** See Deferred section.
+   Trigger for revisiting: a deployment surface on macOS or Windows
+   where `$HOME` is unset surfaces a failing test or a filed issue.
 2. **Flag and env-var cookie sources.** If a `Cookie::trusted_from_str`
    consumer emerges (likely an embedded tool wanting
    `RELEASE_COOKIE` semantics without the file dance), the

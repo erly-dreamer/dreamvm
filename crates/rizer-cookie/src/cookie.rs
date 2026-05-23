@@ -43,23 +43,48 @@ impl std::fmt::Display for Cookie {
     }
 }
 
-/// Read the cookie from `$HOME/.erlang.cookie`.
+/// Read the Erlang cookie using OTP's two-tier path search
+/// (`auth.erl:432-477`).
+///
+/// Resolution order (Linux; macOS and Windows are out of scope --
+/// see the scope doc's Deferred section):
+///
+/// 1. If `$HOME` is set: try `$HOME/.erlang.cookie`. On `enoent`
+///    only, fall through to (2). On any other filesystem error,
+///    surface it as [`CookieError::Io`] and stop.
+/// 2. Try `$XDG_CONFIG_HOME/erlang/.erlang.cookie`, falling back
+///    to `$HOME/.config/erlang/.erlang.cookie` when `$XDG_CONFIG_HOME`
+///    is unset (but `$HOME` is set).
+/// 3. If `$HOME` is unset and `$XDG_CONFIG_HOME` is also unset, no
+///    path can be derived; returns [`CookieError::NoHomeAndNoXdg`].
 ///
 /// Validates owner-only permissions (Unix) and OTP-equivalent
 /// content rules. See [`CookieError`] for the typed reject paths.
 pub fn read_default() -> Result<Cookie, CookieError> {
-    use std::env::{self, VarError};
-    use std::io;
+    let home = std::env::var_os("HOME");
+    let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME");
 
-    let home = env::var("HOME").map_err(|e| match e {
-        VarError::NotPresent => CookieError::NotFound,
-        VarError::NotUnicode(_) => CookieError::Io {
-            source: io::Error::new(io::ErrorKind::InvalidData, "HOME contains non-UTF-8"),
-        },
-    })?;
+    // Step 1: try $HOME/.erlang.cookie when HOME is set.
+    if let Some(ref home_val) = home {
+        let home_path = std::path::PathBuf::from(home_val).join(".erlang.cookie");
+        match read_from_path(&home_path) {
+            Ok(cookie) => return Ok(cookie),
+            Err(CookieError::NotFound) => {
+                // enoent only: fall through to XDG path per OTP auth.erl:444.
+            }
+            Err(e) => return Err(e),
+        }
+    }
 
-    let path = std::path::PathBuf::from(home).join(".erlang.cookie");
-    read_from_path(&path)
+    // Step 2: try the XDG config path.
+    let xdg_base = match (xdg_config_home, home) {
+        (Some(xdg), _) if !xdg.is_empty() => std::path::PathBuf::from(xdg),
+        (_, Some(h)) => std::path::PathBuf::from(h).join(".config"),
+        (None, None) | (Some(_), None) => return Err(CookieError::NoHomeAndNoXdg),
+    };
+    let xdg_path = xdg_base.join("erlang").join(".erlang.cookie");
+
+    read_from_path(&xdg_path)
 }
 
 /// Read the cookie from an explicit filesystem path.
@@ -110,44 +135,73 @@ pub fn read_from_path(path: &Path) -> Result<Cookie, CookieError> {
     Ok(Cookie(atom))
 }
 
-/// Read `$HOME/.erlang.cookie` if it exists; create it if it does not.
+/// Read the Erlang cookie if it exists; create it if it does not.
 ///
-/// Matches OTP's `auth:read_cookie/0` semantics: when `$HOME/.erlang.cookie`
-/// returns `enoent`, OTP calls `create_cookie/1` and then re-reads the
-/// file. This function does the same. The generated cookie is 20 uppercase
-/// ASCII letters (`A-Z`), identical to OTP's `random_cookie/3` output
-/// alphabet, but produced by a CSPRNG rather than OTP's LCG.
+/// Matches OTP's `auth:read_cookie/0` read-or-create semantics
+/// (`auth.erl:432-477`). The two-tier path search is the same as
+/// [`read_default`]:
 ///
-/// File permissions are set to `0o400` (owner read-only) on Unix,
-/// matching `auth.erl`'s `make_info/1`. If the parent directory does
-/// not exist, [`CookieError::Io`] is returned.
+/// 1. If `$HOME` is set and `$HOME/.erlang.cookie` exists, return it.
+/// 2. If `$HOME` is set and `$HOME/.erlang.cookie` is absent (`enoent`),
+///    fall through to the XDG path.
+/// 3. If the XDG path exists, return it.
+/// 4. If neither path exists, create the cookie file:
+///    - at `$HOME/.erlang.cookie` when `$HOME` is set (OTP `auth.erl:447`);
+///    - at the XDG path when `$HOME` is unset but `$XDG_CONFIG_HOME` is set
+///      (OTP `auth.erl:466`).
+/// 5. If `$HOME` is unset and `$XDG_CONFIG_HOME` is also unset, returns
+///    [`CookieError::NoHomeAndNoXdg`].
 ///
-/// `create_at_path` uses `std::fs::write`, which truncates and
-/// overwrites any existing file. If another process created the
-/// file in the TOCTOU window between the initial `read_default`
-/// and `create_at_path`, our write wins and the subsequent
-/// `read_default` returns the cookie we just wrote (not the
-/// other process's). OTP's `auth:read_cookie/0` has the same
-/// window, and the mitigation is the same: the cookie file
-/// belongs to the owner who can already do worse if they can
-/// swap files under us.
+/// The generated cookie is 20 uppercase ASCII letters (`A-Z`), produced by
+/// the thread-local CSPRNG. File mode is `0o400` on Unix.
+///
+/// `create_at_path` uses `std::fs::write`, which truncates and overwrites
+/// any existing file. If another process created the file in the TOCTOU
+/// window, our write wins. OTP's `auth:read_cookie/0` has the same window;
+/// the mitigation is the same: the file belongs to the owner.
 pub fn ensure_default() -> Result<Cookie, CookieError> {
-    match read_default() {
-        Ok(cookie) => return Ok(cookie),
-        Err(CookieError::NotFound) => {}
-        Err(e) => return Err(e),
+    let home = std::env::var_os("HOME");
+    let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME");
+
+    // Determine the two candidate paths upfront so we know where to create
+    // if both are absent.
+    let home_path = home
+        .as_ref()
+        .map(|h| std::path::PathBuf::from(h).join(".erlang.cookie"));
+
+    let xdg_base = match (xdg_config_home.as_ref(), home.as_ref()) {
+        (Some(xdg), _) if !xdg.is_empty() => Some(std::path::PathBuf::from(xdg)),
+        (_, Some(h)) => Some(std::path::PathBuf::from(h).join(".config")),
+        _ => None,
+    };
+    let xdg_path = xdg_base.map(|b| b.join("erlang").join(".erlang.cookie"));
+
+    // Try HOME path first.
+    if let Some(ref hp) = home_path {
+        match read_from_path(hp) {
+            Ok(cookie) => return Ok(cookie),
+            Err(CookieError::NotFound) => {}
+            Err(e) => return Err(e),
+        }
     }
-    // Cookie file missing: create it at $HOME/.erlang.cookie.
-    let home = std::env::var("HOME").map_err(|e| match e {
-        std::env::VarError::NotPresent => CookieError::NotFound,
-        std::env::VarError::NotUnicode(_) => CookieError::Io {
-            source: std::io::Error::new(std::io::ErrorKind::InvalidData, "HOME contains non-UTF-8"),
-        },
-    })?;
-    let path = std::path::PathBuf::from(home).join(".erlang.cookie");
-    create_at_path(&path)?;
-    // Re-read to go through the normal validation path.
-    read_default()
+
+    // Try XDG path.
+    if let Some(ref xp) = xdg_path {
+        match read_from_path(xp) {
+            Ok(cookie) => return Ok(cookie),
+            Err(CookieError::NotFound) => {}
+            Err(e) => return Err(e),
+        }
+    }
+
+    // Both absent (or inapplicable): create at the preferred location.
+    // Preference: HOME path if $HOME is set (OTP auth.erl:447), else XDG
+    // path if resolvable (OTP auth.erl:466), else no-path error.
+    let create_path = home_path.or(xdg_path).ok_or(CookieError::NoHomeAndNoXdg)?;
+
+    create_at_path(&create_path)?;
+    // Re-read through the normal validation path.
+    read_from_path(&create_path)
 }
 
 /// Write a fresh cookie to `path`, set mode `0o400`, and return the cookie.
