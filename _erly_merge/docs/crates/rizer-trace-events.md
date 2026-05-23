@@ -33,10 +33,12 @@ replaces that hand-rolled matching with a typed value.
 Reference: `~/github/erlang/otp/lib/runtime_tools/src/dbg.erl`
 (canonical reference for the binary file framing -- `read_term/2`
 at lines 2667-2693 defines the `Op || Size:32` header and the
-Op == 0 (term) / Op == 1 (drop) discriminator), 
+Op == 0 (term) / Op == 1 (drop) discriminator),
 `~/github/erlang/otp/erts/preloaded/src/erl_tracer.erl` lines
-207-232 (canonical enumeration of every trace tag that the
-emulator emits), and
+207-232 (enumerates 25 of the 26 trace tags; `gc_max_heap_size` is
+absent from that type spec but is a real emitter-side tag documented
+in `lib/kernel/src/trace.erl:581-586` and emitted from
+`erl_gc.c:3767`), and
 `~/github/erlang/otp/erts/emulator/beam/erl_trace.c` lines
 1343-1474 and surrounding (canonical reference for the per-tag
 payload shapes -- the comments above each `trace_*` function are
@@ -236,9 +238,12 @@ pub enum Timestamp {
     StrictMonotonic { monotonic: i64, unique: i64 },
 }
 
-/// One enum per trace-tag *kind*, covering all 25+ tags
-/// `erl_tracer:trace_tag()` enumerates. Each variant carries
-/// the tag-specific payload shape from `erl_trace.c`.
+/// One enum per trace-tag *kind*, covering all known emitter-side
+/// tags. `erl_tracer:trace_tag()` (lines 207-232) enumerates 25 tags
+/// across eight groups; `gc_max_heap_size` (documented in
+/// `trace.erl:581-586`, emitted from `erl_gc.c:3767`) is absent from
+/// that type spec but is a real tag this crate handles. Each variant
+/// carries the tag-specific payload shape from `erl_trace.c`.
 pub enum TraceEventKind {
     // -- send group --
 
@@ -297,7 +302,10 @@ pub enum TraceEventKind {
         args: Option<Vec<rizer_etf::Term>>,
         extra: Option<rizer_etf::Term>,
     },
-    /// `{trace, Pid, return_to, {M,F,A}}`. Arity-only.
+    /// `{trace, Pid, return_to, {M,F,A}}`. Arity-only. `mfa` is `None`
+    /// when the fourth element is the atom `undefined` (return PC could not
+    /// be resolved -- BIF returns, fun exits, NIF returns).
+    /// See `erl_trace.c:1046` (`erts_trace_return_to`).
     ReturnTo { mfa: Option<Mfa> },
     /// `{trace, Pid, return_from, {M,F,A}, ReturnValue}`.
     /// Arity-only on the MFA.
@@ -394,17 +402,21 @@ pub enum TraceEventKind {
 
     // -- running_ports group --
 
-    /// `{trace, Port, in, AtomOrPort}`. The fourth element is
-    /// either the driver-callback atom (e.g. `command`,
-    /// `output`) or another port.
+    /// `{trace, Port, in, AtomOrInteger}`. The fourth element is
+    /// either a driver-callback atom (e.g. `open`, `command`,
+    /// `flush`) for specific driver callback transitions
+    /// (`io.c:691,733,1009,1043,3674,3680`), or integer 0 for
+    /// normal port scheduling (`erl_trace.c:2300`,
+    /// `erl_port_task.c:1112,1715`). No OTP call site passes a
+    /// port term here.
     PortIn { what: PortRunningWhat },
-    /// `{trace, Port, out, AtomOrPort}`.
+    /// `{trace, Port, out, AtomOrInteger}`.
     PortOut { what: PortRunningWhat },
-    /// `{trace, Port, in_exiting, AtomOrPort}`.
+    /// `{trace, Port, in_exiting, AtomOrInteger}`.
     PortInExiting { what: PortRunningWhat },
-    /// `{trace, Port, out_exiting, AtomOrPort}`.
+    /// `{trace, Port, out_exiting, AtomOrInteger}`.
     PortOutExiting { what: PortRunningWhat },
-    /// `{trace, Port, out_exited, AtomOrPort}`.
+    /// `{trace, Port, out_exited, AtomOrInteger}`.
     PortOutExited { what: PortRunningWhat },
 
     // -- gc group --
@@ -417,6 +429,12 @@ pub enum TraceEventKind {
     GcMajorStart { info: GcInfo },
     /// `{trace, Pid, gc_major_end, GcInfo}`.
     GcMajorEnd { info: GcInfo },
+    /// `{trace, Pid, gc_max_heap_size, GcInfo}`. Emitted when a process with
+    /// `max_heap_size` set exceeds the limit during GC. Not listed in
+    /// `erl_tracer.erl:207-232` but documented in `trace.erl:581-586` and
+    /// emitted from `erl_gc.c:3767`. Requires both `garbage_collection`
+    /// trace flag and the `max_heap_size` process flag.
+    GcMaxHeapSize { info: GcInfo },
 }
 
 /// `M:F/A` identity triple. Re-exported from `rizer-symbols` per ADR 0019.
@@ -441,12 +459,16 @@ pub enum SendTarget {
     RegisteredOnNode { name: rizer_symbols::Atom, node: rizer_symbols::NodeName },
 }
 
-/// What the running-port ran. Either a driver-callback atom
-/// or a port (the emulator occasionally emits a port reference
-/// when scheduling crosses ports).
+/// What the running-port ran. Either a driver-callback atom for
+/// specific driver-callback transitions, or `Idle` for normal
+/// port scheduling (integer 0 on the wire). No OTP call site
+/// passes a port term as the `where` argument.
 pub enum PortRunningWhat {
+    /// Driver-callback atom (e.g. `open`, `command`, `flush`).
     Callback(rizer_symbols::Atom),
-    Port(rizer_symbols::Port),
+    /// Normal port scheduling; integer 0 on the wire
+    /// (`trace_sched_ports`, `erl_trace.c:2300`).
+    Idle,
 }
 
 /// `{Class, Value}` from `exception_from`. Class is `error`,
@@ -469,6 +491,13 @@ pub struct GcInfo {
     pub stack_size: Option<u64>,
     pub recent_size: Option<u64>,
     pub mbuf_size: Option<u64>,
+    /// Allocated young-heap block capacity in words (`heap_block_size`,
+    /// `erl_gc.c:3632`). Distinct from `heap_size` (used portion).
+    pub heap_block_size: Option<u64>,
+    /// Allocated old-heap block capacity in words (`old_heap_block_size`,
+    /// `erl_gc.c:3631`). Together with `heap_block_size` and `mbuf_size`
+    /// yields `total_heap_size` per `erl_gc.c:3676`.
+    pub old_heap_block_size: Option<u64>,
     /// Binary virtual heap used in words (`bin_vheap_size`, OTP 26+).
     pub bin_vheap_size: Option<u64>,
     /// Binary virtual heap limit in words (`bin_vheap_block_size`, OTP 26+).
@@ -712,17 +741,17 @@ conversion is needed at this layer.
   input shape; never panic on user input; return `Result` for
   recoverable errors.
 - `TraceError` with all eight variants reachable via unit tests.
-- `TraceEventKind` covers every tag in
-  `erl_tracer:trace_tag()` (lines 207-232 of
-  `erl_tracer.erl`) -- 27 distinct tag atoms across eight
-  groups (send, receive, call, procs, ports, running_procs,
-  running_ports, gc), expanding to 40 enum variants because
-  the crate discriminates pid-tracee and port-tracee contexts
-  for link, unlink, getting_linked, getting_unlinked, and
-  the five running_* tags (in, out, in_exiting, out_exiting,
-  out_exited appear in both running_procs and running_ports).
-  Each group's payload shape matches the corresponding
-  `trace_*` function in `erl_trace.c`.
+- `TraceEventKind` covers all emitter-side trace tags: the 25 tag
+  atoms enumerated in `erl_tracer:trace_tag()` (lines 207-232 of
+  `erl_tracer.erl`) plus `gc_max_heap_size` (documented in
+  `trace.erl:581-586`, absent from the type spec) -- 26 distinct
+  tag atoms across eight groups (send, receive, call, procs, ports,
+  running_procs, running_ports, gc), expanding to 41 enum variants
+  because the crate discriminates pid-tracee and port-tracee contexts
+  for link, unlink, getting_linked, getting_unlinked, and the five
+  running_* tags (in, out, in_exiting, out_exiting, out_exited appear
+  in both running_procs and running_ports). Each group's payload shape
+  matches the corresponding `trace_*` function in `erl_trace.c`.
 - Real-fixture corpus: at minimum four committed binary trace
   files under `crates/rizer-trace-events/tests/fixtures/`:
   - `basic-procs.trc` -- spawn / spawned / exit / link /

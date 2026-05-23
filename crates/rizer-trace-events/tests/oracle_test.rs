@@ -193,5 +193,6 @@ fn tag_name(kind: &rizer_trace_events::TraceEventKind) -> &'static str {
         GcMinorEnd { .. } => "gc_minor_end",
         GcMajorStart { .. } => "gc_major_start",
         GcMajorEnd { .. } => "gc_major_end",
+        GcMaxHeapSize { .. } => "gc_max_heap_size",
     }
 }

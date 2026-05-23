@@ -300,8 +300,9 @@ fn parse_tag_payload(
                 });
             }
             let mfa_term = el(3).unwrap();
-            // integer 0 means "port boundary"
-            let mfa = if is_integer_zero(mfa_term) {
+            // atom `undefined` means the return PC could not be resolved
+            // (BIF returns, fun exits, NIF returns). See erl_trace.c:1046.
+            let mfa = if matches!(mfa_term, Term::Atom(a) if a.as_str() == "undefined") {
                 None
             } else {
                 Some(parse_mfa_arity_only(mfa_term, "return_to")?)
@@ -684,6 +685,20 @@ fn parse_tag_payload(
             }
             let info = parse_gc_info(el(3).unwrap(), "gc_major_end")?;
             Ok(TraceEventKind::GcMajorEnd { info })
+        }
+
+        // Emitted by reached_max_heap_size() in erl_gc.c:3767 via trace_gc.
+        // Not in erl_tracer.erl:207-232; documented in trace.erl:581-586.
+        // Requires the garbage_collection flag AND the max_heap_size process flag.
+        "gc_max_heap_size" => {
+            if payload_len < 1 {
+                return Err(TraceError::InvalidTagPayload {
+                    tag: "gc_max_heap_size",
+                    detail: "expected at least 1 payload element",
+                });
+            }
+            let info = parse_gc_info(el(3).unwrap(), "gc_max_heap_size")?;
+            Ok(TraceEventKind::GcMaxHeapSize { info })
         }
 
         _ => Err(TraceError::UnknownTraceTag {
@@ -1126,10 +1141,12 @@ fn parse_optional_mfa(term: &Term, tag: &'static str) -> Result<Option<Mfa>, Tra
 fn parse_port_running_what(term: &Term) -> Result<PortRunningWhat, TraceError> {
     match term {
         Term::Atom(a) => Ok(PortRunningWhat::Callback(a.clone())),
-        Term::Port(p) => Ok(PortRunningWhat::Port(p.clone())),
+        // Normal port scheduling emits integer 0 (make_small(0)) via
+        // trace_sched_ports in erl_trace.c:2300 and erl_port_task.c:1112,1715.
+        Term::SmallInteger(0) | Term::Integer(0) => Ok(PortRunningWhat::Idle),
         _ => Err(TraceError::InvalidTagPayload {
             tag: "port_running",
-            detail: "expected atom or port for running info",
+            detail: "expected atom or integer 0 for port running info",
         }),
     }
 }
@@ -1204,6 +1221,8 @@ fn parse_gc_info(term: &Term, tag: &'static str) -> Result<GcInfo, TraceError> {
     let mut stack_size = None;
     let mut recent_size = None;
     let mut mbuf_size = None;
+    let mut heap_block_size = None;
+    let mut old_heap_block_size = None;
     let mut bin_vheap_size = None;
     let mut bin_vheap_block_size = None;
     let mut bin_old_vheap_size = None;
@@ -1231,6 +1250,14 @@ fn parse_gc_info(term: &Term, tag: &'static str) -> Result<GcInfo, TraceError> {
             },
             "mbuf_size" => match term_to_u64(&val) {
                 Some(n) => mbuf_size = Some(n),
+                None => extra.push((key, val)),
+            },
+            "heap_block_size" => match term_to_u64(&val) {
+                Some(n) => heap_block_size = Some(n),
+                None => extra.push((key, val)),
+            },
+            "old_heap_block_size" => match term_to_u64(&val) {
+                Some(n) => old_heap_block_size = Some(n),
                 None => extra.push((key, val)),
             },
             "bin_vheap_size" => match term_to_u64(&val) {
@@ -1277,6 +1304,8 @@ fn parse_gc_info(term: &Term, tag: &'static str) -> Result<GcInfo, TraceError> {
         stack_size,
         recent_size,
         mbuf_size,
+        heap_block_size,
+        old_heap_block_size,
         bin_vheap_size,
         bin_vheap_block_size,
         bin_old_vheap_size,

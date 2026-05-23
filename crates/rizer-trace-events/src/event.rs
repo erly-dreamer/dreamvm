@@ -311,10 +311,12 @@ pub enum TraceEventKind {
         /// Extra value from a match spec `message` action, if any.
         extra: Option<Term>,
     },
-    /// `{trace, Pid, return_to, {M,F,A}}`. `None` when the MFA was integer 0
-    /// (port boundary).
+    /// `{trace, Pid, return_to, {M,F,A}}`. `None` when the MFA was the atom
+    /// `undefined` (no function found at return PC -- BIF returns, fun exits,
+    /// NIF returns). See `erl_trace.c:1046` (`erts_trace_return_to`).
     ReturnTo {
-        /// The function being returned to. `None` on a port boundary.
+        /// The function being returned to. `None` when the return PC could
+        /// not be resolved to a function (atom `undefined` on the wire).
         mfa: Option<Mfa>,
     },
     /// `{trace, Pid, return_from, {M,F,A}, ReturnValue}`.
@@ -534,6 +536,17 @@ pub enum TraceEventKind {
         /// Heap/stack accounting at the end of major GC.
         info: GcInfo,
     },
+    /// `{trace, Pid, gc_max_heap_size, GcInfo}`.
+    ///
+    /// Emitted when a process with `max_heap_size` set exceeds the limit
+    /// during GC (`erl_gc.c:3767`, `trace.erl:581-586`). Not enumerated in
+    /// `erl_tracer.erl:207-232` but present in OTP since at least OTP 19.
+    /// Requires both the `garbage_collection` trace flag and the
+    /// `max_heap_size` process flag to be active.
+    GcMaxHeapSize {
+        /// Heap/stack accounting at the point the max heap size was reached.
+        info: GcInfo,
+    },
 }
 
 /// Typed classification of a `receive` trace event.
@@ -607,13 +620,21 @@ pub enum SendTarget {
 }
 
 /// What a port was running when the `in`/`out` event fired.
+///
+/// OTP emits an atom (driver-callback name) for specific driver-callback
+/// transitions (`open`, `flush`, `sp->port_op` from `io.c:691,733,1009,1043,
+/// 3674,3680`) or integer 0 for normal port scheduling (from
+/// `trace_sched_ports` at `erl_trace.c:2300` and `erl_port_task.c:1112,1715`).
+/// No OTP call site ever passes a port term as the `where` argument.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum PortRunningWhat {
-    /// A driver-callback atom (e.g. `command`, `output`).
+    /// A driver-callback atom (e.g. `open`, `command`, `flush`).
+    /// Emitted for specific driver-callback transitions.
     Callback(Atom),
-    /// Another port reference.
-    Port(Port),
+    /// Normal port scheduling with no specific driver callback (integer 0 on
+    /// the wire). Emitted by `trace_sched_ports` for the common in/out path.
+    Idle,
 }
 
 /// Exception class from `exception_from`.
@@ -652,6 +673,15 @@ pub struct GcInfo {
     /// Tracks `MSO(p).overhead`: total off-heap binary bytes referenced
     /// by this process, in words (erl_gc.c:3640).
     pub bin_vheap_size: Option<u64>,
+    /// Allocated (young) heap block capacity in words (`heap_block_size`).
+    /// The total allocated size of the young heap slab, as distinct from
+    /// `heap_size` which is the used portion (erl_gc.c:3632).
+    pub heap_block_size: Option<u64>,
+    /// Allocated old-generation heap block capacity in words (`old_heap_block_size`).
+    /// The total allocated size of the old heap slab (erl_gc.c:3631).
+    /// Together with `heap_block_size` and `mbuf_size` this gives
+    /// `total_heap_size` per the formula at `erl_gc.c:3676`.
+    pub old_heap_block_size: Option<u64>,
     /// Binary virtual heap limit in words (`bin_vheap_block_size`).
     /// The threshold at which ERTS triggers a minor GC to reclaim
     /// off-heap binary references (erl_gc.c:3641, `p->bin_vheap_sz`).
@@ -792,6 +822,7 @@ impl fmt::Display for TraceEventKind {
             Self::GcMinorEnd { .. } => f.write_str("gc_minor_end"),
             Self::GcMajorStart { .. } => f.write_str("gc_major_start"),
             Self::GcMajorEnd { .. } => f.write_str("gc_major_end"),
+            Self::GcMaxHeapSize { .. } => f.write_str("gc_max_heap_size"),
         }
     }
 }

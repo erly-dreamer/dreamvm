@@ -642,16 +642,19 @@ fn link_with_pid_tracee() {
 }
 
 // ---------------------------------------------------------------------------
-// return_to with integer 0 (port boundary)
+// return_to with atom `undefined` (unresolvable return PC)
+//
+// OTP emits atom `undefined` when erts_find_function_from_pc returns NULL
+// (BIF returns, fun exits, NIF returns). See erl_trace.c:1046.
 // ---------------------------------------------------------------------------
 
 #[test]
-fn return_to_port_boundary() {
+fn return_to_undefined_sentinel_yields_none_mfa() {
     let t = tuple(vec![
         atom("trace"),
         pid_term(),
         atom("return_to"),
-        Term::SmallInteger(0),
+        atom("undefined"),
     ]);
     let ev = parse_event(t).unwrap();
     assert!(
@@ -660,6 +663,47 @@ fn return_to_port_boundary() {
             TraceEvent::Trace(ref m) if matches!(m.event, TraceEventKind::ReturnTo { mfa: None })
         ),
         "expected ReturnTo {{ mfa: None }}, got {ev:?}"
+    );
+}
+
+#[test]
+fn return_to_integer_zero_is_invalid() {
+    // OTP never emits integer 0 for return_to (that sentinel belongs to the
+    // running_procs in/out tags). Integer 0 is not a valid return_to payload.
+    let t = tuple(vec![
+        atom("trace"),
+        pid_term(),
+        atom("return_to"),
+        Term::SmallInteger(0),
+    ]);
+    let err = parse_event(t).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            TraceError::InvalidTagPayload {
+                tag: "return_to",
+                ..
+            }
+        ),
+        "expected InvalidTagPayload for integer 0 on return_to, got {err:?}"
+    );
+}
+
+#[test]
+fn return_to_resolved_mfa_yields_some() {
+    // {trace, Pid, return_to, {lists, seq, 2}} -- resolved return PC.
+    let mfa = tuple(vec![atom("lists"), atom("seq"), Term::SmallInteger(2)]);
+    let t = tuple(vec![atom("trace"), pid_term(), atom("return_to"), mfa]);
+    let ev = parse_event(t).unwrap();
+    assert!(
+        matches!(
+            ev,
+            TraceEvent::Trace(ref m) if matches!(
+                m.event,
+                TraceEventKind::ReturnTo { mfa: Some(_) }
+            )
+        ),
+        "expected ReturnTo {{ mfa: Some(_) }}, got {ev:?}"
     );
 }
 
@@ -1645,9 +1689,16 @@ fn port_in_callback_atom() {
 }
 
 #[test]
-fn port_in_port_what() {
-    // {trace, Port, in, AnotherPort} -- PortRunningWhat::Port.
-    let t = tuple(vec![atom("trace"), port_term(), atom("in"), port_term()]);
+fn port_in_integer_zero_yields_idle() {
+    // {trace, Port, in, 0} -- normal scheduling path via trace_sched_ports
+    // at erl_trace.c:2300 and erl_port_task.c:1715.
+    // PortRunningWhat::Idle (integer 0 on the wire).
+    let t = tuple(vec![
+        atom("trace"),
+        port_term(),
+        atom("in"),
+        Term::SmallInteger(0),
+    ]);
     let ev = parse_event(t).unwrap();
     assert!(
         matches!(
@@ -1655,11 +1706,54 @@ fn port_in_port_what() {
             TraceEvent::Trace(ref m) if matches!(
                 m.event,
                 TraceEventKind::PortIn {
-                    what: rizer_trace_events::PortRunningWhat::Port(_)
+                    what: rizer_trace_events::PortRunningWhat::Idle
                 }
             )
         ),
-        "expected PortIn with Port what, got {ev:?}"
+        "expected PortIn with Idle, got {ev:?}"
+    );
+}
+
+#[test]
+fn port_out_integer_zero_yields_idle() {
+    // {trace, Port, out, 0} -- normal scheduling path, erl_port_task.c:1112.
+    let t = tuple(vec![
+        atom("trace"),
+        port_term(),
+        atom("out"),
+        Term::SmallInteger(0),
+    ]);
+    let ev = parse_event(t).unwrap();
+    assert!(
+        matches!(
+            ev,
+            TraceEvent::Trace(ref m) if matches!(
+                m.event,
+                TraceEventKind::PortOut {
+                    what: rizer_trace_events::PortRunningWhat::Idle
+                }
+            )
+        ),
+        "expected PortOut with Idle, got {ev:?}"
+    );
+}
+
+#[test]
+fn port_in_port_term_is_invalid() {
+    // A port term as the `where` argument is dead code -- no OTP call site
+    // passes a port here. Verify it surfaces as InvalidTagPayload rather
+    // than silently producing a variant that OTP never emits.
+    let t = tuple(vec![atom("trace"), port_term(), atom("in"), port_term()]);
+    let err = parse_event(t).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            TraceError::InvalidTagPayload {
+                tag: "port_running",
+                ..
+            }
+        ),
+        "expected InvalidTagPayload for port term in port running, got {err:?}"
     );
 }
 
@@ -1754,6 +1848,94 @@ fn happy_call_with_integer_arity() {
                 );
             }
             other => panic!("expected Call, got {other:?}"),
+        },
+        other => panic!("expected Trace, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// gc_max_heap_size (F-0001)
+//
+// OTP emits {trace, Pid, gc_max_heap_size, Info} when a process with
+// max_heap_size set exceeds the limit during GC (erl_gc.c:3767,
+// trace.erl:581-586). Previously fell through to UnknownTraceTag.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gc_max_heap_size_unknown_tag_before_fix() {
+    // Demonstrate the pre-fix behaviour by asserting we NO LONGER get
+    // UnknownTraceTag: the variant must now parse successfully.
+    let proplist = proper_list(vec![
+        tuple(vec![atom("heap_size"), Term::Integer(4096)]),
+        tuple(vec![atom("old_heap_size"), Term::SmallInteger(0)]),
+        tuple(vec![atom("stack_size"), Term::SmallInteger(8)]),
+        tuple(vec![atom("recent_size"), Term::SmallInteger(0)]),
+        tuple(vec![atom("mbuf_size"), Term::SmallInteger(0)]),
+    ]);
+    let t = tuple(vec![
+        atom("trace"),
+        pid_term(),
+        atom("gc_max_heap_size"),
+        proplist,
+    ]);
+    let ev = parse_event(t).unwrap();
+    match ev {
+        TraceEvent::Trace(ref m) => match &m.event {
+            TraceEventKind::GcMaxHeapSize { info } => {
+                assert_eq!(info.heap_size, Some(4096));
+                assert_eq!(info.stack_size, Some(8));
+            }
+            other => panic!("expected GcMaxHeapSize, got {other:?}"),
+        },
+        other => panic!("expected Trace, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GcInfo typed heap_block_size / old_heap_block_size fields (F-0004)
+//
+// OTP always emits both keys in the GC info proplist (erl_gc.c:3631-3632).
+// Previously they fell to GcInfo::extra; now they are typed fields.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gc_info_heap_block_size_is_typed() {
+    let proplist = proper_list(vec![
+        tuple(vec![atom("heap_size"), Term::SmallInteger(100)]),
+        tuple(vec![atom("heap_block_size"), Term::Integer(1024)]),
+        tuple(vec![atom("old_heap_size"), Term::SmallInteger(50)]),
+        tuple(vec![atom("old_heap_block_size"), Term::Integer(2048)]),
+        tuple(vec![atom("stack_size"), Term::SmallInteger(10)]),
+        tuple(vec![atom("recent_size"), Term::SmallInteger(5)]),
+        tuple(vec![atom("mbuf_size"), Term::SmallInteger(0)]),
+    ]);
+    let t = tuple(vec![
+        atom("trace"),
+        pid_term(),
+        atom("gc_minor_start"),
+        proplist,
+    ]);
+    let ev = parse_event(t).unwrap();
+    match ev {
+        TraceEvent::Trace(ref m) => match &m.event {
+            TraceEventKind::GcMinorStart { info } => {
+                assert_eq!(
+                    info.heap_block_size,
+                    Some(1024),
+                    "heap_block_size must be a typed field, not in extra"
+                );
+                assert_eq!(
+                    info.old_heap_block_size,
+                    Some(2048),
+                    "old_heap_block_size must be a typed field, not in extra"
+                );
+                assert!(
+                    info.extra.is_empty(),
+                    "no leftover entries in extra, got {:?}",
+                    info.extra
+                );
+            }
+            other => panic!("expected GcMinorStart, got {other:?}"),
         },
         other => panic!("expected Trace, got {other:?}"),
     }
