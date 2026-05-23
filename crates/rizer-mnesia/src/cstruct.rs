@@ -308,11 +308,14 @@ fn decode_index_list(term: &Term) -> Result<Vec<IndexSpec>, MnesiaError> {
 /// mutual exclusivity (`mnesia_schema.erl:1256-1262`: `Ram ++
 /// Disc ++ DiscOnly ++ Ext`). A table can legitimately have
 /// `ram_copies=[A]` and `disc_copies=[B]`. This function picks
-/// the highest-priority non-empty class in the order
-/// `external_copies` -> `disc_only_copies` -> `disc_copies` ->
-/// `ram_copies` and discards the rest. The simplification is
-/// sufficient for single-node and homogeneous-cluster schemas
-/// but does not model per-node mixed-storage configurations.
+/// the highest-priority non-empty class matching OTP's
+/// `cs_to_storage_type/2` check order (`mnesia_lib.erl:344-348`
+/// via `search_key/2` at `:377-380`): `disc_copies` ->
+/// `ram_copies` -> `disc_only_copies` -> `external_copies`.
+/// Lower-priority non-empty lists are discarded. The
+/// simplification is sufficient for single-node and
+/// homogeneous-cluster schemas but does not model per-node
+/// mixed-storage configurations.
 fn dominant_storage(
     name: &Atom,
     ram_copies: Vec<Atom>,
@@ -320,19 +323,19 @@ fn dominant_storage(
     disc_only_copies: Vec<Atom>,
     external_copies: Vec<(Atom, Vec<Atom>)>,
 ) -> Result<Storage, MnesiaError> {
-    if let Some((backend, nodes)) = external_copies.into_iter().next() {
-        return Ok(Storage::External { backend, nodes });
+    if !disc_copies.is_empty() {
+        return Ok(Storage::DiscCopies { nodes: disc_copies });
+    }
+    if !ram_copies.is_empty() {
+        return Ok(Storage::RamCopies { nodes: ram_copies });
     }
     if !disc_only_copies.is_empty() {
         return Ok(Storage::DiscOnlyCopies {
             nodes: disc_only_copies,
         });
     }
-    if !disc_copies.is_empty() {
-        return Ok(Storage::DiscCopies { nodes: disc_copies });
-    }
-    if !ram_copies.is_empty() {
-        return Ok(Storage::RamCopies { nodes: ram_copies });
+    if let Some((backend, nodes)) = external_copies.into_iter().next() {
+        return Ok(Storage::External { backend, nodes });
     }
     Err(MnesiaError::CstructNoStorage { name: name.clone() })
 }
@@ -358,5 +361,85 @@ fn term_kind(term: &Term) -> &'static str {
         Term::AtomCacheRef(_) => {
             unreachable!("Term::AtomCacheRef in Mnesia cstruct")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn atom(s: &str) -> Atom {
+        s.parse().unwrap()
+    }
+
+    // OTP's cs_to_storage_type/2 priority: disc_copies > ram_copies
+    // > disc_only_copies > external.  When a table has both
+    // disc_copies and ram_copies populated, dominant_storage must
+    // return DiscCopies, not RamCopies.
+    #[test]
+    fn dominant_storage_disc_copies_beats_ram_copies() {
+        let result = dominant_storage(
+            &atom("t"),
+            vec![atom("b@host")], // ram_copies
+            vec![atom("a@host")], // disc_copies
+            vec![],
+            vec![],
+        )
+        .expect("should pick a storage");
+        assert!(
+            matches!(result, Storage::DiscCopies { .. }),
+            "expected DiscCopies (OTP priority), got {result:?}"
+        );
+    }
+
+    // disc_only_copies is lower priority than disc_copies.
+    #[test]
+    fn dominant_storage_disc_copies_beats_disc_only_copies() {
+        let result = dominant_storage(
+            &atom("t"),
+            vec![],
+            vec![atom("a@host")], // disc_copies
+            vec![atom("b@host")], // disc_only_copies
+            vec![],
+        )
+        .expect("should pick a storage");
+        assert!(
+            matches!(result, Storage::DiscCopies { .. }),
+            "expected DiscCopies, got {result:?}"
+        );
+    }
+
+    // ram_copies is higher priority than disc_only_copies.
+    #[test]
+    fn dominant_storage_ram_copies_beats_disc_only_copies() {
+        let result = dominant_storage(
+            &atom("t"),
+            vec![atom("a@host")], // ram_copies
+            vec![],
+            vec![atom("b@host")], // disc_only_copies
+            vec![],
+        )
+        .expect("should pick a storage");
+        assert!(
+            matches!(result, Storage::RamCopies { .. }),
+            "expected RamCopies, got {result:?}"
+        );
+    }
+
+    // external_copies is the lowest priority (checked last).
+    #[test]
+    fn dominant_storage_disc_copies_beats_external() {
+        let result = dominant_storage(
+            &atom("t"),
+            vec![],
+            vec![atom("a@host")], // disc_copies
+            vec![],
+            vec![(atom("my_backend"), vec![atom("b@host")])], // external
+        )
+        .expect("should pick a storage");
+        assert!(
+            matches!(result, Storage::DiscCopies { .. }),
+            "expected DiscCopies, got {result:?}"
+        );
     }
 }
