@@ -198,6 +198,15 @@ struct AnalysisState {
     /// used to close all open stacks at end-of-trace. fprof maintains one
     /// global `last_ts` and calls `end_of_trace` with it for every stack.
     global_last_ts: Option<Timestamp>,
+    /// Per-pid init_cnt, counting down from 2 on spawn (fprof.erl:1427).
+    ///
+    /// Initialised to 2 when a `Spawned` event is received.  Decremented
+    /// by `init_log` (fprof.erl:3004-3005) on each `Call` event.  When
+    /// `init_cnt == 2` and the stack is `[[{Func, FirstInTS}]]` with
+    /// `Func == callee`, the `trace_call` init_cnt arm fires
+    /// (fprof.erl:2617-2627): `FirstInTS` is used for `call_push` instead
+    /// of the call event's own timestamp.
+    proc_init_cnt: HashMap<Pid, u8>,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -277,7 +286,15 @@ impl AnalysisState {
                 self.record_ts(pid, timestamp);
                 self.trace_exit(pid, timestamp);
             }
-            // Drop, Unknown, Spawned: no timing contribution.
+            FprofEvent::Spawned { pid, .. } => {
+                // Initialise init_cnt=2 for the spawned process
+                // (fprof.erl:1427, 2864-2874).  The init_cnt=2 arm in
+                // trace_call (fprof.erl:2617-2627) uses the FirstInTS
+                // from the spawn-created stack entry rather than the
+                // call event's own timestamp.
+                self.proc_init_cnt.insert(pid.clone(), 2);
+            }
+            // Drop, Unknown: no timing contribution.
             _ => {}
         }
     }
@@ -340,6 +357,16 @@ impl AnalysisState {
         // Clone the snapshot to avoid borrow issues.
         let stack_snapshot: Stack = self.stacks.get(pid).cloned().unwrap_or_default();
 
+        // Decrement init_cnt for this pid on every call (mirrors init_log,
+        // fprof.erl:3004-3005).  The init_cnt=2 arm below consumes the
+        // first decrement; subsequent calls decrement toward 0.
+        if let Some(n) = self.proc_init_cnt.get_mut(pid)
+            && *n > 0
+        {
+            *n -= 1;
+        }
+        let init_cnt = self.proc_init_cnt.get(pid).copied().unwrap_or(0);
+
         match &stack_snapshot[..] {
             // Empty stack: push CP as bottom, then push callee.
             [] => {
@@ -350,11 +377,27 @@ impl AnalysisState {
                 self.call_push(pid, new_entry, ts, &mut old_stack);
             }
 
-            // [[{Func, first_in_ts}]] where Func == callee && init_cnt style --
-            // simplified: just treat as normal push.
-            // (The init_cnt=2 first-call optimization is an OTP detail that only
-            // affects which timestamp is used; for timing totals the difference
-            // is negligible and we skip it.)
+            // [[{Func, FirstInTS}]] when init_cnt == 2 (after decrement == 1):
+            // first call on a spawned process (fprof.erl:2617-2627).
+            //
+            // OTP uses the timestamp stored in the stack entry (FirstInTS,
+            // set by trace_in after the spawn) rather than the call event's
+            // own timestamp TS.  This ensures the scheduling interval between
+            // the first `in` event and the first `call` event is attributed
+            // to the spawned function rather than silently dropped.
+            //
+            // OldStack is empty when CP == undefined, [[{CP, FirstInTS}]] otherwise.
+            // fprof.erl:1427, 2596-2602, 2617-2627, 2864-2874, 3004-3005.
+            [only_level]
+                if init_cnt == 1 && only_level.len() == 1 && only_level[0].0 == new_entry =>
+            {
+                let first_in_ts = &only_level[0].1;
+                let mut old_stack: Stack = match &cp {
+                    None => vec![],
+                    Some(cp_entry) => vec![vec![(cp_entry.clone(), first_in_ts.clone())]],
+                };
+                self.call_push(pid, new_entry, first_in_ts, &mut old_stack);
+            }
 
             // [[{CP,_}|_], [{CP,_}|_] | _] -- CP already at top AND second level:
             // collapse (tail-recursive shove).
@@ -412,6 +455,35 @@ impl AnalysisState {
             {
                 let mut s = stack_snapshot;
                 self.call_shove(pid, new_entry, ts, &mut s);
+            }
+
+            // [[{Func0,_}|_], [{Func0,_}|_], [{CP,_}|_] | _]
+            // Artificial case that only should happen when stack recursive
+            // short cycle collapsing has been done, otherwise CP should
+            // not occur so far from the stack front.
+            //
+            // It is a tail recursive call but fix the stack first.
+            // fprof.erl:2654-2664.
+            [first_level, second_level, third_level, ..]
+                if {
+                    let func0_opt = first_level.front_entry().map(|(e, _)| e);
+                    let level1_front_opt = second_level.front_entry().map(|(e, _)| e);
+                    let level2_front_opt = third_level.front_entry().map(|(e, _)| e);
+                    func0_opt.is_some()
+                        && func0_opt == level1_front_opt
+                        && cp.as_ref() == level2_front_opt
+                } =>
+            {
+                // trace_return_to_int(Pid, Func0, TS, Stack):
+                // charges OWN for the stack top, then unwinds to Func0.
+                let func0_entry = first_level
+                    .front_entry()
+                    .map(|(e, _)| e.clone())
+                    .expect("front_entry checked in guard");
+                let s = stack_snapshot;
+                self.clock_own(ts, &s);
+                let mut unwound = self.unwind_to(ts, s, Some(&func0_entry));
+                self.call_shove(pid, new_entry, ts, &mut unwound);
             }
 
             // Any other case: mirrors fprof.erl:2665-2696.

@@ -35,7 +35,7 @@
 //!   - foo/0: cnt=1, own=30µs, acc=30µs
 //!   - bar/0: cnt=1, own=50µs, acc=50µs
 
-use rizer_fprof::{FprofAnalysis, FprofEvent, FprofMfa};
+use rizer_fprof::{FprofAnalysis, FprofEvent, FprofMfa, FprofMfaArgs};
 use rizer_symbols::{Atom, Pid};
 use rizer_trace_events::Timestamp;
 
@@ -49,6 +49,10 @@ fn atom(s: &str) -> Atom {
 
 fn pid() -> Pid {
     Pid::new(atom("nonode@nohost"), 1, 0, 1)
+}
+
+fn pid2() -> Pid {
+    Pid::new(atom("nonode@nohost"), 2, 0, 1)
 }
 
 fn mfa(m: &str, f: &str, a: u32) -> FprofMfa {
@@ -80,6 +84,31 @@ fn return_to(target: Option<FprofMfa>, t: u32) -> FprofEvent {
     FprofEvent::ReturnTo {
         pid: pid(),
         target,
+        timestamp: ts(t),
+    }
+}
+
+fn call_pid(pid: Pid, callee: FprofMfa, caller: Option<FprofMfa>, t: u32) -> FprofEvent {
+    FprofEvent::Call {
+        pid,
+        callee,
+        caller,
+        timestamp: ts(t),
+    }
+}
+
+fn return_to_pid(pid: Pid, target: Option<FprofMfa>, t: u32) -> FprofEvent {
+    FprofEvent::ReturnTo {
+        pid,
+        target,
+        timestamp: ts(t),
+    }
+}
+
+fn in_event(pid: Pid, mfa: Option<FprofMfa>, t: u32) -> FprofEvent {
+    FprofEvent::In {
+        pid,
+        mfa,
         timestamp: ts(t),
     }
 }
@@ -280,6 +309,154 @@ fn prime_fold_fixture_yields_expected_call_counts() {
         .mfa(&count_if_prime)
         .expect("fprof_worker:count_if_prime/2 must appear");
     assert_eq!(t2.cnt, 500, "fprof_worker:count_if_prime/2 cnt");
+}
+
+// ---------------------------------------------------------------------------
+// F-0002: init_cnt=2 first-call uses FirstInTS, not TS
+// (fprof.erl:1427, 2596-2602, 2617-2627, 2864-2874, 3004-3005)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn spawned_process_first_call_uses_first_in_ts() {
+    // Scenario mirrors fprof.erl:2617-2627 (init_cnt=2 arm).
+    //
+    // After trace_spawn and trace_in, OTP leaves the spawned process with
+    // stack [[{w:r, FirstInTS=10}]] and init_cnt=2.  When the first call
+    // event arrives (callee=w:r, CP=undefined), the init_cnt=2 arm fires:
+    //   OldStack=[], call_push(w:r, FirstInTS=10, []) -> stack [[{w:r,10}]].
+    //
+    // Pre-fix: the arm is absent.  The single-level catch-all fires instead:
+    //   call_shove(w:r, T=20) -> level0 becomes [(w:r,20),(w:r,10)].
+    //   Stack = [[(w:r,20),(w:r,10)]].
+    //
+    // The two stack shapes diverge when a subsequent call arrives with a CP
+    // that is neither w:r nor anything already in the stack (CP=ext below).
+    // The catch-all single-level arm inserts CP as a second level using TS0
+    // from the FRONT of the existing level.
+    //   Post-fix front ts = 10  -> ext inserted with ts=10.
+    //   Pre-fix  front ts = 20  -> ext inserted with ts=20.
+    //
+    // On ReturnTo ext at T=40, ext's ACC = 40 - ext_ts:
+    //   Post-fix: 40-10=30µs.
+    //   Pre-fix:  40-20=20µs.
+    //
+    // That 10µs difference is the observable signal for this test.
+    let worker_run = mfa("worker", "run", 0);
+    let baz = mfa("worker", "baz", 0);
+    let ext = mfa("worker", "ext", 0);
+    let p2 = pid2();
+
+    let events = vec![
+        // Spawned: sets init_cnt=2 for p2.
+        FprofEvent::Spawned {
+            pid: p2.clone(),
+            parent: pid(),
+            init: FprofMfaArgs::Arity(worker_run.clone()),
+            timestamp: ts(0),
+        },
+        // First scheduling at T=10 (FirstInTS).
+        in_event(p2.clone(), Some(worker_run.clone()), 10),
+        // init_cnt=2 arm: callee==stack head==w:r, CP=undefined.
+        call_pid(p2.clone(), worker_run.clone(), None, 20),
+        // Call baz with CP=ext (unknown to stack).  Single-level catch-all
+        // inserts ext as a second level using TS0 from the stack front.
+        call_pid(p2.clone(), baz.clone(), Some(ext.clone()), 30),
+        // ReturnTo ext: ext ACC = 40 - ext_ts.
+        return_to_pid(p2.clone(), Some(ext.clone()), 40),
+        return_to_pid(p2.clone(), None, 50),
+    ];
+
+    let analysis = FprofAnalysis::compute(&events);
+
+    let et = analysis.mfa(&ext).expect("ext must appear");
+
+    // The discriminating observable: ext is inserted as a second level
+    // when baz is called (single-level catch-all, fprof.erl:2665-2675).
+    // The ts given to ext is TS0 = front timestamp of the existing stack.
+    //
+    // Post-fix (init_cnt=2 arm fires at T=20):
+    //   Stack after arm = [[{w:r, FirstInTS=10}]]. Front ts = 10.
+    //   ext inserted with ts=10.
+    //   ReturnTo ext at T=40: ext ACC = 40-10 = 30.
+    //   ReturnTo None at T=50: ext ACC += 50-40 = 10.
+    //   Total ext ACC = 40µs.
+    //
+    // Pre-fix (call_shove at T=20 instead):
+    //   Stack after shove = [[(w:r,20),(w:r,10)]]. Front ts = 20.
+    //   ext inserted with ts=20.
+    //   ReturnTo ext at T=40: ext ACC = 40-20 = 20.
+    //   ReturnTo None at T=50: ext ACC += 10.
+    //   Total ext ACC = 30µs.
+    //
+    // Post-fix gives 40µs; pre-fix gives 30µs.
+    assert_eq!(
+        et.acc, 40,
+        "ext acc must be 40µs (ext inserted using FirstInTS=10, not T_call=20)"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// F-0003: Three-level Func0/Func0/CP pattern for tail-recursive collapse
+// (fprof.erl:2654-2664)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn trace_call_three_level_collapse_pattern_charges_acc() {
+    // Mirrors fprof.erl:2654-2664:
+    // "Artificial case that only should happen when stack recursive
+    //  short cycle collapsing has been done, otherwise CP should not
+    //  occur so far from the stack front."
+    //
+    // Stack construction:
+    //   T=0  Call cp/0 (caller=None)           -> [[{cp,0}]]
+    //   T=1  Call foo/0 (caller=cp)            -> [[{foo,1}],[{cp,0}]]
+    //   T=2  Call foo/0 (caller=foo)           -> [[{foo,2}],[{foo,1}],[{cp,0}]]
+    //     (level 0 front=foo, level 1 front=foo, level 2 front=cp)
+    //   T=10 Call baz/0 (caller=cp)
+    //     Three-level arm: Func0=foo, CP=cp at level 2.
+    //     trace_return_to_int(foo, T=10, stack) then call_shove(baz, T=10, ...).
+    //   T=15 ReturnTo cp.
+    //   T=20 ReturnTo None.
+    //
+    // Hand-computed expected values (same for pre- and post-fix totals;
+    // the fix corrects intermediate stack state, not per-MFA totals in
+    // this scenario -- tight oracle coverage deferred to rizer-fprof oracle):
+    //   cp:  cnt=1, own=1+5=6, acc=15+5=20
+    //   foo: cnt=2, own=1+8=9, acc=14
+    //   baz: cnt=1, own=5, acc=5
+    let cp = mfa("m", "cp", 0);
+    let foo = mfa("m", "foo", 0);
+    let baz = mfa("m", "baz", 0);
+
+    let events = vec![
+        call(cp.clone(), None, 0),
+        call(foo.clone(), Some(cp.clone()), 1),
+        // Second call to foo with caller=foo pushes a new level:
+        // stack becomes [[{foo,2}],[{foo,1}],[{cp,0}]].
+        call(foo.clone(), Some(foo.clone()), 2),
+        // F-0003 arm: Func0=foo at levels 0&1, CP=cp at level 2.
+        call(baz.clone(), Some(cp.clone()), 10),
+        return_to(Some(cp.clone()), 15),
+        return_to(None, 20),
+    ];
+
+    let analysis = FprofAnalysis::compute(&events);
+
+    let cp_t = analysis.mfa(&cp).expect("cp must appear");
+    let foo_t = analysis.mfa(&foo).expect("foo must appear");
+    let baz_t = analysis.mfa(&baz).expect("baz must appear");
+
+    assert_eq!(cp_t.cnt, 1, "cp cnt");
+    assert_eq!(cp_t.own, 6, "cp own");
+    assert_eq!(cp_t.acc, 20, "cp acc");
+
+    assert_eq!(foo_t.cnt, 2, "foo cnt");
+    assert_eq!(foo_t.own, 9, "foo own");
+    assert_eq!(foo_t.acc, 14, "foo acc");
+
+    assert_eq!(baz_t.cnt, 1, "baz cnt");
+    assert_eq!(baz_t.own, 5, "baz own");
+    assert_eq!(baz_t.acc, 5, "baz acc");
 }
 
 #[test]
