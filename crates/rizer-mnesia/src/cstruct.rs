@@ -281,21 +281,60 @@ fn decode_index_list(term: &Term) -> Result<Vec<IndexSpec>, MnesiaError> {
     };
     let mut out = Vec::with_capacity(elements.len());
     for el in elements {
-        // OTP's `mnesia_schema:cs2list/1` (mnesia_schema.erl:771-775)
-        // always wraps index entries as `{Attribute, ordered}` 2-tuples
-        // before writing to schema.DAT, so the bare-term branch below
-        // is dead for any schema mnesia produces. We keep it as a
-        // defensive default for hypothetical legacy or third-party
-        // schema producers; consumers receive the raw term and decide.
+        // OTP's `expand_index_attrs` (mnesia_schema.erl:1034-1043)
+        // recognises exactly three shapes and aborts on anything else:
+        //   1. bare integer or atom  -> {attr_to_pos(P), Preferred}
+        //   2. single-atom tuple {A} -> {{A}, Preferred}
+        //   3. 2-tuple {P, Type}     -> {attr_to_pos(P), Type}
+        // Rizer maps those to IndexSpec { attribute, kind } where kind
+        // is the caller-supplied `Preferred` sentinel (the atom
+        // `ordered`, as written by `cs2list/1` at mnesia_schema.erl:771)
+        // for shapes 1 and 2, and the explicit Type for shape 3.
+        // Any other shape is a format error; fail loud.
+        let preferred = Term::Atom(Atom::from_latin1(b"ordered").expect("static"));
         let spec = match el {
+            // Shape 3: {P, Type} 2-tuple.
             Term::Tuple(fields) if fields.len() == 2 => IndexSpec {
                 attribute: fields[0].clone(),
                 kind: fields[1].clone(),
             },
-            other => IndexSpec {
-                attribute: other.clone(),
-                kind: Term::Atom(Atom::from_latin1(b"undefined").expect("static")),
+            // Shape 2: single-atom tuple {A}.
+            Term::Tuple(fields) if fields.len() == 1 => {
+                if !matches!(fields[0], Term::Atom(_)) {
+                    return Err(MnesiaError::CstructFieldShape {
+                        key: "index",
+                        detail: format!(
+                            "single-element index tuple must contain an atom, got {}",
+                            term_kind(&fields[0])
+                        ),
+                    });
+                }
+                IndexSpec {
+                    attribute: el.clone(),
+                    kind: preferred,
+                }
+            }
+            // Shape 1: bare integer.
+            Term::SmallInteger(_) | Term::Integer(_) | Term::BigInt(_) => IndexSpec {
+                attribute: el.clone(),
+                kind: preferred,
             },
+            // Shape 1: bare atom.
+            Term::Atom(_) => IndexSpec {
+                attribute: el.clone(),
+                kind: preferred,
+            },
+            // Any other shape (mnesia:abort in OTP).
+            other => {
+                return Err(MnesiaError::CstructFieldShape {
+                    key: "index",
+                    detail: format!(
+                        "unrecognised index entry shape: {}; expected integer, atom, \
+                         single-atom tuple, or 2-tuple",
+                        term_kind(other)
+                    ),
+                });
+            }
         };
         out.push(spec);
     }
@@ -440,6 +479,102 @@ mod tests {
         assert!(
             matches!(result, Storage::DiscCopies { .. }),
             "expected DiscCopies, got {result:?}"
+        );
+    }
+
+    // ----- decode_index_list ------------------------------------------
+
+    fn list_of(elements: Vec<Term>) -> Term {
+        if elements.is_empty() {
+            Term::Nil
+        } else {
+            Term::List {
+                elements,
+                tail: Box::new(Term::Nil),
+            }
+        }
+    }
+
+    // OTP's expand_index_attrs (mnesia_schema.erl:1034-1043) accepts:
+    //   - bare integer
+    //   - bare atom
+    //   - single-atom tuple {A}
+    //   - {P, Type} 2-tuple
+    // Anything else calls mnesia:abort. decode_index_list must produce
+    // Err for shapes OTP would reject.
+
+    #[test]
+    fn decode_index_list_accepts_2_tuple() {
+        let input = list_of(vec![Term::Tuple(vec![
+            Term::SmallInteger(3),
+            Term::Atom(atom("ordered")),
+        ])]);
+        let result = decode_index_list(&input).expect("2-tuple is valid");
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].attribute, Term::SmallInteger(3));
+    }
+
+    #[test]
+    fn decode_index_list_accepts_bare_integer() {
+        let input = list_of(vec![Term::SmallInteger(3)]);
+        let result = decode_index_list(&input).expect("bare integer is valid");
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].attribute, Term::SmallInteger(3));
+    }
+
+    #[test]
+    fn decode_index_list_accepts_bare_atom() {
+        let input = list_of(vec![Term::Atom(atom("email"))]);
+        let result = decode_index_list(&input).expect("bare atom is valid");
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].attribute, Term::Atom(atom("email")));
+    }
+
+    #[test]
+    fn decode_index_list_accepts_single_atom_tuple() {
+        let input = list_of(vec![Term::Tuple(vec![Term::Atom(atom("email"))])]);
+        let result = decode_index_list(&input).expect("single-atom tuple is valid");
+        assert_eq!(result.len(), 1);
+        assert_eq!(
+            result[0].attribute,
+            Term::Tuple(vec![Term::Atom(atom("email"))])
+        );
+    }
+
+    // A 3-tuple is not a recognised OTP shape; must produce Err.
+    #[test]
+    fn decode_index_list_rejects_3_tuple() {
+        let input = list_of(vec![Term::Tuple(vec![
+            Term::SmallInteger(3),
+            Term::Atom(atom("ordered")),
+            Term::Atom(atom("extra")),
+        ])]);
+        let err = decode_index_list(&input).expect_err("3-tuple must fail");
+        assert!(
+            matches!(err, MnesiaError::CstructFieldShape { key: "index", .. }),
+            "expected CstructFieldShape for index, got {err:?}"
+        );
+    }
+
+    // A bare binary is not a recognised OTP shape; must produce Err.
+    #[test]
+    fn decode_index_list_rejects_bare_binary() {
+        let input = list_of(vec![Term::Binary(b"bad".to_vec())]);
+        let err = decode_index_list(&input).expect_err("bare binary must fail");
+        assert!(
+            matches!(err, MnesiaError::CstructFieldShape { key: "index", .. }),
+            "expected CstructFieldShape for index, got {err:?}"
+        );
+    }
+
+    // A single-element tuple containing a non-atom must be rejected.
+    #[test]
+    fn decode_index_list_rejects_single_int_tuple() {
+        let input = list_of(vec![Term::Tuple(vec![Term::SmallInteger(3)])]);
+        let err = decode_index_list(&input).expect_err("single-int tuple must fail");
+        assert!(
+            matches!(err, MnesiaError::CstructFieldShape { key: "index", .. }),
+            "expected CstructFieldShape for index, got {err:?}"
         );
     }
 }
