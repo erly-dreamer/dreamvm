@@ -34,154 +34,94 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Analysis-substrate campaign (`docs/design/04-analysis-substrate.md`):
-the reusable, generic BEAM type-analysis machinery rizer hosts so any tool
-(a future analyzer, an LSP, a doc generator) composes it.** Substrate vs
-policy: rizer hosts fact-computing (lattice, IR, callgraph, inference);
-analysis policy (rules, severities, presentation) stays in an analyzer.
-Salsa-free by design (ADR 0003 + hot-path performance).
+**No chunk in flight.** The analysis-substrate campaign is at a clean
+stopping point: substrate built + ready, Track B (diarizer adoption)
+merged into diarizer/main, and the post-merge polish + review-driven
+fixes have all landed. Maintainer's call on the next chunk.
 
-**Substrate state: complete.** `rizer-types` (ready), `rizer-spec-lower`
-(ready), `rizer-types-stdlib` (**ready** -- 38-module stdlib + kernel +
-`erlang` corpus, ~1.5k builders; completeness gate-enforced). The whole
-substrate tier is now ready for a consumer.
-
-After stdlib, the tier above is **shaped-now, built-at-wiring** (roadmap +
-design doc 04): a faithful unified IR (`rizer-ir`), an IR-callgraph
-generalizing the Core-Erlang `rizer-callgraph`, and signature inference.
-Built when a concrete consumer (an analyzer) is wired onto the substrate,
-so the IR/inference design is validated against real use, not guessed.
-
-**Now: begin the diarizer adoption (Track B).** The "built-at-wiring"
-consumer is the diarizer port itself -- nothing anchors the IR/inference
-tier until we make it. A thin first slice refactors diarizer's type module
-onto `rizer-types` (dropping its salsa lattice -- the performance goal) +
-`rizer-types-stdlib` (replacing its `builtins`), keeping diarizer's own
-IR/inference/rules initially. That validates the substrate against real
-analysis needs, surfaces API gaps, and ships value without speculatively
-building `rizer-ir`. The second slice (migrate IR/callgraph/inference into
-rizer / `erly-*`) follows, anchored by the now-real consumer. Detail + the
-deferred `register_stdlib_types` handle-API footgun in
-`~/diarizer-core-refactor.md`.
-
-Stop and fix any bug / design issue surfaced along the way. The parked
-wishlist (OTP-29 adoption excluded) is deferred behind this campaign;
-threads retained below.
+The substrate (`rizer-types`, `rizer-spec-lower`, `rizer-types-stdlib`)
+stays as the analysis-tier foundation. The "tier above" (`rizer-ir`,
+IR-callgraph, signature inference) remains **shaped-now, built-at-wiring**
+per design doc 04. The first wiring consumer is diarizer (now done at the
+type-lattice + stdlib seam); the next slice (migrate IR/callgraph/
+inference into rizer / `erly-*`) is unscheduled and awaits a forcing
+function.
 
 ## Last completed
 
-**Track B (diarizer adoption) -- COMPLETE.** On diarizer branch
-`track-b-rizer-types-adoption`, 37 commits landed across the §12 ckpt
-sequence + polish + final test sweep. **Workspace fully green:
-1175 tests passing**, clippy clean, fmt clean.
-- Boundary projection: unified `PrimedType` (26 variants) + bridge fns
-  (`lower_primed`/`project_to_primed`) in `diarizer-types`. Display +
-  normalize() + OtherReason tag on the lossy fallback. Bridge recovers
-  canonical operand from BDD-uncanonicalised intersections via
-  mutual-subtype check (precision win: `number() & 1..10` projects to
-  `IntRange{1,10}` precisely).
-- IR machinery: `TypeInternedKey` retargeted to carry `PrimedType` with
-  on-demand `lower_into(&TypeCtx)`.
-- Lifters: lift-erlang/-elixir/-gleam all emit `PrimedType` structurally
-  (no ctx-coupling). 172 lifter tests passing.
-- Callgraph: `ProgramTypeTable::register_into(&ctx)` replaces
-  `into_body_table(db)`.
-- Typesig: `Signature`/`SignatureMap` drop `'db`, carry `PrimedType`;
-  per-SCC `TypeCtx` in solver; `bif::lookup_declared`/`lookup_arg_aware`
-  adapter over `rizer-types-stdlib`. Stdlib types registered into
-  consumer ctxs (filled a wiring gap that surfaced during ckpt 9 --
-  OTP transparent aliases like `erlang:term`/`erlang:no_return` now
-  resolve correctly).
-- BIF arg-aware refinements restored: 34/34 ported losslessly with
-  57 paired unit tests. Real datapoint that the substrate
-  (`rizer-types` + `rizer-types-stdlib`) is API-complete for a
-  precision-preserving downstream port; the substrate budget held.
-  Fixed an inherited dialyzer bug in passing (rem/2 returns
-  integer() not non_neg_integer(); upstream-issues entry filed).
-- Dataflow walker: per-module `TypeCtx` (M19-amortized grain).
-  `return.no_return` check switched to semantic `is_empty(tc, body_type)`
-  (was structural `TypeKind::None` match -- missed `UserType(no_return)`).
-- Rules: ctx-threaded per §12.4.6 Group A/B/C audit; post-review
-  fixes added register_into on contract.{super,sub}type rules.
-- Top-level binary: pipeline glue rewired (no body_table threading).
-- Cache layer: `CachedType` extended to 29 lossless variants (was 13
-  with `Other` catastrophic fallback for missing shapes). Cache layer
-  no longer claims "intentionally lossy"; warm-cache runs preserve
-  precision on every PrimedType shape except `Other(reason)`. rkyv
-  compat via small String-mirror structs for `Atom`/`TypeRef`/`IntBound`
-  payloads -- no rkyv added to rizer-symbols.
-- Two rizer-side API gaps surfaced and exposed
-  (`substitute_params_at_indices`, `resolve_user_type_body`).
-- Pre-1.0 cleanup: `ModuleRef::to_rizer_module_ref` returns Option
-  (degenerate-input safety); spurious `#[allow(dead_code)]` removed;
-  InferenceConfig.infer_anonymous wired through dead-toggle seam.
+**Post-Track-B polish + perf retrofit.** Two cross-cutting fixes
+discovered during a routine consumer-precision audit, plus a substrate
+perf primitive + downstream retrofit, plus review-driven follow-ups.
 
-Real bugs / design improvements caught and fixed during the port:
-- Lattice's BDD intersection didn't canonicalise `Union & Atom` cases
-  (handles weren't deduped despite mutual-subtype). Recovered at the
-  bridge layer via mutual-subtype check (commit ea733cc).
-- Stdlib type bodies weren't seeded into consumer ctxs (8+ sites).
-  Calling `register_stdlib_types(&ctx)` alongside `register_into`
-  resolves OTP transparent aliases like `erlang:term` at lookup time.
-- Walker's structural `TypeKind::None` check missed `UserType` whose
-  body is `none()` (e.g. `erlang:no_return`). Switched to `is_empty`.
-- Dialyzer's `erl_bif_types::rem/2` misclassifies as `non_neg_integer()`;
-  diarizer's port returns `integer()` correctly (upstream-issues filed).
+- **BDD canonicalisation (Union & Leaf shapes).** Lattice `mk_branch`
+  gained two new reductions (redundant-positive-atom,
+  redundant-negative-atom) so `(integer()|float()) & 1..10` interns as
+  `IntRange{1,10}` rather than a two-level Intersection node. `is_subtype`
+  already answered correctly; the gap was structural identity. Five
+  canonicalisation tests pin the invariant. The contract is documented
+  in `docs/by-design.md` ("mk_branch collapses (Union & Leaf) ...").
+- **`atom_implies_pos` UserType arm fix.** Distinct `UserType(A)` and
+  `UserType(B)` references were claimed `Some(false)` (disjoint) at the
+  atom level, pre-empting body-table resolution -- which made
+  `is_subtype(file:date_time/0, calendar:datetime/0)` return `false`
+  even with the file alias body registered to calendar's. The bug was
+  latent (no test exercised the path) until the new BDD reductions'
+  chain checks started consuming `atom_implies_pos`. Fixed to `None`
+  (independent, let leaf decide); the comment block already justified
+  this; only the code arm was wrong. Two regression tests added
+  (integration-level via subtype query + lattice-level via the exact
+  `bdd_and` shape that misfires).
+- **`TypeCtx::fork` + per-thread stdlib template.** `register_stdlib_types`
+  costs ~1.5ms/ctx (403 lattice constructions). Now `TypeCtx::fork()` clones
+  arena state cheaply, and `rizer_types_stdlib::fresh_ctx()` /
+  `fresh_ctx_with_widening(w)` lazily build a stdlib-populated template
+  once per thread and return forks. Measured 13.3x speedup
+  (~1.5ms -> ~0.11ms per ctx). `fork_with_widening` flushes apply
+  memo-tables on widening change so a looser fork doesn't inherit a
+  tight template's `any()` fallback.
+- **Diarizer retrofit (consumer side).** 12 call sites converted to
+  `program_ctx(table)` / `program_ctx_with_widening(w, table)` helpers
+  in `diarizer-callgraph`, which fork from the stdlib template and
+  layer program-declared types on top. Conflict resolution intentionally
+  shifted to program-wins (was stdlib-wins under the old
+  `seed_program_ctx`); documented in `program_ctx`'s helper doc.
+  1175 diarizer tests still passing.
 
-Prior chunk (detail in git): **`rizer-spec` ill-founded-type detection
-(`ill_founded_types`, reviewed).**
-A least-fixpoint inhabitation analysis over the `SpecDb` type-decl graph that
-flags uninhabited (ill-founded) local `-type`/`-opaque` declarations
-(`t()::t().`, mutual cycles, `{integer(), stream()}` with no base). The
-documented "would use rizer-types" premise was **wrong** and corrected:
-rizer-types resolves recursion with a *greatest*-fixpoint (self-ref ->
-conservative non-empty), so `is_empty` cannot detect ill-foundedness; this is
-its own least-fixpoint pass (start uninhabited, mark inhabited to a fixpoint).
-Precision boundary handled: `[]` inhabits a proper `[T]` even when `T` is
-empty; a nonempty `[T,...]` or a required map key (`:=`) with empty value is
-uninhabited; remote/unknown refs assumed inhabited (no false positives --
-the safe direction for a warning). Fresh-eyes reviewed (sound, no
-false-positive path; two doc-comment nits fixed). The deferral reason was a
-weak near-costume ("pending prioritization"); doing it honored the
-completeness discipline (in-domain, trigger met, engineering-bounded).
+Real bugs / design improvements caught and fixed during the polish:
+- `atom_implies_pos` UserType arm regression test
+  (`distinct_user_type_atoms_are_not_disjoint_in_lattice`) was
+  added; an `atom_implies_pos` comment-vs-code drift sweep confirmed
+  the fixed arm was the only instance.
+- Fresh-eyes review caught the `fork_with_widening` memo-leak edge
+  case (loose fork of tight template inherits widened-`any()` cache)
+  and the diarizer-side bridge test asserting a rizer invariant from
+  the wrong crate; both fixed in the same session.
 
-Prior chunk (detail in git): **`rizer-spec-diff` subtyping wired onto the
-`rizer-types` lattice** -- the first real in-rizer substrate consumer. Lattice
-`is_subtype` replaced the hand-rolled predicate (shrinks `Ambiguous`); PM
-review caught a soundness regression (unresolved user-types collapsing to
-`any()`), fixed via `lower_type_expr_in_module`; the dead predicate + two
-deferral costumes were cleaned up. Both crates stay `ready`. (Substrate tier
-closed just before: `rizer-types-stdlib` flipped to `ready` via the
-`check-types-stdlib-coverage` completeness gate + the false-premise finding.)
+Track B (diarizer adoption) itself merged into diarizer/main as a
+46-commit linear ff just before this session. PrimedType is the
+salsa<->arena seam; the campaign-living doc is archived at
+`~/diarizer-core-refactor.archive.md`. (Per-commit detail in git.)
 
 ## Up next
 
-The parked wishlist threads below are now the active work (in *Now*).
-OTP-29 adoption excluded by the maintainer.
+### Unblocked by `rizer-types` + PrimedType pattern
 
-### Unblocked by `rizer-types` landing (trigger met, pending prioritization)
+`rizer-types` shipping ready (and Track B proving out the PrimedType
+serializable-projection pattern in diarizer) flipped a real blocker:
 
-`rizer-types` shipping `ready` this campaign was a keystone: it flipped
-several "lands when rizer-types does" deferrals across the workspace from
-*blocked* to *engineering-bounded-but-unprioritized*. Collected here so the
-wave is visible rather than scattered one-per-scope-doc:
-
-- **`rizer-spec-diff` per-position data** -- the Dialyzer-class subtyping
-  predicate is **done** (lattice wired, `Ambiguous` rate shrunk;
-  `rizer-hcr-safety` inherits the tighter findings). What remains deferred is
-  exposing *which* position narrowed and *to what type* in
-  `ParameterNarrowed`, blocked on a real concern: a lattice `Type` is a
-  ctx-bound arena index that cannot escape `diff_specs`'s internal ctx, so it
-  needs an escaped representation (owned `TypeExpr` echo or the `rizer-types`
-  `PrimedType`-style serializable projection that rizer-types itself defers).
-  (`rizer-spec-diff.md` Deferred.)
+- **`rizer-spec-diff` per-position data** -- the per-position
+  `ParameterNarrowed` data was blocked on "needs a `rizer-types`
+  `PrimedType`-style projection that rizer-types itself defers." That
+  pattern now exists *in diarizer*. If a rizer-side equivalent (or
+  outright hoisting of `PrimedType` from diarizer-types to a rizer
+  crate) is desired, the design path is no longer guesswork. Decide:
+  hoist `PrimedType` to a `rizer-types-projection` (or similar) crate,
+  or define a leaner echo for spec-diff's narrower needs. Detail in
+  `docs/crates/rizer-spec-diff.md` Deferred.
 - **`rizer-beam-disasm` `Type`-chunk decode** -- only *partially*
   unblocked: the lattice to decode into now exists, but decoding OTP's
   internal `beam_types` chunk remains its own crate's-worth-of-work
   blocker. (`rizer-beam-disasm.md`.)
-
-None is on the critical path (the diarizer adoption is) -- they are real,
-scoped, and ready to pull when prioritized.
 
 ### Other active threads (parked behind the buildout)
 
@@ -286,9 +226,11 @@ runs.
   `DriveError::NodeDown` -> the `-live` wrappers' `NodeDown` was
   scoped out (deep ripple, marginal value); revisit if a consumer
   needs to branch on the reason from inside a `-live` call.
-- **rizer-spec-diff per-position consumer-facing data.** Lands
-  when `rizer-types` provides typed-lattice support. Detail in
-  `docs/crates/rizer-spec-diff.md`.
+- **rizer-spec-diff per-position consumer-facing data.** Trigger
+  met (`rizer-types` shipped + the PrimedType serializable-projection
+  pattern is proven in diarizer-types). Open design choice: hoist
+  `PrimedType` into a rizer crate or define a spec-diff-local echo.
+  Detail in `docs/crates/rizer-spec-diff.md`. Listed under *Up next*.
 - **`rizer-logger-events` shape.** Candidate phase-9 crate for
   parsing OTP `logger` event maps + SASL reports + legacy
   `error_logger` formats. Earns its place when the boundary is
