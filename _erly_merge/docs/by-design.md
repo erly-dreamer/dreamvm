@@ -1198,3 +1198,51 @@ explicitly and audit downstream recognisers. The periodic-audit
 checklist (`docs/process/periodic-audit.md`, when present) should
 include "bridge recognisers still fire after rizer-types ctx-method
 changes" as a sweep item.
+
+## `mk_branch` collapses `(Union & Leaf)` intersections to the leaf
+
+Why does `bdd_and(integer() | float(), 1..10)` intern as `IntRange{1,10}`
+and not as a two-level Intersection node? It looks like an optimisation
+but the cross-crate identity rules depend on it being a load-bearing
+invariant.
+
+**Answer.** `mk_branch` performs four reductions, not just Bryant
+(equal-children collapse) plus simplify-under-constraint. Two
+additional reductions land semantically-equivalent shapes on the same
+hash-consed handle:
+
+3. **Redundant-positive-atom elimination.** When `if_out == False` (the
+   branch encodes `atom AND if_in`), if every positive atom in `if_in`
+   already implies `atom`, the outer `atom` is constraint-free and the
+   branch reduces to `if_in`. `(integer()|float()) & 1..10` → `1..10`.
+4. **Redundant-negative-atom elimination.** Symmetric dual: when
+   `if_in == False` (the branch encodes `~atom AND if_out`), if every
+   positive atom in `if_out` is disjoint from `atom`, `~atom` is vacuous
+   and the branch reduces to `if_out`.
+
+Both reductions are conservative -- only the pure `Branch{A, True,
+rest}` chain shape is recognised; richer BDDs fall through to the
+older simpler-rules path.
+
+**Why this is a contract, not an optimisation.** `is_subtype` answered
+`number() & 1..10 == 1..10` correctly *before* the fix (mutual
+subtype), so semantics did not change. But `Type` identity did:
+without these reductions, `bdd_and(union, leaf)` interned as a
+multi-level Intersection node distinct from the leaf's own handle.
+Every consumer doing a structural projection (`project_to_primed`,
+pretty printers, eq-on-Type) saw the wrong shape and had to either
+re-run `is_subtype` to recover or accept a precision loss. With the
+reductions in place, structural identity matches operational identity
+on this family of shapes -- and consumer code can drop its
+compensating workarounds (the diarizer-types bridge's `O(parts)`
+mutual-subtype recovery in the Intersection arm was deleted on the
+back of this fix).
+
+**Stability.** Any change to these reductions (adding more shapes,
+relaxing the conservative chain check, deleting them) must run
+`tests/canonicalisation.rs` and confirm the boundary-consumer
+recognisers in `diarizer-types::bridge` still fire. The reductions
+are tested under proptest-style enumeration (commutativity, cross-
+kind union membership, disjoint same-kind union, foreign-kind-leg
+variant); any new shape recognised should land with at least the
+same coverage shape.
