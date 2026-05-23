@@ -616,3 +616,152 @@ fn resume_non_ok_atom_is_unexpected() {
     let err = parse_resume_reply(reply, RESUME).expect_err("non-ok should fail");
     assert!(matches!(err, SysError::UnexpectedReply { .. }));
 }
+
+// ===========================================================================
+// badrpc detection across all parsers
+// ===========================================================================
+
+fn badrpc(reason: Term) -> Term {
+    Term::Tuple(vec![atom_term("badrpc"), reason])
+}
+
+fn exit_tuple(reason: &str) -> Term {
+    Term::Tuple(vec![atom_term("EXIT"), atom_term(reason)])
+}
+
+#[test]
+fn get_status_badrpc_nodedown_returns_bad_rpc() {
+    let err = parse_get_status_reply(badrpc(atom_term("nodedown")), GET_STATUS)
+        .expect_err("badrpc should fail");
+    assert!(
+        matches!(
+            err,
+            SysError::BadRpc {
+                call: "sys:get_status",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn get_status_badrpc_exit_preserves_reason() {
+    let reason = exit_tuple("system_limit");
+    let err = parse_get_status_reply(badrpc(reason.clone()), GET_STATUS).expect_err("badrpc");
+    let SysError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
+}
+
+/// Critical: parse_get_state_reply previously returned Ok(term) for ANY
+/// input including {badrpc, _}. This test documents the correct behavior.
+#[test]
+fn get_state_badrpc_nodedown_returns_bad_rpc_not_ok() {
+    let err = parse_get_state_reply(badrpc(atom_term("nodedown")), GET_STATE)
+        .expect_err("badrpc should fail, not return Ok with the badrpc tuple as state");
+    assert!(
+        matches!(
+            err,
+            SysError::BadRpc {
+                call: "sys:get_state",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn get_state_badrpc_exit_preserves_reason() {
+    let reason = exit_tuple("undef");
+    let err = parse_get_state_reply(badrpc(reason.clone()), GET_STATE).expect_err("badrpc");
+    let SysError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
+}
+
+#[test]
+fn suspend_badrpc_nodedown_returns_bad_rpc() {
+    let err = parse_suspend_reply(badrpc(atom_term("nodedown")), SUSPEND)
+        .expect_err("badrpc should fail");
+    assert!(
+        matches!(
+            err,
+            SysError::BadRpc {
+                call: "sys:suspend",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn resume_badrpc_nodedown_returns_bad_rpc() {
+    let err =
+        parse_resume_reply(badrpc(atom_term("nodedown")), RESUME).expect_err("badrpc should fail");
+    assert!(
+        matches!(
+            err,
+            SysError::BadRpc {
+                call: "sys:resume",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn log_badrpc_nodedown_returns_bad_rpc() {
+    let err = parse_log_reply(badrpc(atom_term("nodedown")), LOG).expect_err("badrpc should fail");
+    assert!(
+        matches!(
+            err,
+            SysError::BadRpc {
+                call: "sys:log",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn log_badrpc_exit_preserves_reason() {
+    let reason = exit_tuple("badarg");
+    let err = parse_log_reply(badrpc(reason.clone()), LOG).expect_err("badrpc");
+    let SysError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
+}
+
+#[test]
+fn statistics_badrpc_nodedown_returns_bad_rpc() {
+    let err = parse_statistics_reply(badrpc(atom_term("nodedown")), STATISTICS)
+        .expect_err("badrpc should fail");
+    assert!(
+        matches!(
+            err,
+            SysError::BadRpc {
+                call: "sys:statistics",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn statistics_badrpc_exit_preserves_reason() {
+    let reason = exit_tuple("system_limit");
+    let err = parse_statistics_reply(badrpc(reason.clone()), STATISTICS).expect_err("badrpc");
+    let SysError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
+}

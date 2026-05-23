@@ -47,8 +47,24 @@ pub enum ErrorKey {
 /// `rizer_system_info_live::SystemInfoLiveError`, which wraps this type.
 #[derive(Debug, thiserror::Error)]
 pub enum SystemInfoError {
-    /// RPC reply was an unexpected shape (e.g. `{badrpc, {EXIT, _}}` from
-    /// a `badarg` for an unknown or unsupported key).
+    /// The remote node wrapped the reply in a `{badrpc, Reason}` envelope.
+    ///
+    /// OTP's `rpc:call/4` wraps remote crashes and nodedown failures in this
+    /// shape (`rpc.erl::execute_call/3` lines 306-323 and
+    /// `rpcify_exception/1` lines 550-563). The `reason` field preserves the
+    /// full reason term so consumers can distinguish `nodedown` from
+    /// `{'EXIT', system_limit}` and other crash shapes.
+    #[error("remote RPC error in {call}: {{badrpc, {reason:?}}}")]
+    BadRpc {
+        /// The remote call that returned the badrpc envelope.
+        call: &'static str,
+        /// The reason term from `{badrpc, Reason}`. Boxed so this variant
+        /// stays the same size as the others.
+        reason: Box<Term>,
+    },
+
+    /// RPC reply was an unexpected shape (not a badrpc envelope and not the
+    /// structure this decoder expected).
     #[error("unexpected reply to {call}: {term:?}")]
     UnexpectedReply {
         /// The remote call whose reply was malformed.

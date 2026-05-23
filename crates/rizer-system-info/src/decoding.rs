@@ -14,6 +14,7 @@ use rizer_etf::{
     expect_bool as etf_expect_bool, expect_list_ref as etf_expect_list_ref,
     expect_nonneg_integer as etf_expect_nonneg_integer, expect_tuple_ref as etf_expect_tuple_ref,
 };
+use rizer_rpc::is_badrpc;
 use rizer_symbols::NodeName;
 
 use crate::error::{ErrorKey, SystemInfoError, TermDescription};
@@ -39,6 +40,12 @@ pub fn parse_system_info_reply(
     key: SystemInfoKey,
     call: &'static str,
 ) -> Result<SystemInfoValue, SystemInfoError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(SystemInfoError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
     match key {
         // String keys
         SystemInfoKey::SystemVersion
@@ -726,6 +733,12 @@ pub fn parse_statistics_reply(
     key: StatisticsKey,
     call: &'static str,
 ) -> Result<StatisticsValue, SystemInfoError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(SystemInfoError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
     match key {
         // Single integer
         StatisticsKey::RunQueue
@@ -827,6 +840,12 @@ pub fn parse_memory_reply(
     term: Term,
     call: &'static str,
 ) -> Result<MemorySnapshot, SystemInfoError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(SystemInfoError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
     let elems =
         expect_list_ref(&term, ErrorKey::Memory(MemoryType::Total), call).map_err(|_| {
             SystemInfoError::UnexpectedReply {
@@ -875,6 +894,12 @@ pub fn parse_memory_one_reply(
     ty: MemoryType,
     call: &'static str,
 ) -> Result<u64, SystemInfoError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(SystemInfoError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
     expect_nonneg_integer(&term, ErrorKey::Memory(ty), call)
 }
 
@@ -886,6 +911,12 @@ pub fn parse_memory_one_reply(
 ///
 /// Returns a list of `NodeName` values.
 pub fn parse_nodes_reply(term: Term, call: &'static str) -> Result<Vec<NodeName>, SystemInfoError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(SystemInfoError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
     match &term {
         Term::Nil => return Ok(Vec::new()),
         Term::List { .. } => {}
@@ -934,6 +965,12 @@ pub fn parse_nodes_with_info_reply(
     opts: &NodesInfoOptions,
     call: &'static str,
 ) -> Result<Vec<NodeInfo>, SystemInfoError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(SystemInfoError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
     match &term {
         Term::Nil => return Ok(Vec::new()),
         Term::List { .. } => {}
@@ -1038,6 +1075,12 @@ pub fn parse_system_flag_reply(
     flag: &SystemFlag,
     call: &'static str,
 ) -> Result<SystemFlagPrevious, SystemInfoError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(SystemInfoError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
     let flag_name = flag.flag_name();
     match flag {
         SystemFlag::SchedulerWallTime(_) | SystemFlag::MicrostateAccounting(_) => {

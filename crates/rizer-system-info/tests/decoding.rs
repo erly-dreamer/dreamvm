@@ -1735,3 +1735,222 @@ fn statistics_microstate_accounting_list_of_maps_passthrough() {
         other => panic!("expected MicrostateAccounting(Some(_)), got {other:?}"),
     }
 }
+
+// ===========================================================================
+// badrpc detection across all parse_*_reply entry points
+// ===========================================================================
+
+fn badrpc(reason: Term) -> Term {
+    Term::Tuple(vec![atom_term("badrpc"), reason])
+}
+
+fn exit_tuple(reason: &str) -> Term {
+    Term::Tuple(vec![atom_term("EXIT"), atom_term(reason)])
+}
+
+#[test]
+fn system_info_badrpc_nodedown_returns_bad_rpc() {
+    let err = parse_system_info_reply(
+        badrpc(atom_term("nodedown")),
+        SystemInfoKey::OtpRelease,
+        SYSTEM_INFO,
+    )
+    .expect_err("badrpc should fail");
+    assert!(
+        matches!(
+            err,
+            SystemInfoError::BadRpc {
+                call: "erlang:system_info",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn system_info_badrpc_exit_preserves_reason() {
+    let reason = exit_tuple("system_limit");
+    let err = parse_system_info_reply(
+        badrpc(reason.clone()),
+        SystemInfoKey::ProcessCount,
+        SYSTEM_INFO,
+    )
+    .expect_err("badrpc");
+    let SystemInfoError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
+}
+
+#[test]
+fn statistics_badrpc_nodedown_returns_bad_rpc() {
+    let err = parse_statistics_reply(
+        badrpc(atom_term("nodedown")),
+        StatisticsKey::RunQueue,
+        STATISTICS,
+    )
+    .expect_err("badrpc should fail");
+    assert!(
+        matches!(
+            err,
+            SystemInfoError::BadRpc {
+                call: "erlang:statistics",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn statistics_badrpc_exit_preserves_reason() {
+    let reason = exit_tuple("badarg");
+    let err = parse_statistics_reply(
+        badrpc(reason.clone()),
+        StatisticsKey::Reductions,
+        STATISTICS,
+    )
+    .expect_err("badrpc");
+    let SystemInfoError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
+}
+
+#[test]
+fn memory_badrpc_nodedown_returns_bad_rpc() {
+    let err = parse_memory_reply(badrpc(atom_term("nodedown")), MEMORY).expect_err("badrpc");
+    assert!(
+        matches!(
+            err,
+            SystemInfoError::BadRpc {
+                call: "erlang:memory",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn memory_badrpc_exit_preserves_reason() {
+    let reason = exit_tuple("system_limit");
+    let err = parse_memory_reply(badrpc(reason.clone()), MEMORY).expect_err("badrpc");
+    let SystemInfoError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
+}
+
+#[test]
+fn memory_one_badrpc_nodedown_returns_bad_rpc() {
+    let err = parse_memory_one_reply(badrpc(atom_term("nodedown")), MemoryType::Total, MEMORY)
+        .expect_err("badrpc");
+    assert!(
+        matches!(
+            err,
+            SystemInfoError::BadRpc {
+                call: "erlang:memory",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn memory_one_badrpc_exit_preserves_reason() {
+    let reason = exit_tuple("undef");
+    let err = parse_memory_one_reply(badrpc(reason.clone()), MemoryType::Processes, MEMORY)
+        .expect_err("badrpc");
+    let SystemInfoError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
+}
+
+#[test]
+fn nodes_badrpc_nodedown_returns_bad_rpc() {
+    let err = parse_nodes_reply(badrpc(atom_term("nodedown")), NODES).expect_err("badrpc");
+    assert!(
+        matches!(
+            err,
+            SystemInfoError::BadRpc {
+                call: "erlang:nodes",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn nodes_badrpc_exit_preserves_reason() {
+    let reason = exit_tuple("badarg");
+    let err = parse_nodes_reply(badrpc(reason.clone()), NODES).expect_err("badrpc");
+    let SystemInfoError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
+}
+
+#[test]
+fn nodes_with_info_badrpc_nodedown_returns_bad_rpc() {
+    let filter = NodeFilter::Visible;
+    let opts = NodesInfoOptions::default();
+    let err = parse_nodes_with_info_reply(badrpc(atom_term("nodedown")), &filter, &opts, NODES)
+        .expect_err("badrpc");
+    assert!(
+        matches!(
+            err,
+            SystemInfoError::BadRpc {
+                call: "erlang:nodes",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn nodes_with_info_badrpc_exit_preserves_reason() {
+    let reason = exit_tuple("undef");
+    let filter = NodeFilter::Visible;
+    let opts = NodesInfoOptions::default();
+    let err = parse_nodes_with_info_reply(badrpc(reason.clone()), &filter, &opts, NODES)
+        .expect_err("badrpc");
+    let SystemInfoError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
+}
+
+#[test]
+fn system_flag_badrpc_nodedown_returns_bad_rpc() {
+    let flag = SystemFlag::BacktraceDepth(8);
+    let err = parse_system_flag_reply(badrpc(atom_term("nodedown")), &flag, "erlang:system_flag")
+        .expect_err("badrpc");
+    assert!(
+        matches!(
+            err,
+            SystemInfoError::BadRpc {
+                call: "erlang:system_flag",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn system_flag_badrpc_exit_preserves_reason() {
+    let reason = exit_tuple("system_limit");
+    let flag = SystemFlag::SchedulersOnline(4);
+    let err = parse_system_flag_reply(badrpc(reason.clone()), &flag, "erlang:system_flag")
+        .expect_err("badrpc");
+    let SystemInfoError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
+}

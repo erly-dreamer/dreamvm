@@ -8,6 +8,7 @@
 //!   `{ok, [StatTuple]}`.
 
 use rizer_etf::{Term, describe_term, term_to_u64};
+use rizer_rpc::is_badrpc;
 
 use crate::error::SysError;
 use crate::types::{LogReply, Statistics, StatisticsReply, SysState, SysStatus};
@@ -35,6 +36,12 @@ use crate::types::{LogReply, Statistics, StatisticsReply, SysState, SysStatus};
 ///
 /// Reference: `lib/stdlib/src/sys.erl::get_status/5` lines 1005-1016.
 pub fn parse_get_status_reply(term: Term, call: &'static str) -> Result<SysStatus, SysError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(SysError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
     // Outer shape: {status, Pid, {module, Module}, [SItem]}
     let Term::Tuple(outer) = &term else {
         return Err(SysError::UnexpectedReply {
@@ -153,10 +160,18 @@ fn decode_sys_state(term: &Term, call: &'static str) -> Result<SysState, SysErro
 ///
 /// `sys:get_state/1` unwraps `{ok, State} -> State` internally; rex returns
 /// the bare `State` value. The decoder passes it through unchanged without
-/// imposing any shape constraint.
+/// imposing any shape constraint -- except that `{badrpc, Reason}` is
+/// detected first and surfaced as `BadRpc` rather than silently returned as
+/// a "state" term.
 ///
 /// Reference: `lib/stdlib/src/sys.erl::get_state/1` lines 338-345.
-pub fn parse_get_state_reply(term: Term, _call: &'static str) -> Result<Term, SysError> {
+pub fn parse_get_state_reply(term: Term, call: &'static str) -> Result<Term, SysError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(SysError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
     Ok(term)
 }
 
@@ -184,6 +199,12 @@ pub fn parse_resume_reply(term: Term, call: &'static str) -> Result<(), SysError
 }
 
 fn parse_bare_ok_reply(term: Term, call: &'static str) -> Result<(), SysError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(SysError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
     match &term {
         Term::Atom(a) if a.as_str() == "ok" => Ok(()),
         _ => Err(SysError::UnexpectedReply {
@@ -206,6 +227,12 @@ fn parse_bare_ok_reply(term: Term, call: &'static str) -> Result<(), SysError> {
 /// Reference: `lib/stdlib/src/sys.erl::debug_cmd({log, ...}, ...)` lines
 /// 1033-1042.
 pub fn parse_log_reply(term: Term, call: &'static str) -> Result<LogReply, SysError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(SysError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
     match &term {
         Term::Atom(a) if a.as_str() == "ok" => return Ok(LogReply::Ok),
         Term::Tuple(fields) if fields.len() == 2 => {
@@ -252,6 +279,12 @@ fn decode_event_list(term: &Term, call: &'static str) -> Result<Vec<Term>, SysEr
 ///
 /// Reference: `lib/stdlib/src/sys.erl::statistics/2` spec, lines 639-652.
 pub fn parse_statistics_reply(term: Term, call: &'static str) -> Result<StatisticsReply, SysError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(SysError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
     match &term {
         Term::Atom(a) if a.as_str() == "ok" => return Ok(StatisticsReply::Ok),
         Term::Tuple(fields) if fields.len() == 2 => {

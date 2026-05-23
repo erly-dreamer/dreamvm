@@ -217,6 +217,10 @@ fn reply_parse_error_from_system_info(
     }
 
     match err {
+        SystemInfoError::BadRpc { call, reason } => ReplyParseError::UnexpectedShape {
+            context: call,
+            got: crate::error::describe_term(&reason),
+        },
         SystemInfoError::UnexpectedReply { call, term } => ReplyParseError::UnexpectedShape {
             context: call,
             got: crate::error::describe_term(&term),

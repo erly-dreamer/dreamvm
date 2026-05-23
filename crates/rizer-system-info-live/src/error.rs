@@ -103,6 +103,9 @@ impl rizer_rpc_live::LiveError for SystemInfoLiveError {
 impl From<SystemInfoError> for SystemInfoLiveError {
     fn from(e: SystemInfoError) -> Self {
         match e {
+            SystemInfoError::BadRpc { call, reason } => {
+                Self::UnexpectedReply { call, term: reason }
+            }
             SystemInfoError::UnexpectedReply { call, term } => Self::UnexpectedReply { call, term },
             SystemInfoError::DecodeKey { call, key, got } => Self::DecodeKey { call, key, got },
             SystemInfoError::FlagValueOverflow { flag, value } => {

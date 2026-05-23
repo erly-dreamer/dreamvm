@@ -13,7 +13,12 @@
 //!   and `sys_state = Running`. `pdict` / `debug` / `misc` are preserved as
 //!   opaque `Term` and shape-checked only structurally -- their contents are
 //!   not pinned because code_server's pdict may legitimately be empty.
-//! - `get_state(code_server)` returns a non-`Nil` term.
+//! - `get_state(code_server)` returns `UnexpectedReply`: code_server is a
+//!   hand-rolled sys process that does not implement `system_get_state`; OTP
+//!   wraps the exception as `{badrpc, {'EXIT', {unknown_system_msg, get_state}}}`,
+//!   which rizer correctly surfaces as `UnexpectedReply` (mapped from `BadRpc`).
+//!   This is a correctness fix: the pre-sweep decoder silently passed the badrpc
+//!   envelope through as `Ok(state)`, fabricating a state from an error reply.
 //! - `log(code_server, Get)` returns `Events(_)` or `Ok`. For a well-behaved
 //!   gen_server `debug_cmd({log, get}, Debug)` returns `{ok, [Events]}` per
 //!   sys.erl line 1042. However, `code_server` is a hand-rolled sys-protocol
@@ -53,12 +58,29 @@ fn connect_to_fixture(fixture: &OtpFixture) -> SysLive {
             "sysclient",
             Duration::from_secs(10),
             |local, peer, cookie, opts| SysLive::connect(local, peer, cookie, opts).ok(),
-            |live| match live.get_state(code_server_name()) {
-                Ok(_) => SentinelStep::Ready,
-                Err(SysLiveError::NodeDown { .. })
-                | Err(SysLiveError::RpcTimeout { .. })
-                | Err(SysLiveError::UnexpectedReply { .. }) => SentinelStep::Transient,
-                Err(e) => SentinelStep::Fatal(format!("get_state sentinel: {e:?}")),
+            |live| {
+                // Use a short probe timeout so each sentinel iteration does not
+                // burn multiple seconds from the budget. The default 5s rpc_timeout
+                // is appropriate for production use but too long for a boot-race
+                // probe where most iterations succeed quickly once the node is up.
+                //
+                // Use get_status rather than get_state: code_server is a
+                // hand-rolled sys-protocol process that does not implement
+                // system_get_state, so get_state reliably returns
+                // {badrpc, {'EXIT', {unknown_system_msg, get_state}}}. That is
+                // a real error (BadRpc -> UnexpectedReply), not a transient boot
+                // condition -- probing with it would spin for the full budget.
+                // get_status IS supported by code_server (it is part of the
+                // core sys protocol) and returns a recognisable SysStatus
+                // once the node is ready.
+                live.set_rpc_timeout(Duration::from_millis(500));
+                match live.get_status(code_server_name()) {
+                    Ok(_) => SentinelStep::Ready,
+                    Err(SysLiveError::NodeDown { .. })
+                    | Err(SysLiveError::RpcTimeout { .. })
+                    | Err(SysLiveError::UnexpectedReply { .. }) => SentinelStep::Transient,
+                    Err(e) => SentinelStep::Fatal(format!("get_status sentinel: {e:?}")),
+                }
             },
         )
         .expect("warmed SysLive within 10s")
@@ -112,15 +134,29 @@ fn sys_live_against_real_otp() {
     );
 
     // -- get_state(code_server) --
-    let state = live.get_state(name.clone()).expect("get_state");
-    eprintln!(
-        "get_state(code_server): non-empty={}",
-        !matches!(state, rizer_etf::Term::Nil)
-    );
-    // code_server always has state; Nil would indicate something is wrong.
+    // code_server is a hand-rolled sys-protocol process that does NOT implement
+    // system_get_state (added in OTP for gen_server/gen_statem). Calling
+    // sys:get_state(code_server) elicits {badrpc, {'EXIT', {unknown_system_msg,
+    // get_state}}} from the remote node, which rizer correctly surfaces as
+    // UnexpectedReply (mapped from BadRpc). This is the right error: the call
+    // was dispatched and the remote process rejected it.
+    //
+    // Before the BadRpc detection sweep, parse_get_state_reply silently returned
+    // Ok({badrpc, {'EXIT', ...}}) for this reply, fabricating a "state" from an
+    // error envelope. That was a correctness bug: the test now verifies the
+    // decoder correctly rejects the badrpc reply rather than passing it through.
+    let get_state_result = live.get_state(name.clone());
+    eprintln!("get_state(code_server): {get_state_result:?}");
     assert!(
-        !matches!(state, rizer_etf::Term::Nil),
-        "code_server state should not be Nil; got {state:?}"
+        matches!(
+            get_state_result,
+            Err(SysLiveError::UnexpectedReply {
+                call: "sys:get_state",
+                ..
+            })
+        ),
+        "code_server does not implement system_get_state; expected UnexpectedReply, \
+         got {get_state_result:?}"
     );
 
     // -- log(code_server, Get) --

@@ -103,6 +103,7 @@ impl rizer_rpc_live::LiveError for SysLiveError {
 impl From<SysError> for SysLiveError {
     fn from(e: SysError) -> Self {
         match e {
+            SysError::BadRpc { call, reason } => Self::UnexpectedReply { call, term: reason },
             SysError::UnexpectedReply { call, term } => Self::UnexpectedReply { call, term },
             SysError::DecodeStatus { call, got } => Self::DecodeStatus { call, got },
             SysError::DecodeStatistics { call, got } => Self::DecodeStatistics { call, got },
