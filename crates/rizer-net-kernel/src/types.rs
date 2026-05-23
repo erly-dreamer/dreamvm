@@ -1,6 +1,7 @@
 //! Typed reply shapes for the `net_kernel` BIF family.
 //!
 //! - [`NodeName`] -- the reply from `net_kernel:nodename/0`.
+//! - [`AllowedNodes`] -- the reply from `net_kernel:allowed/0`.
 //! - [`DistState`] -- the structured reply from `net_kernel:get_state/0`.
 //! - [`StartedKind`] -- the `started` field of a `DistState`.
 //! - [`NameType`] -- the `name_type` field of a `DistState`.
@@ -40,6 +41,48 @@ use rizer_symbols::Atom;
 pub enum NodeName {
     /// The peer returned a node name atom.
     Named(Atom),
+    /// The `net_kernel` gen_server was unavailable; `request/1` fell through
+    /// to `retry_request_maybe/1`, which returned the atom `ignored` for
+    /// static-name nodes.
+    Ignored,
+}
+
+// ---------------------------------------------------------------------------
+// AllowedNodes
+// ---------------------------------------------------------------------------
+
+/// The reply from `net_kernel:allowed/0`.
+///
+/// OTP's `allowed/0` calls `request(allowed)`, which calls
+/// `gen_server:call(net_kernel, allowed, infinity)`. The handler returns
+/// `{ok, State#state.allowed}` where `Allowed` is the allowed-nodes list
+/// (`net_kernel.erl` lines 1222-1223). When the list is empty, any node
+/// with the matching cookie may connect.
+///
+/// When the gen_server is unavailable and the node uses a static name,
+/// `retry_request_maybe/1` returns the bare atom `ignored`
+/// (`net_kernel.erl` lines 760-771), which passes through `request/1`
+/// and `allowed/0` without mapping to `{ok, []}`.
+///
+/// OTP spec (`net_kernel.erl` lines 274-275):
+/// `-spec allowed() -> {ok, Nodes} | ignored when Nodes :: [node()].`
+///
+/// Reference: `lib/kernel/src/net_kernel.erl`:
+/// - `allowed/0` line 276
+/// - spec lines 274-275
+/// - `handle_call(allowed, ...)` lines 1222-1223
+/// - `request/1` lines 745-758
+/// - `retry_request_maybe/1` lines 760-771
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AllowedNodes {
+    /// The allowed list is empty: any node with the matching cookie may connect.
+    ///
+    /// Per OTP doc: "If empty list is returned, it means that any node
+    /// using the same cookie will be able to connect."
+    /// (`net_kernel.erl` lines 270-271).
+    Open,
+    /// An explicit allow-list is set; only these nodes may connect.
+    Restricted(Vec<Atom>),
     /// The `net_kernel` gen_server was unavailable; `request/1` fell through
     /// to `retry_request_maybe/1`, which returned the atom `ignored` for
     /// static-name nodes.

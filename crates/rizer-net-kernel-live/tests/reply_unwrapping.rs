@@ -15,7 +15,7 @@ use rizer_etf::Term;
 use rizer_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
 
 use rizer_net_kernel_live::{
-    DistState, NetKernelLive, NetKernelLiveError, NetTicktime, NodeName, StartedKind,
+    AllowedNodes, DistState, NetKernelLive, NetKernelLiveError, NetTicktime, NodeName, StartedKind,
 };
 
 fn build_live(replies: Vec<Term>) -> NetKernelLive<MockAdapter> {
@@ -146,6 +146,63 @@ fn get_net_ticktime_bad_reply_is_unexpected_reply() {
     let reply = Term::Tuple(vec![atom_term("bad"), atom_term("stuff")]);
     let mut live = build_live(vec![reply]);
     let err = live.get_net_ticktime().unwrap_err();
+    assert!(
+        matches!(err, NetKernelLiveError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+/// `allowed` with `{ok, []}` returns `Open`.
+#[test]
+fn allowed_open_returns_open() {
+    let reply = Term::Tuple(vec![atom_term("ok"), Term::Nil]);
+    let mut live = build_live(vec![reply]);
+    let result: AllowedNodes = live.allowed().expect("allowed open");
+    assert!(
+        matches!(result, AllowedNodes::Open),
+        "expected Open, got {result:?}"
+    );
+}
+
+/// `allowed` with `{ok, [node()]}` returns `Restricted`.
+#[test]
+fn allowed_restricted_returns_restricted() {
+    let reply = Term::Tuple(vec![
+        atom_term("ok"),
+        Term::List {
+            elements: vec![atom_term("peer@host")],
+            tail: Box::new(Term::Nil),
+        },
+    ]);
+    let mut live = build_live(vec![reply]);
+    let result: AllowedNodes = live.allowed().expect("allowed restricted");
+    match result {
+        AllowedNodes::Restricted(nodes) => {
+            assert_eq!(nodes.len(), 1);
+            assert_eq!(nodes[0].as_str(), "peer@host");
+        }
+        other => panic!("expected Restricted, got {other:?}"),
+    }
+}
+
+/// `allowed` with bare `ignored` returns `Ignored`.
+#[test]
+fn allowed_ignored_returns_ignored() {
+    let reply = atom_term("ignored");
+    let mut live = build_live(vec![reply]);
+    let result: AllowedNodes = live.allowed().expect("allowed ignored");
+    assert!(
+        matches!(result, AllowedNodes::Ignored),
+        "expected Ignored, got {result:?}"
+    );
+}
+
+/// `allowed` with malformed reply surfaces as `UnexpectedReply`.
+#[test]
+fn allowed_bad_reply_is_unexpected_reply() {
+    let reply = Term::SmallInteger(42);
+    let mut live = build_live(vec![reply]);
+    let err = live.allowed().unwrap_err();
     assert!(
         matches!(err, NetKernelLiveError::UnexpectedReply { .. }),
         "expected UnexpectedReply, got {err:?}"

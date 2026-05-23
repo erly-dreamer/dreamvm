@@ -5,14 +5,16 @@
 //! - [`encode_nodename_call`] -- `net_kernel:nodename/0`
 //! - [`encode_get_state_call`] -- `net_kernel:get_state/0`
 //! - [`encode_get_net_ticktime_call`] -- `net_kernel:get_net_ticktime/0`
+//! - [`encode_allowed_call`] -- `net_kernel:allowed/0`
 //!
-//! All three BIFs take no arguments; each encoder produces an `RpcEnvelope`
+//! All four BIFs take no arguments; each encoder produces an `RpcEnvelope`
 //! with an empty argument list (`Term::Nil`).
 //!
 //! Reference: `lib/kernel/src/net_kernel.erl`.
 //! - `nodename/0` lines 281-282 (calls `request(nodename)` -> `gen_server:call`)
 //! - `get_state/0` lines 328-339 (spec lines 324-327)
 //! - `get_net_ticktime/0` lines 465-466 (spec lines 462-464)
+//! - `allowed/0` line 276 (spec lines 274-275; `handle_call(allowed)` lines 1222-1223)
 
 use rizer_etf::Term;
 use rizer_symbols::Atom;
@@ -73,6 +75,26 @@ pub fn encode_get_net_ticktime_call() -> RpcEnvelope {
         function: known_atom("get_net_ticktime"),
         args: Term::Nil,
         label: "net_kernel:get_net_ticktime",
+    }
+}
+
+/// Encode a `net_kernel:allowed/0` envelope.
+///
+/// Returns the list of explicitly allowed nodes (or the atom `ignored` when
+/// the gen_server is unavailable). The reply is either `{ok, [node()]}` or
+/// the bare atom `ignored`.
+///
+/// Available since OTP 26.0 (exported). Documented with `since => OTP 28.0`.
+/// The function is present and returns the same shape across OTP 26.0-29.0.
+///
+/// Reference: `lib/kernel/src/net_kernel.erl::allowed/0` line 276;
+/// spec lines 274-275; `handle_call(allowed, ...)` lines 1222-1223.
+pub fn encode_allowed_call() -> RpcEnvelope {
+    RpcEnvelope {
+        module: known_atom("net_kernel"),
+        function: known_atom("allowed"),
+        args: Term::Nil,
+        label: "net_kernel:allowed",
     }
 }
 

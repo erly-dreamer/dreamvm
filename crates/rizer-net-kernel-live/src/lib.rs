@@ -38,6 +38,9 @@
 //! let ticktime = live.get_net_ticktime().unwrap();
 //! eprintln!("ticktime: {:?}", ticktime);
 //!
+//! let allowed = live.allowed().unwrap();
+//! eprintln!("allowed: {:?}", allowed);
+//!
 //! live.close();
 //! ```
 
@@ -55,10 +58,10 @@ pub use rizer_erldist_blocking::Adapter;
 // do not need a second dep just to name the codec types. Per ADR 0017's
 // API-stability commitment.
 pub use rizer_net_kernel::{
-    DistState, NameDomain, NameType, NetKernelError, NetTicktime, NodeName, RpcEnvelope,
-    StartedKind, TermDescription, encode_get_net_ticktime_call, encode_get_state_call,
-    encode_nodename_call, parse_get_net_ticktime_reply, parse_get_state_reply,
-    parse_nodename_reply,
+    AllowedNodes, DistState, NameDomain, NameType, NetKernelError, NetTicktime, NodeName,
+    RpcEnvelope, StartedKind, TermDescription, encode_allowed_call, encode_get_net_ticktime_call,
+    encode_get_state_call, encode_nodename_call, parse_allowed_reply, parse_get_net_ticktime_reply,
+    parse_get_state_reply, parse_nodename_reply,
 };
 
 // Re-export upstream dist / connection types consumers compose with.

@@ -20,7 +20,7 @@
 use std::time::Duration;
 
 use rizer_net_kernel_live::{
-    NetKernelLive, NetKernelLiveError, NetTicktime, NodeName, StartedKind,
+    AllowedNodes, NetKernelLive, NetKernelLiveError, NetTicktime, NodeName, StartedKind,
 };
 use rizer_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep};
 
@@ -117,6 +117,18 @@ fn net_kernel_live_against_real_otp() {
              The fixture node has distribution running so `ignored` is not expected."
         ),
     }
+
+    // -- allowed() -> Open or Restricted (distribution is running) --
+    // A freshly started fixture node has no allow/1 restriction set, so it
+    // should return Open. We accept Restricted as well in case the fixture
+    // environment has a default restriction.
+    let allowed = live.allowed().expect("allowed()");
+    eprintln!("allowed: {allowed:?}");
+    assert!(
+        !matches!(allowed, AllowedNodes::Ignored),
+        "allowed() returned Ignored for a running fixture node; \
+         the net_kernel gen_server should be available"
+    );
 
     live.close();
 }

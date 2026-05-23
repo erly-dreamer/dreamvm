@@ -6,9 +6,9 @@ use rizer_erldist::HandshakeIdentity;
 use rizer_erldist::PeerInfo;
 use rizer_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use rizer_net_kernel::{
-    NodeName as NetKernelNodeName, encode_get_net_ticktime_call, encode_get_state_call,
-    encode_nodename_call, parse_get_net_ticktime_reply, parse_get_state_reply,
-    parse_nodename_reply,
+    AllowedNodes, NodeName as NetKernelNodeName, encode_allowed_call, encode_get_net_ticktime_call,
+    encode_get_state_call, encode_nodename_call, parse_allowed_reply, parse_get_net_ticktime_reply,
+    parse_get_state_reply, parse_nodename_reply,
 };
 use rizer_rpc::Rpc;
 use rizer_rpc_live::LiveClient;
@@ -126,5 +126,26 @@ impl<A: Adapter> NetKernelLive<A> {
     pub fn get_net_ticktime(&mut self) -> Result<NetTicktime, NetKernelLiveError> {
         let reply = self.0.run_rpc(encode_get_net_ticktime_call())?;
         parse_get_net_ticktime_reply(reply, "net_kernel:get_net_ticktime").map_err(Into::into)
+    }
+
+    // ----- allowed -----
+
+    /// Query `net_kernel:allowed/0`.
+    ///
+    /// Returns the list of explicitly allowed nodes:
+    /// - [`AllowedNodes::Open`] -- no restriction (`{ok, []}`); any node
+    ///   with the matching cookie may connect.
+    /// - [`AllowedNodes::Restricted`] -- explicit allow-list (`{ok, [node(), ...]}`).
+    /// - [`AllowedNodes::Ignored`] -- the `net_kernel` gen_server was
+    ///   unavailable; the bare atom `ignored` was returned via
+    ///   `retry_request_maybe/1`.
+    ///
+    /// Available since OTP 26.0 (exported; documented since OTP 28.0).
+    ///
+    /// Reference: `lib/kernel/src/net_kernel.erl::allowed/0` line 276;
+    /// spec lines 274-275; `handle_call(allowed, ...)` lines 1222-1223.
+    pub fn allowed(&mut self) -> Result<AllowedNodes, NetKernelLiveError> {
+        let reply = self.0.run_rpc(encode_allowed_call())?;
+        parse_allowed_reply(reply, "net_kernel:allowed").map_err(Into::into)
     }
 }

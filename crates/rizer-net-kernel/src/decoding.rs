@@ -5,13 +5,16 @@
 //! - [`parse_get_state_reply`]: decodes the `get_state/0` map reply.
 //! - [`parse_get_net_ticktime_reply`]: decodes the `get_net_ticktime/0`
 //!   integer / tuple / atom reply.
+//! - [`parse_allowed_reply`]: decodes the `allowed/0` `{ok, [node()]}` / `ignored` reply.
 //!
-//! All three BIFs have distinct wire shapes; no decoder aliasing.
+//! All four BIFs have distinct wire shapes; no decoder aliasing.
 
 use rizer_etf::{Term, etf_map_get_atom_strict, term_to_u64};
 
 use crate::error::NetKernelError;
-use crate::types::{DistState, NameDomain, NameType, NetTicktime, NodeName, StartedKind};
+use crate::types::{
+    AllowedNodes, DistState, NameDomain, NameType, NetTicktime, NodeName, StartedKind,
+};
 
 // ---------------------------------------------------------------------------
 // nodename
@@ -271,4 +274,92 @@ pub fn parse_get_net_ticktime_reply(
         call,
         term: Box::new(term),
     })
+}
+
+// ---------------------------------------------------------------------------
+// allowed
+// ---------------------------------------------------------------------------
+
+/// Parse the reply from `net_kernel:allowed/0`.
+///
+/// OTP's `allowed/0` calls `request(allowed)`, which calls
+/// `gen_server:call(net_kernel, allowed, infinity)`. The handler returns
+/// `{ok, Allowed}` where `Allowed` is `State#state.allowed` -- the
+/// list of explicitly allowed node names (`net_kernel.erl` lines 1222-1223).
+///
+/// Wire shapes:
+/// - `{ok, []}` -> [`AllowedNodes::Open`] (no restriction; any same-cookie
+///   node may connect, per `net_kernel.erl` doc lines 270-271).
+/// - `{ok, [node(), ...]}` -> [`AllowedNodes::Restricted`] (explicit allow-list).
+/// - bare atom `ignored` -> [`AllowedNodes::Ignored`] (gen_server unavailable;
+///   `retry_request_maybe/1` path, `net_kernel.erl` lines 760-771).
+/// - any other shape -> `Err(NetKernelError::UnexpectedReply)`.
+///
+/// OTP spec: `-spec allowed() -> {ok, Nodes} | ignored when Nodes :: [node()].`
+/// (`net_kernel.erl` lines 274-275).
+///
+/// Reference: `lib/kernel/src/net_kernel.erl`:
+/// - `allowed/0` line 276
+/// - spec lines 274-275
+/// - `handle_call(allowed, ...)` lines 1222-1223
+/// - `request/1` lines 745-758
+/// - `retry_request_maybe/1` lines 760-771
+pub fn parse_allowed_reply(term: Term, call: &'static str) -> Result<AllowedNodes, NetKernelError> {
+    // Sentinel: gen_server unavailable on static-name node.
+    if matches!(&term, Term::Atom(a) if a.as_str() == "ignored") {
+        return Ok(AllowedNodes::Ignored);
+    }
+
+    // Expected: {ok, [node()]}
+    let fields = match term {
+        Term::Tuple(ref f) if f.len() == 2 => f,
+        other => {
+            return Err(NetKernelError::UnexpectedReply {
+                call,
+                term: Box::new(other),
+            });
+        }
+    };
+
+    match &fields[0] {
+        Term::Atom(tag) if tag.as_str() == "ok" => {}
+        _ => {
+            return Err(NetKernelError::UnexpectedReply {
+                call,
+                term: Box::new(term),
+            });
+        }
+    }
+
+    // Decode the node list. Term::Nil is the empty list; Term::List is a
+    // proper (or improper) list. OTP returns a proper list; we accept both.
+    let nodes = match &fields[1] {
+        Term::Nil => {
+            // {ok, []} -- open: no restriction.
+            return Ok(AllowedNodes::Open);
+        }
+        Term::List { elements, .. } => elements,
+        _ => {
+            return Err(NetKernelError::UnexpectedReply {
+                call,
+                term: Box::new(term),
+            });
+        }
+    };
+
+    // Each element must be an atom (node name).
+    let mut atoms = Vec::with_capacity(nodes.len());
+    for elem in nodes {
+        match elem {
+            Term::Atom(a) => atoms.push(a.clone()),
+            _ => {
+                return Err(NetKernelError::UnexpectedReply {
+                    call,
+                    term: Box::new(term),
+                });
+            }
+        }
+    }
+
+    Ok(AllowedNodes::Restricted(atoms))
 }

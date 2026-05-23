@@ -23,8 +23,9 @@
 
 use rizer_etf::{BigInt, Sign, Term};
 use rizer_net_kernel::{
-    DistState, NameDomain, NameType, NetKernelError, NetTicktime, NodeName, StartedKind,
-    parse_get_net_ticktime_reply, parse_get_state_reply, parse_nodename_reply,
+    AllowedNodes, DistState, NameDomain, NameType, NetKernelError, NetTicktime, NodeName,
+    StartedKind, parse_allowed_reply, parse_get_net_ticktime_reply, parse_get_state_reply,
+    parse_nodename_reply,
 };
 use rizer_otp_harness::mock::atom_term;
 use rizer_symbols::Atom;
@@ -467,5 +468,109 @@ fn get_state_ignored_atom_returns_started_no() {
     assert!(
         state.name_domain.is_none(),
         "name_domain should be None for ignored state"
+    );
+}
+
+// ===========================================================================
+// allowed
+// ===========================================================================
+
+const ALLOWED: &str = "net_kernel:allowed";
+
+/// Helper: build `{ok, [...nodes...]}` tuple reply.
+fn ok_nodes(nodes: Vec<&str>) -> Term {
+    let elements = nodes.iter().map(|n| atom_term(n)).collect();
+    let list = Term::List {
+        elements,
+        tail: Box::new(Term::Nil),
+    };
+    Term::Tuple(vec![atom_term("ok"), list])
+}
+
+#[test]
+fn allowed_ok_empty_list_returns_open() {
+    // {ok, []} means any node with matching cookie may connect.
+    // Per net_kernel.erl:270-271 (doc comment) and handler lines 1222-1223.
+    let reply = Term::Tuple(vec![atom_term("ok"), Term::Nil]);
+    let result = parse_allowed_reply(reply, ALLOWED).expect("allowed open");
+    assert!(
+        matches!(result, AllowedNodes::Open),
+        "expected AllowedNodes::Open, got {result:?}"
+    );
+}
+
+#[test]
+fn allowed_ok_single_node_returns_restricted() {
+    // {ok, ['peer@host']}
+    let reply = ok_nodes(vec!["peer@host"]);
+    let result = parse_allowed_reply(reply, ALLOWED).expect("allowed single");
+    match result {
+        AllowedNodes::Restricted(nodes) => {
+            assert_eq!(nodes.len(), 1);
+            assert_eq!(nodes[0].as_str(), "peer@host");
+        }
+        other => panic!("expected Restricted, got {other:?}"),
+    }
+}
+
+#[test]
+fn allowed_ok_multiple_nodes_returns_restricted() {
+    // {ok, ['a@host', 'b@host']}
+    let reply = ok_nodes(vec!["a@host", "b@host"]);
+    let result = parse_allowed_reply(reply, ALLOWED).expect("allowed multi");
+    match result {
+        AllowedNodes::Restricted(nodes) => {
+            assert_eq!(nodes.len(), 2);
+            let strs: Vec<&str> = nodes.iter().map(|a| a.as_str()).collect();
+            assert!(strs.contains(&"a@host"), "should contain a@host: {strs:?}");
+            assert!(strs.contains(&"b@host"), "should contain b@host: {strs:?}");
+        }
+        other => panic!("expected Restricted, got {other:?}"),
+    }
+}
+
+#[test]
+fn allowed_ignored_atom_returns_ignored() {
+    // bare atom `ignored` from retry_request_maybe/1.
+    let reply = atom_term("ignored");
+    let result = parse_allowed_reply(reply, ALLOWED).expect("allowed ignored");
+    assert!(
+        matches!(result, AllowedNodes::Ignored),
+        "expected AllowedNodes::Ignored, got {result:?}"
+    );
+}
+
+#[test]
+fn allowed_non_ok_tuple_is_unexpected_reply() {
+    // {error, something} is not a valid reply shape.
+    let reply = Term::Tuple(vec![atom_term("error"), atom_term("something")]);
+    let err = parse_allowed_reply(reply, ALLOWED).expect_err("should fail");
+    assert!(
+        matches!(err, NetKernelError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+#[test]
+fn allowed_bare_integer_is_unexpected_reply() {
+    let reply = Term::SmallInteger(42);
+    let err = parse_allowed_reply(reply, ALLOWED).expect_err("should fail");
+    assert!(matches!(err, NetKernelError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn allowed_non_atom_in_node_list_is_unexpected_reply() {
+    // {ok, [42]} -- a non-atom in the node list.
+    let reply = Term::Tuple(vec![
+        atom_term("ok"),
+        Term::List {
+            elements: vec![Term::SmallInteger(42)],
+            tail: Box::new(Term::Nil),
+        },
+    ]);
+    let err = parse_allowed_reply(reply, ALLOWED).expect_err("should fail");
+    assert!(
+        matches!(err, NetKernelError::UnexpectedReply { .. }),
+        "expected UnexpectedReply for non-atom in node list, got {err:?}"
     );
 }
