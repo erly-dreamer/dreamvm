@@ -125,10 +125,40 @@ fn fold_disc_copies(table_type: TableType, records: &[Term], ops: &[DclOp]) -> V
                     }
                 }
             }
-            DclOp::UpdateCounter { .. } => {
-                // update_counter modifies an existing record; the
-                // fixtures do not exercise it, so we ignore it
-                // for the fold. Unit tests cover the parse shape.
+            DclOp::UpdateCounter {
+                key,
+                record_name,
+                increment,
+                ..
+            } => {
+                // OTP semantics from mnesia_log.erl:1011-1024:
+                // attempt ets:update_counter(Tab, Key, Incr); on
+                // missing key (record does not exist) insert
+                // {RecName, Key, 0} when increment is negative,
+                // or {RecName, Key, Incr} when positive.
+                let new_val = if let Some(entry) = by_key.get_mut(key) {
+                    // Key exists: find the record and update slot 3.
+                    if let Some(Term::Tuple(fields)) = entry.first_mut()
+                        && fields.len() >= 3
+                    {
+                        let cur = term_to_i64(&fields[2]);
+                        let next = cur + increment;
+                        let next = if next < 0 { 0 } else { next };
+                        fields[2] = i64_to_term(next);
+                    }
+                    None
+                } else {
+                    // Key absent: insert initial record.
+                    let initial = if *increment < 0 { 0i64 } else { *increment };
+                    Some(Term::Tuple(vec![
+                        Term::Atom(record_name.clone()),
+                        key.clone(),
+                        i64_to_term(initial),
+                    ]))
+                };
+                if let Some(record) = new_val {
+                    by_key.insert(key.clone(), vec![record]);
+                }
             }
             DclOp::ClearTable { .. } => {
                 by_key.clear();
@@ -156,6 +186,138 @@ fn record_key(record: &Term) -> Term {
 /// comparison.
 fn dets_object_to_term(o: &DetsObject) -> Term {
     o.object.clone()
+}
+
+fn term_to_i64(term: &Term) -> i64 {
+    match term {
+        Term::SmallInteger(n) => i64::from(*n),
+        Term::Integer(n) => i64::from(*n),
+        _ => 0,
+    }
+}
+
+fn i64_to_term(n: i64) -> Term {
+    if let Ok(v) = u8::try_from(n) {
+        Term::SmallInteger(v)
+    } else if let Ok(v) = i32::try_from(n) {
+        Term::Integer(v)
+    } else {
+        // Counter values outside i32 range are unusual; SmallInteger
+        // and Integer cover the vast majority of real mnesia counters.
+        Term::Integer(n as i32)
+    }
+}
+
+fn small_atom(name: &str) -> Term {
+    Term::Atom(name.parse().unwrap())
+}
+
+fn integer(n: i32) -> Term {
+    if (0..=255).contains(&n) {
+        Term::SmallInteger(n as u8)
+    } else {
+        Term::Integer(n)
+    }
+}
+
+/// update_counter fold semantics from mnesia_log.erl:1011-1024:
+/// - If the key exists: add increment, clamp to 0 on underflow.
+/// - If the key is absent and increment >= 0: insert {RecName, Key, Incr}.
+/// - If the key is absent and increment < 0: insert {RecName, Key, 0}.
+#[test]
+fn fold_update_counter_increments_existing_record() {
+    // DCD snapshot: {counters, hits, 10}
+    let records = vec![Term::Tuple(vec![
+        small_atom("counters"),
+        small_atom("hits"),
+        integer(10),
+    ])];
+    // DCL: update_counter hits by +5
+    let ops = vec![DclOp::UpdateCounter {
+        tab: "counters".parse().unwrap(),
+        key: small_atom("hits"),
+        record_name: "counters".parse().unwrap(),
+        increment: 5,
+    }];
+    let result = fold_disc_copies(TableType::Set, &records, &ops);
+    assert_eq!(result.len(), 1, "still one record");
+    match &result[0] {
+        Term::Tuple(fields) if fields.len() == 3 => {
+            assert_eq!(fields[2], integer(15), "counter incremented to 15");
+        }
+        other => panic!("expected 3-tuple, got {other:?}"),
+    }
+}
+
+#[test]
+fn fold_update_counter_clamps_underflow_to_zero() {
+    // DCD snapshot: {counters, hits, 3}
+    let records = vec![Term::Tuple(vec![
+        small_atom("counters"),
+        small_atom("hits"),
+        integer(3),
+    ])];
+    // DCL: update_counter hits by -10 (would underflow)
+    let ops = vec![DclOp::UpdateCounter {
+        tab: "counters".parse().unwrap(),
+        key: small_atom("hits"),
+        record_name: "counters".parse().unwrap(),
+        increment: -10,
+    }];
+    let result = fold_disc_copies(TableType::Set, &records, &ops);
+    assert_eq!(result.len(), 1, "still one record");
+    match &result[0] {
+        Term::Tuple(fields) if fields.len() == 3 => {
+            assert_eq!(fields[2], integer(0), "counter clamped to 0 on underflow");
+        }
+        other => panic!("expected 3-tuple, got {other:?}"),
+    }
+}
+
+#[test]
+fn fold_update_counter_inserts_with_positive_incr_on_missing_key() {
+    // OTP: on missing key with positive increment, inserts {RecName, Key, Incr}.
+    let records: Vec<Term> = vec![];
+    let ops = vec![DclOp::UpdateCounter {
+        tab: "counters".parse().unwrap(),
+        key: small_atom("hits"),
+        record_name: "counters".parse().unwrap(),
+        increment: 7,
+    }];
+    let result = fold_disc_copies(TableType::Set, &records, &ops);
+    assert_eq!(result.len(), 1, "record inserted for missing key");
+    match &result[0] {
+        Term::Tuple(fields) if fields.len() == 3 => {
+            assert_eq!(fields[0], small_atom("counters"), "record name");
+            assert_eq!(fields[1], small_atom("hits"), "key");
+            assert_eq!(fields[2], integer(7), "initial value = increment");
+        }
+        other => panic!("expected 3-tuple, got {other:?}"),
+    }
+}
+
+#[test]
+fn fold_update_counter_inserts_zero_on_negative_incr_for_missing_key() {
+    // OTP: on missing key with negative increment, inserts {RecName, Key, 0}.
+    let records: Vec<Term> = vec![];
+    let ops = vec![DclOp::UpdateCounter {
+        tab: "counters".parse().unwrap(),
+        key: small_atom("hits"),
+        record_name: "counters".parse().unwrap(),
+        increment: -5,
+    }];
+    let result = fold_disc_copies(TableType::Set, &records, &ops);
+    assert_eq!(result.len(), 1, "record inserted for missing key");
+    match &result[0] {
+        Term::Tuple(fields) if fields.len() == 3 => {
+            assert_eq!(
+                fields[2],
+                integer(0),
+                "initial value = 0 for negative increment"
+            );
+        }
+        other => panic!("expected 3-tuple, got {other:?}"),
+    }
 }
 
 #[test]
