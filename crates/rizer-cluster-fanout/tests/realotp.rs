@@ -524,21 +524,33 @@ fn whereis_anywhere_finds_well_known_name() {
     );
 }
 
-/// partition_view against a healthy three-node cluster: happy-path check.
+/// partition_view against three isolated OTP peers behind one client.
 ///
-/// A real network partition mid-test is too heavy. The artificial-partition
-/// scenario is exercised by the unit test (which constructs `views_by_node`
-/// directly). Here we exercise the happy path only: a healthy three-node
-/// cluster contacted from our pool returns a consistent disagreement picture
-/// -- no disagreement is expected among the nodes visible to our pool (those
-/// are isolated single-node test OTP instances, each not connected to the
-/// others, so their `nodes()` views return empty; the consensus_set is empty
-/// and disagreement is also empty -- no shared nodes to disagree about).
+/// The fixtures spin up three independent `OtpFixture` BEAMs and connect
+/// from a single client; the peers are NOT connected to each other (no
+/// `net_kernel:connect_node/1` between them). Each peer's `erlang:nodes()`
+/// therefore lists only the client. After `PartitionView::compute`
+/// self-normalises each observer into its own view, this resolves to:
 ///
-/// We assert structural well-formedness rather than specific node-membership
-/// values, since the test nodes are intentionally isolated.
+///   - peer1's normalised view = {client, peer1}
+///   - peer2's normalised view = {client, peer2}
+///   - peer3's normalised view = {client, peer3}
+///   - consensus_set = intersection = {client}
+///   - all_views_union = {client, peer1, peer2, peer3}
+///   - disagreement = six (missing_peer, observer) pairs documenting that
+///     each peer fails to see the other two peers (the client is excluded
+///     from these because it does not appear as an observer -- only peers
+///     are surveyed by the fan-out).
+///
+/// The realotp surface here is structural: it confirms `PartitionView` on
+/// real wire output preserves the OTP-faithful self-normalisation
+/// established by the recent fix (no `(observer, observer)` self-pairs) and
+/// exposes the partition shape symmetrically. Covering an actually-healthy
+/// multi-peer cluster requires bootstrapping the peers as a mesh via boot
+/// `-eval net_kernel:connect_node/1`; see the scope doc's Open Questions
+/// for that follow-up.
 #[test]
-fn partition_view_healthy_cluster() {
+fn partition_view_detects_isolated_peers() {
     if !epmd_available() || !erl_available() {
         return;
     }
@@ -593,25 +605,60 @@ fn partition_view_healthy_cluster() {
         3,
         5,
     );
+    let client_node = NodeName::parse("fanout_pv_client@127.0.0.1").unwrap();
     let mut fleet = FleetSession::new(&mut pool, lc);
 
     let pv = fleet.partition_view(TIMEOUT).expect("no FleetError");
 
-    // We contacted 3 peers successfully (or some non-zero subset).
+    // Sanity: the survey ran against the three peers.
     assert!(
         !pv.views_by_node.is_empty(),
         "views_by_node should be non-empty: {pv:?}"
     );
 
-    // The OTP test nodes are isolated single-node instances (not connected
-    // to each other), so each node's `nodes()` view returns empty. This means:
-    //   - consensus_set = intersection of empty views = empty.
-    //   - all_views_union = empty (no node appears in any view).
-    //   - disagreement = empty (nothing to disagree about).
-    assert!(
-        pv.disagreement.is_empty(),
-        "isolated test nodes should have no disagreement: {pv:?}"
+    // Consensus = {client} exactly. Each peer's self-normalised view is
+    // {client, self}, so the intersection collapses to the single shared
+    // node (the client) and only the client.
+    let expected_consensus: std::collections::BTreeSet<NodeName> =
+        std::iter::once(client_node.clone()).collect();
+    assert_eq!(
+        pv.consensus_set, expected_consensus,
+        "consensus should be exactly the client node: {pv:?}"
     );
+
+    // Disagreement is non-empty -- each peer fails to see the other two.
+    assert!(
+        !pv.disagreement.is_empty(),
+        "isolated peers should produce non-empty disagreement: {pv:?}"
+    );
+
+    // No self-pairs: self-normalisation guarantees an observer never appears
+    // as its own missing_node. This is the fix's realotp-side check.
+    for (missing, observer) in &pv.disagreement {
+        assert_ne!(
+            missing, observer,
+            "self-normalised view must not produce (observer, observer) pairs: {pv:?}"
+        );
+    }
+
+    // Symmetric partition: each peer appears as `missing_node` in exactly
+    // the disagreement entries from the OTHER two peers.
+    for peer in [&peer1, &peer2, &peer3] {
+        let observers_missing_peer: std::collections::BTreeSet<&NodeName> = pv
+            .disagreement
+            .iter()
+            .filter(|(missing, _)| missing == peer)
+            .map(|(_, observer)| observer)
+            .collect();
+        let expected: std::collections::BTreeSet<&NodeName> = [&peer1, &peer2, &peer3]
+            .into_iter()
+            .filter(|p| *p != peer)
+            .collect();
+        assert_eq!(
+            observers_missing_peer, expected,
+            "peer {peer} should be missing from exactly the views of the other two peers: {pv:?}"
+        );
+    }
 }
 
 /// health_fingerprints returns a shape per node with non-zero fields.

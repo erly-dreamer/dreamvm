@@ -594,6 +594,19 @@ event loop) needs neither.
    the set; the helper surface is a convenience method.
    Trigger: a consumer asks for it. See the matching
    Deferred entry above.
+8. **Realotp coverage of an actually-healthy multi-peer
+   cluster.** The current `partition_view_detects_isolated_peers`
+   realotp test exercises three isolated OTP peers behind one
+   client: each peer's `erlang:nodes()` lists only the client,
+   so consensus collapses to `{client}` and disagreement
+   documents the isolated shape symmetrically. Exercising the
+   actually-healthy path (peers seeing each other,
+   `consensus_set` equal to the full peer set, empty
+   disagreement) requires the fixtures to form a mesh -- most
+   directly via boot `-eval net_kernel:connect_node/1` to wire
+   the peers together at startup. Trigger: same as items above
+   on this axis, plus the engineering work to introduce the
+   bootstrap-eval helper in `rizer-otp-harness`.
 
 ## Notes on design choices
 
