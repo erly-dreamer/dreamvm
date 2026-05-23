@@ -3010,6 +3010,200 @@ fn spawn_reply_encode_rejected_without_dflag_spawn() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Finding F-0008: required_dflag() guard completeness
+// ---------------------------------------------------------------------------
+
+/// Build a Connection with the given flag cleared from both sides.
+fn make_connection_without_flag(flag: rizer_erldist::DFlag) -> Connection {
+    use rizer_erldist::{Handshake, HandshakeEvent, HandshakeIdentity, HandshakeRole};
+    use rizer_symbols::NodeName;
+
+    let no_flag_bits = DFlags::default().bits() & !flag.bits();
+    let no_flag = DFlags::from_bits(no_flag_bits);
+
+    let init_id = HandshakeIdentity::new(
+        NodeName::parse("a@localhost").expect("valid"),
+        1,
+        HandshakeRole::Initiator,
+        no_flag,
+    );
+    let acc_id = HandshakeIdentity::new(
+        NodeName::parse("b@localhost").expect("valid"),
+        2,
+        HandshakeRole::Acceptor,
+        no_flag,
+    );
+    let peer_name = NodeName::parse("b@localhost").expect("valid");
+    let cookie = "testcookie";
+
+    let (mut initiator, init_bytes) =
+        Handshake::with_initiate_challenge(init_id, peer_name, cookie, 2, 33333333);
+    let mut acceptor = Handshake::with_accept_challenge(acc_id, cookie, 44444444);
+
+    let acc_events = acceptor.feed_bytes(&init_bytes);
+    let mut acc_write = Vec::new();
+    for evt in &acc_events {
+        if let HandshakeEvent::WriteBytes(b) = evt {
+            acc_write.extend_from_slice(b);
+        }
+    }
+    let init_events = initiator.feed_bytes(&acc_write);
+    let mut init_write = Vec::new();
+    for evt in &init_events {
+        if let HandshakeEvent::WriteBytes(b) = evt {
+            init_write.extend_from_slice(b);
+        }
+    }
+    let acc_events2 = acceptor.feed_bytes(&init_write);
+    let mut ack_write = Vec::new();
+    for evt in &acc_events2 {
+        if let HandshakeEvent::WriteBytes(b) = evt {
+            ack_write.extend_from_slice(b);
+        }
+    }
+    let _ = initiator.feed_bytes(&ack_write);
+    initiator.into_connection().expect("handshake complete")
+}
+
+/// SendSender encode is rejected when DFLAG_SEND_SENDER is not negotiated.
+///
+/// Without the guard, a consumer encoding SendSender on an un-negotiated
+/// connection would emit op 22/23 to a peer that treats those opcodes as
+/// unrecognized, causing a protocol violation and disconnect.
+///
+/// Fail-when-reverted: if required_dflag() returns None for SendSender,
+/// send() does not return Err here and the guard is absent.
+#[test]
+fn send_sender_encode_rejected_without_dflag_send_sender() {
+    use rizer_erldist::DFlag;
+    let mut conn = make_connection_without_flag(DFlag::SendSender);
+    assert!(!conn.negotiated_flags().contains(DFlag::SendSender));
+
+    let from = make_pid("a@localhost", 1, 0, 1);
+    let to = make_pid("b@localhost", 2, 0, 1);
+    let msg = DistMessage::SendSender {
+        from,
+        to,
+        message: Term::Atom(make_atom("hello")),
+        trace_token: None,
+    };
+    let result = conn.send(msg);
+    match result {
+        Err(DistError::FeatureNotNegotiated {
+            flag: DFlag::SendSender,
+        }) => { /* expected */ }
+        other => panic!("expected FeatureNotNegotiated(SendSender); got {other:?}"),
+    }
+}
+
+/// AliasSend encode is rejected when DFLAG_ALIAS is not negotiated.
+///
+/// Sending op 33/34 without DFLAG_ALIAS negotiated causes the peer to
+/// see an unrecognized opcode, triggering a disconnect.
+///
+/// Fail-when-reverted: if required_dflag() returns None for AliasSend,
+/// send() does not return Err here.
+#[test]
+fn alias_send_encode_rejected_without_dflag_alias() {
+    use rizer_erldist::DFlag;
+    let mut conn = make_connection_without_flag(DFlag::Alias);
+    assert!(!conn.negotiated_flags().contains(DFlag::Alias));
+
+    let from = make_pid("a@localhost", 1, 0, 1);
+    let alias = make_ref("b@localhost", 2, 42);
+    let msg = DistMessage::AliasSend {
+        from,
+        alias,
+        message: Term::Atom(make_atom("reply")),
+        trace_token: None,
+    };
+    let result = conn.send(msg);
+    match result {
+        Err(DistError::FeatureNotNegotiated { flag: DFlag::Alias }) => { /* expected */ }
+        other => panic!("expected FeatureNotNegotiated(Alias); got {other:?}"),
+    }
+}
+
+/// PayloadExit encode is rejected when DFLAG_EXIT_PAYLOAD is not negotiated.
+///
+/// Sending op 24-28 without DFLAG_EXIT_PAYLOAD negotiated causes the peer
+/// to see unrecognized opcodes, triggering a disconnect.
+///
+/// Fail-when-reverted: if required_dflag() returns None for PayloadExit,
+/// send() does not return Err here.
+#[test]
+fn payload_exit_encode_rejected_without_dflag_exit_payload() {
+    use rizer_erldist::DFlag;
+    let mut conn = make_connection_without_flag(DFlag::ExitPayload);
+    assert!(!conn.negotiated_flags().contains(DFlag::ExitPayload));
+
+    let from = make_pid("a@localhost", 1, 0, 1);
+    let to = make_pid("b@localhost", 2, 0, 1);
+    let msg = DistMessage::PayloadExit {
+        from,
+        to,
+        reason: Term::Atom(make_atom("killed")),
+        trace_token: None,
+    };
+    let result = conn.send(msg);
+    match result {
+        Err(DistError::FeatureNotNegotiated {
+            flag: DFlag::ExitPayload,
+        }) => { /* expected */ }
+        other => panic!("expected FeatureNotNegotiated(ExitPayload); got {other:?}"),
+    }
+}
+
+/// PayloadExit2 encode is rejected when DFLAG_EXIT_PAYLOAD is not negotiated.
+#[test]
+fn payload_exit2_encode_rejected_without_dflag_exit_payload() {
+    use rizer_erldist::DFlag;
+    let mut conn = make_connection_without_flag(DFlag::ExitPayload);
+    assert!(!conn.negotiated_flags().contains(DFlag::ExitPayload));
+
+    let from = make_pid("a@localhost", 1, 0, 1);
+    let to = make_pid("b@localhost", 2, 0, 1);
+    let msg = DistMessage::PayloadExit2 {
+        from,
+        to,
+        reason: Term::Atom(make_atom("normal")),
+        trace_token: None,
+    };
+    let result = conn.send(msg);
+    match result {
+        Err(DistError::FeatureNotNegotiated {
+            flag: DFlag::ExitPayload,
+        }) => { /* expected */ }
+        other => panic!("expected FeatureNotNegotiated(ExitPayload); got {other:?}"),
+    }
+}
+
+/// PayloadMonitorPExit encode is rejected when DFLAG_EXIT_PAYLOAD is not negotiated.
+#[test]
+fn payload_monitor_p_exit_encode_rejected_without_dflag_exit_payload() {
+    use rizer_erldist::{DFlag, MonitorTarget};
+    let mut conn = make_connection_without_flag(DFlag::ExitPayload);
+    assert!(!conn.negotiated_flags().contains(DFlag::ExitPayload));
+
+    let from = MonitorTarget::Pid(make_pid("a@localhost", 1, 0, 1));
+    let to = make_pid("b@localhost", 2, 0, 1);
+    let ref_ = make_ref("a@localhost", 1, 7);
+    let msg = DistMessage::PayloadMonitorPExit {
+        from,
+        to,
+        ref_,
+        reason: Term::Atom(make_atom("noconnection")),
+    };
+    let result = conn.send(msg);
+    match result {
+        Err(DistError::FeatureNotNegotiated {
+            flag: DFlag::ExitPayload,
+        }) => { /* expected */ }
+        other => panic!("expected FeatureNotNegotiated(ExitPayload); got {other:?}"),
+    }
+}
+
 /// SpawnOption decoding: all named variants and Other pass-through.
 #[test]
 fn spawn_opts_decode_all_variants() {

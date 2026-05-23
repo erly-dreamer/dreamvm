@@ -497,6 +497,11 @@ impl DistMessage {
         match self {
             DistMessage::SpawnRequest { .. } | DistMessage::SpawnReply { .. } => Some(DFlag::Spawn),
             DistMessage::AltactSigSend { .. } => Some(DFlag::AltactSig),
+            DistMessage::SendSender { .. } => Some(DFlag::SendSender),
+            DistMessage::AliasSend { .. } => Some(DFlag::Alias),
+            DistMessage::PayloadExit { .. }
+            | DistMessage::PayloadExit2 { .. }
+            | DistMessage::PayloadMonitorPExit { .. } => Some(DFlag::ExitPayload),
             _ => None,
         }
     }
