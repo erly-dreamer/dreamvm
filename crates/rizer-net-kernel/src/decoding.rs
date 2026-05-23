@@ -63,14 +63,43 @@ pub fn parse_nodename_reply(term: Term, call: &'static str) -> Result<NodeName, 
 ///
 /// When distribution is fully off, only `#{started => no}` is returned.
 ///
+/// **Race path:** `get_state/0` has two code paths (`net_kernel.erl` lines
+/// 328-339). The `undefined` branch (line 329) maps `ignored` to
+/// `#{started => no}` before returning. The `_ ->` branch (line 337)
+/// calls `request(get_state)`, which can receive the bare atom `ignored`
+/// from `retry_request_maybe/1` if the gen_server crashes between the
+/// `whereis` check and `gen_server:call` completing. This bare atom is
+/// returned without the `ignored -> #{started => no}` mapping. The decoder
+/// maps this bare `ignored` atom to the distribution-unavailable state
+/// (`StartedKind::No`, all optional fields `None`), matching what OTP
+/// itself does in the `undefined` branch.
+///
 /// Unknown atoms in `started`, `name_type`, or `name_domain` fields surface
 /// as `NetKernelError::DecodeState` so future OTP versions that add new
 /// variants do not produce a panic or silent truncation. A non-atom value
 /// for the `name` field also surfaces as `NetKernelError::DecodeState`.
 ///
 /// Reference: `lib/kernel/src/net_kernel.erl::get_state/0` lines 328-339;
-/// `handle_call(get_state, ...)` lines 1322-1343.
+/// `handle_call(get_state, ...)` lines 1322-1343;
+/// `request/1` lines 745-758; `retry_request_maybe/1` lines 760-771.
 pub fn parse_get_state_reply(term: Term, call: &'static str) -> Result<DistState, NetKernelError> {
+    // Race path: the gen_server can crash between whereis() returning a pid
+    // and gen_server:call completing; request/1 then falls through to
+    // retry_request_maybe/1, which returns the bare atom `ignored` for
+    // static-name nodes. get_state/0's `_ -> request(get_state)` branch
+    // (net_kernel.erl:337-338) does not apply the `ignored -> #{started => no}`
+    // mapping that the `undefined` branch uses (lines 330-333). Map it here
+    // to the same distribution-unavailable DistState so callers can
+    // distinguish transient from wire corruption rather than seeing UnexpectedReply.
+    if matches!(&term, Term::Atom(a) if a.as_str() == "ignored") {
+        return Ok(DistState {
+            started: StartedKind::No,
+            name: None,
+            name_type: None,
+            name_domain: None,
+        });
+    }
+
     let pairs = match term {
         Term::Map(pairs) => pairs,
         other => {

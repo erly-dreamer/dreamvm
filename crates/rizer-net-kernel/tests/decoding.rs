@@ -437,3 +437,35 @@ fn get_state_started_no_with_name_absent_succeeds() {
     assert_eq!(state.started, StartedKind::No);
     assert_eq!(state.name, None);
 }
+
+#[test]
+fn get_state_ignored_atom_returns_started_no() {
+    // OTP race path: whereis(net_kernel) returns a pid, but the gen_server
+    // crashes between the whereis check and gen_server:call completing.
+    // request/1 catches the exit and calls retry_request_maybe/1, which
+    // returns the bare atom `ignored` for static-name nodes.
+    // get_state/0's `_ -> request(get_state)` branch (net_kernel.erl:337-338)
+    // does NOT map ignored -> #{started => no} (unlike the `undefined` branch
+    // at lines 330-333), so the bare atom passes through.
+    // The decoder maps it to the distribution-unavailable DistState to
+    // distinguish it from genuine wire corruption in UnexpectedReply.
+    let reply = atom_term("ignored");
+    let state = parse_get_state_reply(reply, GET_STATE).expect("get_state ignored");
+    assert_eq!(
+        state.started,
+        StartedKind::No,
+        "ignored sentinel should map to StartedKind::No"
+    );
+    assert!(
+        state.name.is_none(),
+        "name should be None for ignored state"
+    );
+    assert!(
+        state.name_type.is_none(),
+        "name_type should be None for ignored state"
+    );
+    assert!(
+        state.name_domain.is_none(),
+        "name_domain should be None for ignored state"
+    );
+}
