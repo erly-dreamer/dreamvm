@@ -22,6 +22,7 @@
 //! carrying a `TermDescription` of the bad term; nothing is synthesised.
 
 use rizer_etf::Term;
+use rizer_rpc::is_badrpc;
 
 use crate::error::{CodeError, describe_term};
 use crate::types::{
@@ -49,6 +50,12 @@ use crate::types::{
 /// Reference: `lib/kernel/src/code.erl:794-797`.
 pub fn parse_all_loaded_reply(term: Term) -> Result<Vec<ModuleEntry>, CodeError> {
     let call = "code:all_loaded";
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(CodeError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
     let elements = match term {
         Term::Nil => return Ok(vec![]),
         Term::List { elements, .. } => elements,
@@ -110,6 +117,12 @@ pub fn parse_all_loaded_reply(term: Term) -> Result<Vec<ModuleEntry>, CodeError>
 /// Reference: `lib/kernel/src/code.erl:1779-1789`.
 pub fn parse_which_reply(term: Term) -> Result<Option<ModuleSource>, CodeError> {
     let call = "code:which";
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(CodeError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
     match &term {
         Term::Atom(a) if a.as_str() == "non_existing" => return Ok(None),
         Term::Atom(_) | Term::List { .. } | Term::Nil => {}
@@ -141,7 +154,14 @@ pub fn parse_which_reply(term: Term) -> Result<Option<ModuleSource>, CodeError> 
 ///
 /// Reference: `lib/kernel/src/code.erl:2049, 2083-2089`.
 pub fn parse_module_status_reply(term: Term) -> Result<ModuleStatus, CodeError> {
-    decode_module_status_atom(term, "code:module_status")
+    let call = "code:module_status";
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(CodeError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    decode_module_status_atom(term, call)
 }
 
 // ---------------------------------------------------------------------------
@@ -160,6 +180,12 @@ pub fn parse_module_status_reply(term: Term) -> Result<ModuleStatus, CodeError> 
 /// only `DidKill`).
 pub fn parse_purge_reply(term: Term) -> Result<PurgeResult, CodeError> {
     let call = "code:purge";
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(CodeError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
     match &term {
         Term::Atom(a) if a.as_str() == "true" => Ok(PurgeResult { did_kill: true }),
         Term::Atom(a) if a.as_str() == "false" => Ok(PurgeResult { did_kill: false }),
@@ -193,6 +219,12 @@ pub fn parse_purge_reply(term: Term) -> Result<PurgeResult, CodeError> {
 /// `lib/kernel/doc/references/code.md`.
 pub fn parse_soft_purge_reply(term: Term) -> Result<SoftPurgeResult, CodeError> {
     let call = "code:soft_purge";
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(CodeError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
     match &term {
         Term::Atom(a) if a.as_str() == "true" => Ok(SoftPurgeResult::Purged),
         Term::Atom(a) if a.as_str() == "false" => Ok(SoftPurgeResult::BlockedByProcess),
@@ -228,6 +260,12 @@ pub fn parse_module_status_all_reply(
     term: Term,
 ) -> Result<Vec<(rizer_symbols::Atom, ModuleStatus)>, CodeError> {
     let call = "code:module_status/0";
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(CodeError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
     let elements = match term {
         Term::Nil => return Ok(vec![]),
         Term::List { elements, .. } => elements,
@@ -291,6 +329,12 @@ pub fn parse_module_status_all_reply(
 /// Reference: `lib/kernel/src/code.erl:1063-1065`.
 pub fn parse_get_path_reply(term: Term) -> Result<Vec<String>, CodeError> {
     let call = "code:get_path";
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(CodeError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
     let elements = match term {
         Term::Nil => return Ok(vec![]),
         Term::List { elements, .. } => elements,
@@ -335,6 +379,12 @@ pub fn parse_get_path_reply(term: Term) -> Result<Vec<String>, CodeError> {
 /// Reference: `lib/kernel/src/code.erl:1278-1279`.
 pub fn parse_get_mode_reply(term: Term) -> Result<CodeMode, CodeError> {
     let call = "code:get_mode";
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(CodeError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
     match term {
         Term::Atom(a) => match a.as_str() {
             "interactive" => Ok(CodeMode::Interactive),
@@ -888,10 +938,226 @@ mod tests {
 
     #[test]
     fn unexpected_reply_carries_term_description() {
+        // bare atom "badrpc" is NOT a {badrpc, _} tuple -- still UnexpectedReply.
         let result = parse_all_loaded_reply(atom_term("badrpc"));
         let Err(CodeError::UnexpectedReply { got, .. }) = result else {
             panic!("expected UnexpectedReply");
         };
         assert!(matches!(got, TermDescription::Atom(_)));
+    }
+
+    // ---- badrpc detection across all 8 parsers ----
+
+    fn badrpc(reason: Term) -> Term {
+        Term::Tuple(vec![atom_term("badrpc"), reason])
+    }
+
+    fn exit_tuple(reason: Term) -> Term {
+        Term::Tuple(vec![atom_term("EXIT"), reason])
+    }
+
+    #[test]
+    fn all_loaded_badrpc_nodedown_returns_bad_rpc() {
+        let result = parse_all_loaded_reply(badrpc(atom_term("nodedown")));
+        assert!(
+            matches!(
+                result,
+                Err(CodeError::BadRpc {
+                    call: "code:all_loaded",
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn all_loaded_badrpc_exit_preserves_reason() {
+        let reason = exit_tuple(atom_term("system_limit"));
+        let result = parse_all_loaded_reply(badrpc(reason.clone()));
+        let Err(CodeError::BadRpc { reason: got, .. }) = result else {
+            panic!("expected BadRpc");
+        };
+        assert_eq!(*got, reason);
+    }
+
+    #[test]
+    fn which_badrpc_nodedown_returns_bad_rpc() {
+        let result = parse_which_reply(badrpc(atom_term("nodedown")));
+        assert!(
+            matches!(
+                result,
+                Err(CodeError::BadRpc {
+                    call: "code:which",
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn which_badrpc_exit_preserves_reason() {
+        let reason = exit_tuple(atom_term("undef"));
+        let Err(CodeError::BadRpc { reason: got, .. }) = parse_which_reply(badrpc(reason.clone()))
+        else {
+            panic!("expected BadRpc");
+        };
+        assert_eq!(*got, reason);
+    }
+
+    #[test]
+    fn module_status_badrpc_nodedown_returns_bad_rpc() {
+        let result = parse_module_status_reply(badrpc(atom_term("nodedown")));
+        assert!(
+            matches!(
+                result,
+                Err(CodeError::BadRpc {
+                    call: "code:module_status",
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn module_status_badrpc_exit_preserves_reason() {
+        let reason = exit_tuple(atom_term("badarg"));
+        let Err(CodeError::BadRpc { reason: got, .. }) =
+            parse_module_status_reply(badrpc(reason.clone()))
+        else {
+            panic!("expected BadRpc");
+        };
+        assert_eq!(*got, reason);
+    }
+
+    #[test]
+    fn module_status_all_badrpc_nodedown_returns_bad_rpc() {
+        let result = parse_module_status_all_reply(badrpc(atom_term("nodedown")));
+        assert!(
+            matches!(
+                result,
+                Err(CodeError::BadRpc {
+                    call: "code:module_status/0",
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn module_status_all_badrpc_exit_preserves_reason() {
+        let reason = exit_tuple(atom_term("system_limit"));
+        let Err(CodeError::BadRpc { reason: got, .. }) =
+            parse_module_status_all_reply(badrpc(reason.clone()))
+        else {
+            panic!("expected BadRpc");
+        };
+        assert_eq!(*got, reason);
+    }
+
+    #[test]
+    fn get_path_badrpc_nodedown_returns_bad_rpc() {
+        let result = parse_get_path_reply(badrpc(atom_term("nodedown")));
+        assert!(
+            matches!(
+                result,
+                Err(CodeError::BadRpc {
+                    call: "code:get_path",
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn get_path_badrpc_exit_preserves_reason() {
+        let reason = exit_tuple(atom_term("undef"));
+        let Err(CodeError::BadRpc { reason: got, .. }) =
+            parse_get_path_reply(badrpc(reason.clone()))
+        else {
+            panic!("expected BadRpc");
+        };
+        assert_eq!(*got, reason);
+    }
+
+    #[test]
+    fn get_mode_badrpc_nodedown_returns_bad_rpc() {
+        let result = parse_get_mode_reply(badrpc(atom_term("nodedown")));
+        assert!(
+            matches!(
+                result,
+                Err(CodeError::BadRpc {
+                    call: "code:get_mode",
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn get_mode_badrpc_exit_preserves_reason() {
+        let reason = exit_tuple(atom_term("badarg"));
+        let Err(CodeError::BadRpc { reason: got, .. }) =
+            parse_get_mode_reply(badrpc(reason.clone()))
+        else {
+            panic!("expected BadRpc");
+        };
+        assert_eq!(*got, reason);
+    }
+
+    #[test]
+    fn purge_badrpc_nodedown_returns_bad_rpc() {
+        let result = parse_purge_reply(badrpc(atom_term("nodedown")));
+        assert!(
+            matches!(
+                result,
+                Err(CodeError::BadRpc {
+                    call: "code:purge",
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn purge_badrpc_exit_preserves_reason() {
+        let reason = exit_tuple(atom_term("system_limit"));
+        let Err(CodeError::BadRpc { reason: got, .. }) = parse_purge_reply(badrpc(reason.clone()))
+        else {
+            panic!("expected BadRpc");
+        };
+        assert_eq!(*got, reason);
+    }
+
+    #[test]
+    fn soft_purge_badrpc_nodedown_returns_bad_rpc() {
+        let result = parse_soft_purge_reply(badrpc(atom_term("nodedown")));
+        assert!(
+            matches!(
+                result,
+                Err(CodeError::BadRpc {
+                    call: "code:soft_purge",
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn soft_purge_badrpc_exit_preserves_reason() {
+        let reason = exit_tuple(atom_term("badarg"));
+        let Err(CodeError::BadRpc { reason: got, .. }) =
+            parse_soft_purge_reply(badrpc(reason.clone()))
+        else {
+            panic!("expected BadRpc");
+        };
+        assert_eq!(*got, reason);
     }
 }
