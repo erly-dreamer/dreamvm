@@ -10,7 +10,7 @@
 //!   - `erts/emulator/beam/external.h` -- ETF tag bytes
 
 use rizer_erldist::{AltactTarget, Connection, DFlags, DistEvent, DistMessage, MonitorTarget};
-use rizer_etf::{Term, encode_with_prefix};
+use rizer_etf::{Term, encode_term, encode_with_prefix};
 use rizer_symbols::{Atom, Pid, Ref};
 
 use MonitorTarget as MT;
@@ -50,13 +50,22 @@ fn dist_body_with_payload(control: &Term, payload: Option<&Term>) -> Vec<u8> {
 /// emit this shape on the no-cache path (they use `'p'`), but our
 /// decoder accepts it for forward-compat with implementations that do.
 /// Used by the `decode_accepts_legacy_d0_header` test below.
+///
+/// Per `erts/doc/guides/erl_ext_dist.md:108-114`: when a distribution
+/// header is used the 131 version byte is OMITTED from the terms that
+/// follow the header. So the correct wire shape is `['D', 0, <etf_without_131>]`.
 fn dist_body_d0_with_payload(control: &Term, payload: Option<&Term>) -> Vec<u8> {
     let mut body = Vec::new();
     body.push(b'D');
     body.push(0u8);
-    body.extend_from_slice(&encode_with_prefix(control));
+    // No version prefix: encode_term gives raw ETF without the leading 131.
+    let mut ctrl_bytes = Vec::new();
+    encode_term(control, &mut ctrl_bytes);
+    body.extend_from_slice(&ctrl_bytes);
     if let Some(p) = payload {
-        body.extend_from_slice(&encode_with_prefix(p));
+        let mut pay_bytes = Vec::new();
+        encode_term(p, &mut pay_bytes);
+        body.extend_from_slice(&pay_bytes);
     }
     body
 }

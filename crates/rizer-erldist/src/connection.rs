@@ -605,7 +605,7 @@ fn parse_dist_frame(body: &[u8], cache: Option<&mut AtomCache>) -> Result<DistEv
                 }
                 let n = body[1] as usize;
                 if n == 0 {
-                    (&body[2..], Vec::new(), true)
+                    (&body[2..], Vec::new(), false)
                 } else {
                     // Non-zero atoms in legacy D0 style: route through normal path.
                     let (rest, tab) = parse_dist_header_body(&body[1..], cache)?;
