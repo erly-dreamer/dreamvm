@@ -30,6 +30,37 @@ fn frame_short(term: &Term) -> Vec<u8> {
     out
 }
 
+/// Wrap a term in the TTB long-form `{'$size', N}` escape encoding.
+///
+/// Mirrors `observer_backend:ttb_make_binary/1` for the case where the
+/// encoded term exceeds 255 bytes:
+///   `<<(byte_size(SB)):8, SB/binary, B/binary>>`
+/// where `SB = term_to_binary({'$size', byte_size(B)})`.
+///
+/// The helper does NOT assert that the inner ETF is actually > 255 bytes;
+/// it always emits the long form so tests can exercise the escape path
+/// directly, regardless of actual payload size.
+fn frame_long(term: &Term) -> Vec<u8> {
+    let etf = rizer_etf::encode_with_prefix(term);
+    let n = etf.len();
+    // Build the {'$size', N} marker blob.
+    let size_marker = Term::Tuple(vec![
+        Term::Atom("$size".parse().unwrap()),
+        Term::Integer(n as i32),
+    ]);
+    let sb = rizer_etf::encode_with_prefix(&size_marker);
+    let sb_len = sb.len();
+    assert!(
+        sb_len <= 255,
+        "byte_size(SB) must fit in u8 (SB encodes {{'$size',{n}}})"
+    );
+    let mut out = Vec::with_capacity(1 + sb_len + n);
+    out.push(sb_len as u8);
+    out.extend_from_slice(&sb);
+    out.extend_from_slice(&etf);
+    out
+}
+
 fn make_pid() -> Pid {
     Pid::new(
         "nonode@nohost".parse::<Atom>().expect("valid atom"),
@@ -132,6 +163,57 @@ fn parse_metadata_unrecognised_frame_shape() {
     let bytes = frame_short(&term);
     let err = parse_metadata(&bytes).unwrap_err();
     assert!(matches!(err, TtbError::MetadataFrameShape { .. }));
+}
+
+#[test]
+fn parse_metadata_long_form_size_escape_round_trips() {
+    // Build a config frame whose ETF payload exceeds 255 bytes, triggering
+    // the long-form {'$size', N} escape path in read_frame. We use a
+    // {node, <<256-byte binary>>} tuple; the ETF for the binary alone is
+    // 1 (version) + 1 (tag) + 4 (len) + 256 = 262 bytes, well over the
+    // 255-byte threshold that activates the escape in OTP.
+    let large_payload = Term::Binary(vec![0xABu8; 256]);
+    let term = Term::Tuple(vec![small_atom("node"), large_payload.clone()]);
+
+    // The actual ETF must exceed 255 bytes for this to be a genuine test
+    // of the escape path.
+    let etf_len = rizer_etf::encode_with_prefix(&term).len();
+    assert!(
+        etf_len > 255,
+        "test term ETF must exceed 255 bytes to exercise the escape path (got {etf_len})"
+    );
+
+    let bytes = frame_long(&term);
+    let meta = parse_metadata(&bytes).expect("long-form frame parses");
+    assert_eq!(meta.config.len(), 1, "expected one config entry");
+    assert_eq!(
+        meta.config[0].0.as_str(),
+        "node",
+        "config key should be 'node'"
+    );
+    // The value should round-trip as the same binary term.
+    assert_eq!(
+        meta.config[0].1, large_payload,
+        "long-form payload did not round-trip"
+    );
+}
+
+#[test]
+fn parse_metadata_long_form_multiple_frames_in_sequence() {
+    // Verify that the cursor advances correctly across two long-form frames
+    // in a single byte stream -- a regression guard for off-by-one errors
+    // in the long-form cursor advancement.
+    let large_payload = Term::Binary(vec![0xCDu8; 256]);
+    let term1 = Term::Tuple(vec![small_atom("file"), large_payload.clone()]);
+    let term2 = Term::Tuple(vec![small_atom("node"), small_atom("testnode@host")]);
+
+    let mut bytes = frame_long(&term1);
+    bytes.extend_from_slice(&frame_short(&term2)); // short second frame: valid interleaving
+
+    let meta = parse_metadata(&bytes).expect("two-frame stream parses");
+    assert_eq!(meta.config.len(), 2, "expected two config entries");
+    assert_eq!(meta.config[0].0.as_str(), "file");
+    assert_eq!(meta.config[1].0.as_str(), "node");
 }
 
 #[test]
