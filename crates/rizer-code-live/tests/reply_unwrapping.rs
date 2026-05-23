@@ -131,28 +131,23 @@ fn module_status_not_loaded_reply_returns_not_loaded() {
 // Happy paths: purge/1
 // ---------------------------------------------------------------------------
 
-/// `purge` with `true` reply returns `PurgeResult { had_old_code: true }`.
+/// `purge` with `true` reply returns `PurgeResult { did_kill: true }`.
 #[test]
-fn purge_true_reply_returns_had_old_code_true() {
+fn purge_true_reply_returns_did_kill_true() {
     let m = make_atom("mymod");
     let mut live = build_live(vec![atom_term("true")]);
     let result = live.purge(&m).expect("purge");
-    assert_eq!(result, PurgeResult { had_old_code: true });
+    assert_eq!(result, PurgeResult { did_kill: true });
 }
 
-/// `purge` with `false` reply returns `PurgeResult { had_old_code: false }`.
-/// This is success -- no old version existed.
+/// `purge` with `false` reply returns `PurgeResult { did_kill: false }`.
+/// This is success -- no processes needed to be killed.
 #[test]
-fn purge_false_reply_returns_had_old_code_false() {
+fn purge_false_reply_returns_did_kill_false() {
     let m = make_atom("mymod");
     let mut live = build_live(vec![atom_term("false")]);
     let result = live.purge(&m).expect("purge");
-    assert_eq!(
-        result,
-        PurgeResult {
-            had_old_code: false
-        }
-    );
+    assert_eq!(result, PurgeResult { did_kill: false });
 }
 
 // ---------------------------------------------------------------------------

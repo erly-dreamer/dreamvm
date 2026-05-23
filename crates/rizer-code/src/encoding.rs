@@ -131,14 +131,15 @@ pub fn encode_get_mode_call() -> RpcEnvelope {
 /// Encode a `code:purge(Module)` envelope.
 ///
 /// **Destructive.** Removes old code for `Module`. Any process still
-/// executing old code is killed. Returns `true` if old code existed and
-/// was removed; `false` if there was no old version.
+/// executing old code is killed. Returns `true` if any process needed to
+/// be killed during the purge; `false` otherwise.
 ///
-/// The decoder surfaces this as `PurgeResult { had_old_code: bool }`;
-/// both `true` and `false` are success -- the caller is told whether
-/// cleanup actually occurred.
+/// The decoder surfaces this as `PurgeResult { did_kill: bool }`; both
+/// `true` and `false` are success -- the caller is told whether processes
+/// running old code were terminated.
 ///
-/// Reference: `lib/kernel/src/code.erl:720-722`.
+/// Reference: `lib/kernel/src/code.erl` `purge/1` -doc;
+/// `lib/kernel/src/code_server.erl:1202-1204`.
 pub fn encode_purge_call(module: &Atom) -> RpcEnvelope {
     RpcEnvelope {
         module: known_atom("code"),

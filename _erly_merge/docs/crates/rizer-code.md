@@ -103,10 +103,11 @@ OTP type: `[{module(), loaded_filename()}]` where
 **`module_status`** -- `ModuleStatus` enum: `NotLoaded`, `Loaded`,
 `Modified`, or `Removed`. Maps directly to the four OTP atoms.
 
-**`purge`** -- `PurgeResult { had_old_code: bool }`:
-- `had_old_code: true` when old code existed and was removed.
-- `had_old_code: false` when there was no old version.
-- Both are success.
+**`purge`** -- `PurgeResult { did_kill: bool }`:
+- `did_kill: true` when at least one process running old code was killed.
+- `did_kill: false` when no processes needed to be killed.
+- Both are success. OTP's canonical `{WasOld, DidKill}` tuple has `WasOld`
+  discarded by `code_server:do_purge/1`; only `DidKill` reaches callers.
 
 **`soft_purge`** -- `SoftPurgeResult` enum:
 - `Purged` -- OTP returned `true`; the old code is gone.
@@ -205,7 +206,7 @@ place here.)
 - [x] `parse_module_status_reply` maps all four OTP atoms and surfaces
   unknown atoms as `UnknownAtomValue`.
 - [x] `parse_purge_reply` decodes `true`/`false` as typed `PurgeResult`
-  with `had_old_code` field; both are `Ok`.
+  with `did_kill` field; both are `Ok`.
 - [x] `parse_soft_purge_reply` decodes `true` as `Purged` and `false` as
   `BlockedByProcess`; `false` is never an error.
 - [x] `CodeError` covers all codec failure modes with `TermDescription`
@@ -290,11 +291,14 @@ meaning themselves or -- the failure mode we are preventing -- mistake a
 normal "blocked" response for a protocol error. `SoftPurgeResult::Purged |
 BlockedByProcess` makes the distinction explicit and enforced by type.
 
-**`PurgeResult { had_old_code: bool }` is a struct, not a sum.** Both
+**`PurgeResult { did_kill: bool }` is a struct, not a sum.** Both
 outcomes of `purge/1` are success; the distinction is informational (did
-anything actually get cleaned up?). A bool field on a struct is the
-clearest representation: it names the field (`had_old_code`) and does not
-imply error semantics on either value.
+the purge kill any processes that were running old code?). A bool field
+on a struct is the clearest representation: it names the field
+(`did_kill`) and does not imply error semantics on either value. The
+field captures `DidKill` from OTP's `{WasOld, DidKill}` tuple --
+`code_server:do_purge/1` discards `WasOld` (see
+`lib/kernel/src/code_server.erl:1202-1204`).
 
 **Future `rizer-cluster-mutate` umbrella.** The roadmap notes a future
 cross-family orchestration crate that composes per-family mutating verbs

@@ -150,19 +150,19 @@ pub fn parse_module_status_reply(term: Term) -> Result<ModuleStatus, CodeError> 
 
 /// Parse the reply from `code:purge(Module)`.
 ///
-/// OTP returns `true` if old code existed and was purged, `false` otherwise.
-/// Both are success: the decoder returns `PurgeResult { had_old_code: bool }`.
-/// The caller can inspect `had_old_code` to know whether any cleanup actually
-/// occurred.
+/// OTP returns `true` if any process needed to be killed during the purge,
+/// `false` otherwise. Both are success: the decoder returns
+/// `PurgeResult { did_kill: bool }`. The caller can inspect `did_kill` to
+/// know whether processes running old code were terminated.
 ///
-/// Reference: `lib/kernel/src/code.erl:720-722`.
+/// Reference: `lib/kernel/src/code.erl` `purge/1` -doc;
+/// `lib/kernel/src/code_server.erl:1202-1204` (discards `WasOld`, surfaces
+/// only `DidKill`).
 pub fn parse_purge_reply(term: Term) -> Result<PurgeResult, CodeError> {
     let call = "code:purge";
     match &term {
-        Term::Atom(a) if a.as_str() == "true" => Ok(PurgeResult { had_old_code: true }),
-        Term::Atom(a) if a.as_str() == "false" => Ok(PurgeResult {
-            had_old_code: false,
-        }),
+        Term::Atom(a) if a.as_str() == "true" => Ok(PurgeResult { did_kill: true }),
+        Term::Atom(a) if a.as_str() == "false" => Ok(PurgeResult { did_kill: false }),
         other => Err(CodeError::UnexpectedReply {
             call,
             got: describe_term(other),
@@ -688,20 +688,15 @@ mod tests {
     // ---- purge ----
 
     #[test]
-    fn purge_true_returns_had_old_code_true() {
+    fn purge_true_returns_did_kill_true() {
         let result = parse_purge_reply(atom_term("true")).unwrap();
-        assert_eq!(result, PurgeResult { had_old_code: true });
+        assert_eq!(result, PurgeResult { did_kill: true });
     }
 
     #[test]
-    fn purge_false_returns_had_old_code_false() {
+    fn purge_false_returns_did_kill_false() {
         let result = parse_purge_reply(atom_term("false")).unwrap();
-        assert_eq!(
-            result,
-            PurgeResult {
-                had_old_code: false
-            }
-        );
+        assert_eq!(result, PurgeResult { did_kill: false });
     }
 
     #[test]

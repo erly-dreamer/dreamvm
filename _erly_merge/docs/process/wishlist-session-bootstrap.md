@@ -216,7 +216,7 @@ existing read-only sibling fresh).
   `non_existing` -> `Option<ModuleSource>`.
 - `code:module_status/1,2` -> `ModuleStatus` enum:
   `NotLoaded | Loaded | Modified | Removed`.
-- `code:purge/1` -> `PurgeResult { had_old_code: bool }`.
+- `code:purge/1` -> `PurgeResult { did_kill: bool }`.
 - `code:soft_purge/1` -> `SoftPurgeResult` enum:
   `Purged | BlockedByProcess`. Do NOT coerce `false` -> `Ok` -- the
   `false` arm carries semantic meaning and must surface typed.

@@ -3,7 +3,7 @@
 //! `ModuleEntry` holds one element of the `all_loaded/0` list.
 //! `ModuleSource` represents the file-or-special-atom where a module lives.
 //! `ModuleStatus` represents the four states `module_status/1` returns.
-//! `PurgeResult` wraps the `purge/1` boolean: did old code exist?
+//! `PurgeResult` wraps the `purge/1` boolean: did the purge kill processes?
 //! `SoftPurgeResult` is the critical two-variant sum for `soft_purge/1`:
 //! the caller MUST distinguish between "purge succeeded" and "purge was
 //! blocked because a process is still using the old version".
@@ -92,16 +92,26 @@ pub enum ModuleStatus {
 
 /// Result of `code:purge/1`.
 ///
-/// OTP returns `true` if old code existed and was purged, `false` otherwise.
-/// Both branches are success; `had_old_code` tells the caller whether
-/// any actual cleanup occurred.
+/// OTP returns `true` if any process needed to be killed during the purge,
+/// `false` otherwise. Both branches are success; `did_kill` tells the caller
+/// whether processes running old code were terminated.
 ///
-/// Reference: `lib/kernel/src/code.erl:720-722`.
+/// The canonical pair `{WasOld, DidKill}` is produced by
+/// `erts_code_purger:purge/1` (see `erts/preloaded/src/erts_code_purger.erl:105-110`),
+/// but `code_server:do_purge/1` discards `WasOld` and surfaces only `DidKill`
+/// to callers (`lib/kernel/src/code_server.erl:1202-1204`). The `code:purge/1`
+/// docstring describes this as: "Returns `true` if successful and any process
+/// is needed to be killed, otherwise `false`."
+///
+/// Reference: `lib/kernel/src/code.erl` `purge/1` -doc;
+/// `lib/kernel/src/code_server.erl:1202-1204`;
+/// `erts/preloaded/src/erts_code_purger.erl:105-110`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PurgeResult {
-    /// `true` when old code existed and was removed; `false` when there
-    /// was no old version to purge.
-    pub had_old_code: bool,
+    /// `true` when at least one process executing old code was killed during
+    /// the purge; `false` when no processes needed to be killed (either no
+    /// old code existed, or no processes were holding references to it).
+    pub did_kill: bool,
 }
 
 // ---------------------------------------------------------------------------

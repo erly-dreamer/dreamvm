@@ -348,23 +348,21 @@ fn module_status_non_atom_is_unexpected_reply() {
 // code:purge/1
 // ---------------------------------------------------------------------------
 
-/// `true` -> `PurgeResult { had_old_code: true }`.
+/// `true` -> `PurgeResult { did_kill: true }`.
 #[test]
-fn purge_true_returns_had_old_code_true() {
+fn purge_true_returns_did_kill_true() {
     assert_eq!(
         parse_purge_reply(atom_term("true")).unwrap(),
-        PurgeResult { had_old_code: true }
+        PurgeResult { did_kill: true }
     );
 }
 
-/// `false` -> `PurgeResult { had_old_code: false }`. Both are success.
+/// `false` -> `PurgeResult { did_kill: false }`. Both are success.
 #[test]
-fn purge_false_returns_had_old_code_false() {
+fn purge_false_returns_did_kill_false() {
     assert_eq!(
         parse_purge_reply(atom_term("false")).unwrap(),
-        PurgeResult {
-            had_old_code: false
-        }
+        PurgeResult { did_kill: false }
     );
 }
 

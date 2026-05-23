@@ -149,7 +149,7 @@ toolchain is absent. Coverage:
 - `which(nonexistent_xyzzy)` returns `None`.
 - `module_status(kernel)` returns `Ok(Loaded)`.
 - `purge(trivial_module)` after first compile-and-load returns
-  `Ok(PurgeResult { had_old_code: false })`.
+  `Ok(PurgeResult { did_kill: false })`.
 - `soft_purge(trivial_module)` after two compile-and-loads (to leave an
   old version in place) returns `Ok(SoftPurgeResult::Purged)`.
 

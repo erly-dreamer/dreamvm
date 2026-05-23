@@ -14,7 +14,7 @@
 //! - `which(nonexistent_xyzzy)` returns `Ok(None)`.
 //! - `module_status(kernel)` returns `Ok(ModuleStatus::Loaded)`.
 //! - `purge(trivial_module)` after compile-and-load returns
-//!   `Ok(PurgeResult { had_old_code: false })` (no previous version existed).
+//!   `Ok(PurgeResult { did_kill: false })` (no processes to kill).
 //! - `soft_purge(trivial_module_v2)` after two compile-and-loads returns
 //!   `Ok(SoftPurgeResult::Purged)` (no process holds a reference).
 //!
@@ -171,7 +171,7 @@ fn code_live_purge_verbs_against_real_otp() {
 
     let mut live = connect_to_fixture(&fixture);
 
-    // -- purge(trivial_module) after first load: no old code, had_old_code=false --
+    // -- purge(trivial_module) after first load: no processes to kill, did_kill=false --
     let trivial_source = r#"-module(rizer_code_test_trivial).
 -export([hello/0]).
 hello() -> world.
@@ -183,13 +183,11 @@ hello() -> world.
 
     let purge_result = live.purge(&module_atom).expect("purge trivial module");
     eprintln!("purge result: {purge_result:?}");
-    // No previous version existed, so purge returns false (had_old_code=false).
+    // No processes were running old code, so purge returns false (did_kill=false).
     assert_eq!(
         purge_result,
-        PurgeResult {
-            had_old_code: false
-        },
-        "first-load purge should have had_old_code=false (no previous version)"
+        PurgeResult { did_kill: false },
+        "first-load purge should have did_kill=false (no processes to kill)"
     );
 
     // -- soft_purge round trip: load a second module, reload it, then soft_purge --

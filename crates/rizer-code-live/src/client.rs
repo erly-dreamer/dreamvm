@@ -140,11 +140,13 @@ impl<A: Adapter> CodeLive<A> {
     /// process still executing old code is killed by the VM. Use
     /// `soft_purge` if you want to avoid killing processes.
     ///
-    /// Returns `PurgeResult { had_old_code: true }` when old code existed
-    /// and was removed; `PurgeResult { had_old_code: false }` when there
-    /// was no old version to purge. Both are success.
+    /// Returns `PurgeResult { did_kill: true }` when at least one process
+    /// running old code was killed during the purge;
+    /// `PurgeResult { did_kill: false }` when no processes needed to be
+    /// killed. Both are success.
     ///
-    /// Reference: `lib/kernel/src/code.erl:720-722`.
+    /// Reference: `lib/kernel/src/code.erl` `purge/1` -doc;
+    /// `lib/kernel/src/code_server.erl:1202-1204`.
     pub fn purge(&mut self, module: &Atom) -> Result<PurgeResult, CodeLiveError> {
         let reply = self.0.run_rpc(encode_purge_call(module))?;
         parse_purge_reply(reply).map_err(Into::into)
