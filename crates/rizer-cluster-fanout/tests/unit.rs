@@ -160,58 +160,76 @@ fn build_partition_view(raw: Vec<(&str, Vec<&str>)>) -> PartitionView {
 #[test]
 fn partition_view_healthy_three_nodes() {
     // All three nodes agree on the same two peers.
-    // OTP semantics: `erlang:nodes()` returns *other* nodes, not self.
+    // OTP semantics: `erlang:nodes()` returns *other* nodes, not self
+    // (erlang.erl:11525-11533: `nodes() -> nodes(visible)`).
     // So n1 sees [n2, n3]; n2 sees [n1, n3]; n3 sees [n1, n2].
+    // `PartitionView::compute` normalises each observer's view by inserting
+    // the observer into its own view before computing the derived sets, so a
+    // fully-connected cluster yields full consensus and zero disagreement.
     let pv = build_partition_view(vec![
         ("n1@127.0.0.1", vec!["n2@127.0.0.1", "n3@127.0.0.1"]),
         ("n2@127.0.0.1", vec!["n1@127.0.0.1", "n3@127.0.0.1"]),
         ("n3@127.0.0.1", vec!["n1@127.0.0.1", "n2@127.0.0.1"]),
     ]);
 
-    // union = {n1, n2, n3}.
-    // consensus = intersection of [n2,n3] ∩ [n1,n3] ∩ [n1,n2] = {} (no node
-    // appears in all three views -- each node sees the others but not itself).
+    // After self-normalisation each observer's effective view is {n1, n2, n3};
+    // intersection = {n1, n2, n3}; disagreement empty.
+    let n1 = node("n1@127.0.0.1");
+    let n2 = node("n2@127.0.0.1");
+    let n3 = node("n3@127.0.0.1");
+    let expected: std::collections::BTreeSet<NodeName> = [n1, n2, n3].into_iter().collect();
     assert_eq!(
-        pv.consensus_set.len(),
-        0,
-        "intersection of complementary views is empty"
+        pv.consensus_set, expected,
+        "fully-connected cluster should yield full consensus: {:?}",
+        pv.consensus_set
     );
-
-    // disagreement: each observer doesn't see itself. Since n1 is in the union
-    // (n2 and n3 report seeing n1) but n1's own view doesn't include n1 ->
-    // (n1, n1). Same for n2 and n3. Three "self-disagreement" entries.
-    assert_eq!(
-        pv.disagreement.len(),
-        3,
-        "each node disagrees about itself: {:?}",
+    assert!(
+        pv.disagreement.is_empty(),
+        "fully-connected cluster should have no disagreement: {:?}",
         pv.disagreement
     );
-    // Each missing_node == observer (self-disagreement).
-    for (missing, observer) in &pv.disagreement {
-        assert_eq!(missing, observer, "expected self-disagreement pairs");
-    }
+    // Raw views_by_node retains the unnormalised `nodes()` output: each
+    // observer's list still excludes self.
+    assert_eq!(pv.views_by_node.len(), 3);
 }
 
 #[test]
 fn partition_view_split_brain() {
     // n1 sees n2 but not n3; n2 sees n1 but not n3; n3 sees nobody.
+    // After self-normalisation: n1's view = {n1, n2}; n2's view = {n1, n2};
+    // n3's view = {n3}.
     let pv = build_partition_view(vec![
         ("n1@127.0.0.1", vec!["n2@127.0.0.1"]),
         ("n2@127.0.0.1", vec!["n1@127.0.0.1"]),
         ("n3@127.0.0.1", vec![]),
     ]);
 
-    // union = {n1, n2} (n3 appears in no view).
-    // n1 doesn't see n1 itself -> (n1, n1); n2 doesn't see n2 -> (n2, n2).
-    // n3 sees neither n1 nor n2 -> (n1, n3) and (n2, n3).
-    // Total: 4 disagreement entries.
+    // union of normalised views = {n1, n2, n3}.
+    // consensus = {n1,n2} ∩ {n1,n2} ∩ {n3} = {}.
+    // Cross-disagreement pairs (no self-pairs after normalisation):
+    //   n1 missing n3 -> (n3, n1)
+    //   n2 missing n3 -> (n3, n2)
+    //   n3 missing n1 -> (n1, n3)
+    //   n3 missing n2 -> (n2, n3)
+    assert!(
+        pv.consensus_set.is_empty(),
+        "split-brain consensus should be empty: {:?}",
+        pv.consensus_set
+    );
     assert_eq!(
         pv.disagreement.len(),
         4,
-        "expected 4 disagreements (self-pairs + n3 misses both): {:?}",
+        "expected 4 cross-node disagreements, no self-pairs: {:?}",
         pv.disagreement
     );
-
+    // No self-disagreement pairs after self-normalisation.
+    for (missing, observer) in &pv.disagreement {
+        assert_ne!(
+            missing, observer,
+            "self-normalisation should eliminate self-pairs: {:?}",
+            pv.disagreement
+        );
+    }
     // n3 should appear as observer for n1 and n2.
     let n3 = node("n3@127.0.0.1");
     let n3_as_observer: Vec<&(NodeName, NodeName)> = pv
@@ -229,9 +247,13 @@ fn partition_view_split_brain() {
 
 #[test]
 fn partition_view_single_node() {
-    // Only one Up peer; it sees nobody.
+    // Only one Up peer; it sees nobody (no other peers connected).
+    // After self-normalisation its view = {n1}; consensus = {n1};
+    // no disagreement.
     let pv = build_partition_view(vec![("n1@127.0.0.1", vec![])]);
-    assert_eq!(pv.consensus_set.len(), 0);
+    let n1 = node("n1@127.0.0.1");
+    let expected: std::collections::BTreeSet<NodeName> = [n1].into_iter().collect();
+    assert_eq!(pv.consensus_set, expected);
     assert!(pv.disagreement.is_empty());
     assert_eq!(pv.views_by_node.len(), 1);
 }
@@ -240,29 +262,43 @@ fn partition_view_single_node() {
 fn partition_view_asymmetric_split() {
     // n1 sees [n2, n3]; n2 sees [n1]; n3 sees [n1].
     // n2 and n3 do not see each other.
+    // After self-normalisation:
+    //   n1's view = {n1, n2, n3}
+    //   n2's view = {n1, n2}
+    //   n3's view = {n1, n3}
     let pv = build_partition_view(vec![
         ("n1@127.0.0.1", vec!["n2@127.0.0.1", "n3@127.0.0.1"]),
         ("n2@127.0.0.1", vec!["n1@127.0.0.1"]),
         ("n3@127.0.0.1", vec!["n1@127.0.0.1"]),
     ]);
 
-    // union = {n1, n2, n3}.
-    // Self-disagreements: n1 doesn't see n1 -> (n1, n1);
-    //                     n2 doesn't see n2 -> (n2, n2);
-    //                     n3 doesn't see n3 -> (n3, n3).
-    // Cross-disagreements: n2 misses n3 -> (n3, n2);
-    //                      n3 misses n2 -> (n2, n3).
-    // Total: 5.
+    // consensus = {n1,n2,n3} ∩ {n1,n2} ∩ {n1,n3} = {n1}.
+    // Cross-disagreement (no self-pairs):
+    //   n2 misses n3 -> (n3, n2)
+    //   n3 misses n2 -> (n2, n3)
+    let n1 = node("n1@127.0.0.1");
+    let n2 = node("n2@127.0.0.1");
+    let n3 = node("n3@127.0.0.1");
+    let expected: std::collections::BTreeSet<NodeName> = [n1].into_iter().collect();
+    assert_eq!(
+        pv.consensus_set, expected,
+        "only n1 should be in consensus: {:?}",
+        pv.consensus_set
+    );
     assert_eq!(
         pv.disagreement.len(),
-        5,
-        "expected 5 disagreements: {:?}",
+        2,
+        "expected 2 cross-node disagreements: {:?}",
         pv.disagreement
     );
-
+    for (missing, observer) in &pv.disagreement {
+        assert_ne!(
+            missing, observer,
+            "self-normalisation should eliminate self-pairs: {:?}",
+            pv.disagreement
+        );
+    }
     // n3 is missing from n2's view: (n3, n2) pair should be present.
-    let n3 = node("n3@127.0.0.1");
-    let n2 = node("n2@127.0.0.1");
     assert!(
         pv.disagreement
             .iter()
@@ -278,4 +314,40 @@ fn partition_view_asymmetric_split() {
         "n2 should be missing from n3's view: {:?}",
         pv.disagreement
     );
+}
+
+#[test]
+fn partition_view_asymmetric() {
+    // n1 sees [n2], n2 sees []. Post-normalisation: n1's view = {n1, n2};
+    // n2's view = {n2}. Union = {n1, n2}; consensus = {n2}; disagreement:
+    // n2 missing n1 -> (n1, n2). No self-pairs.
+    let pv = build_partition_view(vec![
+        ("n1@127.0.0.1", vec!["n2@127.0.0.1"]),
+        ("n2@127.0.0.1", vec![]),
+    ]);
+
+    let n1 = node("n1@127.0.0.1");
+    let n2 = node("n2@127.0.0.1");
+    let expected: std::collections::BTreeSet<NodeName> = [n2.clone()].into_iter().collect();
+    assert_eq!(
+        pv.consensus_set, expected,
+        "only n2 (visible to both observers post-normalisation) should be in \
+         consensus: {:?}",
+        pv.consensus_set
+    );
+    assert_eq!(
+        pv.disagreement,
+        vec![(n1, n2)],
+        "expected exactly one cross-node pair, no self-pairs: {:?}",
+        pv.disagreement
+    );
+}
+
+#[test]
+fn partition_view_empty() {
+    // Empty input: empty consensus, empty disagreement. Sanity.
+    let pv = build_partition_view(vec![]);
+    assert!(pv.consensus_set.is_empty());
+    assert!(pv.disagreement.is_empty());
+    assert!(pv.views_by_node.is_empty());
 }
