@@ -1667,4 +1667,37 @@ mod session_companion_tests {
             .expect("cover_compiled companion should be accepted");
         assert_eq!(keys.len(), 1);
     }
+
+    /// code:which -> `{badrpc, {'EXIT', system_limit}}`: the remote `rex`
+    /// process failed to execute the call. `probe_companion` must surface
+    /// this as `SessionError::BadRpc(reason)` -- the same idiom `drive` and
+    /// `drive_codec` already apply via `is_badrpc(&reply)`. Without that
+    /// check the `{badrpc, _}` tuple falls through to the default arm and
+    /// surfaces as `BadReply { UnexpectedShape }`, hiding the remote
+    /// failure mode from the consumer.
+    #[test]
+    fn probe_companion_badrpc_surfaces_as_bad_rpc() {
+        let mut rpc = test_rpc();
+        let exit_reason = Term::Tuple(vec![atom_term("EXIT"), atom_term("system_limit")]);
+        let badrpc = Term::Tuple(vec![atom_term("badrpc"), exit_reason]);
+        let (mut adapter, _sent) = MockAdapter::new(vec![badrpc]);
+        let mut session = Session::new(&mut rpc, &mut adapter);
+
+        let table = EtsTableId::Name(atom("my_table"));
+        let err = session
+            .ets_first_keys(table, 10, Duration::from_secs(1))
+            .expect_err("badrpc on probe should surface");
+        match err {
+            SessionError::BadRpc(reason) => {
+                // The reason is the inner `{'EXIT', system_limit}` tuple.
+                let Term::Tuple(elems) = reason else {
+                    panic!("expected EXIT tuple, got {reason:?}");
+                };
+                assert_eq!(elems.len(), 2);
+                assert!(matches!(&elems[0], Term::Atom(a) if a.as_str() == "EXIT"));
+                assert!(matches!(&elems[1], Term::Atom(a) if a.as_str() == "system_limit"));
+            }
+            other => panic!("expected SessionError::BadRpc, got {other:?}"),
+        }
+    }
 }

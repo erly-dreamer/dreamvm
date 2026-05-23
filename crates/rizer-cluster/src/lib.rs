@@ -571,6 +571,16 @@ impl<'a, A: Adapter> Session<'a, A> {
             }
             match self.rpc.poll(id) {
                 Status::Ready(reply) => {
+                    // Check for {badrpc, Reason} before pattern-matching the
+                    // reply, matching the idiom in `drive` and `drive_codec`.
+                    // The remote `rex` process can fail to execute the call
+                    // (e.g. `system_limit` on spawn, code_server crash, node
+                    // going down mid-call); without this check the
+                    // `{badrpc, _}` tuple falls through to the default arm
+                    // and surfaces as `BadReply { UnexpectedShape }`.
+                    if let Some(reason) = parsers::is_badrpc(&reply) {
+                        return Err(SessionError::BadRpc(reason));
+                    }
                     match reply {
                         // `non_existing` atom: module not on peer.
                         rizer_etf::Term::Atom(ref a) if a.as_str() == "non_existing" => {
