@@ -1160,3 +1160,41 @@ outward citizen behavior (must match) vs inward node internals
 (`get_status`, the `net_kernel`/controller/port split) fall on the
 "may differ" side unless they leak into observable citizen
 behavior.
+
+## `ctx.boolean()` and `ctx.nonempty_list(T)` are BDD sugar, not leaf atom kinds
+
+Why don't `Boolean` and `NonemptyList` appear in `AtomKind`? They are
+common types and getting them as a structural projection seems useful.
+
+**Answer.** They are deliberately implemented as BDD-level shorthand
+over more-primitive `AtomKind` cases, not as their own leaf variants:
+
+- `ctx.boolean()` constructs `Union(AtomLit("false"), AtomLit("true"))`
+  via the lattice's union machinery. There is no `AtomKind::Boolean`.
+- `ctx.nonempty_list(T)` constructs the intersection
+  `ProperList(T) & ~EmptyList` (a proper list excluding `[]`). There is
+  no `AtomKind::NonemptyList`.
+
+This keeps `AtomKind` minimal and avoids special-cased equality / BDD
+ordering rules for sugar constructors. The lattice canonicalises both
+shapes consistently, so identity / hashing / subtype queries work
+without per-sugar-variant code.
+
+**The implication for boundary consumers (e.g. diarizer-types).** Code
+that projects a `rizer_types::Type` back to a flat representation
+like `PrimedType` must recognise these two specific structural shapes
+and map them back to their named sugar form (e.g.
+`PrimedType::Boolean`, `PrimedType::NonemptyList(T)`) -- otherwise
+those shapes degrade to `Union(...)` or `Other` at the boundary, losing
+fidelity.
+
+**Stability contract.** Changing the canonical encoding (e.g. adding a
+leaf `AtomKind::Boolean` or `AtomKind::NonemptyList`) is a **breaking
+change for boundary consumers**. The recognisers in
+`diarizer-types::bridge::project_to_primed` depend on the exact shape
+the lattice produces today. Any future change to `ctx.boolean()` /
+`ctx.nonempty_list()` must announce the canonicalisation change
+explicitly and audit downstream recognisers. The periodic-audit
+checklist (`docs/process/periodic-audit.md`, when present) should
+include "bridge recognisers still fire after rizer-types ctx-method
+changes" as a sweep item.
