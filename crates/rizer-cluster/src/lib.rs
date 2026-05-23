@@ -192,7 +192,7 @@ impl<'a, A: Adapter> Session<'a, A> {
                 Status::Ready(reply) => {
                     // Check for {badrpc, Reason} before handing to the parser.
                     if let Some(reason) = parsers::is_badrpc(&reply) {
-                        return Err(SessionError::BadRpc(reason));
+                        return Err(SessionError::BadRpc(reason.clone()));
                     }
                     return parser
                         .parse(reply)
@@ -624,7 +624,7 @@ impl<'a, A: Adapter> Session<'a, A> {
                     // `{badrpc, _}` tuple falls through to the default arm
                     // and surfaces as `BadReply { UnexpectedShape }`.
                     if let Some(reason) = parsers::is_badrpc(&reply) {
-                        return Err(SessionError::BadRpc(reason));
+                        return Err(SessionError::BadRpc(reason.clone()));
                     }
                     match reply {
                         // `non_existing` atom: module not on peer.
@@ -708,7 +708,7 @@ impl<'a, A: Adapter> Session<'a, A> {
             match self.rpc.poll(id) {
                 Status::Ready(reply) => {
                     if let Some(reason) = parsers::is_badrpc(&reply) {
-                        return Err(SessionError::BadRpc(reason));
+                        return Err(SessionError::BadRpc(reason.clone()));
                     }
                     return parse(reply, label).map_err(|reason| SessionError::BadReply { reason });
                 }

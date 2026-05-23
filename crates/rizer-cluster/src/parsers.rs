@@ -183,21 +183,11 @@ pub(crate) fn expect_list<'a>(
 
 /// Check if a reply term is `{badrpc, Reason}` and extract the reason.
 ///
-/// Returns `Some(reason_term)` if the shape matches, `None` otherwise.
-pub(crate) fn is_badrpc(t: &Term) -> Option<Term> {
-    let Term::Tuple(elems) = t else {
-        return None;
-    };
-    if elems.len() != 2 {
-        return None;
-    }
-    let Term::Atom(tag) = &elems[0] else {
-        return None;
-    };
-    if tag.as_str() != "badrpc" {
-        return None;
-    }
-    Some(elems[1].clone())
+/// Returns `Some(&reason_term)` if the shape matches, `None` otherwise.
+///
+/// Delegates to the canonical implementation in `rizer_rpc::is_badrpc`.
+pub(crate) fn is_badrpc(t: &Term) -> Option<&Term> {
+    rizer_rpc::is_badrpc(t)
 }
 
 // ---------------------------------------------------------------------------
@@ -231,7 +221,7 @@ mod tests {
             Term::Atom(atom("nodedown")),
         ]);
         let reason = is_badrpc(&t).expect("badrpc tuple should match");
-        assert!(matches!(reason, Term::Atom(ref a) if a.as_str() == "nodedown"));
+        assert!(matches!(reason, Term::Atom(a) if a.as_str() == "nodedown"));
     }
 
     #[test]
@@ -240,7 +230,7 @@ mod tests {
         let inner = Term::Tuple(vec![Term::Atom(atom("EXIT")), Term::Atom(atom("normal"))]);
         let t = Term::Tuple(vec![Term::Atom(atom("badrpc")), inner.clone()]);
         let reason = is_badrpc(&t).expect("badrpc with tuple reason should match");
-        assert_eq!(reason, inner);
+        assert_eq!(reason, &inner);
     }
 
     #[test]
