@@ -169,3 +169,57 @@ fn distinct_user_type_refs_resolve_through_body_table() {
          resolve through the body table, not be pre-disjoint at the atom level"
     );
 }
+
+// ---- Targeted: UserType `mk_branch` reductions don't pre-empt body table ---
+//
+// Tighter sentinel for the regression fixed in ee3d50e: the new
+// redundant-positive-atom reduction in mk_branch (9424b67) calls
+// positive_chain_disjoint_from_atom, which consumes atom_implies_pos.
+// When two distinct UserType atoms were treated as `Some(false)`
+// (disjoint), the reduction wrongly dropped a `~UserType(B)` guard
+// from `UserType(A) AND ~UserType(B)`, collapsing the BDD to True.
+// The body-table substitution path then read back the wrong shape and
+// the integration-level subtype query in the sibling test above failed.
+//
+// This test builds the exact lattice-level shape the reduction
+// inspects, without going through is_subtype or body resolution. The
+// constructed BDD must NOT collapse to True; the two UserType atoms
+// must remain independent at the atom level.
+
+#[test]
+fn distinct_user_type_atoms_are_not_disjoint_in_lattice() {
+    let ctx = TypeCtx::new();
+
+    let r_a = rizer_symbols::TypeRef::new(
+        rizer_symbols::ModuleRef::Erlang("mod_a".parse().unwrap()),
+        "t".parse().unwrap(),
+        0,
+    );
+    let r_b = rizer_symbols::TypeRef::new(
+        rizer_symbols::ModuleRef::Erlang("mod_b".parse().unwrap()),
+        "t".parse().unwrap(),
+        0,
+    );
+    let a = ctx.user_type(r_a, vec![]);
+    let b = ctx.user_type(r_b, vec![]);
+
+    // a AND NOT b: without body-table substitution, the lattice cannot
+    // prove this is empty (the two user-types could alias). The result
+    // must not collapse to `none()` (False) -- which is what the bug
+    // would have produced via the wrong `Some(false)` reduction path.
+    let not_b = ops::negate(&ctx, b);
+    let inter = ops::inf(&ctx, a, not_b);
+    assert_ne!(
+        inter,
+        ctx.none(),
+        "(UserType(A) & ~UserType(B)) must not collapse to none() at the \
+         atom level when A != B; bodies could alias"
+    );
+
+    // Symmetric: a AND b also must not collapse to none() (or any() --
+    // they could alias, or be disjoint; the lattice cannot decide).
+    let inter2 = ops::inf(&ctx, a, b);
+    // No assertion on inter2's exact value -- the contract is just that
+    // it remains an open question for the leaf machinery to decide.
+    let _ = inter2;
+}

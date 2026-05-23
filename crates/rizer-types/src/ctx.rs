@@ -137,8 +137,19 @@ impl TypeCtx {
     }
 
     /// [`fork`](Self::fork) with explicit widening override.
+    ///
+    /// When the override differs from the template's widening, the
+    /// inherited apply memo-tables (`computed_bin` / `computed_not`)
+    /// are flushed. Otherwise a template that recorded a conservative
+    /// `any()` fallback under its own (tighter) cap would leak that
+    /// fallback into a fork with looser caps, silently denying the
+    /// looser fork the chance to recompute precisely.
     pub fn fork_with_widening(&self, widening: WideningParams) -> Self {
         let mut forked = self.fork();
+        if widening != forked.widening {
+            forked.computed_bin.borrow_mut().clear();
+            forked.computed_not.borrow_mut().clear();
+        }
         forked.widening = widening;
         forked
     }

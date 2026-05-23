@@ -324,41 +324,53 @@ fn fork_preserves_arena_identity_for_template_types() {
 
 #[test]
 fn fork_arena_grows_independently() {
+    use rizer_symbols::{ModuleRef, TypeRef};
+
     let template = TypeCtx::new();
-    let _ = template.integer();
-    let template_arena_size_before = {
-        // Sanity: a fresh ctx has nodes [False, True], so once we
-        // intern integer() the arena has more entries. The exact count
-        // isn't load-bearing; what matters is that template and fork
-        // diverge under independent mints.
-        let fresh = TypeCtx::new();
-        fresh.integer();
-        // template.integer() was idempotent; arena sizes equal.
-        let _ = fresh.atom_lit(atom("template-only"));
-        // Don't actually compare across ctxs by node-count; just
-        // confirm fork doesn't share the arena Vec by aliasing.
-        0
-    };
-    let _ = template_arena_size_before;
+    let int = template.integer();
 
     let forked = template.fork();
-    let fork_only = forked.atom_lit(atom("fork-only"));
-    // The newly-minted Type is valid in the fork.
-    assert!(matches!(
-        forked.kind(fork_only),
-        rizer_types::TypeKind::Atom(_)
-    ));
 
-    // The template did NOT learn the fork's mint. Re-minting the same
-    // atom literal in the template gets a fresh index because the
-    // template's arena was untouched.
-    let template_only = template.atom_lit(atom("fork-only"));
-    // Note: depending on hash ordering the indices could even be
-    // equal numerically across the two ctxs; the contract is *per-
-    // ctx*, not cross-ctx. The thing we assert is that operating in
-    // the template did not panic from "this index belongs to the
-    // fork's arena."
-    let _ = template_only;
+    // Register a user-type body in the fork only. The body table is
+    // observable across forks via `resolve_user_type_body`; the
+    // template must not see the fork's registration.
+    let r = TypeRef::new(
+        ModuleRef::Erlang("forked_only".parse().unwrap()),
+        "t".parse().unwrap(),
+        0,
+    );
+    forked.define_body(&r, 0, int);
+
+    assert_eq!(
+        forked.resolve_user_type_body(&r, 0),
+        Some(int),
+        "fork sees its own body registration"
+    );
+    assert_eq!(
+        template.resolve_user_type_body(&r, 0),
+        None,
+        "template must not see body registrations made in the fork"
+    );
+
+    // Symmetric: template-only registrations made AFTER the fork
+    // must not leak back into the fork. (Mints before the fork are
+    // shared via the cloned arena -- that's the fork contract.)
+    let r2 = TypeRef::new(
+        ModuleRef::Erlang("template_only_late".parse().unwrap()),
+        "t".parse().unwrap(),
+        0,
+    );
+    template.define_body(&r2, 0, int);
+    assert_eq!(
+        template.resolve_user_type_body(&r2, 0),
+        Some(int),
+        "template sees its own late registration"
+    );
+    assert_eq!(
+        forked.resolve_user_type_body(&r2, 0),
+        None,
+        "fork must not see template registrations made after the fork"
+    );
 }
 
 #[test]
