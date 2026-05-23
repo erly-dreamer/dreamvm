@@ -126,6 +126,12 @@ fn pre_purge_for_module(appup: &Appup, module_atom: &Atom) -> Option<PurgeKind> 
                 Instruction::LoadModule(l) if &l.module == module_atom => {
                     return Some(l.pre_purge);
                 }
+                Instruction::Load(l) if &l.module == module_atom => {
+                    return Some(l.pre_purge);
+                }
+                Instruction::Remove(r) if &r.module == module_atom => {
+                    return Some(r.pre_purge);
+                }
                 _ => {}
             }
         }
@@ -136,8 +142,9 @@ fn pre_purge_for_module(appup: &Appup, module_atom: &Atom) -> Option<PurgeKind> 
 #[cfg(test)]
 mod tests {
     use rizer_appup::{
-        Appup, Change, Instruction, LoadModuleInstruction, ModType, PurgeKind, SuspendTimeout,
-        UpdateInstruction, Version, VersionMatch, VersionedInstructions,
+        Appup, Change, Instruction, LoadLowInstruction, LoadModuleInstruction, ModType, PurgeKind,
+        RemoveLowInstruction, SuspendTimeout, UpdateInstruction, Version, VersionMatch,
+        VersionedInstructions,
     };
     use rizer_symbols::Atom;
 
@@ -206,6 +213,48 @@ mod tests {
             pre_purge_for_module(&appup, &atom("my_mod")),
             Some(PurgeKind::SoftPurge),
             "downgrade sequences must be searched"
+        );
+    }
+
+    #[test]
+    fn pre_purge_found_in_load_low_level_instruction() {
+        // OTP's release_handler_1.erl:164-173 check_old_processes/2 matches
+        // both {load, {Mod, PPM, _}} and {update, ...} for the pre-purge
+        // check, so the low-level Load instruction must be searched too.
+        let appup = Appup {
+            current_vsn: Version("2.0.0".to_string()),
+            upgrades: vec![make_vi(vec![Instruction::Load(LoadLowInstruction {
+                module: atom("my_mod"),
+                pre_purge: PurgeKind::SoftPurge,
+                post_purge: PurgeKind::BrutalPurge,
+            })])],
+            downgrades: vec![],
+        };
+        assert_eq!(
+            pre_purge_for_module(&appup, &atom("my_mod")),
+            Some(PurgeKind::SoftPurge),
+            "low-level Load instructions carry pre_purge and must be matched"
+        );
+    }
+
+    #[test]
+    fn pre_purge_found_in_remove_low_level_instruction() {
+        // OTP's release_handler_1.erl:164-173 also matches
+        // {remove, {Mod, PPM, _}}; rizer's Instruction::Remove carries
+        // pre_purge and must be searched.
+        let appup = Appup {
+            current_vsn: Version("2.0.0".to_string()),
+            upgrades: vec![make_vi(vec![Instruction::Remove(RemoveLowInstruction {
+                module: atom("my_mod"),
+                pre_purge: PurgeKind::SoftPurge,
+                post_purge: PurgeKind::BrutalPurge,
+            })])],
+            downgrades: vec![],
+        };
+        assert_eq!(
+            pre_purge_for_module(&appup, &atom("my_mod")),
+            Some(PurgeKind::SoftPurge),
+            "low-level Remove instructions carry pre_purge and must be matched"
         );
     }
 

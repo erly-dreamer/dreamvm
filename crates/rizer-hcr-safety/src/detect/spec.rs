@@ -32,9 +32,9 @@ pub(crate) fn check(spec_diff: &SpecDiff) -> Vec<Finding> {
                         function: fref.clone(),
                     },
                     message: format!(
-                        "{fref}: parameter spec narrowed; callers passing \
-                         values now outside the spec will receive \
-                         function-clause errors after the upgrade"
+                        "{fref}: parameter spec narrowed; callers relying on \
+                         the broader old contract may fail if the \
+                         implementation's pattern matching also narrowed"
                     ),
                 });
             }
@@ -109,6 +109,36 @@ mod tests {
             optional_callbacks: OptionalCallbacksDiff::default(),
             exported_types: ExportedTypesDiff::default(),
         }
+    }
+
+    #[test]
+    fn spec_parameter_narrowed_message_attributes_failure_to_pattern_matching() {
+        // BEAM has no runtime spec enforcement: specs live in the Dbgi
+        // chunk, consumed at compile time by Dialyzer, never by the
+        // emulator's dispatch path. The user-facing risk of a narrowed
+        // parameter spec is therefore that the implementation's pattern
+        // matching narrowed in parallel; the message must attribute the
+        // failure to pattern matching, not to spec enforcement.
+        let fr = fref("my_module", "f", 1);
+        let sd = make_spec_diff(vec![(fr.clone(), FunctionSpecDiff::ParameterNarrowed)]);
+        let findings = check(&sd);
+        let found = findings
+            .iter()
+            .find(|f| {
+                matches!(&f.kind, FindingKind::SpecParameterNarrowed { function } if function == &fr)
+            })
+            .expect("SpecParameterNarrowed must fire on ParameterNarrowed");
+        assert!(
+            found.message.contains("pattern"),
+            "message must attribute the failure to pattern matching; got: {}",
+            found.message
+        );
+        assert!(
+            !found.message.contains("function-clause errors"),
+            "message must not attribute the failure to spec-enforced \
+             function-clause errors; got: {}",
+            found.message
+        );
     }
 
     #[test]

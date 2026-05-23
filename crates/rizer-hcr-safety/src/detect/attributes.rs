@@ -44,8 +44,9 @@ pub(crate) fn check_vsn(
             severity: Severity::Risky,
             kind: FindingKind::UnchangedVsnWithDiff,
             message: "the `-vsn` attribute did not change despite other observable \
-                      differences in the module; OTP's release_handler uses `-vsn` \
-                      to sequence upgrades and may skip this module"
+                      differences in the module; OTP's release_handler passes `-vsn` \
+                      as the `OldVsn` argument to `code_change/3`, so an unchanged \
+                      vsn may cause `code_change` to misidentify the state version"
                 .to_string(),
         })
     } else {
@@ -199,5 +200,44 @@ mod tests {
             found.kind
         );
         assert_eq!(found.severity, Severity::Risky);
+    }
+
+    #[test]
+    fn unchanged_vsn_message_attributes_failure_to_code_change_oldvsn() {
+        // OTP's release_handler records {Mod, OldVsn, NewVsn} in add_vsns/3
+        // (release_handler_1.erl:752-762) and passes OldVsn as the first
+        // argument to code_change/3 (release_handler_1.erl:411-431). The
+        // message must attribute the risk to that OldVsn argument, not to
+        // an imagined release_handler "sequencing" or "skip" behaviour.
+        let mut attrs = AttributesDiff::default();
+        attrs
+            .added
+            .insert(atom("author"), vec![Term::Atom(atom("me"))]);
+
+        let module_diff = empty_module_diff();
+        let found =
+            check_vsn(&attrs, &module_diff).expect("UnchangedVsnWithDiff must fire on this input");
+        assert!(
+            found.message.contains("OldVsn"),
+            "message must reference the OldVsn argument; got: {}",
+            found.message
+        );
+        assert!(
+            found.message.contains("code_change"),
+            "message must reference code_change; got: {}",
+            found.message
+        );
+        assert!(
+            !found.message.contains("sequence"),
+            "message must not claim release_handler `sequences` upgrades \
+             via -vsn; got: {}",
+            found.message
+        );
+        assert!(
+            !found.message.contains("skip"),
+            "message must not claim release_handler may `skip` modules \
+             with unchanged vsn; got: {}",
+            found.message
+        );
     }
 }

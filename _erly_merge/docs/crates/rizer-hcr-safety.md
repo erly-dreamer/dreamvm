@@ -385,9 +385,11 @@ pub enum FindingKind {
 
     /// The `-vsn` attribute didn't change between old and new
     /// despite other observable changes in the module. OTP's
-    /// release-handling discipline expects each module change
-    /// to bump `-vsn` so the release_handler can sequence the
-    /// upgrade correctly.
+    /// `release_handler` records `{Mod, OldVsn, NewVsn}` and
+    /// passes `OldVsn` as the first argument to `code_change/3`
+    /// when running an upgrade; an unchanged vsn across a real
+    /// module change may cause `code_change` to misidentify the
+    /// state version it is migrating from.
     UnchangedVsnWithDiff,
 
     /// Compile-options or OTP-release changed between sides.

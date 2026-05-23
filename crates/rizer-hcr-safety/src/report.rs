@@ -168,8 +168,12 @@ pub enum FindingKind {
 
     // ----- Spec / signature changes ----------------------------------------
     /// A function's parameter spec narrowed (the new spec accepts strictly
-    /// fewer values). Existing callers passing values in the now-rejected
-    /// set will receive function-clause errors after the upgrade.
+    /// fewer values). The BEAM emulator does not enforce specs at runtime
+    /// (specs live in the `Dbgi` chunk and are consumed at compile time by
+    /// Dialyzer); the operational risk is that callers relying on the
+    /// broader old contract may fail if the implementation's pattern
+    /// matching also narrowed, surfacing as `function_clause` from the
+    /// clause-head match rather than from spec enforcement.
     ///
     /// Per-parameter identification is deferred to the `rizer-types`
     /// integration; `rizer-spec-diff`'s `ParameterNarrowed` variant does
@@ -311,8 +315,11 @@ pub enum FindingKind {
 
     // ----- Attribute / compile-info ----------------------------------------
     /// The `-vsn` attribute didn't change despite other observable changes.
-    /// OTP's release-handling discipline expects each module change to bump
-    /// `-vsn` so the release_handler can sequence the upgrade correctly.
+    /// OTP's `release_handler` records `{Mod, OldVsn, NewVsn}` and passes
+    /// `OldVsn` as the first argument to `code_change/3` when running an
+    /// upgrade; an unchanged vsn across a real module change may cause
+    /// `code_change` to misidentify the state version it is migrating
+    /// from.
     UnchangedVsnWithDiff,
 
     /// Compile-options or OTP-release changed between the two sides.
