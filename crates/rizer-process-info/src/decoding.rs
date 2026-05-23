@@ -662,7 +662,10 @@ fn decode_garbage_collection(
                     Some(expect_nonneg_integer(v, Item::GarbageCollection, call)?);
             }
             "max_heap_size" => {
-                // OTP 28+ returns a map here; preserve as raw Term.
+                // max_heap_size is a map; preserve as raw Term to avoid duplicating
+                // the max-heap-size map schema here. `erl_bif_info.c:2072-2091`
+                // uses `erts_max_heap_size_map()` unconditionally for the GC
+                // proplist sub-key; all supported OTP versions return a map here.
                 gc.max_heap_size = Some(v.clone());
             }
             _ => {

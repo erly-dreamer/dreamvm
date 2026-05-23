@@ -58,7 +58,7 @@ pub enum Item {
     Reductions,
     /// `priority` -- `low | normal | high | max`.
     Priority,
-    /// `trace` -- `integer()` (internal trace flag bitmask).
+    /// `trace` -- `non_neg_integer()` (internal trace flag bitmask).
     Trace,
     /// `binary` -- `[{Id, Size, RefCount}]` (potentially expensive).
     Binary,
