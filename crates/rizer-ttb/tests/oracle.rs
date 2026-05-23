@@ -1,22 +1,18 @@
 //! Differential oracle (ADR 0008 / 0010) for rizer-ttb.
 //!
 //! The probe drives `ttb:format/1` against each fixture session
-//! directory with a sink-mode handler that records each event;
-//! oracle pins per-fixture (node_count, event_count,
-//! sorted-hex-of-events). We open the same directory with
-//! `rizer_ttb::open`, walk `read_merged`, render each event back
-//! to the equivalent `dbg`-trace term shape via
-//! [`event_to_dbg_term`], encode through
-//! `rizer_etf::encode_with_prefix`, and compare hex-for-hex.
+//! directory and records per-fixture counts. We open the same
+//! directory with `rizer_ttb::open`, walk `read_merged`, and
+//! compare node_count and event_count against the pinned oracle.
 //!
-//! v0.1 caveat: the merged-event tuple shape rizer-ttb produces
-//! is the raw `TraceEvent` from `rizer-trace-events`, not the
-//! `{trace, ...}` / `{trace_ts, ...}` tuple shape `ttb:format/1`
-//! emits. Rendering the typed event back to the OTP wire shape
-//! is what bridges them; the bridge lives in the test (it is a
-//! presentation concern, not a parsing one). When a consumer
-//! surfaces wanting the dbg-tuple shape directly, a public
-//! `event_to_term` accessor lands.
+//! The oracle currently pins structural counts only. Pinning the
+//! full rendered event hex requires a bridge from rizer-ttb's
+//! `TraceEvent` type to the `{trace, ...}` / `{trace_ts, ...}`
+//! tuple shape that `ttb:format/1` emits; building that mapping
+//! across all `TraceEventKind` variants is non-trivial and is
+//! deferred until a consumer surfaces wanting the dbg-tuple shape
+//! directly (see the "hex-comparison oracle upgrade" deferred
+//! entry in the scope doc).
 
 use std::fs;
 use std::path::PathBuf;
@@ -37,14 +33,6 @@ enum OracleEntry {
         fixture: String,
         node_count: u32,
         event_count: u32,
-        // `events_hex` is committed for forensic visibility; the
-        // assertion compares structural counts. Re-rendering the
-        // typed event back to the dbg-trace tuple shape that
-        // ttb:format/1 emits is a presentation-layer task we do
-        // not undertake at v0.1 (deferred per the scope doc's
-        // "format_handler projection" entry).
-        #[allow(dead_code)]
-        events_hex: Vec<String>,
     },
 }
 
@@ -68,7 +56,6 @@ fn oracle_matches_every_fixture() {
             fixture,
             node_count,
             event_count,
-            events_hex: _,
         } = entry;
         let path = fixtures_dir().join(fixture);
         let session = open(&path).unwrap_or_else(|e| panic!("opening {fixture}: {e}"));
