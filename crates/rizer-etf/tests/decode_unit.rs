@@ -178,6 +178,51 @@ fn float_ext_legacy_invalid() {
 }
 
 #[test]
+fn decode_legacy_float_rejects_nan() {
+    // FLOAT_EXT (tag 99) with "nan" in the 31-byte string field must be
+    // rejected with NonFiniteFloat. EtfFloat carries a finite-only
+    // invariant; OTP rejects non-finite values at sys_float.c:111 via
+    // erts_isfinite(*fp).
+    let s = b"nan";
+    let mut v = vec![99];
+    let mut padded = [0u8; 31];
+    padded[..s.len()].copy_from_slice(s);
+    v.extend_from_slice(&padded);
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)).unwrap_err(),
+        DecodeError::NonFiniteFloat
+    );
+}
+
+#[test]
+fn decode_legacy_float_rejects_positive_infinity() {
+    // FLOAT_EXT (tag 99) with "inf" must be rejected with NonFiniteFloat.
+    let s = b"inf";
+    let mut v = vec![99];
+    let mut padded = [0u8; 31];
+    padded[..s.len()].copy_from_slice(s);
+    v.extend_from_slice(&padded);
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)).unwrap_err(),
+        DecodeError::NonFiniteFloat
+    );
+}
+
+#[test]
+fn decode_legacy_float_rejects_negative_infinity() {
+    // FLOAT_EXT (tag 99) with "-inf" must be rejected with NonFiniteFloat.
+    let s = b"-inf";
+    let mut v = vec![99];
+    let mut padded = [0u8; 31];
+    padded[..s.len()].copy_from_slice(s);
+    v.extend_from_slice(&padded);
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)).unwrap_err(),
+        DecodeError::NonFiniteFloat
+    );
+}
+
+#[test]
 fn atom_utf8_ext() {
     // tag 118, 2-byte length, UTF-8 bytes
     let name = "hello";

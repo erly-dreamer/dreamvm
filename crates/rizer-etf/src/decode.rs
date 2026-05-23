@@ -438,6 +438,9 @@ impl<'a, 'b> Decoder<'a, 'b> {
             .trim()
             .parse()
             .map_err(|_| DecodeError::InvalidLegacyFloat)?;
+        if !f.is_finite() {
+            return Err(DecodeError::NonFiniteFloat);
+        }
         Ok(Term::Float(EtfFloat(f)))
     }
 
