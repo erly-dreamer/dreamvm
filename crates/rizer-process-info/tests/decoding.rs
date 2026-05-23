@@ -121,6 +121,21 @@ fn current_function_wrong_arity_tuple_is_decode_error() {
     ));
 }
 
+#[test]
+fn current_function_undefined_decodes_as_none() {
+    // OTP returns `{current_function, undefined}` when `rp->current == NULL`
+    // (`erl_bif_info.c:2348-2383`). The field is already `Option<Mfa>`;
+    // `undefined` should decode as `None`, not as a `DecodeItem` error.
+    // `erlang.erl:8395-8396`: `{current_function, {Module, Function, Arity} | undefined}`.
+    let reply = proplist_reply("current_function", atom_term("undefined"));
+    let info = query_one(Item::CurrentFunction, reply).unwrap();
+    assert!(
+        info.current_function.is_none(),
+        "current_function should be None for undefined sentinel, got {:?}",
+        info.current_function
+    );
+}
+
 // ---------------------------------------------------------------------------
 // initial_call
 // ---------------------------------------------------------------------------
@@ -1164,6 +1179,22 @@ fn current_location_bad_shape() {
             ..
         }
     ));
+}
+
+#[test]
+fn current_location_undefined_decodes_as_none() {
+    // Same code path as `current_function`: `erl_bif_info.c:2348-2383` emits
+    // `undefined` when `rp->current == NULL`; `ERTS_PI_IX_CURRENT_LOCATION`
+    // calls the same C function with `full_info=1` (`:1640-1643`).
+    // `erlang.erl:8395-8396` types `current_function` as `{M, F, A} | undefined`;
+    // `current_location` shares the same pattern.
+    let reply = proplist_reply("current_location", atom_term("undefined"));
+    let info = query_one(Item::CurrentLocation, reply).unwrap();
+    assert!(
+        info.current_location.is_none(),
+        "current_location should be None for undefined sentinel, got {:?}",
+        info.current_location
+    );
 }
 
 // ---------------------------------------------------------------------------
