@@ -255,7 +255,7 @@ fn decode_charlist_filename(elem: Term, call: &'static str) -> Result<String, Fi
 
 /// Decode the `#file_info{}` record tuple.
 ///
-/// Wire shape (15 elements):
+/// Wire shape (14 elements):
 /// `{file_info, Size, Type, Access, Atime, Mtime, Ctime, Mode, Links,
 ///  MajorDevice, MinorDevice, Inode, Uid, Gid}`.
 ///

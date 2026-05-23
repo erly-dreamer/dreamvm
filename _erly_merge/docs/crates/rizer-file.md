@@ -266,14 +266,18 @@ caller knows their timezone; baking in a broken conversion is not.
   format at encode time and match at decode time). Deferred to a
   follow-up; the one-argument form with local calendar time covers all
   v0.1 tool-builder use cases.
-- **`+fnu` / `+fnui` binary filename mode for `list_dir`.** When OTP is
-  started with `+fnu` or `+fnui`, `list_dir/1` returns filenames as
-  binaries rather than charlists for paths containing non-UTF8 bytes.
-  Supporting this requires runtime detection of the OTP flag or a
-  caller-supplied hint, plus a separate decoder path that does not
-  assume charlist. Real deployment tooling on non-UTF8 filesystems needs
-  this; deferred until the encoder / decoder pair and flag-detection
-  strategy are designed.
+- **`file:list_dir_all/1`.** Separate BIF whose reply mixes `string`
+  and `binary` filename entries (the `filename_all()` shape) so callers
+  see every directory entry even when bytes are not valid under the
+  current filename encoding. This is a distinct encoder / decoder pair
+  from `list_dir/1` (different reply shape, mixed-element list).
+  Deferred as a separate scoping call; `list_dir/1` itself never
+  returns binaries -- per `file.erl`, "the functions `list_dir/1` and
+  `read_link/1` never return raw filenames," and under the default
+  `+fnue` flag the decoder already surfaces unconvertible entries as
+  `{error, {no_translation, Binary}}`. The `+fnui` (silently drop) and
+  `+fnuw` (warn and drop) flags change server-side behaviour for
+  unconvertible entries and need no client-side decoder change.
 - **Differential oracle against OTP.** ADR 0008 mandates differential
   testing for format / protocol crates. `rizer-file` is a BIF wrapper:
   the reply shapes are documented in the OTP source, tests drive
