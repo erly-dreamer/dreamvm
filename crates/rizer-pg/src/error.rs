@@ -23,8 +23,22 @@ pub(crate) use rizer_etf::describe_term;
 /// live in `rizer_pg_live::PgLiveError`, which wraps this type.
 #[derive(Debug, thiserror::Error)]
 pub enum PgError {
-    /// RPC reply was an unexpected shape (e.g. `{badrpc, {EXIT, _}}` from
-    /// an unknown scope on older OTP, or a malformed envelope).
+    /// RPC reply was an unexpected shape. The two real-world triggers are:
+    ///
+    /// 1. **`which_groups` against an unknown scope.** `pg:which_groups/1`
+    ///    (`pg.erl` lines 411-413) has **no `try`/`catch`** around its
+    ///    `ets:match` call, so an unknown scope lets the ETS `badarg`
+    ///    propagate; the rex worker exits and the reply arrives as
+    ///    `{badrpc, {'EXIT', {badarg, _}}}`. This is the current,
+    ///    permanent OTP-23-through-29 behaviour -- the pg scope
+    ///    gen_server is not involved and does not crash. The sibling
+    ///    queries `get_members/2` and `get_local_members/2` (`pg.erl`
+    ///    lines 369-375 and 391-398) **do** catch `error:badarg` and
+    ///    return `[]`, so they never produce this variant for an unknown
+    ///    scope.
+    /// 2. **Malformed envelope.** A reply term that is not a list at
+    ///    all -- e.g. a bare atom or tuple where the wire shape demands
+    ///    `[Term]` or `[pid()]`.
     #[error("unexpected reply to {call}: {term:?}")]
     UnexpectedReply {
         /// The remote call whose reply was malformed.

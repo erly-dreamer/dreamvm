@@ -162,16 +162,31 @@ so the encode path cannot fail.
    multi-node transient-empty behaviour is predicted from
    the OTP source; not exercised in single-node CI, which
    cannot create the cross-node timing condition.)*
-3. **Unknown scope / empty table -> `Ok(vec![])`.**
-   `get_members` and `get_local_members` catch the ETS
-   `badarg` server-side and reply `[]` even when the scope
-   table does not exist (per `pg.erl` lines 369-375). The
-   decoder treats an empty list as a valid empty reply, not an
-   error.
-4. **Group terms preserved verbatim.** `parse_which_groups_reply`
+3. **Unknown scope / empty table -> `Ok(vec![])` for
+   `get_members` and `get_local_members`.** Both functions
+   catch the ETS `badarg` server-side and reply `[]` even when
+   the scope table does not exist (`pg.erl` lines 369-375 and
+   391-398, each wrapping `ets:lookup_element` in
+   `try ... catch error:badarg -> []`). The decoder treats an
+   empty list as a valid empty reply, not an error.
+4. **Unknown scope for `which_groups` -> `Err(UnexpectedReply)`.**
+   `pg:which_groups/1` (`pg.erl` lines 411-413) is the odd
+   sibling: it calls `ets:match` with **no `try`/`catch`**
+   around it, so an unknown scope lets the ETS `badarg`
+   propagate, the rex worker exits, and the reply arrives as
+   `{badrpc, {'EXIT', {badarg, _}}}`. The decoder surfaces that
+   as `Err(PgError::UnexpectedReply)` carrying the badrpc
+   tuple. This is the current, permanent OTP-23-through-29
+   behaviour -- the pg scope gen_server is not involved and
+   does not crash. The asymmetry with item 3 lives in OTP, not
+   in this codec; consumers that want a uniform "unknown scope
+   -> empty" view either pre-check the scope or treat
+   `UnexpectedReply` carrying a `badrpc / EXIT / badarg` tuple
+   as the same outcome at the call site.
+5. **Group terms preserved verbatim.** `parse_which_groups_reply`
    returns `Vec<Term>` without any normalisation -- atoms stay
    atoms, tuples stay tuples, etc.
-5. **Order is whatever OTP returns.** `pg.erl` documents both
+6. **Order is whatever OTP returns.** `pg.erl` documents both
    `which_groups` and `get_members` as returning processes /
    groups "in no specific order"; consumers that need a stable
    ordering sort at the call site.

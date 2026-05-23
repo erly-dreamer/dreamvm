@@ -25,11 +25,23 @@ use crate::error::{PgError, describe_term};
 /// (`pg.erl` lines 478-479), but the non-local update branch
 /// (`pg.erl` lines 518-526) does not, so transient empty-membership
 /// rows can appear in multi-node clusters. The decoder passes through
-/// whatever the ETS match yields without filtering. An unknown scope
-/// returns `[]`.
+/// whatever the ETS match yields without filtering.
 ///
-/// Returns `Ok(vec![])` for an empty list. Returns
-/// `Err(PgError::UnexpectedReply)` when the term is not a list at all.
+/// **Unknown scope is asymmetric with `get_members` / `get_local_members`.**
+/// `which_groups/1` (`pg.erl` lines 411-413) calls `ets:match` with **no
+/// `try`/`catch`** around it; an unknown scope therefore lets the ETS
+/// `badarg` escape, the rex worker exits, and the reply arrives as
+/// `{badrpc, {'EXIT', {badarg, _}}}`. This decoder surfaces that as
+/// `Err(PgError::UnexpectedReply)` -- it is **not** an empty-list reply.
+/// Contrast with `get_members/2` (lines 369-375) and
+/// `get_local_members/2` (lines 391-398), which both wrap their
+/// `ets:lookup_element` in `try`/`catch error:badarg -> []` and so
+/// return `[]` for an unknown scope. The asymmetry is in OTP itself,
+/// not in this codec.
+///
+/// Returns `Ok(vec![])` for an empty list (known scope, no groups).
+/// Returns `Err(PgError::UnexpectedReply)` when the term is not a list
+/// at all (including the unknown-scope `{badrpc, ...}` case above).
 ///
 /// Reference: `lib/kernel/src/pg.erl::which_groups/1` spec, lines 403-413.
 pub fn parse_which_groups_reply(term: Term, call: &'static str) -> Result<Vec<Term>, PgError> {
