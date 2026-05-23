@@ -177,7 +177,7 @@ fn parse_trace(
             SpawnDirection::Old,
         ),
         "exception_from" => parse_exception_from(pid, payload, timestamp, frame_index, term),
-        "exit" => parse_exit(pid, payload, timestamp, term),
+        "exit" => parse_exit(pid, payload, timestamp, frame_index, term),
         _ => Ok(FprofEvent::Unknown { term: term.clone() }),
     }
 }
@@ -369,7 +369,13 @@ fn parse_spawn(
     dir: SpawnDirection,
 ) -> Result<FprofEvent, FprofError> {
     if payload.len() != 2 {
-        return Ok(FprofEvent::Unknown { term: term.clone() });
+        return Err(FprofError::FrameShape {
+            frame_index,
+            detail: format!(
+                "spawn payload has {} elements, expected 2: {term:?}",
+                payload.len()
+            ),
+        });
     }
     let other = match &payload[0] {
         Term::Pid(p) => p.clone(),
@@ -409,7 +415,13 @@ fn parse_exception_from(
     // After stripping the outer trace_ts/Pid/tag and the trailing
     // timestamp, `payload` is [{M,F,A}, {Class, Value}].
     if payload.len() != 2 {
-        return Ok(FprofEvent::Unknown { term: term.clone() });
+        return Err(FprofError::FrameShape {
+            frame_index,
+            detail: format!(
+                "exception_from payload has {} elements, expected 2: {term:?}",
+                payload.len()
+            ),
+        });
     }
     let mfa = parse_mfa(&payload[0]).ok_or_else(|| FprofError::FieldShape {
         frame_index,
@@ -435,10 +447,17 @@ fn parse_exit(
     pid: Pid,
     payload: &[Term],
     timestamp: Timestamp,
+    frame_index: usize,
     term: &Term,
 ) -> Result<FprofEvent, FprofError> {
     if payload.len() != 1 {
-        return Ok(FprofEvent::Unknown { term: term.clone() });
+        return Err(FprofError::FrameShape {
+            frame_index,
+            detail: format!(
+                "exit payload has {} elements, expected 1: {term:?}",
+                payload.len()
+            ),
+        });
     }
     Ok(FprofEvent::Exit {
         pid,
@@ -1055,6 +1074,153 @@ mod tests {
                 other => panic!("expected StrictMonotonic, got {other:?}"),
             },
             other => panic!("expected Exit, got {other:?}"),
+        }
+    }
+
+    // ---------------------------------------------------------------
+    // Known-tag wrong-arity payloads must fail-fast with FrameShape,
+    // not silently surface as FprofEvent::Unknown. The `Unknown`
+    // variant is reserved for unknown *tag atoms* (atoms outside our
+    // enumeration); a known tag carrying a malformed payload is
+    // malformed input, not a forward-compat hatch. Aligned across
+    // parse_gc / parse_exit / parse_spawn / parse_exception_from
+    // (see fprof.erl:2345-2547).
+    // ---------------------------------------------------------------
+
+    #[test]
+    fn exit_wrong_arity_zero_errors() {
+        // {trace_ts, Pid, exit, TS} -- payload empty.
+        let term = Term::Tuple(vec![atom("trace_ts"), pid(), atom("exit"), ts()]);
+        let err = parse_event(term, 3).unwrap_err();
+        match err {
+            FprofError::FrameShape {
+                frame_index: 3,
+                detail,
+            } => assert!(
+                detail.starts_with("exit payload has 0 elements"),
+                "got detail: {detail}"
+            ),
+            other => panic!("expected FrameShape, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn exit_wrong_arity_two_errors() {
+        // {trace_ts, Pid, exit, normal, extra, TS} -- payload has 2.
+        let term = Term::Tuple(vec![
+            atom("trace_ts"),
+            pid(),
+            atom("exit"),
+            atom("normal"),
+            atom("extra"),
+            ts(),
+        ]);
+        let err = parse_event(term, 9).unwrap_err();
+        match err {
+            FprofError::FrameShape {
+                frame_index: 9,
+                detail,
+            } => assert!(
+                detail.starts_with("exit payload has 2 elements"),
+                "got detail: {detail}"
+            ),
+            other => panic!("expected FrameShape, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn spawn_wrong_arity_zero_errors() {
+        // {trace_ts, Pid, spawned, TS} -- payload empty.
+        let term = Term::Tuple(vec![atom("trace_ts"), pid(), atom("spawned"), ts()]);
+        let err = parse_event(term, 1).unwrap_err();
+        match err {
+            FprofError::FrameShape {
+                frame_index: 1,
+                detail,
+            } => assert!(
+                detail.starts_with("spawn payload has 0 elements"),
+                "got detail: {detail}"
+            ),
+            other => panic!("expected FrameShape, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn spawn_wrong_arity_three_errors() {
+        // payload has 3 instead of 2: {Parent, MFArgs, extra}.
+        let parent = Term::Pid(rizer_symbols::Pid::new(
+            Atom::from_utf8(b"node@host").expect("valid atom"),
+            7,
+            0,
+            1,
+        ));
+        let term = Term::Tuple(vec![
+            atom("trace_ts"),
+            pid(),
+            atom("spawned"),
+            parent,
+            mfa("m", "f", 0),
+            atom("extra"),
+            ts(),
+        ]);
+        let err = parse_event(term, 2).unwrap_err();
+        match err {
+            FprofError::FrameShape {
+                frame_index: 2,
+                detail,
+            } => assert!(
+                detail.starts_with("spawn payload has 3 elements"),
+                "got detail: {detail}"
+            ),
+            other => panic!("expected FrameShape, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn exception_from_wrong_arity_one_errors() {
+        // payload has 1 instead of 2: missing {Class, Value}.
+        let term = Term::Tuple(vec![
+            atom("trace_ts"),
+            pid(),
+            atom("exception_from"),
+            mfa("m", "f", 1),
+            ts(),
+        ]);
+        let err = parse_event(term, 4).unwrap_err();
+        match err {
+            FprofError::FrameShape {
+                frame_index: 4,
+                detail,
+            } => assert!(
+                detail.starts_with("exception_from payload has 1 elements"),
+                "got detail: {detail}"
+            ),
+            other => panic!("expected FrameShape, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn exception_from_wrong_arity_three_errors() {
+        // payload has 3 instead of 2.
+        let term = Term::Tuple(vec![
+            atom("trace_ts"),
+            pid(),
+            atom("exception_from"),
+            mfa("m", "f", 0),
+            Term::Tuple(vec![atom("error"), atom("badarg")]),
+            atom("extra"),
+            ts(),
+        ]);
+        let err = parse_event(term, 6).unwrap_err();
+        match err {
+            FprofError::FrameShape {
+                frame_index: 6,
+                detail,
+            } => assert!(
+                detail.starts_with("exception_from payload has 3 elements"),
+                "got detail: {detail}"
+            ),
+            other => panic!("expected FrameShape, got {other:?}"),
         }
     }
 

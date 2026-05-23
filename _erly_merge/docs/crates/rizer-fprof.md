@@ -247,11 +247,11 @@ pub enum FprofEvent {
 /// plus a [`GcKind`] tag for forward compatibility.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GcKind {
-    /// `gc_minor_start` / `gc_minor_end` (OTP >= 20).
+    /// `gc_minor_start` / `gc_minor_end` (OTP >= 19).
     Minor,
-    /// `gc_major_start` / `gc_major_end` (OTP >= 20).
+    /// `gc_major_start` / `gc_major_end` (OTP >= 19).
     Major,
-    /// `gc_start` / `gc_end` (OTP < 20, or non-generational
+    /// `gc_start` / `gc_end` (OTP < 19, or non-generational
     /// runtimes).
     Unspecified,
 }
