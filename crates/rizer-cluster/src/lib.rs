@@ -138,7 +138,12 @@ impl<'a, A: Adapter> Session<'a, A> {
     /// Sends `msg`, polls the adapter until the reply for `pending_id`
     /// arrives, then applies `parser` to decode the reply.
     ///
-    /// Internal method shared by all Session::* wrappers.
+    /// Internal method shared by all Session::* wrappers. Computes the
+    /// deadline from `timeout` and delegates to [`Self::drive_with_deadline`];
+    /// callers that need to share a deadline across multiple round trips
+    /// (e.g. `ets_first_keys` composing a companion probe with the actual
+    /// call) build the `Instant` themselves and call
+    /// [`Self::drive_with_deadline`] directly.
     fn drive<T>(
         &mut self,
         pending_id: PendingId,
@@ -146,9 +151,25 @@ impl<'a, A: Adapter> Session<'a, A> {
         parser: ReplyParser<T>,
         timeout: Duration,
     ) -> Result<T, SessionError<A::Error>> {
+        let deadline = Instant::now() + timeout;
+        self.drive_with_deadline(pending_id, msg, parser, deadline)
+    }
+
+    /// Drive one RPC round trip against the given absolute `deadline`.
+    ///
+    /// Identical to [`Self::drive`] but takes the deadline directly so a
+    /// caller composing multiple round trips can apply a single
+    /// caller-supplied budget across the whole sequence rather than each
+    /// step computing a fresh budget from a `Duration`.
+    fn drive_with_deadline<T>(
+        &mut self,
+        pending_id: PendingId,
+        msg: DistMessage,
+        parser: ReplyParser<T>,
+        deadline: Instant,
+    ) -> Result<T, SessionError<A::Error>> {
         self.adapter.send(msg).map_err(SessionError::Adapter)?;
 
-        let deadline = Instant::now() + timeout;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -450,10 +471,16 @@ impl<'a, A: Adapter> Session<'a, A> {
         max: usize,
         timeout: Duration,
     ) -> Result<Vec<rizer_etf::Term>, SessionError<A::Error>> {
-        self.probe_companion(companion_atom(), timeout)?;
+        // Share the caller's deadline across the probe + the actual call so
+        // the total wall-clock budget honours the caller's intent. Computing
+        // a fresh deadline per inner call lets the budget approach 2x what
+        // the caller passed in. OTP's `rpc:block_call/4` applies a single
+        // timeout to the whole operation.
+        let deadline = Instant::now() + timeout;
+        self.probe_companion(companion_atom(), deadline)?;
         let (id, msg, parser) =
             ets::first_keys(self.rpc, table, max).map_err(SessionError::Cluster)?;
-        self.drive(id, msg, parser, timeout)
+        self.drive_with_deadline(id, msg, parser, deadline)
     }
 
     // -------------------------------------------------------------------
@@ -539,10 +566,17 @@ impl<'a, A: Adapter> Session<'a, A> {
     /// Issues `code:which(module)` and returns `Ok(())` when the peer has the
     /// module loaded. Returns `Err(SessionError::Cluster(CompanionRequired))`
     /// when `code:which` replies `non_existing`.
+    ///
+    /// Takes an absolute `deadline` rather than a `Duration` so callers
+    /// composing a probe with a follow-up call (e.g. `ets_first_keys`) can
+    /// share the caller-supplied budget across both round trips. OTP's
+    /// `rpc:block_call/4` applies a single timeout to the entire operation;
+    /// computing a fresh deadline per inner call lets the wall-clock budget
+    /// approach 2x what the caller passed in.
     fn probe_companion(
         &mut self,
         module: rizer_symbols::Atom,
-        timeout: Duration,
+        deadline: Instant,
     ) -> Result<(), SessionError<A::Error>> {
         let code = known_atom("code");
         let which = known_atom("which");
@@ -553,7 +587,6 @@ impl<'a, A: Adapter> Session<'a, A> {
         let (id, msg) = self.rpc.call(code, which, args);
         self.adapter.send(msg).map_err(SessionError::Adapter)?;
 
-        let deadline = Instant::now() + timeout;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {

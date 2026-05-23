@@ -1700,4 +1700,119 @@ mod session_companion_tests {
             other => panic!("expected SessionError::BadRpc, got {other:?}"),
         }
     }
+
+    /// `ets_first_keys` runs two RPC round trips (companion probe + the
+    /// actual call). They must share the caller-supplied deadline; the
+    /// per-method deadlines used historically let the wall-clock budget
+    /// grow to ~2x what the caller passed in. This test installs an
+    /// adapter that pauses for ~half the caller's budget before delivering
+    /// the probe reply, then withholds the second reply forever; the
+    /// shared-deadline `ets_first_keys` must surface `Timeout` within a
+    /// total wall-clock close to the caller's budget (not 1.5x it).
+    #[test]
+    fn ets_first_keys_uses_shared_deadline() {
+        use rizer_erldist::{Adapter, DistEvent, DistMessage};
+        use rizer_etf::Term as ETerm;
+        use rizer_otp_harness::mock::extract_alias;
+        use rizer_symbols::{Pid as MPid, Ref as MRef};
+        use std::cell::RefCell;
+        use std::collections::VecDeque;
+        use std::rc::Rc;
+        use std::time::Instant;
+
+        /// Custom adapter: sleeps the per-reply delay before delivering
+        /// each reply, then withholds further replies. Mirrors
+        /// `MockAdapter`'s alias-reply synthesis but adds a per-reply
+        /// wall-clock pause so tests can exercise deadline accounting.
+        struct DelayingAdapter {
+            sent: Rc<RefCell<Vec<DistMessage>>>,
+            pending_alias: Option<(MRef, MPid)>,
+            replies: VecDeque<(Duration, ETerm)>,
+        }
+
+        #[derive(Debug)]
+        struct DelayingError(&'static str);
+        impl std::fmt::Display for DelayingError {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "delaying-adapter: {}", self.0)
+            }
+        }
+        impl std::error::Error for DelayingError {}
+
+        impl Adapter for DelayingAdapter {
+            type Error = DelayingError;
+
+            fn send(&mut self, msg: DistMessage) -> Result<(), Self::Error> {
+                if let Some(alias) = extract_alias(&msg) {
+                    self.pending_alias = Some(alias);
+                }
+                self.sent.borrow_mut().push(msg);
+                Ok(())
+            }
+
+            fn poll(&mut self, _timeout: Duration) -> Result<Vec<DistEvent>, Self::Error> {
+                let Some((delay, _)) = self.replies.front() else {
+                    return Ok(vec![]);
+                };
+                std::thread::sleep(*delay);
+                let (_, reply_term) = self.replies.pop_front().expect("front just observed");
+                let Some((alias_ref, from)) = self.pending_alias.take() else {
+                    return Ok(vec![]);
+                };
+                let tag = ETerm::List {
+                    elements: vec![ETerm::Atom(atom("alias"))],
+                    tail: Box::new(ETerm::Reference(alias_ref.clone())),
+                };
+                let message = ETerm::Tuple(vec![tag, reply_term]);
+                Ok(vec![DistEvent::Message(Box::new(DistMessage::AliasSend {
+                    from,
+                    alias: alias_ref,
+                    message,
+                    trace_token: None,
+                }))])
+            }
+        }
+
+        let total_timeout = Duration::from_millis(400);
+        let probe_delay = Duration::from_millis(200);
+        // probe_reply: charlist path. The second reply slot is intentionally
+        // absent so the ets call sees no reply and the deadline must fire.
+        let path = b"/lib/rizer_companion.beam";
+        let charlist_elems: Vec<Term> = path.iter().map(|&b| Term::SmallInteger(b)).collect();
+        let probe_reply = Term::List {
+            elements: charlist_elems,
+            tail: Box::new(Term::Nil),
+        };
+        let sent = Rc::new(RefCell::new(Vec::new()));
+        let mut adapter = DelayingAdapter {
+            sent: sent.clone(),
+            pending_alias: None,
+            replies: VecDeque::from(vec![(probe_delay, probe_reply)]),
+        };
+
+        let mut rpc = test_rpc();
+        let mut session = Session::new(&mut rpc, &mut adapter);
+        let table = EtsTableId::Name(atom("my_table"));
+
+        let started = Instant::now();
+        let result = session.ets_first_keys(table, 10, total_timeout);
+        let elapsed = started.elapsed();
+
+        assert!(
+            matches!(result, Err(SessionError::Timeout)),
+            "expected Timeout, got {result:?}"
+        );
+        // Shared deadline: elapsed approaches `total_timeout`. Two
+        // independent deadlines would push elapsed to ~total_timeout +
+        // probe_delay (a fresh budget on the ets call). Allow generous
+        // slack for poll-loop quanta but stay well below the two-budget
+        // floor.
+        let two_budget_floor = total_timeout + probe_delay; // ~600ms
+        let one_budget_ceiling = total_timeout + Duration::from_millis(150); // ~550ms
+        assert!(
+            elapsed < one_budget_ceiling,
+            "elapsed {elapsed:?} exceeds caller's one-budget ceiling {one_budget_ceiling:?}; \
+             two-budget floor was {two_budget_floor:?}"
+        );
+    }
 }
