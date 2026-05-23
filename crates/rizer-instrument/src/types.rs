@@ -19,9 +19,17 @@ pub struct Allocations {
 
 impl Allocations {
     /// Upper bound of histogram bucket 0, in bytes. Defaults to
-    /// 128 in OTP for `allocations/0`. Bucket `i` covers sizes in
-    /// `(histogram_start * 2^i, histogram_start * 2^(i+1)]`,
-    /// except the last bucket has no upper bound.
+    /// 128 in OTP for `allocations/0`. Bucket 0 covers sizes in
+    /// `[0, histogram_start)`. Bucket `i` (for `i >= 1`) covers
+    /// `[histogram_start * 2^(i-1), histogram_start * 2^i)`,
+    /// except the last bucket has no upper bound -- OTP's
+    /// `MIN(get_hist_slot(size / histogram_start), histogram_width - 1)`
+    /// clamp folds the tail in.
+    ///
+    /// Worked example matching `instrument.erl`'s
+    /// `{0, 40, 78, 2, 2, ...}` (default `histogram_start = 128`):
+    /// bucket 1 covers `[128, 256)`, bucket 2 covers `[256, 512)`,
+    /// bucket 3 covers `[512, 1024)`, and so on.
     pub fn histogram_start(&self) -> u64 {
         self.histogram_start
     }
@@ -59,10 +67,13 @@ pub struct TypeHistogram {
     /// set: new types appear in nearly every OTP minor release.
     /// Preserved as [`Atom`] rather than a closed enum.
     pub block_type: Atom,
-    /// `histogram_width` non-negative bucket counts. Bucket
-    /// `i` contains blocks whose size is in
-    /// `(histogram_start * 2^i, histogram_start * 2^(i+1)]`,
-    /// except the last bucket has no upper bound.
+    /// `histogram_width` non-negative bucket counts. Bucket 0
+    /// holds blocks with size in `[0, histogram_start)`; bucket
+    /// `i` (for `i >= 1`) holds blocks with size in
+    /// `[histogram_start * 2^(i-1), histogram_start * 2^i)`,
+    /// except the last bucket has no upper bound (OTP clamps
+    /// `get_hist_slot(size / histogram_start)` to
+    /// `histogram_width - 1`).
     pub buckets: Vec<u64>,
 }
 
