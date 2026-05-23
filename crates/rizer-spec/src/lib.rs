@@ -29,8 +29,8 @@ mod types;
 pub use error::SpecError;
 pub use inhabitance::ill_founded_types;
 pub use print::{
-    print_callback, print_function_type, print_spec, print_spec_db, print_type_decl,
-    print_type_expr,
+    print_callback, print_function_type, print_spec, print_spec_db, print_spec_in_module,
+    print_type_decl, print_type_expr,
 };
 pub use types::{Callback, Spec, SpecDb, TypeDecl, TypeDeclKind};
 

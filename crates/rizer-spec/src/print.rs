@@ -26,7 +26,7 @@
 use rizer_erl_ast::{
     Anno, Form, FunctionType, SpecTarget, TypeExpr, TypeKind, TypeVar, print_form,
 };
-use rizer_symbols::Atom;
+use rizer_symbols::{Atom, ModuleRef};
 
 use crate::types::{Callback, Spec, SpecDb, TypeDecl, TypeDeclKind};
 
@@ -64,7 +64,7 @@ pub fn print_spec_db(db: &SpecDb) -> String {
     }
 
     for spec in db.specs.values() {
-        out.push_str(&print_spec(spec));
+        out.push_str(&print_spec_in_module(spec, &db.module));
     }
 
     for cb in db.callbacks.values() {
@@ -88,9 +88,48 @@ pub fn print_spec_db(db: &SpecDb) -> String {
 }
 
 /// Pretty-print a single [`Spec`]. Output ends in `.\n`.
+///
+/// This standalone entry point has no notion of a "home module," so it
+/// always emits the local form (`-spec Name(...) -> ...`) and ignores
+/// `spec.function.module()`. Callers that know which module owns the
+/// declaration -- e.g. when rendering an entire [`SpecDb`] -- should
+/// use [`print_spec_in_module`] so a spec for a function in another
+/// module renders as the module-qualified `-spec M:F(...) -> ...` form.
 pub fn print_spec(spec: &Spec) -> String {
     print_form(&Form::Spec {
         target: SpecTarget::Local,
+        name: spec.function.name().clone(),
+        arity: u32::from(spec.function.arity()),
+        clauses: spec.clauses.clone(),
+        anno: spec.anno.clone(),
+    })
+}
+
+/// Pretty-print a single [`Spec`] given the home module the declaration
+/// is being rendered into.
+///
+/// If `spec.function.module() == home`, this emits the local form
+/// (`-spec Name(...) -> ...`); otherwise it emits the module-qualified
+/// remote form (`-spec Module:Name(...) -> ...`). Output ends in `.\n`.
+///
+/// `home` is expected to be a `ModuleRef::Erlang(_)` -- rizer-spec only
+/// renders Erlang source. Non-Erlang variants fall through to the local
+/// form (no qualifier prefix); the surrounding `SpecDb` invariant
+/// (`SpecDb::module` is `ModuleRef::Erlang`) keeps that branch unreached
+/// in practice.
+pub fn print_spec_in_module(spec: &Spec, home: &ModuleRef) -> String {
+    let target = if spec.function.module() == home {
+        SpecTarget::Local
+    } else {
+        match spec.function.module() {
+            ModuleRef::Erlang(atom) => SpecTarget::Remote {
+                module: atom.clone(),
+            },
+            _ => SpecTarget::Local,
+        }
+    };
+    print_form(&Form::Spec {
+        target,
         name: spec.function.name().clone(),
         arity: u32::from(spec.function.arity()),
         clauses: spec.clauses.clone(),
@@ -500,6 +539,136 @@ mod tests {
         assert!(
             !out.contains("-optional_callbacks"),
             "expected no -optional_callbacks section"
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // print_spec_db emits remote-module qualifiers (regression guard)
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn print_spec_db_emits_local_and_remote_specs_correctly() {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        use crate::types::SpecDb;
+
+        let home = erlang_module("my_app");
+        let other = erlang_module("lists");
+
+        let local_fref = FunctionRef::new(home.clone(), atom("local_fn"), 1);
+        let remote_fref = FunctionRef::new(other, atom("foldl"), 3);
+
+        let mut specs = BTreeMap::new();
+        specs.insert(
+            local_fref.clone(),
+            Spec {
+                function: local_fref,
+                clauses: vec![FunctionType {
+                    args: vec![integer_call()],
+                    result: atom_call(),
+                    constraints: Vec::new(),
+                    anno: Anno::default(),
+                }],
+                anno: Anno::default(),
+            },
+        );
+        specs.insert(
+            remote_fref.clone(),
+            Spec {
+                function: remote_fref,
+                clauses: vec![FunctionType {
+                    args: vec![integer_call(), integer_call(), integer_call()],
+                    result: atom_call(),
+                    constraints: Vec::new(),
+                    anno: Anno::default(),
+                }],
+                anno: Anno::default(),
+            },
+        );
+
+        let db = SpecDb {
+            module: home,
+            specs,
+            types: BTreeMap::new(),
+            callbacks: BTreeMap::new(),
+            optional_callbacks: BTreeSet::new(),
+            exported_types: BTreeSet::new(),
+        };
+
+        let out = print_spec_db(&db);
+        let remote_lines = out
+            .lines()
+            .filter(|l| l.starts_with("-spec lists:foldl("))
+            .count();
+        let local_lines = out
+            .lines()
+            .filter(|l| l.starts_with("-spec local_fn("))
+            .count();
+        assert_eq!(
+            remote_lines, 1,
+            "expected exactly one remote -spec lists:foldl(, got: {out}"
+        );
+        assert_eq!(
+            local_lines, 1,
+            "expected exactly one bare local -spec local_fn(, got: {out}"
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // print_spec_in_module: standalone helper, remote vs local target
+    // -----------------------------------------------------------------
+
+    fn simple_spec(module: ModuleRef, name: &str) -> Spec {
+        Spec {
+            function: FunctionRef::new(module, atom(name), 1),
+            clauses: vec![FunctionType {
+                args: vec![integer_call()],
+                result: atom_call(),
+                constraints: Vec::new(),
+                anno: Anno::default(),
+            }],
+            anno: Anno::default(),
+        }
+    }
+
+    #[test]
+    fn print_spec_in_module_remote_specs_carry_module_qualifier() {
+        let spec = simple_spec(erlang_module("lists"), "foldl");
+        let printed = print_spec_in_module(&spec, &erlang_module("my_app"));
+        assert!(
+            printed.starts_with("-spec lists:"),
+            "expected remote -spec lists: qualifier, got: {printed}"
+        );
+    }
+
+    #[test]
+    fn print_spec_in_module_local_specs_omit_qualifier() {
+        let spec = simple_spec(erlang_module("my_app"), "foo");
+        let printed = print_spec_in_module(&spec, &erlang_module("my_app"));
+        assert!(
+            printed.starts_with("-spec foo("),
+            "expected bare local -spec foo(, got: {printed}"
+        );
+        assert!(
+            !printed.contains(':'),
+            "expected no module qualifier in local form, got: {printed}"
+        );
+    }
+
+    #[test]
+    fn print_spec_standalone_always_emits_local_form() {
+        // Regression guard for the legacy no-home-context entry point:
+        // even when spec.function.module() differs from any plausible
+        // home, the standalone print_spec strips the qualifier.
+        let spec = simple_spec(erlang_module("lists"), "foldl");
+        let printed = print_spec(&spec);
+        assert!(
+            printed.starts_with("-spec foldl("),
+            "expected bare -spec foldl( from standalone print_spec, got: {printed}"
+        );
+        assert!(
+            !printed.contains("lists:"),
+            "expected no module qualifier from standalone print_spec, got: {printed}"
         );
     }
 }
