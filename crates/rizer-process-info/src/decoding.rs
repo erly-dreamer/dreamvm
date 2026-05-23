@@ -79,27 +79,47 @@ pub fn parse_process_info_reply(
             // unavailability marker. Field stays None.
             Term::Atom(a) if a.as_str() == "undefined" => continue,
             Term::Tuple(elems) if elems.len() == 2 => {
-                let key_atom = match &elems[0] {
-                    Term::Atom(a) => a.as_str().to_owned(),
+                let value = &elems[1];
+
+                match &elems[0] {
+                    // `{atom_key, Value}` -- the common proplist entry shape.
+                    Term::Atom(a) => {
+                        apply_proplist_entry(&mut info, a.as_str(), value, call)?;
+                    }
+                    // `{{dictionary, Key}, Value}` -- the OTP wire shape for per-key
+                    // dictionary queries (`process_info(Pid, [{dictionary, Key}])`).
+                    // `erl_bif_info.c:852` sets `ERTS_PI_FLAG_KEY_TUPLE2` for the
+                    // DictionaryKey variant; `pi_ix2arg` at `:872-880` wraps the
+                    // extra arg as `{dictionary, Key}`; `process_info_aux` at `:2334`
+                    // wraps the whole entry as `{{dictionary, Key}, Value}`.
+                    // `erlang.erl:8403`: `{{dictionary, Key :: term()}, Value :: term()}`.
+                    Term::Tuple(kt)
+                        if kt.len() == 2
+                            && matches!(&kt[0], Term::Atom(t) if t.as_str() == "dictionary") =>
+                    {
+                        // `{{dictionary, Key}, Value}` -- route to the per-key
+                        // accumulator if the corresponding requested item is a
+                        // DictionaryKey. Anything else (e.g. a bare `{dictionary, ...}`
+                        // in a non-DictionaryKey position) falls to UnexpectedReply.
+                        match requested_items.get(i) {
+                            Some(crate::Item::DictionaryKey(requested_key)) => {
+                                apply_dictionary_key_entry(&mut info, requested_key, value);
+                            }
+                            _ => {
+                                return Err(ProcessInfoError::UnexpectedReply {
+                                    call,
+                                    term: Box::new(element.clone()),
+                                });
+                            }
+                        }
+                    }
                     _ => {
                         return Err(ProcessInfoError::UnexpectedReply {
                             call,
                             term: Box::new(element.clone()),
                         });
                     }
-                };
-                let value = &elems[1];
-
-                // If this position in the reply corresponds to a DictionaryKey
-                // item, route to the dictionary-key accumulator.
-                if key_atom == "dictionary"
-                    && let Some(crate::Item::DictionaryKey(requested_key)) = requested_items.get(i)
-                {
-                    apply_dictionary_key_entry(&mut info, requested_key, value);
-                    continue;
                 }
-
-                apply_proplist_entry(&mut info, &key_atom, value, call)?;
             }
             other => {
                 return Err(ProcessInfoError::UnexpectedReply {

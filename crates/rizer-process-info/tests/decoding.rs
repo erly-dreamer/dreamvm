@@ -1389,10 +1389,17 @@ fn priority_messages_bad() {
 
 #[test]
 fn dictionary_key_value_decoded() {
+    // OTP wire shape: `{{dictionary, Key}, Value}` (tuple key, not atom key).
+    // `erl_bif_info.c:852` sets `ERTS_PI_FLAG_KEY_TUPLE2` for the DictionaryKey
+    // item; `pi_ix2arg` at `:872-880` wraps the extra arg as `{dictionary, Key}`;
+    // `process_info_aux` at `:2334` then wraps the whole entry as
+    // `{{dictionary, Key}, Value}`.
+    // `erlang.erl:8403`: `{{dictionary, Key :: term()}, Value :: term()}`.
     let key = atom_term("my_key");
     let value = atom_term("my_value");
+    let tuple_key = Term::Tuple(vec![atom_term("dictionary"), key.clone()]);
     let reply = Term::List {
-        elements: vec![Term::Tuple(vec![atom_term("dictionary"), value.clone()])],
+        elements: vec![Term::Tuple(vec![tuple_key, value.clone()])],
         tail: Box::new(Term::Nil),
     };
     let info = parse_process_info_reply(reply, PROCESS_INFO, &[Item::DictionaryKey(key.clone())])
@@ -1405,12 +1412,11 @@ fn dictionary_key_value_decoded() {
 
 #[test]
 fn dictionary_key_undefined_value() {
+    // OTP wire shape when key is absent: `{{dictionary, Key}, undefined}`.
     let key = atom_term("missing_key");
+    let tuple_key = Term::Tuple(vec![atom_term("dictionary"), key.clone()]);
     let reply = Term::List {
-        elements: vec![Term::Tuple(vec![
-            atom_term("dictionary"),
-            atom_term("undefined"),
-        ])],
+        elements: vec![Term::Tuple(vec![tuple_key, atom_term("undefined")])],
         tail: Box::new(Term::Nil),
     };
     let info = parse_process_info_reply(reply, PROCESS_INFO, &[Item::DictionaryKey(key.clone())])

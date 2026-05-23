@@ -19,6 +19,9 @@
 //!   `UnexpectedReply` (an unlabeled process returns `{label, undefined}`
 //!   which decodes to `label: Some(None)`).
 
+use std::time::Duration;
+
+use rizer_etf::Term;
 use rizer_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep};
 use rizer_process_info::{ProcessPriority, ProcessStatus};
 use rizer_process_info_live::{Item, ProcessInfoLive, ProcessInfoLiveError};
@@ -143,6 +146,83 @@ fn process_info_live_against_real_otp() {
         "info on dead pid should return Ok(None), got {dead_result:?}"
     );
     eprintln!("dead pid test: Ok(None) as expected");
+
+    live.close();
+}
+
+/// `process_info(Pid, [{dictionary, Key}])` decodes as `{{dictionary, Key}, Value}`.
+///
+/// `erl_bif_info.c:852` sets `ERTS_PI_FLAG_KEY_TUPLE2` for the DictionaryKey
+/// item; `process_info_aux` at `:2334` wraps the entry as `{{dictionary, Key}, Value}`.
+/// `erlang.erl:8403`: `{{dictionary, Key :: term()}, Value :: term()}`.
+///
+/// The per-key dictionary query is the primary surface for DictionaryKey; the
+/// self-symmetric decoder test that previously used the wrong atom-key wire shape
+/// would have passed even with a broken decoder.
+#[test]
+fn dictionary_key_query_against_real_otp() {
+    // Spawn a process that puts {:k, :v} in its dictionary, registers itself as
+    // `rizer_dictkey_holder`, then blocks. The registered name is the readiness
+    // signal.
+    let eval = "spawn(fun() -> \
+                    erlang:put(dict_k, dict_v), \
+                    register(rizer_dictkey_holder, self()), \
+                    receive _ -> ok end \
+                end), \
+                timer:sleep(infinity).";
+    let fixture = match OtpFixture::start(&OtpNodeSpec::new("processinfodictkeytest").eval(eval)) {
+        Some(f) => f,
+        None => return,
+    };
+    assert!(
+        fixture.wait_for_registered_name("rizer_dictkey_holder", Duration::from_secs(10)),
+        "holder process did not register within 10s"
+    );
+
+    let mut live = connect_to_fixture(&fixture);
+
+    // Resolve the registered name to a Pid via list_processes + info scan.
+    // Simpler: use the fact that whereis is not on this client; iterate
+    // all processes and find the one with registered_name = rizer_dictkey_holder.
+    let pids = live.list_processes().expect("list_processes");
+    let holder_pid = pids
+        .iter()
+        .find(|pid| {
+            if let Ok(Some(info)) = live.info(pid) {
+                info.registered_name
+                    .as_ref()
+                    .is_some_and(|a| a.as_str() == "rizer_dictkey_holder")
+            } else {
+                false
+            }
+        })
+        .cloned()
+        .expect("rizer_dictkey_holder process not found");
+
+    let key = Term::Atom(Atom::from_utf8(b"dict_k").expect("valid atom"));
+    let result = live
+        .info_items(&holder_pid, &[Item::DictionaryKey(key.clone())])
+        .expect("info_items call")
+        .expect("process should be alive");
+
+    assert_eq!(
+        result.dictionary_keys.len(),
+        1,
+        "expected one dictionary_keys entry, got {:?}",
+        result.dictionary_keys
+    );
+    let entry = &result.dictionary_keys[0];
+    assert_eq!(entry.key, key, "key should match the requested key");
+    let value = entry.value.as_ref().expect("dict_k should be present");
+    let value_atom = match value {
+        Term::Atom(a) => a.as_str().to_owned(),
+        other => panic!("expected atom value, got {other:?}"),
+    };
+    assert_eq!(
+        value_atom, "dict_v",
+        "dict_k value should be dict_v, got {value_atom:?}"
+    );
+    eprintln!("dictionary_key realotp: key={key:?} value={value:?}");
 
     live.close();
 }
