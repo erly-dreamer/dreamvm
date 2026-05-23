@@ -175,7 +175,15 @@ fn scan_state(root: &Path) -> Result<DirectoryState, MnesiaError> {
 }
 
 fn has_staging_suffix(name: &str) -> bool {
-    let suffixes = [".TMP", ".RET", ".DMP", ".LOGTMP", ".BUPTMP"];
+    // OTP's mnesia_schema:tmp_suffixes/1 (mnesia_schema.erl:3101):
+    // [".TMP", ".BUPTMP", ".RET", ".DMP", "."].
+    // ".LOGTMP" is NOT in OTP's taxonomy; tab2logtmp/1 in mnesia_lib
+    // produces such files as intermediate log artefacts, but they are
+    // not classified as staging/temporary by OTP's suffix taxonomy.
+    // The trailing "." (bare-dot files) is deferred -- it is in OTP's
+    // list but its meaning in a forensic scan is ambiguous; see
+    // docs/crates/rizer-mnesia.md Open Questions.
+    let suffixes = [".TMP", ".BUPTMP", ".RET", ".DMP"];
     suffixes.iter().any(|suffix| name.ends_with(suffix))
 }
 

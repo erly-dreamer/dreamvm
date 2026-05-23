@@ -297,6 +297,60 @@ fn read_table_unknown_returns_typed_error() {
     assert!(matches!(err, MnesiaError::UnknownTable { .. }));
 }
 
+// ----- directory state: staging suffix classification ---------------
+
+#[test]
+fn logtmp_is_not_classified_as_staging() {
+    // OTP's mnesia_schema:tmp_suffixes/1 (mnesia_schema.erl:3101) lists
+    // [".TMP", ".BUPTMP", ".RET", ".DMP", "."]; .LOGTMP is absent.
+    // Files with a .LOGTMP suffix must not appear in staging_files.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+
+    let fixture_schema = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/disc-copies-typical/schema.DAT");
+    std::fs::copy(&fixture_schema, root.join("schema.DAT")).expect("copy schema");
+    std::fs::write(root.join("accounts.LOGTMP"), b"").expect("write accounts.LOGTMP");
+
+    let dir = rizer_mnesia::open(root).expect("opens");
+    let state = dir.state();
+    assert!(
+        !state
+            .staging_files
+            .iter()
+            .any(|p| p.ends_with("accounts.LOGTMP")),
+        "accounts.LOGTMP must not be classified as staging, staging={:?}",
+        state.staging_files
+    );
+}
+
+#[test]
+fn tmp_suffixes_are_classified_as_staging() {
+    // Regression: the standard OTP staging suffixes must still work.
+    // Checks .TMP, .BUPTMP, .RET, .DMP.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+
+    let fixture_schema = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/disc-copies-typical/schema.DAT");
+    std::fs::copy(&fixture_schema, root.join("schema.DAT")).expect("copy schema");
+
+    let names = ["foo.TMP", "bar.BUPTMP", "baz.RET", "qux.DMP"];
+    for n in &names {
+        std::fs::write(root.join(n), b"").expect("write file");
+    }
+
+    let dir = rizer_mnesia::open(root).expect("opens");
+    let state = dir.state();
+    for n in &names {
+        assert!(
+            state.staging_files.iter().any(|p| p.ends_with(n)),
+            "{n} must be classified as staging, staging={:?}",
+            state.staging_files
+        );
+    }
+}
+
 // ----- directory state: .LOG files ----------------------------------
 
 #[test]
