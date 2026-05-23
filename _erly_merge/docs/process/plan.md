@@ -70,11 +70,13 @@ threads retained below.
 
 ## Last completed
 
-**Track B (diarizer adoption) -- structural arc complete; tests remain.** On
-diarizer branch `track-b-rizer-types-adoption`, 17 commits landed across the
-§12 ckpt sequence. **Workspace LIB fully green** end-to-end:
+**Track B (diarizer adoption) -- structural arc + polish complete; tests
+remain.** On diarizer branch `track-b-rizer-types-adoption`, ~35 commits
+landed across the §12 ckpt sequence plus post-review polish. **Workspace
+LIB fully green** end-to-end:
 - Boundary projection: unified `PrimedType` (26 variants) + bridge fns
-  (`lower_primed`/`project_to_primed`) in `diarizer-types`.
+  (`lower_primed`/`project_to_primed`) in `diarizer-types`. Display +
+  normalize() + OtherReason tag on the lossy fallback.
 - IR machinery: `TypeInternedKey` retargeted to carry `PrimedType` with
   on-demand `lower_into(&TypeCtx)`.
 - Lifters: lift-erlang/-elixir/-gleam all emit `PrimedType` structurally
@@ -84,14 +86,30 @@ diarizer branch `track-b-rizer-types-adoption`, 17 commits landed across the
 - Typesig: `Signature`/`SignatureMap` drop `'db`, carry `PrimedType`;
   per-SCC `TypeCtx` in solver; `bif::lookup_declared`/`lookup_arg_aware`
   adapter over `rizer-types-stdlib`.
+- BIF arg-aware refinements restored: 34/34 ported losslessly with
+  57 paired unit tests. Real datapoint that the substrate
+  (`rizer-types` + `rizer-types-stdlib`) is API-complete for a
+  precision-preserving downstream port; the substrate budget held.
+  Fixed an inherited dialyzer bug in passing (rem/2 returns
+  integer() not non_neg_integer(); upstream-issues entry filed).
 - Dataflow walker: per-module `TypeCtx` (M19-amortized grain).
-- Rules: ctx-threaded per §12.4.6 Group A/B/C audit.
+- Rules: ctx-threaded per §12.4.6 Group A/B/C audit; post-review
+  fixes added register_into on contract.{super,sub}type rules.
 - Top-level binary: pipeline glue rewired (no body_table threading).
-**Remaining for Track B: ckpt 9 (test ports, ~206 errors), ckpt 8 (cache
-collapse into PrimedType), ckpt 10 (final clippy/fmt sweep).**
+- Two rizer-side API gaps surfaced and exposed
+  (`substitute_params_at_indices`, `resolve_user_type_body`).
+- Pre-1.0 cleanup: `ModuleRef::to_rizer_module_ref` returns Option
+  (degenerate-input safety); spurious `#[allow(dead_code)]` removed;
+  InferenceConfig.infer_anonymous wired through dead-toggle seam.
+**Remaining for Track B: ckpt 9 (test ports, ~155 errors remaining
+after typesig partial sweep), ckpt 8 (cache collapse into PrimedType),
+ckpt 10 (final clippy/fmt sweep).**
 Tests are mechanical s/Type<'db>/PrimedType test-construction rewrites
 following templates from ckpts 4/5/6 commits; best dispatched in a fresh
 session due to context-exhaustion sensitivity on test-port briefs.
+Strategy note for next session: don't 1-for-1 port integration tests --
+audit semantic gaps vs the new unit tests and rewrite ~5-10 targeted
+end-to-end tests, deleting the rest.
 
 Prior chunk (detail in git): **`rizer-spec` ill-founded-type detection
 (`ill_founded_types`, reviewed).**
