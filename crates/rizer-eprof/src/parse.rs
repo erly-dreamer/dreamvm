@@ -600,12 +600,26 @@ fn find_mfa_arity_slash(s: &str) -> Option<usize> {
 /// | `\e`     | ESC       |
 /// | `\d`     | DEL       |
 /// | `\NNN`   | octal     |
+/// | `\xHH`   | one byte 0..=255 (two hex digits)                |
+/// | `\x{H..}`| Unicode scalar (one or more hex digits, braces)  |
+///
+/// `~w`'s `unicode_as_latin1` emitter (lib/stdlib/src/io_lib.erl:1175-1178)
+/// writes codepoints `>= $\377` as `\x{HEX}`; module atoms in eprof's
+/// `~w:~tw/~w` format string (lib/tools/src/eprof.erl:779) route through
+/// `~w`, so a Unicode module atom shows up here as `\x{HEX}` escapes,
+/// not as raw UTF-8 bytes. The `\xHH` two-digit form (lib/stdlib/src/
+/// erl_scan.erl:1735-1747) is accepted for completeness with the
+/// scanner's canonical set even though io_lib does not emit it for
+/// atoms.
 ///
 /// Reference: OTP `io_lib.erl` `string_char/4` and `needs_escape/2`.
 fn atom_from_str(lineno: usize, raw: &str) -> Result<Atom, EprofError> {
     let name = if raw.starts_with('\'') && raw.ends_with('\'') && raw.len() >= 2 {
         let inner = &raw[1..raw.len() - 1];
-        unescape_atom(inner)
+        unescape_atom(inner).map_err(|_| EprofError::InvalidMfa {
+            line: lineno,
+            value: raw.to_string(),
+        })?
     } else {
         raw.to_string()
     };
@@ -619,10 +633,21 @@ fn atom_from_str(lineno: usize, raw: &str) -> Result<Atom, EprofError> {
 /// (the content between the outer `'` delimiters, after they have been
 /// stripped by the caller).
 ///
-/// Sequences not listed in the canonical set are passed through as-is so
-/// that malformed input surfaces a later `Atom::from_utf8` error rather
-/// than silently mangling bytes.
-fn unescape_atom(s: &str) -> String {
+/// The canonical escape set is the one OTP's scanner accepts
+/// (`lib/stdlib/src/erl_scan.erl:1735-1747`). Sequences outside that set
+/// (a backslash followed by a non-escape character such as `\g`) pass
+/// through as-is; the io_lib emitter never produces these, so a stray
+/// backslash either means user-quoted source the eprof output is echoing
+/// verbatim or surfaces as a later `Atom::from_utf8` error if the result
+/// is not valid UTF-8.
+///
+/// `\x{HEX}` and `\xHH` escapes that *are* malformed (non-hex digit,
+/// missing `}`, or a value outside the Unicode scalar range) surface
+/// `Err(())` here so the caller can produce a typed `InvalidMfa` error.
+/// io_lib guarantees well-formed `\x{HEX}` output for `~w`, so malformed
+/// hex escapes indicate real corruption, not an alternative encoding to
+/// pass through.
+fn unescape_atom(s: &str) -> Result<String, ()> {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars();
     while let Some(c) = chars.next() {
@@ -641,6 +666,9 @@ fn unescape_atom(s: &str) -> String {
             Some('f') => out.push('\x0C'),
             Some('e') => out.push('\x1B'),
             Some('d') => out.push('\x7F'),
+            // Hex: `\x{HEX}` (one or more hex digits, brace-delimited)
+            // or `\xHH` (exactly two hex digits).
+            Some('x') => out.push(decode_hex_escape(&mut chars)?),
             // Octal: \NNN (one to three octal digits, 0-7).
             Some(d1) if d1.is_ascii_digit() && d1 <= '7' => {
                 let mut val = d1 as u32 - '0' as u32;
@@ -665,7 +693,52 @@ fn unescape_atom(s: &str) -> String {
             None => out.push('\\'),
         }
     }
-    out
+    Ok(out)
+}
+
+/// Decode the body of a `\x` escape after the `\x` prefix has been
+/// consumed. Accepts both the braced (`{HEX}`, one or more hex digits,
+/// any value in the Unicode scalar range) and bare (`HH`, exactly two
+/// hex digits, byte 0..=255) forms per `lib/stdlib/src/erl_scan.erl
+/// :1735-1747`. Returns `Err(())` on a malformed body so the caller
+/// can surface a typed error rather than fabricate output.
+fn decode_hex_escape(chars: &mut std::str::Chars<'_>) -> Result<char, ()> {
+    match chars.next() {
+        Some('{') => {
+            let mut val: u32 = 0;
+            let mut digits = 0u32;
+            loop {
+                match chars.next() {
+                    Some('}') if digits > 0 => return char::from_u32(val).ok_or(()),
+                    Some(d) if d.is_ascii_hexdigit() => {
+                        // Guard against overflow before shifting.
+                        if digits >= 8 && val > 0 {
+                            return Err(());
+                        }
+                        val = val
+                            .checked_mul(16)
+                            .and_then(|v| v.checked_add(d.to_digit(16).unwrap()))
+                            .ok_or(())?;
+                        digits += 1;
+                        if val > 0x10FFFF {
+                            return Err(());
+                        }
+                    }
+                    _ => return Err(()),
+                }
+            }
+        }
+        Some(d1) if d1.is_ascii_hexdigit() => {
+            let d2 = chars.next().ok_or(())?;
+            if !d2.is_ascii_hexdigit() {
+                return Err(());
+            }
+            // Two-digit form fits in a byte, always a valid scalar.
+            let val = d1.to_digit(16).unwrap() * 16 + d2.to_digit(16).unwrap();
+            Ok(char::from_u32(val).unwrap())
+        }
+        _ => Err(()),
+    }
 }
 
 /// Parse a pid string of the form `<N.N.N>`.

@@ -283,6 +283,109 @@ fn unicode_function_name_roundtrips() {
     assert_eq!(row.mfa.arity, 0);
 }
 
+#[test]
+fn unicode_module_atom_hex_escaped_roundtrips() {
+    // Module atoms in eprof's `~w:~tw/~w` format string (lib/tools/src/
+    // eprof.erl:779) route the module through `~w`, not `~tw`. For
+    // codepoints >= 256, `~w`'s `unicode_as_latin1` emitter
+    // (lib/stdlib/src/io_lib.erl:1175-1178) writes `\x{HEX}` escapes
+    // rather than the raw UTF-8 bytes that `~tw` would emit. The parser
+    // must decode `\x{HEX}` back to the original codepoint.
+    //
+    // This test exercises the module slot with the Cyrillic word
+    // "\u{043F}\u{0440}\u{0438}\u{0432}\u{0435}\u{0442}" (privet, "hello")
+    // as it would actually appear on disk, with each codepoint
+    // backslash-x-brace-hex-escaped.
+    let text = make_procs_block(
+        "<0.84.0>",
+        "100.00",
+        "'\\x{43F}\\x{440}\\x{438}\\x{432}\\x{435}\\x{442}':f/0  1  0.00  0  [0.00]\n",
+        1,
+        0,
+    );
+    let analysis = parse(&text).unwrap();
+    let row = &analysis.processes()[0].rows()[0];
+    assert_eq!(
+        row.mfa.module.as_str(),
+        "\u{043F}\u{0440}\u{0438}\u{0432}\u{0435}\u{0442}"
+    );
+    assert_eq!(row.mfa.function.as_str(), "f");
+    assert_eq!(row.mfa.arity, 0);
+}
+
+#[test]
+fn supplementary_plane_hex_escape_roundtrips() {
+    // High codepoint above U+FFFF (4-byte UTF-8) to confirm `\x{HEX}`
+    // decoding is hex-length agnostic. U+1F600 is GRINNING FACE.
+    let text = make_procs_block(
+        "<0.84.0>",
+        "100.00",
+        "'\\x{1F600}':f/0  1  0.00  0  [0.00]\n",
+        1,
+        0,
+    );
+    let analysis = parse(&text).unwrap();
+    let row = &analysis.processes()[0].rows()[0];
+    assert_eq!(row.mfa.module.as_str(), "\u{1F600}");
+    assert_eq!(row.mfa.function.as_str(), "f");
+}
+
+#[test]
+fn two_digit_hex_escape_roundtrips() {
+    // The `\xHH` two-hex-digit form (lib/stdlib/src/erl_scan.erl:1740-1743)
+    // decodes to a single byte 0-255. io_lib's `unicode_as_latin1` emitter
+    // does not produce this shape for `~w` atoms (it uses `\x{HEX}` for
+    // C >= $\377 and octal `\NNN` for $\177 < C < $\377), but it is part
+    // of the canonical Erlang escape set the scanner accepts, so the
+    // unescape routine handles it for completeness.
+    //
+    // `\x41` is `A`.
+    let text = make_procs_block(
+        "<0.84.0>",
+        "100.00",
+        "'\\x41':f/0  1  0.00  0  [0.00]\n",
+        1,
+        0,
+    );
+    let analysis = parse(&text).unwrap();
+    let row = &analysis.processes()[0].rows()[0];
+    assert_eq!(row.mfa.module.as_str(), "A");
+}
+
+#[test]
+fn invalid_hex_escape_surfaces_typed_error() {
+    // `\x{ZZZ}` is not valid hex; io_lib would never emit this shape, so
+    // its presence indicates real corruption and the parser surfaces an
+    // `InvalidMfa` rather than passing the malformed escape through.
+    let text = make_procs_block(
+        "<0.84.0>",
+        "100.00",
+        "'\\x{ZZZ}':f/0  1  0.00  0  [0.00]\n",
+        1,
+        0,
+    );
+    match parse(&text) {
+        Err(EprofError::InvalidMfa { .. }) => {}
+        other => panic!("expected InvalidMfa, got {other:?}"),
+    }
+}
+
+#[test]
+fn out_of_range_hex_escape_surfaces_typed_error() {
+    // Codepoints above U+10FFFF are not valid Unicode scalars.
+    let text = make_procs_block(
+        "<0.84.0>",
+        "100.00",
+        "'\\x{12FFFFFF}':f/0  1  0.00  0  [0.00]\n",
+        1,
+        0,
+    );
+    match parse(&text) {
+        Err(EprofError::InvalidMfa { .. }) => {}
+        other => panic!("expected InvalidMfa, got {other:?}"),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // EprofPid::with_node
 // ---------------------------------------------------------------------------
