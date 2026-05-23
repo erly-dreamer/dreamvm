@@ -238,6 +238,9 @@ fn render_process_info(info: &ProcessInfo, out: &mut dyn Write) {
                     MonitorTarget::PortName { name, node } => {
                         format!("port:{}/{}", name.as_str(), node.as_str())
                     }
+                    MonitorTarget::TimeOffset(a) => {
+                        format!("time_offset:{}", a.as_str())
+                    }
                 })
                 .collect();
             t.push("monitors", formatted.join(", "));

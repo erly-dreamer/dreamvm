@@ -587,6 +587,16 @@ fn decode_monitors(t: &Term, call: &'static str) -> Result<Vec<MonitorTarget>, P
                 };
                 out.push(target);
             }
+            "time_offset" => {
+                // `{time_offset, Atom}` -- emitted for `ERTS_MON_TYPE_TIME_OFFSET`
+                // monitors (`erl_bif_info.c:1830-1838`). Current OTP emits
+                // `{time_offset, clock_service}`; the atom payload is captured
+                // as-is rather than matched literally so future variants are
+                // preserved. Note: the OTP type spec at `erlang.erl:8420-8422`
+                // lists only `process | port` -- that spec is incomplete.
+                let payload = expect_atom(&tup[1], Item::Monitors, call)?;
+                out.push(MonitorTarget::TimeOffset(payload));
+            }
             _ => {
                 // Unknown monitor type tag. Per `docs/stewardship/ecosystem-citizenship.md`
                 // ("no silent OTP-version drift"), fail loud rather than dropping

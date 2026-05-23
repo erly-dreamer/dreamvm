@@ -24,7 +24,7 @@ use std::time::Duration;
 use rizer_etf::Term;
 use rizer_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep};
 use rizer_process_info::{ProcessPriority, ProcessStatus};
-use rizer_process_info_live::{Item, ProcessInfoLive, ProcessInfoLiveError};
+use rizer_process_info_live::{Item, MonitorTarget, ProcessInfoLive, ProcessInfoLiveError};
 use rizer_symbols::{Atom, Pid};
 
 fn connect_to_fixture(fixture: &OtpFixture) -> ProcessInfoLive {
@@ -223,6 +223,66 @@ fn dictionary_key_query_against_real_otp() {
         "dict_k value should be dict_v, got {value_atom:?}"
     );
     eprintln!("dictionary_key realotp: key={key:?} value={value:?}");
+
+    live.close();
+}
+
+/// `process_info(Pid, monitors)` decodes `{time_offset, clock_service}` entries.
+///
+/// `erl_bif_info.c:1830-1847`: `ERTS_MON_TYPE_TIME_OFFSET` emits
+/// `{time_offset, clock_service}`. The OTP type spec at `erlang.erl:8420-8422`
+/// lists only `process | port` -- that spec is incomplete relative to the
+/// implementation (see `docs/upstream-issues.md`).
+#[test]
+fn time_offset_monitor_against_real_otp() {
+    // Spawn a process that calls `erlang:monitor(time_offset, clock_service)`,
+    // registers itself, then blocks. The registered name is the readiness signal.
+    let eval = "spawn(fun() -> \
+                    erlang:monitor(time_offset, clock_service), \
+                    register(rizer_timeoffset_holder, self()), \
+                    receive _ -> ok end \
+                end), \
+                timer:sleep(infinity).";
+    let fixture = match OtpFixture::start(&OtpNodeSpec::new("processinfomonitortest").eval(eval)) {
+        Some(f) => f,
+        None => return,
+    };
+    assert!(
+        fixture.wait_for_registered_name("rizer_timeoffset_holder", Duration::from_secs(10)),
+        "holder process did not register within 10s"
+    );
+
+    let mut live = connect_to_fixture(&fixture);
+
+    let pids = live.list_processes().expect("list_processes");
+    let holder_pid = pids
+        .iter()
+        .find(|pid| {
+            if let Ok(Some(info)) = live.info(pid) {
+                info.registered_name
+                    .as_ref()
+                    .is_some_and(|a| a.as_str() == "rizer_timeoffset_holder")
+            } else {
+                false
+            }
+        })
+        .cloned()
+        .expect("rizer_timeoffset_holder process not found");
+
+    let result = live
+        .info_items(&holder_pid, &[Item::Monitors])
+        .expect("info_items call")
+        .expect("process should be alive");
+
+    let monitors = result.monitors.expect("monitors should be populated");
+    let has_time_offset = monitors
+        .iter()
+        .any(|m| matches!(m, MonitorTarget::TimeOffset(_)));
+    assert!(
+        has_time_offset,
+        "expected a TimeOffset monitor entry, got: {monitors:?}"
+    );
+    eprintln!("time_offset monitor realotp: monitors={monitors:?}");
 
     live.close();
 }

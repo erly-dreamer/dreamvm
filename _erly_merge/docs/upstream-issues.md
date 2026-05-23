@@ -217,3 +217,40 @@ or `fixed: <release>` (merged + shipped).
   one-line. Diarizer's correctness improvement is independent of
   the upstream fix landing -- it just stops mirroring the buggy
   classification.
+
+---
+
+## OTP `erlang:process_info/2` type spec omits `time_offset` monitor tag
+
+- **Project / module:** `erlang/otp`, `erts/preloaded/src/erlang.erl`
+- **Found while:** building `rizer-process-info`.
+- **Status:** noted
+- **Body:**
+
+  The type spec for the `monitors` key in `erlang:process_info/2`
+  (at `erlang.erl:8420-8422`) declares the monitor tag as
+  `process | port`:
+
+  ```erlang
+  {monitors,
+   [{process | port, Pid | {RegName, Node :: node()}}]}
+  ```
+
+  The runtime implementation in `erl_bif_info.c:1830-1838` also
+  emits a third tag, `time_offset`, for processes that hold a
+  `time_offset` monitor (created via
+  `erlang:monitor(time_offset, clock_service)`):
+
+  ```c
+  case ERTS_MON_TYPE_TIME_OFFSET:
+      m_type = am_time_offset;
+      break;
+  ```
+
+  Line 1847: `t = TUPLE2(hp, m_type, pid)` produces
+  `{time_offset, clock_service}` where `clock_service` is an atom.
+
+  The spec should include `time_offset` in the tag union. The
+  current spec causes Dialyzer to consider `time_offset` an
+  impossible tag in code that pattern-matches on the `monitors`
+  proplist value.

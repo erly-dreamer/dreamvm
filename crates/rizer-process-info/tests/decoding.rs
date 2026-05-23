@@ -437,6 +437,30 @@ fn monitors_unknown_tag_fails_loud() {
     ));
 }
 
+#[test]
+fn monitors_time_offset_decoded() {
+    // OTP emits `{time_offset, clock_service}` for `ERTS_MON_TYPE_TIME_OFFSET`
+    // monitors (`erl_bif_info.c:1830-1847`). The atom payload is `clock_service`
+    // in current OTP; we capture it as `MonitorTarget::TimeOffset(Atom)` rather
+    // than hard-coding the atom so future OTP-introduced variants are preserved.
+    use rizer_process_info::MonitorTarget;
+    let entry = Term::Tuple(vec![atom_term("time_offset"), atom_term("clock_service")]);
+    let mon_list = Term::List {
+        elements: vec![entry],
+        tail: Box::new(Term::Nil),
+    };
+    let reply = proplist_reply("monitors", mon_list);
+    let info = query_one(Item::Monitors, reply).unwrap();
+    let monitors = info.monitors.unwrap();
+    assert_eq!(monitors.len(), 1);
+    match &monitors[0] {
+        MonitorTarget::TimeOffset(a) => {
+            assert_eq!(a.as_str(), "clock_service");
+        }
+        other => panic!("expected TimeOffset, got {other:?}"),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // monitored_by
 // ---------------------------------------------------------------------------

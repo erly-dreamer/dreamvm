@@ -155,8 +155,13 @@ pub enum LinkTarget {
 
 /// A monitoring target from the `monitors` process-info key.
 ///
-/// The wire shape is `{process, Pid | {Name, Node}}` or
-/// `{port, Port | {Name, Node}}`.
+/// The wire shape is `{process, Pid | {Name, Node}}`,
+/// `{port, Port | {Name, Node}}`, or `{time_offset, Atom}`.
+///
+/// Note: the OTP type spec at `erlang.erl:8420-8422` lists only
+/// `process | port` as monitor tag atoms. That spec is incomplete
+/// relative to the implementation: `erl_bif_info.c:1830-1838`
+/// also emits `time_offset` for `ERTS_MON_TYPE_TIME_OFFSET` monitors.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MonitorTarget {
     /// Monitoring a process by direct pid.
@@ -181,6 +186,13 @@ pub enum MonitorTarget {
         /// Node name atom.
         node: Atom,
     },
+    /// Monitoring the system clock offset via `erlang:monitor(time_offset, clock_service)`.
+    ///
+    /// Wire shape: `{time_offset, Atom}` where the atom is `clock_service` in
+    /// current OTP (`erl_bif_info.c:1830-1838`, `ERTS_MON_TYPE_TIME_OFFSET`).
+    /// The atom payload is captured rather than hard-coded so that future
+    /// OTP-introduced sub-types are preserved faithfully.
+    TimeOffset(Atom),
 }
 
 // ---------------------------------------------------------------------------
