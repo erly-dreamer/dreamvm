@@ -32,7 +32,7 @@ use rizer_process_info::{
     ProcessInfoError, encode_process_info_items_call, parse_process_info_reply,
 };
 use rizer_rpc::{PendingId, Rpc};
-use rizer_symbols::{Atom, Pid};
+use rizer_symbols::{Atom, Pid, Port};
 
 use crate::{
     ReplyParser,
@@ -157,6 +157,30 @@ pub struct RegisteredEntry {
 }
 
 // ---------------------------------------------------------------------------
+// WhereisTarget -- cluster-local
+// ---------------------------------------------------------------------------
+
+/// Target of a `erlang:whereis/1` resolution.
+///
+/// OTP's `erlang:whereis/1` returns `pid() | port() | undefined`
+/// (`erts/preloaded/src/erlang.erl` whereis/1 spec). A name registered
+/// via `register/2` against a port (e.g. a `gen_tcp:listen` socket
+/// registered for service discovery, or a custom driver registered
+/// under a symbolic name) resolves to a `port()`, not a `pid()`.
+///
+/// `LinkTarget` from `rizer-process-info` covers a wider domain
+/// (`Pid | Port | Atom`) for `process_info(_, links)`; the cluster-local
+/// `whereis` reply only ever carries Pid or Port, so a narrow enum here
+/// keeps the type honest. Cross-crate reuse would be a costume.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WhereisTarget {
+    /// The name resolved to a process pid.
+    Pid(Pid),
+    /// The name resolved to a port.
+    Port(Port),
+}
+
+// ---------------------------------------------------------------------------
 // Public verb functions
 // ---------------------------------------------------------------------------
 
@@ -226,10 +250,15 @@ fn parse_registered(t: Term) -> Result<Vec<RegisteredEntry>, ReplyParseError> {
 }
 
 /// Build a request for `erlang:whereis/1`.
+///
+/// Reply is a `pid()`, a `port()`, or the atom `undefined`
+/// (`erts/preloaded/src/erlang.erl` whereis/1 spec). The parser surfaces
+/// pid/port as the matching [`WhereisTarget`] variant; `undefined`
+/// becomes `None`.
 pub fn whereis(
     rpc: &mut Rpc,
     name: Atom,
-) -> Result<(PendingId, DistMessage, ReplyParser<Option<Pid>>), ClusterError> {
+) -> Result<(PendingId, DistMessage, ReplyParser<Option<WhereisTarget>>), ClusterError> {
     let erlang = known_atom("erlang");
     let whereis = known_atom("whereis");
     let args = Term::List {
@@ -241,10 +270,11 @@ pub fn whereis(
     Ok((id, msg, parser))
 }
 
-fn parse_whereis(t: Term) -> Result<Option<Pid>, ReplyParseError> {
+fn parse_whereis(t: Term) -> Result<Option<WhereisTarget>, ReplyParseError> {
     match t {
         Term::Atom(a) if a.as_str() == "undefined" => Ok(None),
-        Term::Pid(p) => Ok(Some(p)),
+        Term::Pid(p) => Ok(Some(WhereisTarget::Pid(p))),
+        Term::Port(p) => Ok(Some(WhereisTarget::Port(p))),
         other => Err(ReplyParseError::UnexpectedShape {
             context: "whereis reply",
             got: crate::error::describe_term(&other),

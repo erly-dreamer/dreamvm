@@ -431,11 +431,12 @@ fn process_info_bad_status_atom_returns_unexpected_shape() {
 
 #[test]
 fn whereis_parses_pid() {
+    use rizer_cluster::process::WhereisTarget;
     let mut rpc = test_rpc();
     let (_, _, parser) = rizer_cluster::process::whereis(&mut rpc, atom("init")).expect("whereis");
     let pid = test_pid();
     let result = parser.parse(Term::Pid(pid.clone())).expect("parse pid");
-    assert_eq!(result, Some(pid));
+    assert_eq!(result, Some(WhereisTarget::Pid(pid)));
 }
 
 #[test]
@@ -455,6 +456,26 @@ fn whereis_rejects_bad_reply() {
     let (_, _, parser) = rizer_cluster::process::whereis(&mut rpc, atom("init")).expect("whereis");
     let err = parser.parse(int(42)).expect_err("bad reply should fail");
     assert!(matches!(err, ReplyParseError::UnexpectedShape { .. }));
+}
+
+#[test]
+fn whereis_parses_port() {
+    // OTP `erlang:whereis/1` returns `pid() | port() | undefined`
+    // (erts/preloaded/src/erlang.erl whereis/1 spec). A name registered to
+    // a port (e.g. a `gen_tcp:listen` socket via `register/2`) resolves to
+    // a `Term::Port`; the parser must surface that as `WhereisTarget::Port`
+    // rather than reject the shape.
+    use rizer_cluster::process::WhereisTarget;
+    use rizer_symbols::Port;
+
+    let mut rpc = test_rpc();
+    let (_, _, parser) =
+        rizer_cluster::process::whereis(&mut rpc, atom("my_port")).expect("whereis");
+    let port = Port::new(atom("rizer@host"), 7, 1);
+    let result = parser
+        .parse(Term::Port(port.clone()))
+        .expect("parse port reply");
+    assert_eq!(result, Some(WhereisTarget::Port(port)));
 }
 
 // ---------------------------------------------------------------------------

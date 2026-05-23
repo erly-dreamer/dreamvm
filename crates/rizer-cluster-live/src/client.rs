@@ -167,7 +167,13 @@ where
     }
 
     /// Call `erlang:whereis/1` for `name`.
-    pub fn whereis(&mut self, name: Atom) -> Result<Option<Pid>, ClusterLiveError> {
+    ///
+    /// `WhereisTarget` carries either the resolved pid or port; OTP's
+    /// `erlang:whereis/1` returns `pid() | port() | undefined`.
+    pub fn whereis(
+        &mut self,
+        name: Atom,
+    ) -> Result<Option<process::WhereisTarget>, ClusterLiveError> {
         let mut session = Session::new(&mut self.rpc, &mut self.adapter);
         session
             .whereis(name, self.timeout)

@@ -110,8 +110,8 @@ fn cluster_live_verbs_against_real_otp() {
     );
 
     eprintln!("--- whereis ---");
-    let init_pid = live.whereis(atom("init")).expect("whereis init");
-    assert!(init_pid.is_some(), "init should be a registered process");
+    let init_target = live.whereis(atom("init")).expect("whereis init");
+    assert!(init_target.is_some(), "init should be a registered process");
 
     eprintln!("--- is_alive ---");
     let alive = live.is_alive(self_pid.clone()).expect("is_alive");

@@ -8,8 +8,9 @@ use std::io::Write;
 use rizer_cluster::process::{
     Item, LastCalls, LinkTarget, MfaLocation, MonitorBy, MonitorTarget, ProcessInfo,
     ProcessInfoKeys, ProcessPriority, ProcessStatus, RegisteredEntry, StackFrame, StackFrameArity,
+    WhereisTarget,
 };
-use rizer_symbols::Pid;
+use rizer_symbols::{Pid, Port};
 
 use crate::args::{
     ProcessInfoArgs, ProcessIsAlive, ProcessListArgs, ProcessRegisteredArgs, ProcessWhereis,
@@ -373,6 +374,13 @@ fn format_pid(pid: &Pid) -> String {
     format!("<0.{id}.{serial}>")
 }
 
+fn format_port(port: &Port) -> String {
+    // OTP's port_to_list/1 emits `#Port<NodeIdTag.Id>`. From the remote
+    // node's frame, the port is local (NodeIdTag = 0); creation lives on
+    // the connection, not in the textual form.
+    format!("#Port<0.{}>", port.id())
+}
+
 fn format_process_status(s: ProcessStatus) -> &'static str {
     match s {
         ProcessStatus::Exiting => "exiting",
@@ -411,15 +419,21 @@ pub fn run_registered(
                 .registered(rpc_timeout)
                 .map_err(session_error_to_cli)?;
             for entry in &entries {
-                // For each name, do a whereis to get the pid.
+                // For each name, do a whereis to resolve it (process or port).
                 let name_atom = str_to_atom(entry.name.as_str())?;
-                let pid_opt = session
+                let target_opt = session
                     .whereis(name_atom, rpc_timeout)
                     .map_err(session_error_to_cli)?;
-                if let Some(pid) = pid_opt {
-                    writeln!(stdout, "{} -> {}", entry.name.as_str(), format_pid(&pid)).ok();
-                } else {
-                    writeln!(stdout, "{} -> (unregistered)", entry.name.as_str()).ok();
+                match target_opt {
+                    Some(WhereisTarget::Pid(pid)) => {
+                        writeln!(stdout, "{} -> {}", entry.name.as_str(), format_pid(&pid)).ok();
+                    }
+                    Some(WhereisTarget::Port(port)) => {
+                        writeln!(stdout, "{} -> {}", entry.name.as_str(), format_port(&port)).ok();
+                    }
+                    None => {
+                        writeln!(stdout, "{} -> (unregistered)", entry.name.as_str()).ok();
+                    }
                 }
             }
             Ok(EXIT_SUCCESS)
@@ -438,12 +452,16 @@ pub fn run_whereis(args: &ProcessWhereis, stdout: &mut dyn Write, stderr: &mut d
         stderr,
         |session, _peer_creation, rpc_timeout| {
             let name_atom = str_to_atom(&args.reg_name)?;
-            let pid_opt = session
+            let target_opt = session
                 .whereis(name_atom, rpc_timeout)
                 .map_err(session_error_to_cli)?;
-            match pid_opt {
-                Some(pid) => {
+            match target_opt {
+                Some(WhereisTarget::Pid(pid)) => {
                     writeln!(stdout, "{}", format_pid(&pid)).ok();
+                    Ok(EXIT_SUCCESS)
+                }
+                Some(WhereisTarget::Port(port)) => {
+                    writeln!(stdout, "{}", format_port(&port)).ok();
                     Ok(EXIT_SUCCESS)
                 }
                 None => Err(CliError::not_found(format!(

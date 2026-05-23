@@ -127,10 +127,19 @@ pub fn info(
 
 pub fn registered(rpc: &mut Rpc) -> Result<(PendingId, DistMessage, ReplyParser<Vec<RegisteredEntry>>), ClusterError>;
 
-pub fn whereis(rpc: &mut Rpc, name: Atom) -> Result<(PendingId, DistMessage, ReplyParser<Option<Pid>>), ClusterError>;
+pub fn whereis(rpc: &mut Rpc, name: Atom) -> Result<(PendingId, DistMessage, ReplyParser<Option<WhereisTarget>>), ClusterError>;
 
 pub fn is_alive(rpc: &mut Rpc, pid: Pid) -> Result<(PendingId, DistMessage, ReplyParser<bool>), ClusterError>;
 ```
+
+`WhereisTarget` is `Pid(Pid) | Port(Port)` -- OTP's
+`erlang:whereis/1` returns `pid() | port() | undefined`
+(`erts/preloaded/src/erlang.erl` whereis/1 spec). A name
+registered via `register/2` against a port (e.g. a `gen_tcp:listen`
+socket registered for service discovery) resolves to a `port()`.
+The narrow enum lives next to `whereis` rather than reusing
+`rizer-process-info::LinkTarget` (which spans a wider `Pid | Port |
+Atom` domain for `process_info(_, links)`).
 
 `ProcessInfoKeys` is a typed set over the OTP-supported
 process_info key atoms, with two named constructors:

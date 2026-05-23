@@ -93,6 +93,8 @@ fn process_list_renders_pids() {
 
 #[test]
 fn process_whereis_found() {
+    use rizer_cluster::process::WhereisTarget;
+
     let pid = test_pid();
     let reply = Term::Pid(pid);
 
@@ -102,8 +104,9 @@ fn process_whereis_found() {
 
     let mut session = Session::new(&mut rpc, &mut fake);
     let result = session.whereis(atom("init"), timeout()).expect("whereis");
-    assert!(result.is_some(), "expected pid, got None");
-    let p = result.unwrap();
+    let WhereisTarget::Pid(p) = result.expect("expected target, got None") else {
+        panic!("expected pid target");
+    };
     writeln!(&mut out, "<{}.{}.{}>", p.creation(), p.id(), p.serial()).ok();
 
     let s = String::from_utf8(out).expect("utf8");

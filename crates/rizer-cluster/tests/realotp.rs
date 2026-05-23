@@ -197,10 +197,10 @@ fn cluster_verbs_against_real_otp() {
     // -----------------------------------------------------------------------
     // process::whereis -- `init` is always registered.
     // -----------------------------------------------------------------------
-    let init_pid = session
+    let init_target = session
         .whereis(atom("init"), timeout)
         .expect("whereis init");
-    assert!(init_pid.is_some(), "init should be a registered process");
+    assert!(init_target.is_some(), "init should be a registered process");
 
     // -----------------------------------------------------------------------
     // process::is_alive -- the first pid should be alive.
@@ -535,4 +535,43 @@ fn ets_fixation_against_real_otp() {
         None,
         "missing table -> None"
     );
+}
+
+/// `erlang:whereis/1` on a name registered to a `port()` returns the port,
+/// not a pid (`erts/preloaded/src/erlang.erl` whereis/1 spec:
+/// `pid() | port() | undefined`). The parser must surface
+/// `WhereisTarget::Port`, not `UnexpectedShape`.
+#[test]
+fn whereis_resolves_a_registered_port() {
+    use rizer_cluster::process::WhereisTarget;
+
+    // Open a `gen_tcp:listen` socket on an ephemeral port, register the
+    // resulting port under a known name, and block forever so the holder
+    // (and its registered port) outlive the harness probe.
+    let eval = "spawn(fun() -> {ok, ListenPort} = gen_tcp:listen(0, [{ip, {127,0,0,1}}]), \
+                erlang:register(rizer_whereis_port, ListenPort), \
+                register(rizer_whereis_port_holder, self()), \
+                receive _ -> ok end end), \
+                timer:sleep(infinity).";
+    let fixture = match OtpFixture::start(&OtpNodeSpec::new("clusterwhereisport").eval(eval)) {
+        Some(f) => f,
+        None => return,
+    };
+
+    assert!(
+        fixture.wait_for_registered_name("rizer_whereis_port_holder", Duration::from_secs(10)),
+        "port-holder did not register within 10s"
+    );
+
+    let timeout = Duration::from_secs(5);
+    let (mut conn, mut rpc) = warmed_dist_session(&fixture, "rizer_wp", Duration::from_secs(10));
+    let mut session = Session::new(&mut rpc, &mut conn);
+
+    let target = session
+        .whereis(atom("rizer_whereis_port"), timeout)
+        .expect("whereis registered port");
+    match target {
+        Some(WhereisTarget::Port(_)) => {} // success
+        other => panic!("expected WhereisTarget::Port, got {other:?}"),
+    }
 }

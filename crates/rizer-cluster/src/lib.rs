@@ -248,11 +248,17 @@ impl<'a, A: Adapter> Session<'a, A> {
     }
 
     /// Call `erlang:whereis/1` for `name`.
+    ///
+    /// Returns `Ok(Some(WhereisTarget::Pid(pid)))` for a name registered to
+    /// a process, `Ok(Some(WhereisTarget::Port(port)))` for a name
+    /// registered to a port, or `Ok(None)` for an unregistered name
+    /// (`erts/preloaded/src/erlang.erl` whereis/1 spec:
+    /// `pid() | port() | undefined`).
     pub fn whereis(
         &mut self,
         name: rizer_symbols::Atom,
         timeout: Duration,
-    ) -> Result<Option<rizer_symbols::Pid>, SessionError<A::Error>> {
+    ) -> Result<Option<process::WhereisTarget>, SessionError<A::Error>> {
         let (id, msg, parser) = process::whereis(self.rpc, name).map_err(SessionError::Cluster)?;
         self.drive(id, msg, parser, timeout)
     }

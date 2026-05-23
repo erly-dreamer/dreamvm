@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use rizer_cluster::{Session, SessionError};
 use rizer_dist_pool::{FanOutResult, Pool};
 use rizer_rpc::{LocalCaller, Rpc};
-use rizer_symbols::{Atom, NodeName, Pid};
+use rizer_symbols::{Atom, NodeName};
 
 use crate::error::{FleetError, session_error_to_fleet_error};
 use crate::fingerprint::HealthFingerprint;
@@ -162,7 +162,11 @@ where
     }
 
     /// Call `erlang:whereis(name)` on every peer.
-    pub fn whereis_locally(&mut self, name: Atom, timeout: Duration) -> FleetResult<Option<Pid>> {
+    pub fn whereis_locally(
+        &mut self,
+        name: Atom,
+        timeout: Duration,
+    ) -> FleetResult<Option<rizer_cluster::process::WhereisTarget>> {
         self.fan_out(move |s| s.whereis(name.clone(), timeout))
     }
 
@@ -213,7 +217,7 @@ where
         &mut self,
         name: Atom,
         timeout: Duration,
-    ) -> Result<Option<(NodeName, Pid)>, FleetError> {
+    ) -> Result<Option<(NodeName, rizer_cluster::process::WhereisTarget)>, FleetError> {
         let result = self.whereis_locally(name, timeout);
 
         // NoPeers if no peer actually executed the closure -- regardless of
@@ -225,9 +229,9 @@ where
         }
 
         // Return the first successful match.
-        for (node, opt_pid) in result.successes {
-            if let Some(pid) = opt_pid {
-                return Ok(Some((node, pid)));
+        for (node, opt_target) in result.successes {
+            if let Some(target) = opt_target {
+                return Ok(Some((node, target)));
             }
         }
 
