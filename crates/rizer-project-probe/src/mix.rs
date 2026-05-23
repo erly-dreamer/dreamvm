@@ -330,22 +330,42 @@ fn split_mix_name_version(s: &str) -> (String, VersionSpec) {
 }
 
 fn parse_mix_source_tag(tag: &str) -> SourceTag {
-    match tag {
-        "Hex package" => SourceTag::Hex,
-        "git repo" | "github repo" => SourceTag::Git {
-            url: None,
-            ref_: None,
-        },
-        // Mix emits the literal string `path repo` for path deps when the
-        // path is not surfaced in the tree text. The actual path lives in
-        // mix.exs and is out of reach without lockfile parsing.
-        "path repo" => SourceTag::Path(std::path::PathBuf::new()),
-        _ => {
-            if tag.contains('/') || tag.contains('.') {
-                SourceTag::Path(tag.into())
-            } else {
-                SourceTag::Unknown(tag.to_string())
-            }
-        }
+    if tag == "Hex package" {
+        return SourceTag::Hex;
     }
+
+    // Mix.SCM.Git.format/1 emits `<uri>` or `<uri> - <rev>` (see
+    // ~/github/elixir-lang/elixir/lib/mix/lib/mix/scm/git.ex:15-21). The URI
+    // is already redacted by redact_uri/1 for `user:password@host` shapes.
+    if let Some((url, rev)) = tag.rsplit_once(" - ")
+        && has_uri_scheme(url)
+    {
+        return SourceTag::Git {
+            url: Some(url.to_string()),
+            ref_: Some(rev.to_string()),
+        };
+    }
+    if has_uri_scheme(tag) {
+        return SourceTag::Git {
+            url: Some(tag.to_string()),
+            ref_: None,
+        };
+    }
+
+    // Mix.SCM.Path.format/1 returns opts[:path] verbatim (see
+    // ~/github/elixir-lang/elixir/lib/mix/lib/mix/scm/path.ex:15-17), so any
+    // relative-ish string with `/` or `.` and no URI scheme is a path dep.
+    if tag.contains('/') || tag.contains('.') {
+        return SourceTag::Path(tag.into());
+    }
+
+    SourceTag::Unknown(tag.to_string())
+}
+
+/// Recognise the URI shapes Mix's `redact_uri/1` can produce: explicit
+/// schemes (`https://`, `http://`, `git://`, `ssh://`) and SCP-style git
+/// (`git@host:path`). Used to disambiguate Git source tags from path tags
+/// that happen to contain `/` or `.`.
+fn has_uri_scheme(s: &str) -> bool {
+    s.contains("://") || s.starts_with("git@")
 }

@@ -80,13 +80,67 @@ fn mix_root_has_no_version_or_source_tag() {
 }
 
 #[test]
-fn mix_path_repo_tag_classified_as_path() {
-    let input = "my_app\n|-- local_dep (path repo)\n";
+fn mix_git_dep_with_rev_classified_as_git() {
+    // Mix.SCM.Git.format/1 emits `<uri> - <rev>` when a rev/branch/tag is
+    // pinned. See ~/github/elixir-lang/elixir/lib/mix/lib/mix/scm/git.ex:15-21.
+    let input = "my_app\n|-- gleam (https://github.com/foo/bar.git - main)\n";
     let tree = parse_mix_deps_tree(input).expect("should parse");
     let dep = &tree.root.children[0];
-    assert_eq!(dep.name, "local_dep");
-    assert_eq!(dep.version, VersionSpec::None);
-    assert!(matches!(dep.source, SourceTag::Path(ref p) if p.as_os_str().is_empty()));
+    assert_eq!(dep.name, "gleam");
+    match &dep.source {
+        SourceTag::Git { url, ref_ } => {
+            assert_eq!(url.as_deref(), Some("https://github.com/foo/bar.git"));
+            assert_eq!(ref_.as_deref(), Some("main"));
+        }
+        other => panic!("expected Git, got {other:?}"),
+    }
+}
+
+#[test]
+fn mix_git_dep_without_rev_classified_as_git() {
+    // Mix.SCM.Git.format/1 emits the bare redacted URI when no rev is pinned.
+    let input = "my_app\n|-- gleam (https://github.com/foo/bar.git)\n";
+    let tree = parse_mix_deps_tree(input).expect("should parse");
+    let dep = &tree.root.children[0];
+    match &dep.source {
+        SourceTag::Git { url, ref_ } => {
+            assert_eq!(url.as_deref(), Some("https://github.com/foo/bar.git"));
+            assert!(ref_.is_none(), "expected no ref, got {ref_:?}");
+        }
+        other => panic!("expected Git, got {other:?}"),
+    }
+}
+
+#[test]
+fn mix_git_dep_with_userinfo_redacted_preserved() {
+    // Mix already redacts user:password via redact_uri/1; we keep it verbatim.
+    let input = "my_app\n|-- gleam (https://****:****@gitlab.com/foo/bar.git - v1)\n";
+    let tree = parse_mix_deps_tree(input).expect("should parse");
+    let dep = &tree.root.children[0];
+    match &dep.source {
+        SourceTag::Git { url, ref_ } => {
+            assert_eq!(
+                url.as_deref(),
+                Some("https://****:****@gitlab.com/foo/bar.git")
+            );
+            assert_eq!(ref_.as_deref(), Some("v1"));
+        }
+        other => panic!("expected Git, got {other:?}"),
+    }
+}
+
+#[test]
+fn mix_relative_path_dep_still_classified_as_path() {
+    // Mix.SCM.Path.format/1 emits opts[:path] verbatim. Relative paths
+    // (no URI scheme, contains `/` or `.`) classify as Path.
+    let input = "my_app\n|-- local (./deps/local)\n";
+    let tree = parse_mix_deps_tree(input).expect("should parse");
+    let dep = &tree.root.children[0];
+    assert_eq!(dep.name, "local");
+    match &dep.source {
+        SourceTag::Path(p) => assert_eq!(p.to_str(), Some("./deps/local")),
+        other => panic!("expected Path, got {other:?}"),
+    }
 }
 
 #[test]
