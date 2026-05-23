@@ -2,7 +2,7 @@
 //! complement (`bdd_not`).
 //!
 //! Standard Bryant-style recursive walk with hash-cons memoisation
-//! through the ctx unique-table. `mk_branch` performs two reductions:
+//! through the ctx unique-table. `mk_branch` performs four reductions:
 //!
 //! 1. Bryant reduction: when both children are the same node, return that
 //!    child directly.
@@ -11,6 +11,20 @@
 //!    the appropriate child. Symmetrically walk `if_out` under the negated
 //!    outer atom. This is what makes operationally-equal types intern to
 //!    the same index.
+//! 3. Redundant-positive-atom elimination: when `if_out == False`, the
+//!    branch encodes `atom AND if_in`. If every positive atom in `if_in`
+//!    already implies `atom` (i.e. `if_in ⊆ atom`), `atom` adds no
+//!    constraint and the branch reduces to `if_in` directly. Example:
+//!    `Branch{IntRange::all, Branch{IntRange{1,10}, True, False}, False}`
+//!    → `Branch{IntRange{1,10}, True, False}`. This canonicalises
+//!    `(integer()|float()) & 1..10` to `1..10` rather than leaving it as a
+//!    two-level Intersection node.
+//! 4. Redundant-negative-atom elimination: the symmetric dual of (3). When
+//!    `if_in == False`, the branch encodes `~atom AND if_out`. If every
+//!    positive atom in `if_out` is disjoint from `atom` (i.e.
+//!    `if_out ⊆ ~atom`), `~atom` adds no constraint and the branch reduces
+//!    to `if_out`. Example: `Branch{AtomAny, False, integer()}` → `integer()`
+//!    (integer() values are never atoms, so `~atom()` is vacuous).
 //!
 //! When two single-positive-atom branches of the same kind meet inside
 //! `bdd_and`, per-kind merging fuses them into a single merged atom rather
@@ -38,14 +52,86 @@ pub fn mk_branch(ctx: &TypeCtx, atom: AtomKind, if_in: Type, if_out: Type) -> Ty
     let simplified_in = restrict_under_atom(ctx, if_in, &atom, true, &mut cache_in);
     let mut cache_out: ApplyCacheUn = HashMap::new();
     let simplified_out = restrict_under_atom(ctx, if_out, &atom, false, &mut cache_out);
+    // Reduction 1: Bryant -- both children equal, no decision needed.
     if simplified_in == simplified_out {
         return simplified_in;
+    }
+    // Reduction 3: `if_out == False` => branch encodes `atom AND if_in`.
+    // When every positive-chain atom in `if_in` already implies `atom`,
+    // the outer atom adds no constraint: return `if_in` directly.
+    if ctx.is_false(simplified_out) && positive_chain_implies_atom(ctx, simplified_in, &atom) {
+        return simplified_in;
+    }
+    // Reduction 4: `if_in == False` => branch encodes `~atom AND if_out`.
+    // When every positive-chain atom in `if_out` is disjoint from `atom`,
+    // the `~atom` guard is vacuous: return `if_out` directly.
+    if ctx.is_false(simplified_in) && positive_chain_disjoint_from_atom(ctx, simplified_out, &atom)
+    {
+        return simplified_out;
     }
     ctx.intern(BddNode::Branch {
         atom,
         if_in: simplified_in,
         if_out: simplified_out,
     })
+}
+
+/// Returns `true` when `t` is a union-of-positive-atoms BDD (the
+/// `Branch{A, True, rest}` chain shape) and every atom `A` in the chain
+/// satisfies `atom_implies_pos(A, outer) == Some(true)` -- i.e. every
+/// value accepted by `t` is guaranteed to satisfy `outer`.
+///
+/// Conservative: returns `false` for any non-chain BDD shape (when
+/// `if_in != True`), which keeps the outer atom in place rather than
+/// risking an incorrect simplification.
+fn positive_chain_implies_atom(ctx: &TypeCtx, t: Type, outer: &AtomKind) -> bool {
+    match ctx.node(t) {
+        BddNode::False => true, // empty set: vacuously contained in outer
+        BddNode::True => false, // universe is not generally inside outer
+        BddNode::Branch {
+            atom,
+            if_in,
+            if_out,
+        } => {
+            if !ctx.is_true(if_in) {
+                // Not a pure positive chain -- be conservative.
+                return false;
+            }
+            // This atom contributes positively. It must imply outer.
+            if atom_implies_pos(&atom, outer) != Some(true) {
+                return false;
+            }
+            // The rest of the chain (if_out) must also be fully inside outer.
+            positive_chain_implies_atom(ctx, if_out, outer)
+        }
+    }
+}
+
+/// Returns `true` when `t` is a union-of-positive-atoms BDD and every
+/// atom `A` in the chain satisfies `atom_implies_pos(A, outer) ==
+/// Some(false)` -- i.e. every value accepted by `t` is guaranteed NOT to
+/// satisfy `outer` (they are disjoint).
+///
+/// Conservative: returns `false` for non-chain BDD shapes.
+fn positive_chain_disjoint_from_atom(ctx: &TypeCtx, t: Type, outer: &AtomKind) -> bool {
+    match ctx.node(t) {
+        BddNode::False => true, // empty set: vacuously disjoint from outer
+        BddNode::True => false, // universe intersects outer (unless outer is empty, but we don't check that here)
+        BddNode::Branch {
+            atom,
+            if_in,
+            if_out,
+        } => {
+            if !ctx.is_true(if_in) {
+                return false;
+            }
+            // This atom must be disjoint from outer.
+            if atom_implies_pos(&atom, outer) != Some(false) {
+                return false;
+            }
+            positive_chain_disjoint_from_atom(ctx, if_out, outer)
+        }
+    }
 }
 
 /// Walk `t` and replace any inner branches whose atom is implied
