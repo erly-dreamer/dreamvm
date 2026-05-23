@@ -70,13 +70,16 @@ threads retained below.
 
 ## Last completed
 
-**Track B (diarizer adoption) -- structural arc + polish complete; tests
-remain.** On diarizer branch `track-b-rizer-types-adoption`, ~35 commits
-landed across the §12 ckpt sequence plus post-review polish. **Workspace
-LIB fully green** end-to-end:
+**Track B (diarizer adoption) -- COMPLETE.** On diarizer branch
+`track-b-rizer-types-adoption`, 37 commits landed across the §12 ckpt
+sequence + polish + final test sweep. **Workspace fully green:
+1175 tests passing**, clippy clean, fmt clean.
 - Boundary projection: unified `PrimedType` (26 variants) + bridge fns
   (`lower_primed`/`project_to_primed`) in `diarizer-types`. Display +
-  normalize() + OtherReason tag on the lossy fallback.
+  normalize() + OtherReason tag on the lossy fallback. Bridge recovers
+  canonical operand from BDD-uncanonicalised intersections via
+  mutual-subtype check (precision win: `number() & 1..10` projects to
+  `IntRange{1,10}` precisely).
 - IR machinery: `TypeInternedKey` retargeted to carry `PrimedType` with
   on-demand `lower_into(&TypeCtx)`.
 - Lifters: lift-erlang/-elixir/-gleam all emit `PrimedType` structurally
@@ -85,7 +88,10 @@ LIB fully green** end-to-end:
   `into_body_table(db)`.
 - Typesig: `Signature`/`SignatureMap` drop `'db`, carry `PrimedType`;
   per-SCC `TypeCtx` in solver; `bif::lookup_declared`/`lookup_arg_aware`
-  adapter over `rizer-types-stdlib`.
+  adapter over `rizer-types-stdlib`. Stdlib types registered into
+  consumer ctxs (filled a wiring gap that surfaced during ckpt 9 --
+  OTP transparent aliases like `erlang:term`/`erlang:no_return` now
+  resolve correctly).
 - BIF arg-aware refinements restored: 34/34 ported losslessly with
   57 paired unit tests. Real datapoint that the substrate
   (`rizer-types` + `rizer-types-stdlib`) is API-complete for a
@@ -93,23 +99,34 @@ LIB fully green** end-to-end:
   Fixed an inherited dialyzer bug in passing (rem/2 returns
   integer() not non_neg_integer(); upstream-issues entry filed).
 - Dataflow walker: per-module `TypeCtx` (M19-amortized grain).
+  `return.no_return` check switched to semantic `is_empty(tc, body_type)`
+  (was structural `TypeKind::None` match -- missed `UserType(no_return)`).
 - Rules: ctx-threaded per §12.4.6 Group A/B/C audit; post-review
   fixes added register_into on contract.{super,sub}type rules.
 - Top-level binary: pipeline glue rewired (no body_table threading).
+- Cache layer: `CachedType` extended to 29 lossless variants (was 13
+  with `Other` catastrophic fallback for missing shapes). Cache layer
+  no longer claims "intentionally lossy"; warm-cache runs preserve
+  precision on every PrimedType shape except `Other(reason)`. rkyv
+  compat via small String-mirror structs for `Atom`/`TypeRef`/`IntBound`
+  payloads -- no rkyv added to rizer-symbols.
 - Two rizer-side API gaps surfaced and exposed
   (`substitute_params_at_indices`, `resolve_user_type_body`).
 - Pre-1.0 cleanup: `ModuleRef::to_rizer_module_ref` returns Option
   (degenerate-input safety); spurious `#[allow(dead_code)]` removed;
   InferenceConfig.infer_anonymous wired through dead-toggle seam.
-**Remaining for Track B: ckpt 9 (test ports, ~155 errors remaining
-after typesig partial sweep), ckpt 8 (cache collapse into PrimedType),
-ckpt 10 (final clippy/fmt sweep).**
-Tests are mechanical s/Type<'db>/PrimedType test-construction rewrites
-following templates from ckpts 4/5/6 commits; best dispatched in a fresh
-session due to context-exhaustion sensitivity on test-port briefs.
-Strategy note for next session: don't 1-for-1 port integration tests --
-audit semantic gaps vs the new unit tests and rewrite ~5-10 targeted
-end-to-end tests, deleting the rest.
+
+Real bugs / design improvements caught and fixed during the port:
+- Lattice's BDD intersection didn't canonicalise `Union & Atom` cases
+  (handles weren't deduped despite mutual-subtype). Recovered at the
+  bridge layer via mutual-subtype check (commit ea733cc).
+- Stdlib type bodies weren't seeded into consumer ctxs (8+ sites).
+  Calling `register_stdlib_types(&ctx)` alongside `register_into`
+  resolves OTP transparent aliases like `erlang:term` at lookup time.
+- Walker's structural `TypeKind::None` check missed `UserType` whose
+  body is `none()` (e.g. `erlang:no_return`). Switched to `is_empty`.
+- Dialyzer's `erl_bif_types::rem/2` misclassifies as `non_neg_integer()`;
+  diarizer's port returns `integer()` correctly (upstream-issues filed).
 
 Prior chunk (detail in git): **`rizer-spec` ill-founded-type detection
 (`ill_founded_types`, reviewed).**
