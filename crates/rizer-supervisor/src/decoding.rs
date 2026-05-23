@@ -406,12 +406,25 @@ fn decode_start_child_error(
 
 /// Parse the reply from `supervisor:restart_child(SupRef, Id)`.
 ///
-/// OTP returns `{ok, Pid} | {ok, Pid, Info} | {error, Reason}` where
-/// Reason is `running | restarting | not_found | simple_one_for_one |
-/// term()`. The `simple_one_for_one` arm fires for any `restart_child`
+/// OTP returns `{ok, Child} | {ok, Child, Info} | {error, Reason}` where
+/// `Child :: 'undefined' | pid()` (`supervisor.erl::child/0` at line 341)
+/// and Reason is `running | restarting | not_found | simple_one_for_one |
+/// term()`. The `undefined` case mirrors `start_child`: the supervisor
+/// reuses `handle_do_start_child_i_result` for restart, which maps
+/// `ignore` -> `{ok, undefined}` (`supervisor.erl:1049-1054`); the
+/// `handle_call({restart_child, ...}, ...)` arm at lines 1116-1122
+/// forwards `{ok, Pid}` / `{ok, Pid, Extra}` without an `is_pid` guard.
+/// The `simple_one_for_one` error arm fires for any `restart_child`
 /// call against a `simple_one_for_one` supervisor
 /// (`supervisor.erl:1113-1114`). The `term()` arm carries arbitrary
 /// start-link error details for forward compat.
+///
+/// Mapping:
+/// - `{ok, pid()}` -> `RestartChildOk { child: Some(pid), info: None }`
+/// - `{ok, undefined}` -> `RestartChildOk { child: None, info: None }`
+/// - `{ok, pid(), Info}` -> `RestartChildOk { child: Some(pid), info: Some(Info) }`
+/// - `{ok, undefined, Info}` -> `RestartChildOk { child: None, info: Some(Info) }`
+/// - Any other shape in the `Child` slot -> `Err(UnexpectedReply)`
 ///
 /// Reference: `lib/stdlib/src/supervisor.erl::restart_child/2`
 /// (spec at lines 677-685).
@@ -419,45 +432,31 @@ pub fn parse_restart_child_reply(
     term: Term,
     call: &'static str,
 ) -> Result<RestartChildOk, SupervisorError> {
+    let unexpected = || SupervisorError::UnexpectedReply {
+        call,
+        term: Box::new(term.clone()),
+    };
     match &term {
         Term::Tuple(fields) if fields.len() == 2 || fields.len() == 3 => {
             match (&fields[0], fields.len()) {
-                (Term::Atom(a), 2) if a.as_str() == "ok" => match &fields[1] {
-                    Term::Pid(p) => Ok(RestartChildOk {
-                        pid: p.clone(),
-                        info: None,
-                    }),
-                    _ => Err(SupervisorError::UnexpectedReply {
-                        call,
-                        term: Box::new(term),
-                    }),
-                },
-                (Term::Atom(a), 3) if a.as_str() == "ok" => match &fields[1] {
-                    Term::Pid(p) => Ok(RestartChildOk {
-                        pid: p.clone(),
-                        info: Some(fields[2].clone()),
-                    }),
-                    _ => Err(SupervisorError::UnexpectedReply {
-                        call,
-                        term: Box::new(term),
-                    }),
-                },
+                (Term::Atom(a), 2) if a.as_str() == "ok" => Ok(RestartChildOk {
+                    child: decode_child_pid_or_undefined(&fields[1]).ok_or_else(unexpected)?,
+                    info: None,
+                }),
+                (Term::Atom(a), 3) if a.as_str() == "ok" => Ok(RestartChildOk {
+                    child: decode_child_pid_or_undefined(&fields[1]).ok_or_else(unexpected)?,
+                    info: Some(fields[2].clone()),
+                }),
                 (Term::Atom(a), 2) if a.as_str() == "error" => {
                     Err(SupervisorError::ChildMutationFailed {
                         call,
                         reason: decode_restart_child_reason(&fields[1]),
                     })
                 }
-                _ => Err(SupervisorError::UnexpectedReply {
-                    call,
-                    term: Box::new(term),
-                }),
+                _ => Err(unexpected()),
             }
         }
-        _ => Err(SupervisorError::UnexpectedReply {
-            call,
-            term: Box::new(term),
-        }),
+        _ => Err(unexpected()),
     }
 }
 

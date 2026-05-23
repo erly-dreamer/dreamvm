@@ -118,17 +118,24 @@ pub struct ChildCounts {
 
 /// Typed result of a successful `supervisor:restart_child(SupRef, Id)`.
 ///
-/// OTP returns `{ok, Pid}` for the 2-tuple form and `{ok, Pid, Info}`
-/// for the 3-tuple form (the `Info` carries the start-args extra value
-/// from the child spec). We collapse both into one struct with an
-/// `Option<Term>` info field.
+/// OTP returns `{ok, Child}` for the 2-tuple form and `{ok, Child, Info}`
+/// for the 3-tuple form, where `Child :: 'undefined' | pid()`
+/// (`supervisor.erl::child/0` at line 341). `undefined` surfaces when the
+/// child's start function returns `ignore` -- the supervisor reuses
+/// `handle_do_start_child_i_result` for restart (`supervisor.erl:1049-1054`),
+/// and the `handle_call({restart_child, ...}, ...)` arm propagates the
+/// `{ok, Pid}` / `{ok, Pid, Extra}` reply without an `is_pid` guard
+/// (`supervisor.erl:1116-1122`). We collapse both wire shapes into one
+/// struct with an `Option<Pid>` child field (mirroring
+/// [`StartChildResult::Started`]) and an `Option<Term>` info field.
 ///
-/// Reference: `supervisor.erl::restart_child/2`.
+/// Reference: `supervisor.erl::restart_child/2`, spec at lines 677-685.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RestartChildOk {
-    /// The pid of the (re)started child.
-    pub pid: Pid,
-    /// Optional info term from the 3-tuple `{ok, Pid, Info}` form.
+    /// Pid of the (re)started child, or `None` when the start function
+    /// returned `ignore` (`undefined` atom on the wire).
+    pub child: Option<Pid>,
+    /// Optional info term from the 3-tuple `{ok, Child, Info}` form.
     pub info: Option<Term>,
 }
 

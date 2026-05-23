@@ -17,7 +17,7 @@
 //! - `get_childspec(kernel_sup, no_such_child_rizer_xyz)` -> `None`.
 //! - `terminate_child(sup, id)` -> `Ok(())`; subsequent `which_children`
 //!   shows `ChildState::Undefined` for that id.
-//! - `restart_child(sup, id)` -> `Ok(RestartChildOk { pid: <new_pid>, info: None })`.
+//! - `restart_child(sup, id)` -> `Ok(RestartChildOk { child: Some(<new_pid>), info: None })`.
 //! - `delete_child(sup, id)` after terminate -> `Ok(())`; final
 //!   `which_children` returns an empty list.
 //! - `delete_child(sup, nonexistent)` -> `ChildMutationFailed { reason: NotFound }`.
@@ -333,7 +333,7 @@ fn one_shot_rpc(fixture: &OtpFixture, module: &str, function: &str, args: Term) 
 /// 3. `which_children` confirms one entry for `worker1` with a live pid.
 /// 4. `terminate_child(sup, worker1)` returns `Ok(())`.
 /// 5. `which_children` confirms `worker1` is `ChildState::Undefined`.
-/// 6. `restart_child(sup, worker1)` returns `Ok(RestartChildOk { pid: _, info: None })`.
+/// 6. `restart_child(sup, worker1)` returns `Ok(RestartChildOk { child: Some(_), info: None })`.
 /// 7. `terminate_child(sup, worker1)` again (prerequisite for delete).
 /// 8. `delete_child(sup, worker1)` returns `Ok(())`.
 /// 9. Final `which_children` returns an empty list.
@@ -494,7 +494,7 @@ fn supervisor_live_destructive_verbs_against_real_otp() {
         worker1_after_terminate.child
     );
 
-    // -- restart_child(sup, worker1) -> Ok(RestartChildOk { pid: _, info: None }) --
+    // -- restart_child(sup, worker1) -> Ok(RestartChildOk { child: Some(_), info: None }) --
     let restart_ok = live
         .restart_child(sup_ref.clone(), worker1_id.clone())
         .expect("restart_child worker1");
@@ -505,7 +505,10 @@ fn supervisor_live_destructive_verbs_against_real_otp() {
         "timer:sleep start should not carry extra info; got {:?}",
         restart_ok.info
     );
-    let restarted_pid = restart_ok.pid.clone();
+    let restarted_pid = restart_ok
+        .child
+        .clone()
+        .expect("worker1 restart should produce a live pid (start function returned {ok, Pid})");
     eprintln!("  restarted pid: {restarted_pid:?}");
 
     // -- terminate_child again (prerequisite for delete_child) --
@@ -760,6 +763,186 @@ fn supervisor_live_start_child_against_real_otp() {
     assert!(
         matches!(start_again, StartChildResult::AlreadyStarted { .. }),
         "expected AlreadyStarted on duplicate start_child; got {start_again:?}"
+    );
+
+    live.close();
+}
+
+// ---------------------------------------------------------------------------
+// restart_child with ignore-returning start function -> {ok, undefined}.
+//
+// OTP's `handle_call({restart_child, ...}, ...)` arm at
+// `supervisor.erl:1116-1122` reuses `do_start_child`, which routes
+// `ignore` through `handle_do_start_child_i_result(ignore) -> {ok, undefined}`
+// (`supervisor.erl:1049-1054`). The reply is then forwarded without an
+// `is_pid` guard, so a child whose start function returns `ignore` produces
+// `{ok, undefined}` on the wire. The decoder must accept that shape and
+// surface it as `RestartChildOk { child: None, info: None }`.
+//
+// Short name `suptestignore` avoids EPMD collisions with the other
+// supervisor fixtures.
+// ---------------------------------------------------------------------------
+
+// Two-phase start function: phase 1 (initial supervisor boot) returns
+// {ok, Pid} so the child spec is retained; phase 2 (after we flip a
+// persistent_term) returns `ignore`. Between the two phases we
+// `terminate_child` so the spec stays put with pid=undefined, then
+// `restart_child` invokes the start function in its ignore phase.
+//
+// We use `transient` so a normal exit (which `terminate_child` triggers
+// via shutdown) keeps the spec (OTP only auto-removes specs for
+// `temporary` children on natural exit).
+const IGNORE_SUPERVISOR_SOURCE: &str = "\
+-module(rizer_sup_ignore_subject).
+-behaviour(supervisor).
+-export([start_link/0, start_and_block/0, init/1, controlled_start/0, worker_loop/0]).
+
+start_link() ->
+    supervisor:start_link({local, ?MODULE}, ?MODULE, []).
+
+start_and_block() ->
+    {ok, _} = supervisor:start_link({local, ?MODULE}, ?MODULE, []),
+    receive stop -> ok end.
+
+init([]) ->
+    SupFlags = #{strategy => one_for_one, intensity => 5, period => 10},
+    ChildSpec = #{id => controlled_worker,
+                  start => {?MODULE, controlled_start, []},
+                  restart => transient,
+                  shutdown => 100,
+                  type => worker,
+                  modules => [?MODULE]},
+    {ok, {SupFlags, [ChildSpec]}}.
+
+controlled_start() ->
+    case persistent_term:get({?MODULE, mode}, normal) of
+        ignore ->
+            ignore;
+        normal ->
+            Pid = proc_lib:spawn_link(fun() -> ?MODULE:worker_loop() end),
+            {ok, Pid}
+    end.
+
+worker_loop() ->
+    receive _ -> ok after infinity -> ?MODULE:worker_loop() end.
+";
+
+/// `restart_child` against a child whose start function returns `ignore`.
+///
+/// OTP path: supervisor's child spec records `pid = undefined` for an
+/// `ignore`-returning start at `init/1` time. `restart_child` calls
+/// `do_start_child`, which again returns `ignore`, mapped to
+/// `{ok, undefined}` by `handle_do_start_child_i_result`. The arm at
+/// `supervisor.erl:1116-1122` forwards that reply unmodified. The decoder
+/// must accept the `undefined` atom in the `Child` slot.
+///
+/// Pre-fix this case errored `UnexpectedReply`.
+#[test]
+fn supervisor_live_restart_child_ignore_returns_child_none() {
+    let spec = OtpNodeSpec::new("suptestignore");
+    let fixture = match OtpFixture::start(&spec) {
+        Some(f) => f,
+        None => return, // toolchain not available; skip gracefully.
+    };
+
+    let module_atom = fixture
+        .compile_and_load(IGNORE_SUPERVISOR_SOURCE)
+        .expect("compile_and_load rizer_sup_ignore_subject");
+    eprintln!("loaded module: {}", module_atom.as_str());
+
+    let spawn_args = Term::List {
+        elements: vec![
+            Term::Atom(module_atom.clone()),
+            Term::Atom(Atom::from_utf8(b"start_and_block").unwrap()),
+            Term::Nil,
+        ],
+        tail: Box::new(Term::Nil),
+    };
+    let spawn_reply = one_shot_rpc(&fixture, "erlang", "spawn", spawn_args);
+    eprintln!("erlang:spawn reply: {spawn_reply:?}");
+    assert!(
+        matches!(spawn_reply, Term::Pid(_)),
+        "erlang:spawn should return a Pid, got {spawn_reply:?}"
+    );
+
+    let registered =
+        fixture.wait_for_registered_name(module_atom.as_str(), Duration::from_secs(10));
+    assert!(
+        registered,
+        "supervisor did not register itself as {} within 10s",
+        module_atom.as_str()
+    );
+    eprintln!("supervisor registered as {}", module_atom.as_str());
+
+    let sup_ref = sup_local(module_atom.clone());
+    let worker_id = Term::Atom(Atom::from_utf8(b"controlled_worker").unwrap());
+
+    let mut live = fixture
+        .connect_live_with_retry(
+            "supclientignore",
+            Duration::from_secs(10),
+            |local, peer, cookie, opts| SupervisorLive::connect(local, peer, cookie, opts).ok(),
+            |live| match live.which_children(sup_local(module_atom.clone())) {
+                Ok(_) => SentinelStep::Ready,
+                Err(SupervisorLiveError::NodeDown { .. })
+                | Err(SupervisorLiveError::RpcTimeout { .. })
+                | Err(SupervisorLiveError::UnexpectedReply { .. }) => SentinelStep::Transient,
+                Err(e) => SentinelStep::Fatal(format!("which_children sentinel: {e:?}")),
+            },
+        )
+        .expect("warmed SupervisorLive within 10s");
+
+    // -- Confirm initial spec exists (start function returned {ok, Pid}). --
+    let initial = poll_until(
+        || match live.which_children(sup_ref.clone()) {
+            Ok(c) if !c.is_empty() => PollStep::Found(c),
+            Ok(_) => PollStep::NotYet,
+            Err(SupervisorLiveError::UnexpectedReply { .. }) => PollStep::NotYet,
+            Err(e) => PollStep::Fatal(format!("which_children initial: {e:?}")),
+        },
+        Duration::from_secs(5),
+    )
+    .unwrap_or_else(|msg| panic!("which_children initial: {msg}"));
+    assert_eq!(initial.len(), 1, "expected one child spec at boot");
+    assert!(
+        matches!(initial[0].child, ChildState::Pid(_)),
+        "controlled_worker should be alive after initial boot; got {:?}",
+        initial[0].child
+    );
+
+    // -- Flip start mode to ignore via persistent_term --
+    let set_mode_args = Term::List {
+        elements: vec![
+            Term::Tuple(vec![
+                Term::Atom(module_atom.clone()),
+                Term::Atom(Atom::from_utf8(b"mode").unwrap()),
+            ]),
+            Term::Atom(Atom::from_utf8(b"ignore").unwrap()),
+        ],
+        tail: Box::new(Term::Nil),
+    };
+    let put_reply = one_shot_rpc(&fixture, "persistent_term", "put", set_mode_args);
+    eprintln!("persistent_term:put reply: {put_reply:?}");
+
+    // -- terminate_child: spec stays (transient), pid goes undefined. --
+    live.terminate_child(sup_ref.clone(), worker_id.clone())
+        .expect("terminate_child controlled_worker");
+    eprintln!("terminate_child(controlled_worker): ok");
+
+    // -- restart_child now invokes controlled_start in ignore mode -> {ok, undefined} --
+    let restart_ok = live
+        .restart_child(sup_ref.clone(), worker_id.clone())
+        .expect("restart_child controlled_worker");
+    eprintln!("restart_child(controlled_worker): {restart_ok:?}");
+    assert_eq!(
+        restart_ok.child, None,
+        "ignore-returning start should yield child: None; got {:?}",
+        restart_ok.child
+    );
+    assert_eq!(
+        restart_ok.info, None,
+        "ignore-returning start does not carry extra info; got {:?}",
+        restart_ok.info
     );
 
     live.close();

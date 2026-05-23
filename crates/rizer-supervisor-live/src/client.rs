@@ -162,9 +162,12 @@ impl<A: Adapter> SupervisorLive<A> {
     /// **DESTRUCTIVE.** `supervisor:restart_child(SupRef, Id)`.
     ///
     /// Restarts a previously-terminated child by id. Returns
-    /// `Ok(RestartChildOk { pid, info })` -- `info` is `Some(Term)`
-    /// for the `{ok, Pid, Info}` 3-tuple form, `None` for the
-    /// `{ok, Pid}` 2-tuple form. OTP's typed error reasons
+    /// `Ok(RestartChildOk { child, info })` -- `child` is `Some(pid)`
+    /// when the restart produced a live process, or `None` when the
+    /// child's start function returned `ignore` (`{ok, undefined}` on
+    /// the wire; `supervisor.erl:1049-1054`). `info` is `Some(Term)`
+    /// for the `{ok, Child, Info}` 3-tuple form, `None` for the
+    /// `{ok, Child}` 2-tuple form. OTP's typed error reasons
     /// (`running`, `restarting`, `not_found`) and any term-shaped
     /// start-link failures surface via
     /// `SupervisorLiveError::Codec(SupervisorError::ChildMutationFailed)`.

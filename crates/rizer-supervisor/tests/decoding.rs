@@ -448,7 +448,7 @@ fn restart_child_ok_two_tuple_returns_pid() {
     let pid = fresh_pid();
     let reply = Term::Tuple(vec![atom_term("ok"), Term::Pid(pid.clone())]);
     let ok = parse_restart_child_reply(reply, RESTART_CHILD).expect("ok");
-    assert_eq!(ok.pid, pid);
+    assert_eq!(ok.child, Some(pid));
     assert_eq!(ok.info, None);
 }
 
@@ -458,7 +458,31 @@ fn restart_child_ok_three_tuple_returns_pid_and_info() {
     let info = atom_term("some_info");
     let reply = Term::Tuple(vec![atom_term("ok"), Term::Pid(pid.clone()), info.clone()]);
     let ok = parse_restart_child_reply(reply, RESTART_CHILD).expect("ok");
-    assert_eq!(ok.pid, pid);
+    assert_eq!(ok.child, Some(pid));
+    assert_eq!(ok.info, Some(info));
+}
+
+/// `{ok, undefined}` -- child's start function returned `ignore`.
+/// OTP's `handle_call({restart_child, ...}, ...)` reuses
+/// `handle_do_start_child_i_result` (`supervisor.erl:1116-1122`), which
+/// maps `ignore` to `{ok, undefined}` (lines 1049-1054). Mirrors
+/// `start_child_ok_two_tuple_undefined_is_started_none`.
+#[test]
+fn restart_child_ok_two_tuple_undefined_is_child_none() {
+    let reply = Term::Tuple(vec![atom_term("ok"), atom_term("undefined")]);
+    let ok = parse_restart_child_reply(reply, RESTART_CHILD).expect("ok");
+    assert_eq!(ok.child, None);
+    assert_eq!(ok.info, None);
+}
+
+/// `{ok, undefined, Info}` -- symmetric 3-tuple ignore-with-info shape.
+/// Mirrors `start_child_ok_three_tuple_undefined_is_started_with_info_none`.
+#[test]
+fn restart_child_ok_three_tuple_undefined_is_child_none_with_info() {
+    let info = atom_term("extra");
+    let reply = Term::Tuple(vec![atom_term("ok"), atom_term("undefined"), info.clone()]);
+    let ok = parse_restart_child_reply(reply, RESTART_CHILD).expect("ok");
+    assert_eq!(ok.child, None);
     assert_eq!(ok.info, Some(info));
 }
 
@@ -519,11 +543,18 @@ fn restart_child_error_term_reason_is_other() {
     }
 }
 
+/// The `Child` slot is OTP-closed (`pid() | 'undefined'`). An arbitrary
+/// atom there is a wire shape with no OTP contract; the decoder must
+/// surface `UnexpectedReply` rather than fabricate a `child: None`.
+/// Mirrors `start_child_unexpected_child_term_is_unexpected_reply`.
 #[test]
-fn restart_child_non_pid_in_ok_is_unexpected() {
+fn restart_child_arbitrary_atom_in_ok_is_unexpected() {
     let reply = Term::Tuple(vec![atom_term("ok"), atom_term("not_a_pid")]);
     let err = parse_restart_child_reply(reply, RESTART_CHILD).expect_err("not a pid");
-    assert!(matches!(err, SupervisorError::UnexpectedReply { .. }));
+    assert!(
+        matches!(err, SupervisorError::UnexpectedReply { .. }),
+        "expected UnexpectedReply for an arbitrary atom in the Child slot, got {err:?}"
+    );
 }
 
 #[test]
