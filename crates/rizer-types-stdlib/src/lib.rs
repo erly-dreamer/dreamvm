@@ -78,6 +78,8 @@
 
 mod generated;
 mod signature;
+mod template;
 
 pub use generated::{build_signature, register_stdlib_types, signature};
 pub use signature::{SigBuilder, SigClause, Signature};
+pub use template::{fresh_ctx, fresh_ctx_with_widening};

@@ -107,6 +107,42 @@ impl TypeCtx {
         self.widening
     }
 
+    /// Build a new [`TypeCtx`] populated with all the arena state of
+    /// `self`: interned nodes, hash-cons table, user-type body
+    /// resolution, and apply memo-tables. Per-op counters reset to
+    /// zero. Widening is inherited.
+    ///
+    /// Use this to amortise expensive ctx population (e.g.
+    /// `rizer_types_stdlib::register_stdlib_types`, which costs ~2ms
+    /// per call as 403 lattice constructions) across many short-lived
+    /// per-SCC or per-module ctxs. Build the template once, fork per
+    /// consumer; each fork is a few cheap `RefCell` clones.
+    ///
+    /// `Type` indices minted in the template remain valid in the
+    /// fork: both ctxs see the same arena layout. Indices minted in
+    /// the fork are NOT valid against the template (the fork's arena
+    /// grows independently).
+    pub fn fork(&self) -> Self {
+        TypeCtx {
+            nodes: self.nodes.clone(),
+            unique: self.unique.clone(),
+            computed_bin: self.computed_bin.clone(),
+            computed_not: self.computed_not.clone(),
+            body: self.body.clone(),
+            widening: self.widening,
+            expand_depth: Cell::new(0),
+            bdd_node_count: Cell::new(0),
+            bdd_op_toplevel: Cell::new(false),
+        }
+    }
+
+    /// [`fork`](Self::fork) with explicit widening override.
+    pub fn fork_with_widening(&self, widening: WideningParams) -> Self {
+        let mut forked = self.fork();
+        forked.widening = widening;
+        forked
+    }
+
     // -----------------------------------------------------------------
     // Arena primitives
     // -----------------------------------------------------------------
