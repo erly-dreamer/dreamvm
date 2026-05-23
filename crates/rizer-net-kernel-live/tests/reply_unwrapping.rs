@@ -15,7 +15,7 @@ use rizer_etf::Term;
 use rizer_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
 
 use rizer_net_kernel_live::{
-    DistState, NetKernelLive, NetKernelLiveError, NetTicktime, StartedKind,
+    DistState, NetKernelLive, NetKernelLiveError, NetTicktime, NodeName, StartedKind,
 };
 
 fn build_live(replies: Vec<Term>) -> NetKernelLive<MockAdapter> {
@@ -32,13 +32,28 @@ fn build_failing_live() -> NetKernelLive<MockAdapter> {
 // Happy paths: each BIF round-trips end-to-end
 // ---------------------------------------------------------------------------
 
-/// `nodename` returns the bare atom node name.
+/// `nodename` returns the bare atom node name as `NodeName::Named`.
 #[test]
-fn nodename_returns_atom() {
+fn nodename_returns_named() {
     let reply = atom_term("peer@127.0.0.1");
     let mut live = build_live(vec![reply]);
     let name = live.nodename().expect("nodename");
-    assert_eq!(name.as_str(), "peer@127.0.0.1");
+    match name {
+        NodeName::Named(a) => assert_eq!(a.as_str(), "peer@127.0.0.1"),
+        NodeName::Ignored => panic!("expected Named, got Ignored"),
+    }
+}
+
+/// `nodename` with the `ignored` sentinel returns `NodeName::Ignored`.
+#[test]
+fn nodename_ignored_sentinel_returns_ignored() {
+    let reply = atom_term("ignored");
+    let mut live = build_live(vec![reply]);
+    let name = live.nodename().expect("nodename ignored");
+    assert!(
+        matches!(name, NodeName::Ignored),
+        "expected NodeName::Ignored, got {name:?}"
+    );
 }
 
 /// `get_state` with a full static reply returns a `DistState`.

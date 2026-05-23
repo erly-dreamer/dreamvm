@@ -377,8 +377,13 @@ where
             .map_err(|e| map_session_error(e, "net_kernel_state"))
     }
 
-    /// Call `net_kernel:nodename/0` and return the peer's node name atom.
-    pub fn peer_node_name(&mut self) -> Result<Atom, ClusterLiveError> {
+    /// Call `net_kernel:nodename/0` and return the peer's node name.
+    ///
+    /// Returns [`rizer_net_kernel::NodeName::Named`] when the remote
+    /// `net_kernel` gen_server is running, or
+    /// [`rizer_net_kernel::NodeName::Ignored`] when it is unavailable
+    /// (the `ignored` sentinel from `retry_request_maybe/1`).
+    pub fn peer_node_name(&mut self) -> Result<rizer_net_kernel::NodeName, ClusterLiveError> {
         let mut session = Session::new(&mut self.rpc, &mut self.adapter);
         session
             .peer_node_name(self.timeout)

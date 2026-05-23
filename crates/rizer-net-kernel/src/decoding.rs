@@ -9,10 +9,9 @@
 //! All three BIFs have distinct wire shapes; no decoder aliasing.
 
 use rizer_etf::{Term, etf_map_get_atom_strict, term_to_u64};
-use rizer_symbols::Atom;
 
 use crate::error::NetKernelError;
-use crate::types::{DistState, NameDomain, NameType, NetTicktime, StartedKind};
+use crate::types::{DistState, NameDomain, NameType, NetTicktime, NodeName, StartedKind};
 
 // ---------------------------------------------------------------------------
 // nodename
@@ -24,13 +23,23 @@ use crate::types::{DistState, NameDomain, NameType, NetTicktime, StartedKind};
 /// atom node name (e.g. `'peer@host'`). The reply is a bare atom on the
 /// wire.
 ///
+/// When the `net_kernel` gen_server is unavailable (crashed or restarting
+/// under `net_sup`) and the node uses a static name, `request/1` falls
+/// through to `retry_request_maybe/1`, which returns the bare atom
+/// `ignored` (`net_kernel.erl` lines 760-771). This decoder maps that
+/// sentinel to [`NodeName::Ignored`]; any other atom maps to
+/// [`NodeName::Named`].
+///
 /// Returns `Err(NetKernelError::UnexpectedReply)` for any non-atom reply.
 ///
-/// Reference: `lib/kernel/src/net_kernel.erl::handle_call(nodename, ...)`
-/// lines 1242-1243.
-pub fn parse_nodename_reply(term: Term, call: &'static str) -> Result<Atom, NetKernelError> {
+/// Reference: `lib/kernel/src/net_kernel.erl`:
+/// - `handle_call(nodename, ...)` lines 1242-1243
+/// - `request/1` lines 745-758
+/// - `retry_request_maybe/1` lines 760-771
+pub fn parse_nodename_reply(term: Term, call: &'static str) -> Result<NodeName, NetKernelError> {
     match term {
-        Term::Atom(a) => Ok(a),
+        Term::Atom(a) if a.as_str() == "ignored" => Ok(NodeName::Ignored),
+        Term::Atom(a) => Ok(NodeName::Named(a)),
         other => Err(NetKernelError::UnexpectedReply {
             call,
             term: Box::new(other),

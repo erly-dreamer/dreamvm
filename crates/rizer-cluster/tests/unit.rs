@@ -1524,7 +1524,10 @@ mod session_codec_delegation {
         let name = session
             .peer_node_name(Duration::from_secs(1))
             .expect("peer_node_name");
-        assert_eq!(name.as_str(), "peer@remotehost");
+        match name {
+            rizer_net_kernel::NodeName::Named(a) => assert_eq!(a.as_str(), "peer@remotehost"),
+            rizer_net_kernel::NodeName::Ignored => panic!("expected Named, got Ignored"),
+        }
     }
 
     // -----------------------------------------------------------------------

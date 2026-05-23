@@ -6,12 +6,13 @@ use rizer_erldist::HandshakeIdentity;
 use rizer_erldist::PeerInfo;
 use rizer_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use rizer_net_kernel::{
-    encode_get_net_ticktime_call, encode_get_state_call, encode_nodename_call,
-    parse_get_net_ticktime_reply, parse_get_state_reply, parse_nodename_reply,
+    NodeName as NetKernelNodeName, encode_get_net_ticktime_call, encode_get_state_call,
+    encode_nodename_call, parse_get_net_ticktime_reply, parse_get_state_reply,
+    parse_nodename_reply,
 };
 use rizer_rpc::Rpc;
 use rizer_rpc_live::LiveClient;
-use rizer_symbols::{Atom, NodeName};
+use rizer_symbols::NodeName;
 
 use crate::error::NetKernelLiveError;
 
@@ -85,13 +86,15 @@ impl<A: Adapter> NetKernelLive<A> {
 
     /// Query `net_kernel:nodename/0`.
     ///
-    /// Returns the atom node name of the remote peer (e.g. `'peer@host'`).
-    /// The reply is a bare atom delivered by `handle_call(nodename, ...)`
-    /// returning `State#state.node`.
+    /// Returns the atom node name of the remote peer (e.g. `'peer@host'`)
+    /// as [`NetKernelNodeName::Named`], or [`NetKernelNodeName::Ignored`]
+    /// when the `net_kernel` gen_server is unavailable on the remote peer
+    /// (the `ignored` sentinel from `retry_request_maybe/1`).
     ///
     /// Reference: `lib/kernel/src/net_kernel.erl::nodename/0` line 282;
-    /// `handle_call(nodename, ...)` lines 1242-1243.
-    pub fn nodename(&mut self) -> Result<Atom, NetKernelLiveError> {
+    /// `handle_call(nodename, ...)` lines 1242-1243;
+    /// `request/1` lines 745-758; `retry_request_maybe/1` lines 760-771.
+    pub fn nodename(&mut self) -> Result<NetKernelNodeName, NetKernelLiveError> {
         let reply = self.0.run_rpc(encode_nodename_call())?;
         parse_nodename_reply(reply, "net_kernel:nodename").map_err(Into::into)
     }

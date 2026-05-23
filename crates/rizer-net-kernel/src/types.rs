@@ -1,5 +1,6 @@
 //! Typed reply shapes for the `net_kernel` BIF family.
 //!
+//! - [`NodeName`] -- the reply from `net_kernel:nodename/0`.
 //! - [`DistState`] -- the structured reply from `net_kernel:get_state/0`.
 //! - [`StartedKind`] -- the `started` field of a `DistState`.
 //! - [`NameType`] -- the `name_type` field of a `DistState`.
@@ -10,6 +11,40 @@
 //! decoder (decoding.rs) can both import them without a circular dependency.
 
 use rizer_symbols::Atom;
+
+// ---------------------------------------------------------------------------
+// NodeName
+// ---------------------------------------------------------------------------
+
+/// The reply from `net_kernel:nodename/0`.
+///
+/// OTP's `nodename/0` calls `request(nodename)`, which in turn calls
+/// `gen_server:call(net_kernel, nodename, infinity)`. When the gen_server
+/// is unavailable (crashed or restarting under `net_sup`) and the node uses
+/// a static name, `retry_request_maybe/1` returns the bare atom `ignored`
+/// (`net_kernel.erl` lines 760-771). This passes through `request/1` and
+/// becomes the reply to `nodename/0`.
+///
+/// The wire ambiguity is OTP-faithful: a real Erlang node literally named
+/// `ignored` is indistinguishable from the sentinel on the wire at this
+/// layer. OTP itself collapses both cases, so the typed surface reflects
+/// that ambiguity. Callers that need to distinguish should treat
+/// `NodeName::Ignored` as a transient condition and retry.
+///
+/// Reference: `lib/kernel/src/net_kernel.erl`:
+/// - `nodename/0` line 282
+/// - `request/1` lines 745-758
+/// - `retry_request_maybe/1` lines 760-771
+/// - `handle_call(nodename, ...)` lines 1242-1243
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NodeName {
+    /// The peer returned a node name atom.
+    Named(Atom),
+    /// The `net_kernel` gen_server was unavailable; `request/1` fell through
+    /// to `retry_request_maybe/1`, which returned the atom `ignored` for
+    /// static-name nodes.
+    Ignored,
+}
 
 // ---------------------------------------------------------------------------
 // DistState

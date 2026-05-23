@@ -39,4 +39,4 @@ pub use encoding::{
     RpcEnvelope, encode_get_net_ticktime_call, encode_get_state_call, encode_nodename_call,
 };
 pub use error::{NetKernelError, TermDescription};
-pub use types::{DistState, NameDomain, NameType, NetTicktime, StartedKind};
+pub use types::{DistState, NameDomain, NameType, NetTicktime, NodeName, StartedKind};

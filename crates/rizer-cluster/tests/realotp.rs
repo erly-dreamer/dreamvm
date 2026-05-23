@@ -343,7 +343,13 @@ fn codec_delegated_session_verbs_against_real_otp() {
 
     // net_kernel:nodename/0 -- should return the peer's atom node name.
     let node_name = session.peer_node_name(timeout).expect("peer_node_name");
-    let node_str = node_name.as_str();
+    let node_atom = match node_name {
+        rizer_net_kernel::NodeName::Named(a) => a,
+        rizer_net_kernel::NodeName::Ignored => {
+            panic!("peer_node_name returned Ignored for a running fixture node")
+        }
+    };
+    let node_str = node_atom.as_str();
     assert!(
         node_str.contains('@'),
         "node name should contain '@', got: {node_str}"

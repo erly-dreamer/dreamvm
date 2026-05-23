@@ -23,7 +23,7 @@
 
 use rizer_etf::{BigInt, Sign, Term};
 use rizer_net_kernel::{
-    DistState, NameDomain, NameType, NetKernelError, NetTicktime, StartedKind,
+    DistState, NameDomain, NameType, NetKernelError, NetTicktime, NodeName, StartedKind,
     parse_get_net_ticktime_reply, parse_get_state_reply, parse_nodename_reply,
 };
 use rizer_otp_harness::mock::atom_term;
@@ -62,10 +62,26 @@ fn no_state_map() -> Term {
 // ===========================================================================
 
 #[test]
-fn nodename_atom_reply_returns_atom() {
+fn nodename_atom_reply_returns_named() {
     let reply = atom_term("peer@host");
     let result = parse_nodename_reply(reply, NODENAME).expect("nodename");
-    assert_eq!(result.as_str(), "peer@host");
+    match result {
+        NodeName::Named(a) => assert_eq!(a.as_str(), "peer@host"),
+        NodeName::Ignored => panic!("expected Named, got Ignored"),
+    }
+}
+
+#[test]
+fn nodename_ignored_atom_returns_ignored() {
+    // OTP's retry_request_maybe/1 returns the bare atom `ignored` when the
+    // gen_server is unavailable (net_kernel.erl:760-771). This must map to
+    // NodeName::Ignored, not NodeName::Named(atom("ignored")).
+    let reply = atom_term("ignored");
+    let result = parse_nodename_reply(reply, NODENAME).expect("nodename ignored");
+    assert!(
+        matches!(result, NodeName::Ignored),
+        "expected NodeName::Ignored, got {result:?}"
+    );
 }
 
 #[test]

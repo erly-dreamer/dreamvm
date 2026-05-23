@@ -19,7 +19,9 @@
 
 use std::time::Duration;
 
-use rizer_net_kernel_live::{NetKernelLive, NetKernelLiveError, NetTicktime, StartedKind};
+use rizer_net_kernel_live::{
+    NetKernelLive, NetKernelLiveError, NetTicktime, NodeName, StartedKind,
+};
 use rizer_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep};
 
 fn connect_to_fixture(fixture: &OtpFixture) -> NetKernelLive {
@@ -29,7 +31,10 @@ fn connect_to_fixture(fixture: &OtpFixture) -> NetKernelLive {
             Duration::from_secs(10),
             |local, peer, cookie, opts| NetKernelLive::connect(local, peer, cookie, opts).ok(),
             |live| match live.nodename() {
-                Ok(_) => SentinelStep::Ready,
+                Ok(NodeName::Named(_)) => SentinelStep::Ready,
+                // Ignored means net_kernel gen_server is momentarily unavailable;
+                // treat as transient during startup.
+                Ok(NodeName::Ignored) => SentinelStep::Transient,
                 Err(NetKernelLiveError::UnexpectedReply { .. })
                 | Err(NetKernelLiveError::NodeDown { .. })
                 | Err(NetKernelLiveError::RpcTimeout { .. }) => SentinelStep::Transient,
@@ -60,9 +65,16 @@ fn net_kernel_live_against_real_otp() {
     let peer_name = fixture.peer_node_name();
     let name = live.nodename().expect("nodename()");
 
-    eprintln!("nodename: {}", name.as_str());
+    let name_atom = match name {
+        NodeName::Named(a) => a,
+        NodeName::Ignored => panic!(
+            "nodename() returned Ignored for a running fixture node; \
+             the net_kernel gen_server should be available"
+        ),
+    };
+    eprintln!("nodename: {}", name_atom.as_str());
     assert_eq!(
-        name.as_str(),
+        name_atom.as_str(),
         peer_name.as_str(),
         "nodename should match the fixture peer node name"
     );

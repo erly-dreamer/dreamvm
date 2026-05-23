@@ -509,11 +509,17 @@ impl<'a, A: Adapter> Session<'a, A> {
         )
     }
 
-    /// Call `net_kernel:nodename/0` and return the peer's node name atom.
+    /// Call `net_kernel:nodename/0` and return the peer's node name.
+    ///
+    /// Returns [`rizer_net_kernel::NodeName::Named`] when the remote
+    /// `net_kernel` gen_server is running, or
+    /// [`rizer_net_kernel::NodeName::Ignored`] when it is unavailable
+    /// (the `ignored` sentinel from `retry_request_maybe/1` --
+    /// `net_kernel.erl` lines 760-771).
     pub fn peer_node_name(
         &mut self,
         timeout: Duration,
-    ) -> Result<rizer_symbols::Atom, SessionError<A::Error>> {
+    ) -> Result<rizer_net_kernel::NodeName, SessionError<A::Error>> {
         self.drive_codec(
             rizer_net_kernel::encode_nodename_call(),
             |t, label| rizer_net_kernel::parse_nodename_reply(t, label).map_err(Into::into),

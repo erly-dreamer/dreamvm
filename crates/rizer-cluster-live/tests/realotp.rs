@@ -233,14 +233,20 @@ fn cluster_live_verbs_against_real_otp() {
     );
 
     eprintln!("--- peer_node_name ---");
-    let node_name = live.peer_node_name().expect("peer_node_name");
+    let node_name_result = live.peer_node_name().expect("peer_node_name");
+    let node_name_atom = match node_name_result {
+        rizer_net_kernel::NodeName::Named(a) => a,
+        rizer_net_kernel::NodeName::Ignored => {
+            panic!("peer_node_name returned Ignored for a running fixture node")
+        }
+    };
     assert!(
-        node_name.as_str().contains('@'),
+        node_name_atom.as_str().contains('@'),
         "node name should contain '@', got: {}",
-        node_name.as_str()
+        node_name_atom.as_str()
     );
     assert_eq!(
-        node_name.as_str(),
+        node_name_atom.as_str(),
         peer_name.as_str(),
         "peer_node_name should match the fixture peer"
     );

@@ -28,7 +28,9 @@
 //! let mut live = NetKernelLive::connect(&local, &peer, "cookie", &ConnectOptions::default()).unwrap();
 //!
 //! let node = live.nodename().unwrap();
-//! eprintln!("remote node: {}", node.as_str());
+//! if let rizer_net_kernel_live::NodeName::Named(a) = node {
+//!     eprintln!("remote node: {}", a.as_str());
+//! }
 //!
 //! let state = live.get_state().unwrap();
 //! eprintln!("started: {:?}", state.started);
@@ -53,9 +55,10 @@ pub use rizer_erldist_blocking::Adapter;
 // do not need a second dep just to name the codec types. Per ADR 0017's
 // API-stability commitment.
 pub use rizer_net_kernel::{
-    DistState, NameDomain, NameType, NetKernelError, NetTicktime, RpcEnvelope, StartedKind,
-    TermDescription, encode_get_net_ticktime_call, encode_get_state_call, encode_nodename_call,
-    parse_get_net_ticktime_reply, parse_get_state_reply, parse_nodename_reply,
+    DistState, NameDomain, NameType, NetKernelError, NetTicktime, NodeName, RpcEnvelope,
+    StartedKind, TermDescription, encode_get_net_ticktime_call, encode_get_state_call,
+    encode_nodename_call, parse_get_net_ticktime_reply, parse_get_state_reply,
+    parse_nodename_reply,
 };
 
 // Re-export upstream dist / connection types consumers compose with.
