@@ -674,10 +674,20 @@ pub enum SystemFlagPrevious {
 }
 
 /// The atom returned as a previous value for `multi_scheduling`.
+///
+/// OTP's `bif.c` returns `am_blocked_normal` for the
+/// `ERTS_SCHDLR_SSPND_DONE_NMSCHED_BLOCKED` case (lines 4980-4986) and
+/// at the `bif_return_trap` at line 5431. The `system_flag/2` spec at
+/// `erlang.erl:9944` lists only `blocked | disabled | enabled`, but the C
+/// runtime is authoritative: `blocked_normal` is a real reply atom.
+/// `MultiSchedulingStatus` (the `system_info(multi_scheduling)` path) has
+/// always included `BlockedNormal`; this enum now mirrors it correctly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MultiSchedulingState {
     /// Multi-scheduling was blocked.
     Blocked,
+    /// Normal multi-scheduling was blocked (`block_normal` flag action).
+    BlockedNormal,
     /// Multi-scheduling was disabled (only one scheduler).
     Disabled,
     /// Multi-scheduling was enabled.

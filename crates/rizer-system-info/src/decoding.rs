@@ -1027,10 +1027,14 @@ pub fn parse_system_flag_reply(
             Ok(SystemFlagPrevious::Boolean(b))
         }
         SystemFlag::MultiScheduling(_) => {
-            // Previous value is one of: blocked, disabled, enabled.
+            // Previous value is one of: blocked, blocked_normal, disabled, enabled.
+            // The spec at erlang.erl:9944 lists only blocked|disabled|enabled, but
+            // bif.c:4980-4986 and :5431 also return am_blocked_normal; the C runtime
+            // is authoritative here (OTP doc/runtime drift).
             let a = expect_atom_str(&term, ErrorKey::SystemFlag(flag_name), call)?;
             let state = match a {
                 "blocked" => MultiSchedulingState::Blocked,
+                "blocked_normal" => MultiSchedulingState::BlockedNormal,
                 "disabled" => MultiSchedulingState::Disabled,
                 "enabled" => MultiSchedulingState::Enabled,
                 other => {

@@ -843,6 +843,26 @@ fn system_flag_previous_multi_scheduling_enabled() {
 }
 
 #[test]
+fn system_flag_previous_multi_scheduling_blocked_normal() {
+    // OTP's bif.c returns `am_blocked_normal` when normal scheduling is
+    // already blocked on entry to system_flag(multi_scheduling, block_normal).
+    // The spec at erlang.erl:9944 is narrower than the C runtime; the wire
+    // bytes from bif.c:4980-4986 and :5431 are authoritative.
+    let flag =
+        SystemFlag::MultiScheduling(rizer_system_info::MultiSchedulingBlockState::BlockNormal);
+    let prev = parse_system_flag_reply(atom_term("blocked_normal"), &flag, SYSTEM_FLAG).unwrap();
+    assert!(
+        matches!(
+            prev,
+            rizer_system_info::SystemFlagPrevious::MultiSchedulingState(
+                rizer_system_info::MultiSchedulingState::BlockedNormal
+            )
+        ),
+        "{prev:?}"
+    );
+}
+
+#[test]
 fn system_flag_previous_malformed() {
     let flag = SystemFlag::BacktraceDepth(20);
     let err = parse_system_flag_reply(atom_term("not_an_int"), &flag, SYSTEM_FLAG).unwrap_err();
