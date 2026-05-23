@@ -120,7 +120,8 @@ pub fn is_reserved_word(s: &str) -> bool {
 /// Append `name` to `out` in source-level Erlang form: bare if safe per
 /// [`is_bare_atom_name`], otherwise single-quoted with the standard
 /// escape sequences (`\\`, `\'`, `\n`, `\r`, `\t`, plus `\x{HH}` for
-/// other control characters below 0x20).
+/// other control characters below 0x20 and the DEL / C1 range
+/// 0x7F..=0x9F).
 ///
 /// This is the canonical source-form atom printer for the rizer
 /// ecosystem. Callers writing to a non-`String` writer can compose
@@ -139,7 +140,7 @@ pub fn push_atom_name(out: &mut String, name: &str) {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
+            c if (c as u32) < 0x20 || ((c as u32) >= 0x7F && (c as u32) < 0xA0) => {
                 use std::fmt::Write as _;
                 let _ = write!(out, "\\x{{{:x}}}", c as u32);
             }
@@ -274,6 +275,37 @@ mod tests {
         let mut s = String::new();
         push_atom_name(&mut s, "a\x01b");
         assert_eq!(s, "'a\\x{1}b'");
+    }
+
+    #[test]
+    fn push_atom_name_escapes_del() {
+        // OTP's io_lib:write_atom escapes DEL (0x7F) -- it falls outside the
+        // printable guard `C >= $\s, C =< $~` (io_lib.erl:1169). rizer renders
+        // it via the canonical `\x{HH}` form rather than OTP's octal `\NNN`;
+        // both round-trip cleanly through erl_scan (erl_scan.erl:464-468).
+        let mut s = String::new();
+        push_atom_name(&mut s, "a\x7fb");
+        assert_eq!(s, "'a\\x{7f}b'");
+    }
+
+    #[test]
+    fn push_atom_name_escapes_c1_controls() {
+        // C1 controls (0x80-0x9F) are non-printable in OTP's io_lib:write_atom
+        // and must be escaped. rizer uses `\x{HH}` for them.
+        let mut s = String::new();
+        push_atom_name(&mut s, "a\u{80}b\u{9f}c");
+        assert_eq!(s, "'a\\x{80}b\\x{9f}c'");
+    }
+
+    #[test]
+    fn push_atom_name_does_not_escape_a0_or_higher() {
+        // OTP's write_atom never escapes characters >= 160 (io_lib.erl:936-937).
+        // U+00A0 (no-break space) and higher codepoints pass through literally.
+        // (The atom needs quoting because U+00A0 is not in the bare-atom
+        // continuation alphabet, but the character itself is emitted as-is.)
+        let mut s = String::new();
+        push_atom_name(&mut s, "a\u{a0}b\u{2603}");
+        assert_eq!(s, "'a\u{a0}b\u{2603}'");
     }
 
     #[test]
