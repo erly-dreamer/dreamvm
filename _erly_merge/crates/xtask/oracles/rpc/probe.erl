@@ -270,6 +270,36 @@ run_scenario("erpc_call", Host, Cookie, Module, Function, Args) ->
         {ToPeer0, <<FromPeer0/binary, AllFrames/binary>>}
     end);
 
+%% erpc_call_with_group_leader: capture the SpawnRequest that OTP sends when
+%% the caller process has had its group_leader overridden via
+%% group_leader/2. Pins OTP's behaviour: the override flows ONLY through the
+%% dedicated control-tuple `group_leader` field (filled from the caller's
+%% group_leader/0 at `dist.c:6128-6130`), NEVER as a `{group_leader, _}`
+%% 2-tuple in the opts list. `erts_parse_spawn_opts`
+%% (erl_process.c:12222-12434) does not recognise `group_leader` as a valid
+%% option key; any such 2-tuple sets result=-1 (the badopt rail at line
+%% 12418), `dist.c:2931-2935` maps it to am_badopt, and the peer sends
+%% SpawnReply{error, badopt}. This scenario lets the differential test
+%% confirm OTP's wire shape directly, and that rizer-rpc matches it.
+run_scenario("erpc_call_with_group_leader", Host, Cookie, Module, Function, Args) ->
+    FakeNode = "fake_node@" ++ Host,
+    %% Spawn a side process to serve as the alternate group_leader.
+    %% group_leader/2 requires a real local pid; using self() would mean
+    %% no change from the default. The override pid never receives I/O
+    %% in this scenario -- we just need it to be non-default so the
+    %% control-tuple field carries a distinct value.
+    Eval = "GL = spawn(fun() -> receive _ -> ok after 60000 -> ok end end),"
+           " true = group_leader(GL, self()),"
+           " timer:sleep(200),"
+           " catch erpc:call('" ++ FakeNode ++ "', " ++ Module ++ ", " ++ Function ++ ", " ++ Args ++ ", 100),"
+           " timer:sleep(500)",
+    with_listener(Host, Cookie, Eval, fun(Sock) ->
+        {ToPeer0, FromPeer0} = do_handshake(Sock, Cookie),
+        {AllFrames, Found} = recv_until_spawn_request(Sock, <<>>, 15),
+        capture_check(Found, "erpc_call_with_group_leader", "SPAWN_REQUEST (op 29 or 30)"),
+        {ToPeer0, <<FromPeer0/binary, AllFrames/binary>>}
+    end);
+
 %% erpc_cast: capture the SpawnRequest that OTP sends when calling
 %% erpc:cast(FakeNode, erlang, garbage_collect, []).
 %%

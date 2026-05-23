@@ -1328,6 +1328,67 @@ fn erpc_call_options_include_only_monitor_on_the_wire() {
 }
 
 #[test]
+fn erpc_call_with_group_leader_does_not_add_opts_tuple() {
+    // Regression: `ErpcOptions::group_leader` must flow ONLY into the
+    // dedicated `group_leader` field of the SpawnRequest control tuple,
+    // never as a `{group_leader, Pid}` 2-tuple in the spawn-options list.
+    //
+    // OTP's `erts_parse_spawn_opts` (erl_process.c:12222-12434) does not
+    // recognise `group_leader` as a valid spawn-option key: every 2-tuple
+    // whose key is not in the small enumerated set (`priority`, `link`,
+    // `monitor`, `max_heap_size`, `min_heap_size`, `reply`, `reply_tag`,
+    // `message_queue_data`, `async_dist`, ...) falls through to
+    // `result = -1` (the badopt rail at line 12418). `dist.c:2931-2935`
+    // maps that to `am_badopt`, and the peer responds with
+    // `SpawnReply{error, badopt}` -- the spawn never runs.
+    //
+    // The correct wire location for the override is the SpawnRequest
+    // control tuple's dedicated `group_leader` field (filled by OTP from
+    // the caller's `group_leader()` at `dist.c:6128-6130`); the opts list
+    // never carries it.
+    let gl = Pid::new(atom("peer@host"), 42, 0, 1);
+    let mut r = rpc_with_spawn();
+    let options = rizer_rpc::ErpcOptions {
+        group_leader: Some(gl.clone()),
+        ..rizer_rpc::ErpcOptions::default()
+    };
+    let (_id, msg) = r
+        .erpc_call_with_options(atom("erlang"), atom("node"), vec![], &options)
+        .expect("spawn negotiated");
+
+    let DistMessage::SpawnRequest {
+        group_leader,
+        options: spawn_opts,
+        ..
+    } = &msg
+    else {
+        panic!("expected SpawnRequest, got {msg:?}");
+    };
+
+    // Dedicated control-tuple field carries the override.
+    assert_eq!(
+        group_leader, &gl,
+        "SpawnRequest.group_leader (control-tuple field) must carry the override"
+    );
+
+    // Opts list must NOT contain a `{group_leader, _}` 2-tuple in any
+    // representation -- neither the typed `SpawnOption::GroupLeader`
+    // variant nor a raw `SpawnOption::Other(Term::Tuple([atom, pid]))`.
+    use rizer_erldist::SpawnOption;
+    let has_gl_opt = spawn_opts.iter().any(|o| match o {
+        SpawnOption::GroupLeader(_) => true,
+        SpawnOption::Other(Term::Tuple(elems)) => {
+            elems.len() == 2 && matches!(&elems[0], Term::Atom(a) if a.as_str() == "group_leader")
+        }
+        _ => false,
+    });
+    assert!(
+        !has_gl_opt,
+        "opts list must NOT include {{group_leader, _}} (OTP rejects with badopt); got: {spawn_opts:?}"
+    );
+}
+
+#[test]
 fn erpc_call_request_id_and_result_ref_are_distinct_refs() {
     let mut r = rpc_with_spawn();
     let (_id, msg) = r

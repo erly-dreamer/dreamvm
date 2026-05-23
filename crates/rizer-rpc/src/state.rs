@@ -1303,9 +1303,16 @@ impl Rpc {
         // wire; do not emit it here.
         spawn_opts.push(SpawnOption::Monitor);
 
-        if let Some(ref gl) = options.group_leader {
-            spawn_opts.push(SpawnOption::GroupLeader(gl.clone()));
-        }
+        // NOTE: `options.group_leader` flows ONLY into the dedicated
+        // `group_leader` field of the SpawnRequest control tuple (below);
+        // it must never be pushed into the opts list. OTP's
+        // `erts_parse_spawn_opts` (erl_process.c:12222-12434) does not
+        // recognise `group_leader` as a valid spawn-option key -- the
+        // 2-tuple falls through to `result = -1` (line 12418),
+        // `dist.c:2931-2935` maps that to `am_badopt`, and the peer
+        // responds with `SpawnReply{error, badopt}` so the spawn never
+        // runs. OTP itself places the GL only in the dedicated control-
+        // tuple field (`dist.c:6128-6130`); we mirror that.
         if let Some(ref p) = options.priority {
             spawn_opts.push(SpawnOption::Priority(p.clone()));
         }

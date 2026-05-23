@@ -693,6 +693,58 @@ fn check_entry(entry: &Entry) {
                 "erpc_call arg_list[2] is function"
             );
         }
+        "erpc_call_with_group_leader" => {
+            // Regression pin: when the caller's group_leader has been
+            // overridden via group_leader/2, OTP places the override ONLY
+            // in the dedicated control-tuple `group_leader` field
+            // (`dist.c:6128-6130`). The opts list never carries a
+            // `{group_leader, _}` 2-tuple -- `erts_parse_spawn_opts`
+            // (erl_process.c:12222-12434) rejects that key as badopt, so
+            // OTP itself never emits it. rizer-rpc must mirror this.
+            let spawn_msg = find_spawn_request(&post_events).unwrap_or_else(|| {
+                panic!(
+                    "[{}] no SpawnRequest found; events: {:?}",
+                    entry.description, post_events
+                )
+            });
+            let DistMessage::SpawnRequest {
+                module,
+                function,
+                arity,
+                group_leader,
+                from,
+                options,
+                ..
+            } = spawn_msg
+            else {
+                unreachable!()
+            };
+            assert_eq!(module.as_str(), "erpc");
+            assert_eq!(function.as_str(), "execute_call");
+            assert_eq!(*arity, 4u32);
+            // The overridden GL must differ from `from` (the caller pid),
+            // confirming the probe's `group_leader(GL, self())` took
+            // effect and that the wire carries the override in the
+            // dedicated field.
+            assert_ne!(
+                group_leader, from,
+                "control-tuple group_leader must differ from caller pid (override took effect)"
+            );
+            // Negative: opts list must NOT include `{group_leader, _}`.
+            let has_gl_opt = options.iter().any(|o| match o {
+                SpawnOption::GroupLeader(_) => true,
+                SpawnOption::Other(Term::Tuple(elems)) => {
+                    elems.len() == 2
+                        && matches!(&elems[0], Term::Atom(a) if a.as_str() == "group_leader")
+                }
+                _ => false,
+            });
+            assert!(
+                !has_gl_opt,
+                "OTP wire must NOT carry {{group_leader, _}} in opts \
+                 (would be rejected as badopt); got: {options:?}"
+            );
+        }
         "erpc_cast" => {
             // The probe captures a SpawnRequest driving erpc:execute_cast/3.
             let spawn_msg = find_spawn_request(&post_events).unwrap_or_else(|| {
@@ -757,6 +809,7 @@ const REQUIRED_SCENARIOS: &[&str] = &[
     "rpc_server_call",
     "erpc_call",
     "erpc_cast",
+    "erpc_call_with_group_leader",
 ];
 
 /// Main oracle test: every entry must match our state machine.
@@ -936,6 +989,70 @@ fn our_rpc_envelope_matches_otp_wire_shape() {
             options[0]
         );
     }
+
+    // -- erpc_call_with_group_leader scenario --
+    // Regression pin: when ErpcOptions::group_leader is set, the override
+    // must flow ONLY into the SpawnRequest control-tuple `group_leader`
+    // field, NEVER as a `{group_leader, _}` 2-tuple in opts. OTP's
+    // erts_parse_spawn_opts rejects that key as badopt
+    // (erl_process.c:12222-12434), so the peer responds with
+    // SpawnReply{error, badopt} and the spawn never runs.
+    let erpc_gl_entry = oracle
+        .entry
+        .iter()
+        .find(|e| e.description == "erpc_call_with_group_leader")
+        .expect("erpc_call_with_group_leader entry must exist");
+
+    let local_spawn_gl = LocalCaller::try_from_raw(
+        NodeName::parse("test_node@local").expect("valid node name"),
+        1,
+    )
+    .expect("nonzero literal");
+    let mut rpc_spawn_gl = Rpc::new(local_spawn_gl, true);
+    let alt_gl = Pid::new(atom("alt_gl@local"), 99, 0, 1);
+    let opts = rizer_rpc::ErpcOptions {
+        group_leader: Some(alt_gl.clone()),
+        ..rizer_rpc::ErpcOptions::default()
+    };
+    let (_id, our_erpc_gl_msg) = rpc_spawn_gl
+        .erpc_call_with_options(atom("erlang"), atom("node"), vec![], &opts)
+        .expect("spawn_negotiated=true");
+
+    let from_peer_erpc_gl = hex_decode(&erpc_gl_entry.wire_from_peer_hex);
+    let mut hs_erpc_gl = build_acceptor();
+    let _events_erpc_gl = hs_erpc_gl.feed_bytes(&from_peer_erpc_gl);
+    let mut conn_erpc_gl = hs_erpc_gl.into_connection().expect("handshake completes");
+    let (_, residual_erpc_gl) = split_handshake_frames(&from_peer_erpc_gl, 2);
+    let post_erpc_gl = conn_erpc_gl.feed_bytes(residual_erpc_gl);
+    let otp_erpc_gl_msg = find_spawn_request(&post_erpc_gl).expect("oracle has SpawnRequest frame");
+
+    for (label, msg) in [("ours", &our_erpc_gl_msg), ("otp", otp_erpc_gl_msg)] {
+        let DistMessage::SpawnRequest { options, .. } = msg else {
+            panic!("{label}: expected SpawnRequest");
+        };
+        let has_gl_opt = options.iter().any(|o| match o {
+            SpawnOption::GroupLeader(_) => true,
+            SpawnOption::Other(Term::Tuple(elems)) => {
+                elems.len() == 2
+                    && matches!(&elems[0], Term::Atom(a) if a.as_str() == "group_leader")
+            }
+            _ => false,
+        });
+        assert!(
+            !has_gl_opt,
+            "{label}: opts must NOT include {{group_leader, _}} (OTP \
+             rejects as badopt); got: {options:?}"
+        );
+    }
+
+    // Our side additionally pins the dedicated control-tuple field.
+    let DistMessage::SpawnRequest { group_leader, .. } = &our_erpc_gl_msg else {
+        panic!("ours: expected SpawnRequest");
+    };
+    assert_eq!(
+        group_leader, &alt_gl,
+        "ours: SpawnRequest.group_leader (control-tuple field) must carry the override"
+    );
 
     // -- server_call scenario: compare against rpc_server_call --
     // Our encoder must produce RegSend { to_name: "my_server",

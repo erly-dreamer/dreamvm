@@ -40,6 +40,14 @@
 #      Q: does the modern SPAWN_REQUEST path encode erpc:execute_call/4
 #         with the `[{reply, error_only}, monitor]` options and a fresh
 #         result_ref in the arg-list head?
+#   9. erpc:call with caller-side group_leader override
+#      Q: when the caller process has had its group_leader overridden
+#         (via `group_leader/2`), where does OTP place that override on the
+#         wire? Pins the answer: ONLY in the dedicated control-tuple
+#         `group_leader` field; NEVER as a `{group_leader, _}` 2-tuple in
+#         the opts list (`erts_parse_spawn_opts` rejects that key as
+#         badopt, erl_process.c:12222-12434; OTP itself never emits it,
+#         dist.c:6128-6130).
 #   8. erpc:cast(Node, erlang, garbage_collect, [])
 #      Q: does erpc:cast encode a SPAWN_REQUEST driving
 #         erpc:execute_cast/3 with the `[{reply, no}]` option, no
@@ -117,5 +125,13 @@ description = "erpc_cast"
 scenario_op = "erpc_cast"
 module = "erlang"
 function = "garbage_collect"
+args = "[]"
+cookie = "rizer_test_cookie_42"
+
+[[input]]
+description = "erpc_call_with_group_leader"
+scenario_op = "erpc_call_with_group_leader"
+module = "erlang"
+function = "node"
 args = "[]"
 cookie = "rizer_test_cookie_42"
