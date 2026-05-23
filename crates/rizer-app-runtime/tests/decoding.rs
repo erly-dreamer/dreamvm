@@ -771,12 +771,13 @@ fn get_key_start_phases_non_tuple_element_fails_loud() {
 
 #[test]
 fn get_key_bad_outer_tuple_is_unexpected_reply() {
-    // {badrpc, something}
+    // {badrpc, something} -- now correctly surfaces as BadRpc, not UnexpectedReply.
+    // The badrpc check fires before the shape check, so this is now BadRpc.
     let reply = tuple(vec![atom_term("badrpc"), atom_term("something")]);
     let err = parse_get_key_reply(reply, ApplicationKey::Vsn, GET_KEY).expect_err("should fail");
     assert!(
-        matches!(err, AppRuntimeError::UnexpectedReply { .. }),
-        "expected UnexpectedReply, got {err:?}"
+        matches!(err, AppRuntimeError::BadRpc { .. }),
+        "expected BadRpc, got {err:?}"
     );
 }
 

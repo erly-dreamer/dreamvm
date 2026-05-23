@@ -335,6 +335,10 @@ fn reply_parse_error_from_app_runtime(err: AppRuntimeError) -> ReplyParseError {
     }
 
     match err {
+        AppRuntimeError::BadRpc { call, reason } => ReplyParseError::UnexpectedShape {
+            context: call,
+            got: crate::error::describe_term(&reason),
+        },
         AppRuntimeError::UnexpectedReply { call, term } => ReplyParseError::UnexpectedShape {
             context: call,
             got: crate::error::describe_term(&term),

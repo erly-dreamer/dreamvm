@@ -10,6 +10,7 @@
 use rizer_etf::{
     Term, decode_string, describe_term, expect_atom, expect_list_ref, expect_tuple_ref,
 };
+use rizer_rpc::is_badrpc;
 use rizer_symbols::Atom;
 
 use crate::error::{AppRuntimeError, ErrorKey};
@@ -33,6 +34,12 @@ pub fn parse_which_applications_reply(
     term: Term,
     call: &'static str,
 ) -> Result<Vec<ApplicationEntry>, AppRuntimeError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(AppRuntimeError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
     let map_err = |got| AppRuntimeError::DecodeKey {
         call,
         key: ErrorKey::WhichApplications,
@@ -69,6 +76,12 @@ pub fn parse_get_all_env_reply(
     term: Term,
     call: &'static str,
 ) -> Result<Vec<(Atom, Term)>, AppRuntimeError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(AppRuntimeError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
     let map_err = |got| AppRuntimeError::DecodeKey {
         call,
         key: ErrorKey::GetAllEnv,
@@ -100,6 +113,12 @@ pub fn parse_get_all_key_reply(
     term: Term,
     call: &'static str,
 ) -> Result<Option<AppKeys>, AppRuntimeError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(AppRuntimeError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
     match &term {
         Term::Atom(a) if a.as_str() == "undefined" => return Ok(None),
         _ => {}
@@ -271,6 +290,12 @@ pub fn parse_get_application_reply(
     term: Term,
     call: &'static str,
 ) -> Result<Option<Atom>, AppRuntimeError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(AppRuntimeError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
     match &term {
         Term::Atom(a) if a.as_str() == "undefined" => return Ok(None),
         _ => {}
@@ -315,6 +340,12 @@ pub fn parse_get_key_reply(
     key: ApplicationKey,
     call: &'static str,
 ) -> Result<Option<ApplicationKeyValue>, AppRuntimeError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(AppRuntimeError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
     match &term {
         Term::Atom(a) if a.as_str() == "undefined" => return Ok(None),
         _ => {}
@@ -545,4 +576,162 @@ fn decode_start_phases(
         phases.push(StartPhase { phase, args });
     }
     Ok(Some(phases))
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rizer_symbols::Atom;
+
+    fn atom(s: &str) -> Atom {
+        Atom::from_utf8(s.as_bytes()).unwrap()
+    }
+
+    fn atom_term(s: &str) -> Term {
+        Term::Atom(atom(s))
+    }
+
+    fn badrpc(reason: Term) -> Term {
+        Term::Tuple(vec![atom_term("badrpc"), reason])
+    }
+
+    fn exit_tuple(reason: Term) -> Term {
+        Term::Tuple(vec![atom_term("EXIT"), reason])
+    }
+
+    // ---- parse_which_applications_reply ----
+
+    #[test]
+    fn which_applications_badrpc_nodedown_returns_bad_rpc() {
+        let term = badrpc(atom_term("nodedown"));
+        let result = parse_which_applications_reply(term, "application:which_applications");
+        assert!(
+            matches!(
+                result,
+                Err(AppRuntimeError::BadRpc {
+                    call: "application:which_applications",
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn which_applications_badrpc_exit_tuple_preserves_reason() {
+        let reason = exit_tuple(atom_term("system_limit"));
+        let term = badrpc(reason.clone());
+        let Err(AppRuntimeError::BadRpc { reason: got, .. }) =
+            parse_which_applications_reply(term, "application:which_applications")
+        else {
+            panic!("expected BadRpc");
+        };
+        assert_eq!(*got, reason);
+    }
+
+    // ---- parse_get_all_env_reply ----
+
+    #[test]
+    fn get_all_env_badrpc_nodedown_returns_bad_rpc() {
+        let term = badrpc(atom_term("nodedown"));
+        let result = parse_get_all_env_reply(term, "application:get_all_env");
+        assert!(
+            matches!(result, Err(AppRuntimeError::BadRpc { .. })),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn get_all_env_badrpc_exit_preserves_reason() {
+        let reason = exit_tuple(atom_term("undef"));
+        let term = badrpc(reason.clone());
+        let Err(AppRuntimeError::BadRpc { reason: got, .. }) =
+            parse_get_all_env_reply(term, "application:get_all_env")
+        else {
+            panic!("expected BadRpc");
+        };
+        assert_eq!(*got, reason);
+    }
+
+    // ---- parse_get_all_key_reply ----
+
+    #[test]
+    fn get_all_key_badrpc_nodedown_returns_bad_rpc() {
+        let term = badrpc(atom_term("nodedown"));
+        let result = parse_get_all_key_reply(term, "application:get_all_key");
+        assert!(
+            matches!(result, Err(AppRuntimeError::BadRpc { .. })),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn get_all_key_badrpc_exit_preserves_reason() {
+        let reason = exit_tuple(atom_term("badarg"));
+        let term = badrpc(reason.clone());
+        let Err(AppRuntimeError::BadRpc { reason: got, .. }) =
+            parse_get_all_key_reply(term, "application:get_all_key")
+        else {
+            panic!("expected BadRpc");
+        };
+        assert_eq!(*got, reason);
+    }
+
+    // ---- parse_get_application_reply ----
+
+    #[test]
+    fn get_application_badrpc_nodedown_returns_bad_rpc() {
+        let term = badrpc(atom_term("nodedown"));
+        let result = parse_get_application_reply(term, "application:get_application");
+        assert!(
+            matches!(result, Err(AppRuntimeError::BadRpc { .. })),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn get_application_badrpc_exit_preserves_reason() {
+        let reason = exit_tuple(atom_term("system_limit"));
+        let term = badrpc(reason.clone());
+        let Err(AppRuntimeError::BadRpc { reason: got, .. }) =
+            parse_get_application_reply(term, "application:get_application")
+        else {
+            panic!("expected BadRpc");
+        };
+        assert_eq!(*got, reason);
+    }
+
+    // ---- parse_get_key_reply ----
+
+    #[test]
+    fn get_key_badrpc_nodedown_returns_bad_rpc() {
+        let term = badrpc(atom_term("nodedown"));
+        let result = parse_get_key_reply(
+            term,
+            crate::keys::ApplicationKey::Description,
+            "application:get_key",
+        );
+        assert!(
+            matches!(result, Err(AppRuntimeError::BadRpc { .. })),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn get_key_badrpc_exit_preserves_reason() {
+        let reason = exit_tuple(atom_term("undef"));
+        let term = badrpc(reason.clone());
+        let Err(AppRuntimeError::BadRpc { reason: got, .. }) = parse_get_key_reply(
+            term,
+            crate::keys::ApplicationKey::Description,
+            "application:get_key",
+        ) else {
+            panic!("expected BadRpc");
+        };
+        assert_eq!(*got, reason);
+    }
 }

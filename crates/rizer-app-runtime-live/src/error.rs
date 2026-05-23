@@ -100,6 +100,9 @@ impl From<SpawnNotNegotiated> for AppRuntimeLiveError {
 impl From<AppRuntimeError> for AppRuntimeLiveError {
     fn from(e: AppRuntimeError) -> Self {
         match e {
+            AppRuntimeError::BadRpc { call, reason } => {
+                Self::UnexpectedReply { call, term: reason }
+            }
             AppRuntimeError::UnexpectedReply { call, term } => Self::UnexpectedReply { call, term },
             AppRuntimeError::DecodeKey { call, key, got } => Self::DecodeKey { call, key, got },
         }
