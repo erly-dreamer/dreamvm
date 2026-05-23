@@ -65,7 +65,11 @@ fn decode_thread(term: Term) -> Result<(MsaccKind, MsaccThread), MsaccError> {
 
     let mut kind: Option<MsaccKind> = None;
     let mut thread_type: Option<MsaccThreadType> = None;
+    // `id` is optional: msacc:stats(type, Data) strips it via
+    // maps:remove(id, M0) at msacc.erl:443,469.  Per-thread entries from
+    // msacc:stats/0 and realtime/runtime aggregation always carry an `id`.
     let mut id: Option<u32> = None;
+    let mut id_seen = false;
     let mut counters_term: Option<Term> = None;
     let mut system_percent: Option<f64> = None;
 
@@ -78,7 +82,10 @@ fn decode_thread(term: Term) -> Result<(MsaccKind, MsaccThread), MsaccError> {
         match key_atom.as_str() {
             "$type" => kind = Some(decode_kind(v)?),
             "type" => thread_type = Some(decode_thread_type(v)?),
-            "id" => id = Some(decode_u32(&v, "thread.id")?),
+            "id" => {
+                id_seen = true;
+                id = Some(decode_u32(&v, "thread.id")?);
+            }
             "counters" => counters_term = Some(v),
             "system" => {
                 system_percent = Some(decode_float(&v, "thread.system")?);
@@ -89,15 +96,17 @@ fn decode_thread(term: Term) -> Result<(MsaccKind, MsaccThread), MsaccError> {
         }
     }
 
+    // Suppress the `id_seen` unused-variable warning; the flag documents
+    // intent (the absence of `id` is accepted, not an oversight).
+    let _ = id_seen;
+
     let kind = kind.ok_or_else(|| MsaccError::InvalidShape {
         detail: "thread map missing `$type` key".to_string(),
     })?;
     let thread_type = thread_type.ok_or_else(|| MsaccError::InvalidShape {
         detail: "thread map missing `type` key".to_string(),
     })?;
-    let id = id.ok_or_else(|| MsaccError::InvalidShape {
-        detail: "thread map missing `id` key".to_string(),
-    })?;
+    // `id` is `Option<u32>`: None for type-merged threads, Some for per-thread.
     let counters_term = counters_term.ok_or_else(|| MsaccError::InvalidShape {
         detail: "thread map missing `counters` key".to_string(),
     })?;

@@ -18,7 +18,7 @@
 //! let bytes = std::fs::read("msacc_data.etf").unwrap();
 //! let data = rizer_msacc::parse_bytes(&bytes).unwrap();
 //! for thread in data.threads() {
-//!     println!("{:?}#{}: {} states", thread.thread_type, thread.id, thread.counters.len());
+//!     println!("{:?}#{:?}: {} states", thread.thread_type, thread.id, thread.counters.len());
 //! }
 //! ```
 

@@ -77,7 +77,7 @@ fn available_sample_stats_against_real_otp() {
     );
     for t in sample_data.threads() {
         eprintln!(
-            "  {:?}#{}: {} states",
+            "  {:?}#{:?}: {} states",
             t.thread_type,
             t.id,
             t.counters.len()

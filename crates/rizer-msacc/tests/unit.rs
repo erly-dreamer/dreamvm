@@ -27,6 +27,21 @@ fn data_thread_term(thread_type: &str, id: i32, counters: Vec<(&str, i32)>) -> T
     ])
 }
 
+/// Build a data thread map with no `id` key, matching the shape produced by
+/// `msacc:stats(type, Data)` aggregation (msacc.erl:443,469 strip `id` via
+/// maps:remove/2).
+fn data_thread_term_no_id(thread_type: &str, counters: Vec<(&str, i32)>) -> Term {
+    let counter_pairs: Vec<(Term, Term)> = counters
+        .into_iter()
+        .map(|(k, v)| (Term::Atom(atom(k)), Term::Integer(v)))
+        .collect();
+    map(vec![
+        (Term::Atom(atom("$type")), Term::Atom(atom("msacc_data"))),
+        (Term::Atom(atom("type")), Term::Atom(atom(thread_type))),
+        (Term::Atom(atom("counters")), map(counter_pairs)),
+    ])
+}
+
 /// Like `data_thread_term` but accepts a raw `Term` for the single counter
 /// value, letting callers pass `Term::BigInt` or other shapes.
 fn data_thread_term_raw_counter(thread_type: &str, id: i32, state: &str, counter: Term) -> Term {
@@ -107,7 +122,7 @@ fn single_data_thread_decodes() {
     assert_eq!(data.threads().len(), 1);
     let t = &data.threads()[0];
     assert_eq!(t.thread_type, MsaccThreadType::Scheduler);
-    assert_eq!(t.id, 0);
+    assert_eq!(t.id, Some(0));
     assert_eq!(t.system_percent, None);
     assert_eq!(t.counters.len(), 2);
     let by_state: std::collections::HashMap<&MsaccState, &MsaccCounter> =
@@ -157,9 +172,9 @@ fn multiple_threads_preserve_order() {
     ]);
     let data = rizer_msacc::parse_term(term).unwrap();
     assert_eq!(data.threads().len(), 3);
-    assert_eq!(data.threads()[0].id, 0);
+    assert_eq!(data.threads()[0].id, Some(0));
     assert_eq!(data.threads()[0].thread_type, MsaccThreadType::Scheduler);
-    assert_eq!(data.threads()[1].id, 1);
+    assert_eq!(data.threads()[1].id, Some(1));
     assert_eq!(data.threads()[2].thread_type, MsaccThreadType::Aux);
 }
 
@@ -374,6 +389,26 @@ fn data_accessors_smoke_test() {
     let data: MsaccData = rizer_msacc::parse_term(Term::Nil).unwrap();
     assert!(data.threads().is_empty());
     assert_eq!(data.kind(), MsaccKind::Data);
+}
+
+// F-0002: msacc:stats(type, Data) aggregation strips the `id` field via
+// maps:remove(id, M0) at msacc.erl:443,469.  The documented call path at
+// msacc.erl:244-246 produces a type-merged reply without `id`.  The parser
+// must accept a thread map where `id` is absent and produce
+// MsaccThread { id: None, ... }.
+#[test]
+fn type_merged_thread_without_id_decodes() {
+    let term = proper_list(vec![data_thread_term_no_id(
+        "scheduler",
+        vec![("emulator", 1000), ("sleep", 2000)],
+    )]);
+    let data = rizer_msacc::parse_term(term).unwrap();
+    assert_eq!(data.kind(), MsaccKind::Data);
+    assert_eq!(data.threads().len(), 1);
+    let t = &data.threads()[0];
+    assert_eq!(t.id, None, "type-merged thread should have id == None");
+    assert_eq!(t.thread_type, MsaccThreadType::Scheduler);
+    assert_eq!(t.counters.len(), 2);
 }
 
 // F-0001: the C wire atom for fullsweep GC is "gc_full" (erl_msacc.h:119),

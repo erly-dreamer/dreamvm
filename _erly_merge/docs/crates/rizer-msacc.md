@@ -112,7 +112,9 @@ pub enum MsaccKind {
 #[derive(Debug, Clone, PartialEq)]
 pub struct MsaccThread {
     pub thread_type: MsaccThreadType,
-    pub id: u32,
+    /// `None` for type-merged entries (msacc:stats(type, Data));
+    /// `Some` for all per-thread entries.
+    pub id: Option<u32>,
     /// Present only when `kind == Stats`. The per-thread system
     /// percentage, computed by `msacc:stats/2`.
     pub system_percent: Option<f64>,
@@ -201,7 +203,13 @@ pub enum MsaccError {
   the counter shape across the rest of the map.
 - `type`: atom -- one of `aux`, `async`, `dirty_cpu_scheduler`,
   `dirty_io_scheduler`, `poll`, `scheduler`.
-- `id`: non-negative integer (thread / scheduler ID).
+- `id`: non-negative integer (thread / scheduler ID). **Optional**:
+  absent when data was produced via `msacc:stats(type, Data)`, which
+  aggregates threads by type and strips `id` (`maps:remove(id, M0)` at
+  `msacc.erl:443,469`). The documented call path
+  `msacc:print(msacc:stats(type, msacc:stats()))` at `msacc.erl:244-246`
+  produces type-merged output. `MsaccThread.id` is `Option<u32>`:
+  `None` for type-merged entries, `Some(n)` for per-thread entries.
 - `counters`: map of state-atom to counter-value. State atoms
   are drawn from the OTP 28 catalogue (15 entries); unknown
   atoms are preserved as `MsaccState::Unknown(Atom)`.

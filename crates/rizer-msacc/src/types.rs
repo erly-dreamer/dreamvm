@@ -53,8 +53,11 @@ pub enum MsaccKind {
 pub struct MsaccThread {
     /// Thread category (scheduler, async, ...).
     pub thread_type: MsaccThreadType,
-    /// Thread / scheduler identifier.
-    pub id: u32,
+    /// Thread / scheduler identifier. `None` for type-merged entries
+    /// produced by `msacc:stats(type, Data)` (OTP strips the `id` key via
+    /// `maps:remove(id, M0)` at `msacc.erl:443,469`); `Some` for all
+    /// per-thread entries from `msacc:stats/0` and `msacc:stats(realtime/runtime, _)`.
+    pub id: Option<u32>,
     /// Per-thread system percentage. `Some` only when
     /// [`MsaccData::kind`] is [`MsaccKind::Stats`].
     pub system_percent: Option<f64>,
