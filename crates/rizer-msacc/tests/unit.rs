@@ -197,17 +197,21 @@ fn heterogeneous_kinds_rejected() {
 }
 
 #[test]
-fn unknown_state_atom_preserved() {
+fn unknown_state_atom_returns_error() {
+    // MsaccState is a closed enum; unknown wire atoms fail loud rather
+    // than being silently wrapped.  When OTP adds a state, add the variant
+    // and regenerate oracles.
     let term = proper_list(vec![data_thread_term(
         "scheduler",
         0,
         vec![("future_state_atom_42", 99)],
     )]);
-    let data = rizer_msacc::parse_term(term).unwrap();
-    let t = &data.threads()[0];
-    match &t.counters[0].0 {
-        MsaccState::Unknown(a) => assert_eq!(a.as_str(), "future_state_atom_42"),
-        other => panic!("expected Unknown, got {other:?}"),
+    let err = rizer_msacc::parse_term(term).unwrap_err();
+    match err {
+        MsaccError::InvalidShape { ref detail } => {
+            assert!(detail.contains("future_state_atom_42"), "{detail}");
+        }
+        other => panic!("expected InvalidShape, got {other:?}"),
     }
 }
 
@@ -389,6 +393,29 @@ fn data_accessors_smoke_test() {
     let data: MsaccData = rizer_msacc::parse_term(Term::Nil).unwrap();
     assert!(data.threads().is_empty());
     assert_eq!(data.kind(), MsaccKind::Data);
+}
+
+// F-0003: MsaccState::Unknown is removed; unknown wire state atoms must now
+// return Err(MsaccError::InvalidShape) rather than silently wrapping the atom.
+// This aligns msacc with the closed-enum discipline used by ProcessStatus /
+// ProcessPriority / memory-key parsers (ecosystem-citizenship.md).
+#[test]
+fn unknown_state_atom_returns_invalid_shape_error() {
+    let term = proper_list(vec![data_thread_term(
+        "scheduler",
+        0,
+        vec![("future_state_xyz", 99)],
+    )]);
+    let err = rizer_msacc::parse_term(term).unwrap_err();
+    match err {
+        MsaccError::InvalidShape { ref detail } => {
+            assert!(
+                detail.contains("future_state_xyz"),
+                "detail should name the unknown atom, got: {detail}"
+            );
+        }
+        other => panic!("expected InvalidShape for unknown state atom, got {other:?}"),
+    }
 }
 
 // F-0002: msacc:stats(type, Data) aggregation strips the `id` field via

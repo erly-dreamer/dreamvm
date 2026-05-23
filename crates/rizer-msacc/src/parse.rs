@@ -189,7 +189,7 @@ fn decode_counters(
                 detail: format!("counters map key is not an atom: {k:?}"),
             });
         };
-        let state = decode_state(key_atom);
+        let state = decode_state(key_atom)?;
         let counter = match kind {
             MsaccKind::Data => decode_data_counter(v)?,
             MsaccKind::Stats => decode_stats_counter(v)?,
@@ -199,24 +199,27 @@ fn decode_counters(
     Ok(out)
 }
 
-fn decode_state(atom: Atom) -> MsaccState {
+fn decode_state(atom: Atom) -> Result<MsaccState, MsaccError> {
     match atom.as_str() {
-        "alloc" => MsaccState::Alloc,
-        "aux" => MsaccState::Aux,
-        "bif" => MsaccState::Bif,
-        "busy_wait" => MsaccState::BusyWait,
-        "check_io" => MsaccState::CheckIo,
-        "emulator" => MsaccState::Emulator,
-        "ets" => MsaccState::Ets,
-        "gc" => MsaccState::Gc,
-        "gc_full" => MsaccState::GcFullsweep,
-        "nif" => MsaccState::Nif,
-        "other" => MsaccState::Other,
-        "port" => MsaccState::Port,
-        "send" => MsaccState::Send,
-        "sleep" => MsaccState::Sleep,
-        "timers" => MsaccState::Timers,
-        _ => MsaccState::Unknown(atom),
+        "alloc" => Ok(MsaccState::Alloc),
+        "aux" => Ok(MsaccState::Aux),
+        "bif" => Ok(MsaccState::Bif),
+        "busy_wait" => Ok(MsaccState::BusyWait),
+        "check_io" => Ok(MsaccState::CheckIo),
+        "emulator" => Ok(MsaccState::Emulator),
+        "ets" => Ok(MsaccState::Ets),
+        "gc" => Ok(MsaccState::Gc),
+        // Wire atom is "gc_full" (erl_msacc.h:119); not the type-spec's "gc_fullsweep".
+        "gc_full" => Ok(MsaccState::GcFullsweep),
+        "nif" => Ok(MsaccState::Nif),
+        "other" => Ok(MsaccState::Other),
+        "port" => Ok(MsaccState::Port),
+        "send" => Ok(MsaccState::Send),
+        "sleep" => Ok(MsaccState::Sleep),
+        "timers" => Ok(MsaccState::Timers),
+        other => Err(MsaccError::InvalidShape {
+            detail: format!("unknown msacc state: {other}"),
+        }),
     }
 }
 

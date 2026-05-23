@@ -70,7 +70,6 @@ fn state_name(s: &MsaccState) -> String {
         MsaccState::Send => "send".to_string(),
         MsaccState::Sleep => "sleep".to_string(),
         MsaccState::Timers => "timers".to_string(),
-        MsaccState::Unknown(a) => a.as_str().to_string(),
     }
 }
 

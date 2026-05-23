@@ -2,8 +2,6 @@
 //! [`MsaccKind`], [`MsaccThreadType`], [`MsaccState`],
 //! [`MsaccCounter`].
 
-use rizer_symbols::Atom;
-
 /// A parsed msacc result.
 ///
 /// One [`MsaccThread`] per thread the runtime accounted for. Order
@@ -91,8 +89,10 @@ pub enum MsaccThreadType {
 /// Microstates per
 /// `lib/runtime_tools/src/msacc.erl::msacc_state/0` (line 138).
 ///
-/// Forward-compatible: state atoms not in the OTP 28 catalogue
-/// are preserved as [`MsaccState::Unknown`] rather than rejected.
+/// Closed enum: the 15-state OTP 28 catalogue is the complete set. An
+/// unknown wire atom returns `Err(MsaccError::InvalidShape)` rather than
+/// being silently wrapped. When OTP adds a state, bump `mise.toml`,
+/// regenerate oracles, and add the variant here.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum MsaccState {
@@ -132,9 +132,6 @@ pub enum MsaccState {
     Sleep,
     /// Time spent processing timer events.
     Timers,
-    /// State atom not in the OTP 28 catalogue. Preserved verbatim
-    /// for forward compatibility with future runtime additions.
-    Unknown(Atom),
 }
 
 /// One counter cell. The variant carried matches the surrounding
