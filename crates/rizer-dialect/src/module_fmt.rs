@@ -14,19 +14,22 @@ pub(crate) fn fmt_module(
 ) -> fmt::Result {
     match dialect {
         Dialect::Erlang => {
-            // BEAM atom verbatim in all cases -- no transformation.
-            match module {
-                ModuleRef::Erlang(atom) => {
-                    // Erlang modules are already the BEAM atom; use the raw
-                    // string (no source quoting for module display).
-                    f.write_str(atom.as_str())
-                }
+            // BEAM atom form, canonical-quoted as an Erlang atom. Dotted Elixir
+            // module atoms (`Elixir.Foo.Bar`) tokenise as a variable in
+            // `erl_scan:scan_variable` (uppercase first byte), so the unquoted
+            // form is not a valid Erlang atom; routing through `push_atom_name`
+            // produces the correct `'Elixir.Foo.Bar'` form. The Erlang-atom
+            // arm is routed through the same helper so atoms requiring quoting
+            // (`'odd module'`, `'1.2.3'`) render correctly.
+            let beam_atom = match module {
+                ModuleRef::Erlang(atom) => atom.as_str().to_owned(),
                 ModuleRef::Elixir(parts) | ModuleRef::Gleam(parts) => {
-                    // Reconstruct the BEAM atom form and display it.
-                    let joined = join_module_parts(parts.as_slice(), module_join_char(module));
-                    f.write_str(&joined)
+                    join_module_parts(parts.as_slice(), module_join_char(module))
                 }
-            }
+            };
+            let mut s = String::new();
+            push_atom_name(&mut s, &beam_atom);
+            f.write_str(&s)
         }
         Dialect::Elixir => {
             match module {
@@ -74,15 +77,21 @@ pub(crate) fn fmt_module(
                     f.write_str(&joined.join("/"))
                 }
                 ModuleRef::Erlang(atom) => {
-                    // Erlang modules: bare atom (Erlang-form fallback per
-                    // ADR 0021 v0.1).
-                    f.write_str(atom.as_str())
+                    // Erlang modules: canonical-quoted BEAM atom (Erlang-form
+                    // fallback per ADR 0021 v0.1).
+                    let mut s = String::new();
+                    push_atom_name(&mut s, atom.as_str());
+                    f.write_str(&s)
                 }
                 ModuleRef::Elixir(parts) => {
-                    // Elixir modules: BEAM atom verbatim (Erlang-form fallback
-                    // per ADR 0021 v0.1 -- no Gleam mapping).
-                    let joined = join_module_parts(parts.as_slice(), '.');
-                    f.write_str(&joined)
+                    // Elixir modules: canonical-quoted BEAM atom (Erlang-form
+                    // fallback per ADR 0021 v0.1 -- no Gleam mapping). Routed
+                    // through `push_atom_name` because dotted Elixir atoms
+                    // tokenise as a variable unquoted.
+                    let beam_atom = join_module_parts(parts.as_slice(), '.');
+                    let mut s = String::new();
+                    push_atom_name(&mut s, &beam_atom);
+                    f.write_str(&s)
                 }
             }
         }

@@ -62,9 +62,11 @@ fn gleam_module_erlang_is_beam_atom_fallback() {
 
 #[test]
 fn gleam_module_elixir_is_beam_atom_fallback() {
-    // Elixir modules have no Gleam mapping; display the BEAM atom per ADR 0021.
+    // Elixir modules have no Gleam mapping; display the canonical-quoted BEAM
+    // atom per ADR 0021 (Erlang-form fallback). Dotted Elixir atoms tokenise
+    // as a variable unquoted (uppercase first byte hits `erl_scan:scan_variable`).
     let m = ModuleRef::elixir(&["Foo", "Bar"]);
-    assert_eq!(gleam().module(&m).to_string(), "Elixir.Foo.Bar");
+    assert_eq!(gleam().module(&m).to_string(), "'Elixir.Foo.Bar'");
 }
 
 // ---------------------------------------------------------------------------
@@ -92,8 +94,10 @@ fn gleam_mfa_erlang_module_erlang_form() {
 
 #[test]
 fn gleam_mfa_elixir_module_erlang_form() {
+    // Erlang-form fallback (non-Gleam module) delegates to the Erlang dialect's
+    // module rendering, which canonical-quotes the dotted Elixir atom.
     let f = FunctionRef::new(ModuleRef::elixir(&["Foo", "Bar"]), atom("baz"), 0);
-    assert_eq!(gleam().function(&f).to_string(), "Elixir.Foo.Bar:baz/0");
+    assert_eq!(gleam().function(&f).to_string(), "'Elixir.Foo.Bar':baz/0");
 }
 
 #[test]
@@ -134,10 +138,12 @@ fn gleam_mfa_bare_erlang_module() {
 
 #[test]
 fn gleam_mfa_elixir_module() {
-    // Elixir module: no Gleam mapping; BEAM atom verbatim with Erlang separator.
+    // Elixir module: no Gleam mapping; canonical-quoted BEAM atom via the
+    // Erlang-form fallback path. The dotted atom is quoted because the
+    // uppercase first byte routes through `erl_scan:scan_variable` unquoted.
     assert_eq!(
         gleam().mfa(&mfa("Elixir.Foo.Bar", "baz", 0)).to_string(),
-        "Elixir.Foo.Bar:baz/0"
+        "'Elixir.Foo.Bar':baz/0"
     );
 }
 

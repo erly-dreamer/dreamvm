@@ -74,15 +74,33 @@ fn erlang_erlang_module() {
 
 #[test]
 fn erlang_elixir_module_is_beam_atom_verbatim() {
+    // Elixir module atoms start with uppercase so `push_atom_name` single-quotes
+    // them in Erlang dialect. The dotted form `Elixir.Foo.Bar` tokenises as a
+    // variable per `erl_scan:scan_variable` (uppercase first byte), so the
+    // unquoted form is not a valid Erlang atom; the quoted form is.
     let m = ModuleRef::elixir(&["Foo", "Bar"]);
-    assert_eq!(erl().module(&m).to_string(), "Elixir.Foo.Bar");
+    assert_eq!(erl().module(&m).to_string(), "'Elixir.Foo.Bar'");
+}
+
+#[test]
+fn erlang_module_erlang_atom_needs_quoting() {
+    // Erlang-module atoms that require canonical quoting (space, dots, leading
+    // uppercase) must be quoted by `fmt_module`. The Erlang-atom arm routes
+    // through `push_atom_name` so atoms like `'odd module'` and `'1.2.3'`
+    // render as valid Erlang atoms; the bare `lists` form remains unquoted.
+    let m = ModuleRef::Erlang(atom("odd module"));
+    assert_eq!(erl().module(&m).to_string(), "'odd module'");
+    let m = ModuleRef::Erlang(atom("1.2.3"));
+    assert_eq!(erl().module(&m).to_string(), "'1.2.3'");
 }
 
 #[test]
 fn erlang_bare_elixir_module() {
-    // ModuleRef::elixir(&[]) normalises to the bare "Elixir" module.
+    // ModuleRef::elixir(&[]) normalises to the bare "Elixir" module. The
+    // single-segment atom `Elixir` starts with uppercase and so tokenises as
+    // a variable unquoted; canonical Erlang-atom form is the quoted variant.
     let m = ModuleRef::elixir(&[]);
-    assert_eq!(erl().module(&m).to_string(), "Elixir");
+    assert_eq!(erl().module(&m).to_string(), "'Elixir'");
 }
 
 #[test]
