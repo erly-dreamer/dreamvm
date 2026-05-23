@@ -5,7 +5,7 @@
 
 use std::io::Write;
 
-use rizer_cluster::app::{ApplicationEntry, ChildKind, ChildSpec, SupervisorRef};
+use rizer_cluster::app::{ApplicationEntry, ChildKind, ChildModules, ChildSpec, SupervisorRef};
 use rizer_symbols::Pid;
 
 use crate::args::{AppListArgs, AppMasterArgs, AppTreeArgs};
@@ -120,15 +120,13 @@ fn format_pid(pid: &Pid) -> String {
 }
 
 fn format_modules(child: &ChildSpec) -> String {
-    if child.modules.is_empty() {
-        "dynamic".to_owned()
-    } else {
-        child
-            .modules
+    match &child.modules {
+        ChildModules::Dynamic => "dynamic".to_owned(),
+        ChildModules::Static(mods) => mods
             .iter()
             .map(|a| a.as_str())
             .collect::<Vec<_>>()
-            .join(",")
+            .join(","),
     }
 }
 

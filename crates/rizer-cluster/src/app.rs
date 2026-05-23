@@ -105,7 +105,7 @@ pub enum ChildKind {
 /// - `Id`: any term (child spec id).
 /// - `Child`: a pid or the atom `restarting` or `undefined`.
 /// - `Type`: `worker | supervisor`.
-/// - `Modules`: list of atoms or the atom `dynamic`.
+/// - `Modules`: list of atoms or the atom `dynamic` (see [`ChildModules`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChildSpec {
     /// Child specification identifier (any term).
@@ -114,8 +114,25 @@ pub struct ChildSpec {
     pub pid: Option<Pid>,
     /// Whether the child is a worker or a supervisor.
     pub kind: ChildKind,
-    /// List of modules (or empty if `dynamic`).
-    pub modules: Vec<Atom>,
+    /// Either an explicit list of modules or the `dynamic` sentinel.
+    pub modules: ChildModules,
+}
+
+/// Modules field from `supervisor:which_children/1`.
+///
+/// OTP defines `modules() :: [module()] | 'dynamic'`
+/// (`lib/stdlib/src/supervisor.erl`). A child belonging to a
+/// `simple_one_for_one` supervisor reports `dynamic`; other children
+/// report an explicit module list. Collapsing both onto `Vec<Atom>`
+/// would drop the distinction between "explicitly empty" and
+/// "determined at runtime," which hot-code-reload safety analysis
+/// depends on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChildModules {
+    /// Explicit module list (`[module()]`).
+    Static(Vec<Atom>),
+    /// `dynamic` sentinel (`simple_one_for_one`).
+    Dynamic,
 }
 
 /// A one-level view of a supervision tree.
@@ -223,16 +240,17 @@ fn parse_which_children(
                 });
             }
         };
-        // Modules is a list of atoms or the atom 'dynamic'.
+        // Modules is a list of atoms or the atom 'dynamic'
+        // (supervisor.erl `modules() :: [module()] | 'dynamic'`).
         let modules = match &elems[3] {
-            Term::Atom(a) if a.as_str() == "dynamic" => Vec::new(),
+            Term::Atom(a) if a.as_str() == "dynamic" => ChildModules::Dynamic,
             t => {
                 let items = expect_list(t, "which_children modules")?;
                 let mut mods = Vec::with_capacity(items.len());
                 for m in items {
                     mods.push(expect_atom(m, "which_children module")?);
                 }
-                mods
+                ChildModules::Static(mods)
             }
         };
         children.push(ChildSpec {

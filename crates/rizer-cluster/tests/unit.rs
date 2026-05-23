@@ -615,6 +615,7 @@ fn which_applications_rejects_wrong_tuple_arity() {
 
 #[test]
 fn supervision_tree_parses_children() {
+    use rizer_cluster::app::ChildModules;
     let mut rpc = test_rpc();
     let root = SupervisorRef::Name(atom("kernel_sup"));
     let (_, _, parser) = rizer_cluster::app::supervision_tree(&mut rpc, root).expect("sup_tree");
@@ -630,11 +631,15 @@ fn supervision_tree_parses_children() {
     assert_eq!(result.children.len(), 1);
     assert_eq!(result.children[0].pid, Some(pid));
     assert_eq!(result.children[0].kind, ChildKind::Worker);
-    assert_eq!(result.children[0].modules.len(), 1);
+    match &result.children[0].modules {
+        ChildModules::Static(mods) => assert_eq!(mods.len(), 1),
+        ChildModules::Dynamic => panic!("expected static modules, got Dynamic"),
+    }
 }
 
 #[test]
 fn supervision_tree_child_restarting() {
+    use rizer_cluster::app::ChildModules;
     let mut rpc = test_rpc();
     let root = SupervisorRef::Pid(test_pid());
     let (_, _, parser) = rizer_cluster::app::supervision_tree(&mut rpc, root).expect("sup_tree");
@@ -647,10 +652,41 @@ fn supervision_tree_child_restarting() {
     let reply = make_list(vec![child]);
     let result = parser.parse(reply).expect("parse restarting child");
     assert_eq!(result.children[0].pid, None);
-    assert!(
-        result.children[0].modules.is_empty(),
-        "dynamic -> empty modules"
+    assert_eq!(
+        result.children[0].modules,
+        ChildModules::Dynamic,
+        "dynamic atom -> ChildModules::Dynamic"
     );
+}
+
+/// `supervisor:which_children/1` against a `simple_one_for_one` supervisor
+/// returns the atom `dynamic` for the 4th tuple element (`supervisor.erl`
+/// type `modules() :: [module()] | 'dynamic'`). The parser must preserve
+/// the distinction between `ChildModules::Dynamic` and
+/// `ChildModules::Static(vec![])`: the former signals "modules determined
+/// at runtime," the latter "explicitly empty module list." Collapsing
+/// both to an empty Vec drops a semantically distinct state that
+/// hot-code-reload safety analysis depends on.
+#[test]
+fn supervision_tree_simple_one_for_one_dynamic_modules() {
+    use rizer_cluster::app::ChildModules;
+    let mut rpc = test_rpc();
+    let root = SupervisorRef::Name(atom("simple_sup"));
+    let (_, _, parser) = rizer_cluster::app::supervision_tree(&mut rpc, root).expect("sup_tree");
+    let pid = test_pid();
+    // simple_one_for_one shape: Modules = 'dynamic'.
+    let child = tuple4(
+        Term::Atom(atom("worker_id")),
+        Term::Pid(pid),
+        Term::Atom(atom("worker")),
+        Term::Atom(atom("dynamic")),
+    );
+    let reply = make_list(vec![child]);
+    let result = parser.parse(reply).expect("parse simple_one_for_one child");
+
+    assert_eq!(result.children[0].modules, ChildModules::Dynamic);
+    // Static-empty must NOT match Dynamic: pin the discrimination.
+    assert_ne!(result.children[0].modules, ChildModules::Static(Vec::new()));
 }
 
 #[test]

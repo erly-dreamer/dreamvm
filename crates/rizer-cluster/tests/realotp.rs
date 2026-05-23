@@ -575,3 +575,23 @@ fn whereis_resolves_a_registered_port() {
         other => panic!("expected WhereisTarget::Port, got {other:?}"),
     }
 }
+
+// NOTE: a realotp `supervision_tree_dynamic_modules_against_real_otp`
+// test was scoped but deferred. The straightforward routes both hit
+// engineering complications:
+//
+//   1. `simple_one_for_one` supervisors return `dynamic` natively but
+//      require a callback module on the peer. Shipping one would mean
+//      following the `rizer-companion-beams` pattern (a per-OTP-major
+//      beam matrix) for a single test, which is the wrong scope cost.
+//   2. Adding a child spec with `modules => dynamic` to an existing
+//      supervisor (e.g. `kernel_sup`) requires the child's start MFA to
+//      return `{ok, Pid}` synchronously. `timer:sleep(infinity)` blocks
+//      the supervisor itself, and the no-callback OTP modules
+//      (`proc_lib:start_link/3` etc.) still require a module with an
+//      `init` callback.
+//
+// The unit test `supervision_tree_simple_one_for_one_dynamic_modules`
+// pins the parser semantics against the exact ETF shape OTP emits;
+// adding a realotp variant is a separate piece of work (beam shipment
+// or a sturdy callback fixture) that exceeds the scope of this fix.

@@ -230,10 +230,15 @@ struct SupervisionTree {
     pub children: Vec<ChildSpec>,
 }
 struct ChildSpec {
-    pub id: Term,            // child_id can be any term
-    pub kind: ChildKind,     // Worker | Supervisor
-    pub pid: Option<Pid>,    // None if not running
-    pub modules: Vec<Atom>,
+    pub id: Term,             // child_id can be any term
+    pub kind: ChildKind,      // Worker | Supervisor
+    pub pid: Option<Pid>,     // None if not running
+    pub modules: ChildModules, // Static([module()]) | Dynamic
+}
+
+enum ChildModules {
+    Static(Vec<Atom>), // explicit module list
+    Dynamic,           // `dynamic` sentinel (e.g. simple_one_for_one)
 }
 ```
 
