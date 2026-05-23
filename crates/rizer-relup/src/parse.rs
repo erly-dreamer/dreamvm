@@ -519,7 +519,12 @@ fn parse_code_change_mode(term: &Term) -> Result<CodeChangeMode, RelupError> {
         other => Err(RelupError::BadInstructionField {
             tag: "code_change",
             field: "mode",
-            detail: format!("expected `up` or `down`, found {other:?}"),
+            detail: format!(
+                "code_change mode atom must be `up` or `down`; got {other:?}. \
+                 Note: OTP's release_handler treats non-`up` atoms as `down` at runtime \
+                 (release_handler_1.erl:419-423), but rizer rejects them at parse time \
+                 to surface typos in hand-crafted relups."
+            ),
         }),
     }
 }
@@ -715,28 +720,24 @@ fn parse_suspend_timeout(
                 tag,
                 field,
                 detail: format!(
-                    "expected `default`, `infinity`, or integer > 0; found atom {other:?}"
+                    "expected `default`, `infinity`, or integer >= 0; found atom {other:?}"
                 ),
             }),
         },
-        Term::SmallInteger(n) if *n > 0 => Ok(SuspendTimeout::Millis(u64::from(*n))),
-        Term::SmallInteger(0) => Err(RelupError::BadInstructionField {
-            tag,
-            field,
-            detail: "timeout must be > 0".to_string(),
-        }),
-        Term::Integer(n) if *n > 0 => Ok(SuspendTimeout::Millis(*n as u64)),
+        // `SmallInteger` is u8 -- inherently non-negative, so no guard needed.
+        Term::SmallInteger(n) => Ok(SuspendTimeout::Millis(u64::from(*n))),
+        Term::Integer(n) if *n >= 0 => Ok(SuspendTimeout::Millis(*n as u64)),
         Term::Integer(n) => Err(RelupError::BadInstructionField {
             tag,
             field,
-            detail: format!("timeout must be > 0, got {n}"),
+            detail: format!("timeout must be >= 0, got {n}"),
         }),
         Term::BigInt(big) => {
             if big.sign == Sign::Negative {
                 return Err(RelupError::BadInstructionField {
                     tag,
                     field,
-                    detail: "timeout must be > 0 (negative bignum)".to_string(),
+                    detail: "timeout must be >= 0 (negative bignum)".to_string(),
                 });
             }
             if big.digits.len() > 8 {
@@ -750,21 +751,13 @@ fn parse_suspend_timeout(
             for (i, &b) in big.digits.iter().enumerate() {
                 val |= (b as u64) << (8 * i);
             }
-            if val == 0 {
-                Err(RelupError::BadInstructionField {
-                    tag,
-                    field,
-                    detail: "timeout must be > 0".to_string(),
-                })
-            } else {
-                Ok(SuspendTimeout::Millis(val))
-            }
+            Ok(SuspendTimeout::Millis(val))
         }
         other => Err(RelupError::BadInstructionField {
             tag,
             field,
             detail: format!(
-                "expected `default`, `infinity`, or integer > 0; found {:?}",
+                "expected `default`, `infinity`, or integer >= 0; found {:?}",
                 term_type_name(other)
             ),
         }),

@@ -247,6 +247,23 @@ fn test_suspend_with_timeout() {
     );
 }
 
+#[test]
+fn test_suspend_zero_timeout_accepted() {
+    // OTP's gen.erl:222 guard is `Timeout =:= infinity orelse is_integer(Timeout)
+    // andalso Timeout >= 0` -- zero is a valid timeout, not a parse error.
+    let t = relup_with_upgrade(tuple(vec![
+        atom("suspend"),
+        proper_list(vec![tuple(vec![atom("mymod"), Term::SmallInteger(0)])]),
+    ]));
+    assert_eq!(
+        first_upgrade(&t),
+        LowLevelInstruction::Suspend(vec![SuspendTarget::WithTimeout {
+            module: sym("mymod"),
+            timeout: SuspendTimeout::Millis(0),
+        }])
+    );
+}
+
 // ---------------------------------------------------------------------------
 // resume / stop / start
 // ---------------------------------------------------------------------------

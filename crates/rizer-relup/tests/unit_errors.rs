@@ -327,10 +327,12 @@ fn test_bad_instruction_field_purge_kind() {
 }
 
 #[test]
-fn test_bad_instruction_field_suspend_timeout() {
+fn test_bad_instruction_field_suspend_timeout_negative_smallint() {
+    // OTP's gen.erl:222 guard accepts zero (`Timeout >= 0`); only negative
+    // integers are rejected. SmallInteger is i8, so the boundary case is -1.
     let t = minimal_relup(tuple(vec![
         atom("suspend"),
-        proper_list(vec![tuple(vec![atom("mod_a"), Term::SmallInteger(0)])]),
+        proper_list(vec![tuple(vec![atom("mod_a"), Term::Integer(-1)])]),
     ]));
     let err = from_term(&t).unwrap_err();
     assert!(
@@ -342,7 +344,7 @@ fn test_bad_instruction_field_suspend_timeout() {
                 ..
             }
         ),
-        "expected BadInstructionField for suspend.timeout, got {err:?}"
+        "expected BadInstructionField for negative suspend.timeout, got {err:?}"
     );
 }
 
@@ -402,6 +404,35 @@ fn test_unsupported_shape_code_change_four_tuple() {
     assert!(
         matches!(err, RelupError::UnsupportedInstructionShape { ref tag, .. } if tag == "code_change"),
         "expected UnsupportedInstructionShape for code_change 5-tuple, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// BadInstructionField -- code_change unknown mode atom
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_bad_instruction_field_code_change_unknown_mode() {
+    // OTP's release_handler_1.erl:419-423 catch-all maps non-`up` atoms to
+    // `{down, undefined}` at runtime; rizer rejects them at parse time and the
+    // error detail notes the OTP runtime behaviour so consumers can correlate.
+    let t = minimal_relup(tuple(vec![
+        atom("code_change"),
+        atom("sideways"),
+        Term::Nil,
+    ]));
+    let err = from_term(&t).unwrap_err();
+    let detail = match &err {
+        RelupError::BadInstructionField {
+            tag: "code_change",
+            field: "mode",
+            detail,
+        } => detail.clone(),
+        other => panic!("expected BadInstructionField for code_change.mode, got {other:?}"),
+    };
+    assert!(
+        detail.contains("rejects them at parse time"),
+        "expected detail to mention OTP runtime behaviour; got: {detail}"
     );
 }
 
