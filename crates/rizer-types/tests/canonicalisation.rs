@@ -120,3 +120,52 @@ fn union_with_foreign_kind_leg_intersect_member_canonicalises() {
         "inf(non_neg_integer()|atom(), non_neg_integer()) must be non_neg_integer()"
     );
 }
+
+// ---- Regression: distinct UserType refs are NOT pre-disjoint ---------------
+//
+// Two distinct `UserType` references can resolve to equal bodies (e.g.
+// `file:date_time/0` is a transparent alias for `calendar:datetime/0`).
+// Claiming `atom_implies_pos(UserType(A), UserType(B)) == Some(false)`
+// for A != B at the atom level pre-empts body-table resolution and lets
+// the new redundant-positive-atom reduction collapse intersections it
+// has no business simplifying. The fix is to fall through to `None`
+// (independent) and let the leaf machinery decide once bodies are
+// resolved.
+//
+// Specifically: `is_subtype(file:date_time/0, calendar:datetime/0)` is
+// asked of two distinct UserType references whose bodies make the
+// subtype hold. With the bug, this returned `false` because the atom
+// layer reported disjointness without consulting the body table.
+
+#[test]
+fn distinct_user_type_refs_resolve_through_body_table() {
+    let ctx = TypeCtx::new();
+
+    let cal_dt_ref = rizer_symbols::TypeRef::new(
+        rizer_symbols::ModuleRef::Erlang("calendar".parse().unwrap()),
+        "datetime".parse().unwrap(),
+        0,
+    );
+    let file_dt_ref = rizer_symbols::TypeRef::new(
+        rizer_symbols::ModuleRef::Erlang("file".parse().unwrap()),
+        "date_time".parse().unwrap(),
+        0,
+    );
+
+    let cal_dt = ctx.user_type(cal_dt_ref.clone(), vec![]);
+    let file_dt = ctx.user_type(file_dt_ref.clone(), vec![]);
+
+    // file:date_time/0 aliases calendar:datetime/0 (its body IS the
+    // calendar:datetime/0 user-type reference, one-step transparent alias).
+    ctx.define_body(&file_dt_ref, 0, cal_dt);
+    // calendar:datetime/0 has a concrete body (tuple_any() stands in
+    // for the real {date(), time()} shape).
+    let tup_any = ctx.tuple_any();
+    ctx.define_body(&cal_dt_ref, 0, tup_any);
+
+    assert!(
+        ops::is_subtype(&ctx, file_dt, cal_dt),
+        "distinct UserType refs whose bodies make the subtype hold must \
+         resolve through the body table, not be pre-disjoint at the atom level"
+    );
+}

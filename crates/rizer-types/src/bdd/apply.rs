@@ -239,14 +239,6 @@ fn atom_implies_pos(outer: &AtomKind, inner: &AtomKind) -> Option<bool> {
         (A::ProperList(_), A::EmptyList) => None,
         (A::EmptyList, A::Cons(_, _)) | (A::Cons(_, _), A::EmptyList) => Some(false),
 
-        (A::UserType(r1, args1), A::UserType(r2, args2)) => {
-            if r1 != r2 || args1.len() != args2.len() {
-                Some(false)
-            } else {
-                None
-            }
-        }
-
         // Opaque and UserType bodies resolve to arbitrary kinds via the
         // body table, so eagerly collapsing `Opaque & Integer` (or
         // `UserType & Integer`) to `none` at construction time would
@@ -254,13 +246,16 @@ fn atom_implies_pos(outer: &AtomKind, inner: &AtomKind) -> Option<bool> {
         // substitution that the leaf machinery performs. Treat them as
         // independent here; the leaf decides cross-kind disjointness once
         // bodies are resolved.
-        (A::Opaque(r1, _), A::Opaque(r2, _)) => {
-            if r1 != r2 {
-                Some(false)
-            } else {
-                None
-            }
-        }
+        //
+        // Same-kind distinct references (`UserType(A) vs UserType(B)`
+        // with A != B; same for opaques) also stay `None` even though
+        // "distinct names" looks like obvious disjointness: user-type
+        // aliases can resolve to equal bodies (e.g. `file:date_time/0`
+        // aliases `calendar:datetime/0`), and claiming disjointness
+        // pre-resolution would foreclose body-table substitution. Both
+        // same-kind and cross-kind UserType / Opaque combinations
+        // therefore fall through to `None`; the leaf machinery is the
+        // one place that resolves bodies and decides disjointness.
         (A::Opaque(_, _), _) | (_, A::Opaque(_, _)) => None,
         (A::UserType(_, _), _) | (_, A::UserType(_, _)) => None,
 
