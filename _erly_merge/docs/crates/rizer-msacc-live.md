@@ -220,14 +220,28 @@ pub enum MsaccLiveError {
    single-node CI exercises the happy path but cannot
    reliably interrupt the BIF mid-window to verify
    self-cleanup on error.)*
-2. **`stats()` is non-mutating.** The `msacc:stats/0` BIF
-   reads `erlang:statistics(microstate_accounting)`, normalises
+2. **`stats()` is non-mutating, but crashes when accounting is
+   disabled.** The `msacc:stats/0` BIF reads
+   `erlang:statistics(microstate_accounting)`, normalises
    counter units, and returns. It does not start, stop, or
-   reset accounting. Calling `stats()` against a node where
-   accounting is disabled returns an empty list, which the
-   parser maps to a zero-thread `MsaccData` rather than an
-   error -- consumers should call `available()` first if the
-   "accounting disabled" branch is meaningful.
+   reset accounting. However, when microstate accounting is
+   *disabled* on the remote node,
+   `erlang:statistics(microstate_accounting)` returns the atom
+   `undefined` rather than a list
+   (`erts/preloaded/src/erlang.erl:9388` --
+   `(microstate_accounting) -> [MSAcc_Thread] | undefined`).
+   `msacc:stats/0` then calls `lists:map(Fun, undefined)`
+   (`lib/runtime_tools/src/msacc.erl:307-319`) with no guard,
+   which crashes the remote worker process with `badarg`. The
+   dist transport surfaces this as a `Decode` / `UnexpectedReply`
+   shape (the remote process dies before sending a reply);
+   it is *not* an empty list and is *not* a `NotAvailable`
+   short-circuit. Consumers who cannot guarantee the remote
+   has microstate accounting enabled SHOULD call `available()`
+   before `stats()` -- this is the documented two-call
+   composition. `msacc:available/0` itself wraps the inner
+   call in `try/catch` precisely because the inner call can
+   crash (`lib/runtime_tools/src/msacc.erl:148-154`).
 3. **Window timeouts scale with `duration`.** The internal
    per-call envelope timeout (5s default) is added to the
    `duration` argument for `sample` calls, so the consumer's
@@ -437,11 +451,19 @@ tokio, no async-std, no salsa, no logging. `Send`; not
 ## Open questions
 
 1. **Should `available() == false` short-circuit `sample` /
-   `stats`?** v0.1 does not; consumers can call `available`
-   themselves and decide. An ergonomic wrapper that bundles
-   the check earns its place if a consumer pattern surfaces
-   it; right now the explicit check is one line and respects
-   "do exactly what I asked."
+   `stats` with a typed `NotAvailable` error?** **Decided:
+   no.** No `NotAvailable` variant; the wrapper does not
+   pre-check `available()` on behalf of the consumer. Per
+   `docs/stewardship/resilience.md`, the live wrapper returns
+   data and surfaces the dist transport's typed errors --
+   baking the policy "treat disabled accounting as
+   `NotAvailable`" would commit this crate to a remote
+   pre-check on every call and define a synthetic error class
+   that does not exist at the BIF layer. Consumers compose
+   `available()` then `stats()` / `sample()` themselves; the
+   crash path on accounting-disabled remotes (Guarantee 2)
+   surfaces as `Decode` / `UnexpectedReply`, which is the
+   honest signal that the consumer skipped the composition.
 2. **Per-call configurable timeout knob.** Like
    instrument-live, v0.1 uses a fixed envelope-timeout
    constant (plus the window adjustment for `sample`). The
