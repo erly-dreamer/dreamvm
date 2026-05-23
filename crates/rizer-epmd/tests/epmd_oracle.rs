@@ -13,7 +13,7 @@
 //! and explicit is clearer than clever.
 
 use rizer_epmd::{
-    KillResponse, NodeType, PortResponse, RegisterRequest, decode_kill_response,
+    KillResponse, NodeType, PortResponse, Protocol, RegisterRequest, decode_kill_response,
     decode_names_response, decode_port_response, decode_register_response, encode_kill,
     encode_names, encode_port_please, encode_register,
 };
@@ -85,7 +85,7 @@ fn check_entry(entry: &Entry) {
                 name: "secret".to_owned(),
                 port: 6000,
                 node_type: NodeType::Hidden,
-                protocol: rizer_epmd::Protocol::TcpIpv4,
+                protocol: Protocol::TcpIpv4,
                 highest_version: 6,
                 lowest_version: 6,
                 extra: Vec::new(),
@@ -102,6 +102,10 @@ fn check_entry(entry: &Entry) {
             assert!(
                 decoded.accepted(),
                 "[register_hidden_secret] response should be accepted"
+            );
+            assert_eq!(
+                decoded.raw_result, 0,
+                "[register_hidden_secret] raw_result should be 0"
             );
         }
 
@@ -132,6 +136,23 @@ fn check_entry(entry: &Entry) {
                         reg.node_type,
                         NodeType::Normal,
                         "[port_lookup_found_alpha] node_type should be Normal"
+                    );
+                    assert_eq!(
+                        reg.protocol,
+                        Protocol::TcpIpv4,
+                        "[port_lookup_found_alpha] protocol should be TcpIpv4"
+                    );
+                    assert_eq!(
+                        reg.highest_version, 6,
+                        "[port_lookup_found_alpha] highest_version should be 6"
+                    );
+                    assert_eq!(
+                        reg.lowest_version, 6,
+                        "[port_lookup_found_alpha] lowest_version should be 6"
+                    );
+                    assert!(
+                        reg.extra.is_empty(),
+                        "[port_lookup_found_alpha] extra should be empty"
                     );
                 }
                 PortResponse::NotFound { .. } => {
@@ -204,6 +225,10 @@ fn check_entry(entry: &Entry) {
             let decoded = decode_names_response(&resp_bytes)
                 .expect("[names_three_node_cluster] decode_names_response ok");
             assert_eq!(
+                decoded.epmd_port, 14369,
+                "[names_three_node_cluster] epmd_port should be 14369"
+            );
+            assert_eq!(
                 decoded.entries.len(),
                 3,
                 "[names_three_node_cluster] should have 3 entries"
@@ -260,6 +285,28 @@ fn check_entry(entry: &Entry) {
                     assert_eq!(
                         reg.port, 5559,
                         "[port_lookup_long_name] port should be 5559"
+                    );
+                    assert_eq!(
+                        reg.node_type,
+                        NodeType::Normal,
+                        "[port_lookup_long_name] node_type should be Normal"
+                    );
+                    assert_eq!(
+                        reg.protocol,
+                        Protocol::TcpIpv4,
+                        "[port_lookup_long_name] protocol should be TcpIpv4"
+                    );
+                    assert_eq!(
+                        reg.highest_version, 6,
+                        "[port_lookup_long_name] highest_version should be 6"
+                    );
+                    assert_eq!(
+                        reg.lowest_version, 6,
+                        "[port_lookup_long_name] lowest_version should be 6"
+                    );
+                    assert!(
+                        reg.extra.is_empty(),
+                        "[port_lookup_long_name] extra should be empty"
                     );
                 }
                 PortResponse::NotFound { .. } => {
