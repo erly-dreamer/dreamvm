@@ -179,3 +179,41 @@ or `fixed: <release>` (merged + shipped).
   all other receives show the real node atom. See
   `crates/rizer-trace-events/tests/unit_tests.rs` for the typed
   decoder coverage that codifies the discriminator.
+
+---
+
+## Dialyzer `erl_bif_types`: `erlang:rem/2` claims `non_neg_integer()` return
+
+- **Project / module:** `erlang/otp`, `lib/dialyzer/src/erl_bif_types.erl`
+- **Found while:** restoring diarizer's arg-aware BIF refinement table
+  on top of `rizer-types`'s ctx-threaded lattice (diarizer Track B
+  ckpt 9 partial).
+- **Status:** noted
+- **Body:**
+
+  Dialyzer's `erl_bif_types:type(erlang, rem, 2, ...)` classifies the
+  return as `non_neg_integer()` regardless of operand types. This is
+  wrong for negative dividends:
+
+  ```
+  1> -7 rem 3.
+  -1
+  ```
+
+  The Erlang reference for `Operator: Integer1 rem Integer2` says
+  "Integer remainder of `Integer1` divided by `Integer2`. The sign
+  of the result is the same as the sign of `Integer1`." So the
+  correct lattice classification is `integer()`, not
+  `non_neg_integer()`.
+
+  Diarizer's old hand-written override mirrored the dialyzer entry
+  and inherited the bug. The Track B port to `rizer-types-stdlib` +
+  diarizer-side arg-aware table fixed this to `integer()` (see
+  `crates/diarizer-typesig/src/bif.rs` in the diarizer
+  `track-b-rizer-types-adoption` branch, commit `19e1339`).
+
+  This is dialyzer's bug, not OTP runtime's. Worth filing against
+  the erl_bif_types module when there's an opportunity; the fix is
+  one-line. Diarizer's correctness improvement is independent of
+  the upstream fix landing -- it just stops mirroring the buggy
+  classification.
