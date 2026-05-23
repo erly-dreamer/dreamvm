@@ -182,10 +182,22 @@ impl TypeCtx {
             .insert_opaque_body(crate::bdd::body::TypeBodyKey::from_type_ref(r, arity), body);
     }
 
-    pub(crate) fn resolve_user_type(&self, r: &TypeRef, arity: usize) -> Option<Type> {
+    /// Look up the underlying body of a `-type` declaration for structural
+    /// pattern-match inspection. Returns `None` when no body has been
+    /// registered for `(r, arity)` (either the type is unknown or the
+    /// body table was not seeded via `define_body` / `register_into`).
+    ///
+    /// Use this for UserType alias resolution in structural matchers
+    /// (e.g. pattern-match checkers that dispatch on `TypeKind` directly
+    /// rather than delegating to the BDD emptiness machinery).
+    pub fn resolve_user_type_body(&self, r: &TypeRef, arity: usize) -> Option<Type> {
         self.body
             .borrow()
             .get(&crate::bdd::body::TypeBodyKey::from_type_ref(r, arity))
+    }
+
+    pub(crate) fn resolve_user_type(&self, r: &TypeRef, arity: usize) -> Option<Type> {
+        self.resolve_user_type_body(r, arity)
     }
 
     pub(crate) fn resolve_opaque(&self, r: &TypeRef, arity: usize) -> Option<Type> {

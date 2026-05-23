@@ -39,7 +39,9 @@ pub mod ops;
 pub mod pretty;
 pub mod widening;
 
-pub use bdd::substitute::{substitute_in_module_opaques, substitute_params};
+pub use bdd::substitute::{
+    substitute_in_module_opaques, substitute_params, substitute_params_at_indices,
+};
 pub use ctx::{Type, TypeCtx};
 pub use kind::{AtomKind, FloatLit, IntBound, IntRange, MapShape, ParamId, TypeKind};
 pub use ops::{

@@ -31,7 +31,7 @@ pub fn substitute_params(ctx: &TypeCtx, t: Type, subst: &HashMap<ParamId, Type>)
 
 /// Helper for the common case where a user-type body uses
 /// `Param(ParamId(i))` and the caller supplies arguments by position.
-pub(crate) fn substitute_params_at_indices(ctx: &TypeCtx, body: Type, args: &[Type]) -> Type {
+pub fn substitute_params_at_indices(ctx: &TypeCtx, body: Type, args: &[Type]) -> Type {
     let subst: HashMap<ParamId, Type> = args
         .iter()
         .enumerate()
