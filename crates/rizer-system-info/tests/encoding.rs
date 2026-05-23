@@ -952,31 +952,31 @@ fn nodes_call_has_nil_args() {
 
 #[test]
 fn nodes_filtered_visible() {
-    let env = encode_nodes_filtered_call(&NodeFilter::Visible);
+    let env = encode_nodes_filtered_call(&NodeFilter::Visible).unwrap();
     assert_eq!(single_arg(&env), &atom_term("visible"));
 }
 
 #[test]
 fn nodes_filtered_hidden() {
-    let env = encode_nodes_filtered_call(&NodeFilter::Hidden);
+    let env = encode_nodes_filtered_call(&NodeFilter::Hidden).unwrap();
     assert_eq!(single_arg(&env), &atom_term("hidden"));
 }
 
 #[test]
 fn nodes_filtered_connected() {
-    let env = encode_nodes_filtered_call(&NodeFilter::Connected);
+    let env = encode_nodes_filtered_call(&NodeFilter::Connected).unwrap();
     assert_eq!(single_arg(&env), &atom_term("connected"));
 }
 
 #[test]
 fn nodes_filtered_this() {
-    let env = encode_nodes_filtered_call(&NodeFilter::This);
+    let env = encode_nodes_filtered_call(&NodeFilter::This).unwrap();
     assert_eq!(single_arg(&env), &atom_term("this"));
 }
 
 #[test]
 fn nodes_filtered_known() {
-    let env = encode_nodes_filtered_call(&NodeFilter::Known);
+    let env = encode_nodes_filtered_call(&NodeFilter::Known).unwrap();
     assert_eq!(single_arg(&env), &atom_term("known"));
 }
 
@@ -985,7 +985,8 @@ fn nodes_filtered_multi_produces_list() {
     let env = encode_nodes_filtered_call(&NodeFilter::Multi(vec![
         NodeFilter::Visible,
         NodeFilter::Hidden,
-    ]));
+    ]))
+    .unwrap();
     let arg = single_arg(&env);
     match arg {
         Term::List { elements, .. } => {
@@ -1006,7 +1007,7 @@ fn nodes_with_info_encodes_opts_as_map() {
         connection_id: true,
         node_type: true,
     };
-    let env = encode_nodes_with_info_call(&NodeFilter::Visible, &opts);
+    let env = encode_nodes_with_info_call(&NodeFilter::Visible, &opts).unwrap();
     let (filter_arg, opts_arg) = two_args(&env);
     assert_eq!(filter_arg, &atom_term("visible"));
     match opts_arg {
@@ -1036,7 +1037,7 @@ fn nodes_with_info_encodes_opts_as_map() {
 #[test]
 fn nodes_with_info_no_opts_produces_empty_map() {
     let opts = NodesInfoOptions::default();
-    let env = encode_nodes_with_info_call(&NodeFilter::Visible, &opts);
+    let env = encode_nodes_with_info_call(&NodeFilter::Visible, &opts).unwrap();
     let (_, opts_arg) = two_args(&env);
     match opts_arg {
         Term::Map(pairs) => assert!(pairs.is_empty(), "expected empty map, got {pairs:?}"),
@@ -1050,7 +1051,7 @@ fn nodes_with_info_only_connection_id() {
         connection_id: true,
         node_type: false,
     };
-    let env = encode_nodes_with_info_call(&NodeFilter::Connected, &opts);
+    let env = encode_nodes_with_info_call(&NodeFilter::Connected, &opts).unwrap();
     let (_, opts_arg) = two_args(&env);
     match opts_arg {
         Term::Map(pairs) => {
@@ -1309,4 +1310,40 @@ fn round_trip_memory_one() {
     let otp_reply = rizer_etf::Term::Integer(1_048_576);
     let bytes = parse_memory_one_reply(otp_reply, MemoryType::Total, "erlang:memory").unwrap();
     assert_eq!(bytes, 1_048_576u64);
+}
+
+// ---------------------------------------------------------------------------
+// nodes encoder: nested Multi is a typed error, not a panic
+//
+// OTP's nodes/1 accepts a single atom or a flat list of atoms. Nesting
+// Multi(vec![Multi(...)]) has no OTP counterpart; the encoder must surface
+// a typed error rather than panic via .expect(), because NodeFilter is
+// user-constructible. Per docs/stewardship/resilience.md: "unwrap on
+// user-supplied input is never."
+// ---------------------------------------------------------------------------
+
+#[test]
+fn nodes_filtered_nested_multi_is_err_not_panic() {
+    // Pre-fix: encode_nodes_filtered_call panicked via .expect() on nested Multi.
+    // Post-fix: returns Err(SystemInfoError::NestedMultiFilter).
+    let nested = NodeFilter::Multi(vec![NodeFilter::Multi(vec![NodeFilter::Visible])]);
+    let result = encode_nodes_filtered_call(&nested);
+    assert!(
+        matches!(result, Err(SystemInfoError::NestedMultiFilter)),
+        "expected Err(NestedMultiFilter), got {result:?}"
+    );
+}
+
+#[test]
+fn nodes_with_info_nested_multi_is_err_not_panic() {
+    let nested = NodeFilter::Multi(vec![
+        NodeFilter::Multi(vec![NodeFilter::Visible, NodeFilter::Hidden]),
+        NodeFilter::This,
+    ]);
+    let opts = NodesInfoOptions::default();
+    let result = encode_nodes_with_info_call(&nested, &opts);
+    assert!(
+        matches!(result, Err(SystemInfoError::NestedMultiFilter)),
+        "expected Err(NestedMultiFilter), got {result:?}"
+    );
 }

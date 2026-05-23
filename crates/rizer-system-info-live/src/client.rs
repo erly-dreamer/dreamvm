@@ -173,7 +173,8 @@ impl<A: Adapter> SystemInfoLive<A> {
         &mut self,
         filter: NodeFilter,
     ) -> Result<Vec<NodeName>, SystemInfoLiveError> {
-        let reply = self.0.run_rpc(encode_nodes_filtered_call(&filter))?;
+        let envelope = encode_nodes_filtered_call(&filter).map_err(SystemInfoLiveError::from)?;
+        let reply = self.0.run_rpc(envelope)?;
         parse_nodes_reply(reply, "erlang:nodes").map_err(Into::into)
     }
 
@@ -185,9 +186,9 @@ impl<A: Adapter> SystemInfoLive<A> {
         filter: NodeFilter,
         opts: NodesInfoOptions,
     ) -> Result<Vec<NodeInfo>, SystemInfoLiveError> {
-        let reply = self
-            .0
-            .run_rpc(encode_nodes_with_info_call(&filter, &opts))?;
+        let envelope =
+            encode_nodes_with_info_call(&filter, &opts).map_err(SystemInfoLiveError::from)?;
+        let reply = self.0.run_rpc(envelope)?;
         parse_nodes_with_info_reply(reply, &filter, &opts, "erlang:nodes").map_err(Into::into)
     }
 

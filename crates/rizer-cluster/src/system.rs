@@ -228,6 +228,9 @@ fn reply_parse_error_from_system_info(
         SystemInfoError::FlagValueOverflow { flag, value } => unreachable!(
             "{fallback_label}: FlagValueOverflow is an encode-side error (flag={flag}, value={value}); reply-parse paths cannot surface it"
         ),
+        SystemInfoError::NestedMultiFilter => unreachable!(
+            "{fallback_label}: NestedMultiFilter is an encode-side error; reply-parse paths cannot surface it"
+        ),
     }
 }
 

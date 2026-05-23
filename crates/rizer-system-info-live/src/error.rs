@@ -59,6 +59,17 @@ pub enum SystemInfoLiveError {
         value: u32,
     },
 
+    /// A `NodeFilter::Multi` contained a nested `Multi` variant.
+    ///
+    /// OTP's `nodes/1,2` accepts only flat atom lists. Nesting `Multi` inside
+    /// `Multi` has no OTP counterpart and the encoder rejects it with a typed
+    /// error.
+    #[error(
+        "NodeFilter::Multi may not contain nested Multi variants \
+         (OTP nodes/1,2 accepts only flat atom lists)"
+    )]
+    NestedMultiFilter,
+
     /// Round-trip exceeded the per-call timeout.
     #[error("rpc round-trip timed out for {call}")]
     RpcTimeout {
@@ -97,6 +108,7 @@ impl From<SystemInfoError> for SystemInfoLiveError {
             SystemInfoError::FlagValueOverflow { flag, value } => {
                 Self::FlagValueOverflow { flag, value }
             }
+            SystemInfoError::NestedMultiFilter => Self::NestedMultiFilter,
         }
     }
 }

@@ -98,15 +98,19 @@ pub fn encode_nodes_call() -> RpcEnvelope {
 /// For a `Multi(filters)` variant, builds `erlang:nodes([f1, f2, ...])`.
 /// For single-atom filters, builds `erlang:nodes(atom)`.
 ///
+/// Returns `Err(SystemInfoError::NestedMultiFilter)` if `filter` is a
+/// `Multi` that contains another `Multi` -- nested lists are not valid OTP
+/// argument shapes for `nodes/1,2`, and `NodeFilter` is user-constructible.
+///
 /// Reference: `erts/preloaded/src/erlang.erl::nodes/1`, lines 11530-11639.
-pub fn encode_nodes_filtered_call(filter: &NodeFilter) -> RpcEnvelope {
-    let arg = node_filter_to_term(filter);
-    RpcEnvelope {
+pub fn encode_nodes_filtered_call(filter: &NodeFilter) -> Result<RpcEnvelope, SystemInfoError> {
+    let arg = node_filter_to_term(filter)?;
+    Ok(RpcEnvelope {
         module: known_atom("erlang"),
         function: known_atom("nodes"),
         args: list1(arg),
         label: "erlang:nodes",
-    }
+    })
 }
 
 /// Encode an `erlang:nodes(Filters, Options)` envelope.
@@ -119,9 +123,15 @@ pub fn encode_nodes_filtered_call(filter: &NodeFilter) -> RpcEnvelope {
 /// An empty options request is encoded as `#{}` (an empty map), not
 /// `[]` -- the BIF accepts both per spec but the map form is canonical.
 ///
+/// Returns `Err(SystemInfoError::NestedMultiFilter)` if `filter` is a
+/// `Multi` that contains another `Multi` -- see `encode_nodes_filtered_call`.
+///
 /// Reference: `erts/preloaded/src/erlang.erl::nodes/2`, lines 11530-11639.
-pub fn encode_nodes_with_info_call(filter: &NodeFilter, opts: &NodesInfoOptions) -> RpcEnvelope {
-    let filter_term = node_filter_to_term(filter);
+pub fn encode_nodes_with_info_call(
+    filter: &NodeFilter,
+    opts: &NodesInfoOptions,
+) -> Result<RpcEnvelope, SystemInfoError> {
+    let filter_term = node_filter_to_term(filter)?;
     let mut pairs: Vec<(Term, Term)> = Vec::new();
     if opts.connection_id {
         pairs.push((
@@ -136,7 +146,7 @@ pub fn encode_nodes_with_info_call(filter: &NodeFilter, opts: &NodesInfoOptions)
         ));
     }
     let opts_term = Term::Map(pairs);
-    RpcEnvelope {
+    Ok(RpcEnvelope {
         module: known_atom("erlang"),
         function: known_atom("nodes"),
         args: Term::List {
@@ -144,7 +154,7 @@ pub fn encode_nodes_with_info_call(filter: &NodeFilter, opts: &NodesInfoOptions)
             tail: Box::new(Term::Nil),
         },
         label: "erlang:nodes",
-    }
+    })
 }
 
 /// Encode an `erlang:system_flag(Flag, Value)` envelope.
@@ -187,32 +197,34 @@ fn list1(elem: Term) -> Term {
 /// Convert a `NodeFilter` to its wire term.
 ///
 /// Single-atom filters -> `Term::Atom`. `Multi(filters)` -> a proper list
-/// of atoms (the `nodes/2` list-of-types form).
-fn node_filter_to_term(filter: &NodeFilter) -> Term {
+/// of atoms (the `nodes/1,2` list-of-types form).
+///
+/// Returns `Err(SystemInfoError::NestedMultiFilter)` if any element of a
+/// `Multi` is itself a `Multi`. OTP accepts only flat atom lists.
+fn node_filter_to_term(filter: &NodeFilter) -> Result<Term, SystemInfoError> {
     match filter {
         NodeFilter::Multi(filters) => {
-            let atoms: Vec<Term> = filters
-                .iter()
-                .map(|f| {
-                    Term::Atom(known_atom(f.atom_name().expect(
-                        "nested Multi is not supported; only leaf filters in Multi",
-                    )))
-                })
-                .collect();
-            if atoms.is_empty() {
-                Term::Nil
-            } else {
-                Term::List {
-                    elements: atoms,
-                    tail: Box::new(Term::Nil),
+            let mut atoms: Vec<Term> = Vec::with_capacity(filters.len());
+            for f in filters {
+                match f.atom_name() {
+                    Some(name) => atoms.push(Term::Atom(known_atom(name))),
+                    None => return Err(SystemInfoError::NestedMultiFilter),
                 }
             }
+            if atoms.is_empty() {
+                Ok(Term::Nil)
+            } else {
+                Ok(Term::List {
+                    elements: atoms,
+                    tail: Box::new(Term::Nil),
+                })
+            }
         }
-        other => Term::Atom(known_atom(
+        other => Ok(Term::Atom(known_atom(
             other
                 .atom_name()
                 .expect("non-Multi filter must have atom_name"),
-        )),
+        ))),
     }
 }
 

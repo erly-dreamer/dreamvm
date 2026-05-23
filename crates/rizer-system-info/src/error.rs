@@ -84,6 +84,19 @@ pub enum SystemInfoError {
         /// The out-of-range value.
         value: u32,
     },
+
+    /// A `NodeFilter::Multi` contained a nested `Multi` variant.
+    ///
+    /// OTP's `nodes/1,2` accepts a single filter atom or a flat list of atoms.
+    /// Nested lists are not a valid OTP argument shape. `NodeFilter::Multi` is
+    /// user-constructible, so this must surface as a typed error rather than a
+    /// panic. Per `docs/stewardship/resilience.md`: "`unwrap` on user-supplied
+    /// input is never."
+    #[error(
+        "NodeFilter::Multi may not contain nested Multi variants \
+         (OTP nodes/1,2 accepts only flat atom lists)"
+    )]
+    NestedMultiFilter,
 }
 
 // ---------------------------------------------------------------------------

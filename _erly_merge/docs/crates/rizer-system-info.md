@@ -62,9 +62,9 @@ pub fn encode_statistics_call(key: StatisticsKey) -> RpcEnvelope;
 pub fn encode_memory_call() -> RpcEnvelope;
 pub fn encode_memory_one_call(ty: MemoryType) -> RpcEnvelope;
 pub fn encode_nodes_call() -> RpcEnvelope;
-pub fn encode_nodes_filtered_call(filter: &NodeFilter) -> RpcEnvelope;
-pub fn encode_nodes_with_info_call(filter: &NodeFilter, opts: &NodesInfoOptions) -> RpcEnvelope;
-pub fn encode_system_flag_call(flag: &SystemFlag) -> RpcEnvelope;
+pub fn encode_nodes_filtered_call(filter: &NodeFilter) -> Result<RpcEnvelope, SystemInfoError>;
+pub fn encode_nodes_with_info_call(filter: &NodeFilter, opts: &NodesInfoOptions) -> Result<RpcEnvelope, SystemInfoError>;
+pub fn encode_system_flag_call(flag: &SystemFlag) -> Result<RpcEnvelope, SystemInfoError>;
 
 // Decoders.
 pub fn parse_system_info_reply(
@@ -130,6 +130,8 @@ pub enum SystemInfoError {
         key: ErrorKey,
         got: TermDescription,
     },
+    FlagValueOverflow { flag: &'static str, value: u32 },
+    NestedMultiFilter,
 }
 
 pub enum ErrorKey {
@@ -142,7 +144,7 @@ pub enum ErrorKey {
 ```
 
 The live wrapping (`rizer-system-info-live::SystemInfoLiveError`)
-re-surfaces these two variants and adds the four live-only variants
+re-surfaces these variants and adds the four live-only variants
 (`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`). The former
 `RpcEncode` variant is gone: `Rpc::new` is infallible
 (`LocalCaller::creation` is `NonZeroU32`; ADR 0012).
