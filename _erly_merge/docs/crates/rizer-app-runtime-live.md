@@ -198,13 +198,19 @@ the rest of the phase-9.5 live family.
   consumer profile; the two shapes are first-class and
   coexist.
 - **Error wrapping over flattening.** `AppRuntimeLiveError`
-  has its own variants (`UnexpectedReply`, `DecodeKey`,
-  `RpcEncode`) that mirror the codec's `AppRuntimeError`
-  rather than carrying a `Codec(AppRuntimeError)` wrapper.
-  `From<AppRuntimeError>` flattens at the boundary so call
-  sites use `?` naturally. Per ADR 0017's API-stability
-  commitment, the variant set matches the pre-split
-  `AppRuntimeLiveError` byte-for-byte.
+  has its own `UnexpectedReply` and `DecodeKey` variants that
+  mirror the sans-io `AppRuntimeError` rather than carrying a
+  `Codec(AppRuntimeError)` wrapper; `From<AppRuntimeError>`
+  flattens at the boundary so call sites use `?` naturally
+  and the codec's diagnostic types (`TermDescription`,
+  `ErrorKey`) are preserved through the wrapper.
+  `SpawnNotNegotiated` originates from
+  `rizer-rpc::SpawnNotNegotiated`. `Connect`, `Adapter`,
+  `RpcTimeout`, and `NodeDown` come from the
+  `rizer-rpc-live::LiveError` trait surface shared with the
+  other phase-9.5 `-live` wrappers. Per ADR 0017's API-
+  stability commitment, the variant set matches the pre-split
+  `AppRuntimeLiveError`.
 
 ## Cross-references
 
