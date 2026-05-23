@@ -70,7 +70,31 @@ threads retained below.
 
 ## Last completed
 
-**`rizer-spec` ill-founded-type detection (`ill_founded_types`, reviewed).**
+**Track B (diarizer adoption) -- structural arc complete; tests remain.** On
+diarizer branch `track-b-rizer-types-adoption`, 17 commits landed across the
+§12 ckpt sequence. **Workspace LIB fully green** end-to-end:
+- Boundary projection: unified `PrimedType` (26 variants) + bridge fns
+  (`lower_primed`/`project_to_primed`) in `diarizer-types`.
+- IR machinery: `TypeInternedKey` retargeted to carry `PrimedType` with
+  on-demand `lower_into(&TypeCtx)`.
+- Lifters: lift-erlang/-elixir/-gleam all emit `PrimedType` structurally
+  (no ctx-coupling). 172 lifter tests passing.
+- Callgraph: `ProgramTypeTable::register_into(&ctx)` replaces
+  `into_body_table(db)`.
+- Typesig: `Signature`/`SignatureMap` drop `'db`, carry `PrimedType`;
+  per-SCC `TypeCtx` in solver; `bif::lookup_declared`/`lookup_arg_aware`
+  adapter over `rizer-types-stdlib`.
+- Dataflow walker: per-module `TypeCtx` (M19-amortized grain).
+- Rules: ctx-threaded per §12.4.6 Group A/B/C audit.
+- Top-level binary: pipeline glue rewired (no body_table threading).
+**Remaining for Track B: ckpt 9 (test ports, ~206 errors), ckpt 8 (cache
+collapse into PrimedType), ckpt 10 (final clippy/fmt sweep).**
+Tests are mechanical s/Type<'db>/PrimedType test-construction rewrites
+following templates from ckpts 4/5/6 commits; best dispatched in a fresh
+session due to context-exhaustion sensitivity on test-port briefs.
+
+Prior chunk (detail in git): **`rizer-spec` ill-founded-type detection
+(`ill_founded_types`, reviewed).**
 A least-fixpoint inhabitation analysis over the `SpecDb` type-decl graph that
 flags uninhabited (ill-founded) local `-type`/`-opaque` declarations
 (`t()::t().`, mutual cycles, `{integer(), stream()}` with no base). The
