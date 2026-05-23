@@ -96,6 +96,13 @@ pub struct DirectoryState {
     pub schema_tmp_present: bool,
     pub staging_files: Vec<PathBuf>,
     pub legacy_decision_log_present: bool,
+    /// Table-specific `.LOG` files (i.e. `<tab>.LOG` produced by
+    /// `mnesia_lib:tab2log/1`). Does not include `LATEST.LOG` or
+    /// `PREVIOUS.LOG`, which are surfaced in their own flags.
+    /// OTP lists `.LOG` as a standard real suffix alongside `.DAT`,
+    /// `.BUP`, `.DCL`, `.DCD` in `mnesia_schema:real_suffixes/1`
+    /// (mnesia_schema.erl:3097).
+    pub table_logs: Vec<PathBuf>,
 }
 
 /// One table's content, shape-determined by storage type.
@@ -153,6 +160,12 @@ fn scan_state(root: &Path) -> Result<DirectoryState, MnesiaError> {
             _ => {
                 if has_staging_suffix(name) {
                     state.staging_files.push(path);
+                } else if name.ends_with(".LOG") {
+                    // Catch-all for table-level .LOG files (e.g.
+                    // `<tab>.LOG` from mnesia_lib:tab2log/1). OTP
+                    // lists .LOG as a standard real suffix in
+                    // mnesia_schema:real_suffixes/1 (mnesia_schema.erl:3097).
+                    state.table_logs.push(path);
                 }
             }
         }

@@ -296,3 +296,54 @@ fn read_table_unknown_returns_typed_error() {
     let err = dir.read_table(&nope).unwrap_err();
     assert!(matches!(err, MnesiaError::UnknownTable { .. }));
 }
+
+// ----- directory state: .LOG files ----------------------------------
+
+#[test]
+fn directory_state_surfaces_standalone_log_files() {
+    // OTP's real_suffixes/1 (mnesia_schema.erl:3097) includes .LOG as
+    // a standard mnesia suffix. A file like foo.LOG that is neither
+    // LATEST.LOG nor PREVIOUS.LOG must appear in table_logs.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+
+    // Minimal schema.DAT so open() succeeds past the schema gate.
+    let fixture_schema = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/disc-copies-typical/schema.DAT");
+    std::fs::copy(&fixture_schema, root.join("schema.DAT")).expect("copy schema");
+
+    // Create a standalone table log file.
+    std::fs::write(root.join("accounts.LOG"), b"").expect("write accounts.LOG");
+
+    let dir = rizer_mnesia::open(root).expect("opens");
+    let state = dir.state();
+    assert!(
+        !state.table_logs.is_empty(),
+        "accounts.LOG must appear in table_logs"
+    );
+    assert!(
+        state.table_logs.iter().any(|p| p.ends_with("accounts.LOG")),
+        "accounts.LOG must be in table_logs, got: {:?}",
+        state.table_logs
+    );
+}
+
+#[test]
+fn directory_state_latest_log_not_in_table_logs() {
+    // LATEST.LOG must remain in latest_log_present, not table_logs.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+
+    let fixture_schema = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/disc-copies-typical/schema.DAT");
+    std::fs::copy(&fixture_schema, root.join("schema.DAT")).expect("copy schema");
+    std::fs::write(root.join("LATEST.LOG"), b"").expect("write LATEST.LOG");
+
+    let dir = rizer_mnesia::open(root).expect("opens");
+    let state = dir.state();
+    assert!(state.latest_log_present, "LATEST.LOG in dedicated field");
+    assert!(
+        state.table_logs.is_empty(),
+        "LATEST.LOG must not appear in table_logs"
+    );
+}
