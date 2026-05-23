@@ -30,8 +30,18 @@ pub enum PgLiveError {
     #[error("control-plane adapter failed: {0}")]
     Adapter(#[source] Box<dyn StdError + Send + Sync>),
 
-    /// RPC reply was an unexpected shape (e.g. `{badrpc, {EXIT, _}}` from
-    /// an unknown scope on older OTP, or a malformed envelope).
+    /// RPC reply was an unexpected shape. Two triggers:
+    ///
+    /// 1. `{badrpc, {'EXIT', {badarg, _}}}` from an unknown scope in
+    ///    `pg:which_groups/1`. The BIF calls `ets:match` with no
+    ///    `try`/`catch` (`lib/kernel/src/pg.erl:411-413`), so an unknown
+    ///    scope escapes as `badarg`, the rex worker exits, and the reply
+    ///    arrives wrapped in `{badrpc, {'EXIT', ...}}`. This is current
+    ///    OTP-23-through-29 behaviour, not legacy. Contrast with
+    ///    `pg:get_members/2` and `pg:get_local_members/2`, both of which
+    ///    catch the `badarg` and return `[]`.
+    /// 2. A malformed envelope -- the reply did not match the BIF's
+    ///    documented wire shape.
     #[error("unexpected reply to {call}: {term:?}")]
     UnexpectedReply {
         /// The remote call whose reply was malformed.

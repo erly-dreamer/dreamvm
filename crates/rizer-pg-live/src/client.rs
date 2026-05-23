@@ -86,7 +86,20 @@ impl<A: Adapter> PgLive<A> {
     ///
     /// Returns the list of non-empty group names currently known in the scope.
     /// Groups are arbitrary `Term` values per the OTP type definition
-    /// (`group() :: term()`). Returns `Ok(vec![])` for an unknown scope.
+    /// (`group() :: term()`).
+    ///
+    /// **Unknown scope is asymmetric with [`get_members`](Self::get_members) /
+    /// [`get_local_members`](Self::get_local_members).** `which_groups/1`
+    /// (`pg.erl` lines 411-413) calls `ets:match` with **no `try`/`catch`**
+    /// around it; an unknown scope therefore lets the ETS `badarg` escape,
+    /// the rex worker exits, and the reply arrives as
+    /// `{badrpc, {'EXIT', {badarg, _}}}`. This wrapper surfaces that as
+    /// [`Err(PgLiveError::UnexpectedReply)`](PgLiveError::UnexpectedReply) --
+    /// it is **not** an empty-list reply. Contrast with `get_members/2`
+    /// (lines 369-375) and `get_local_members/2` (lines 391-398), which
+    /// both wrap their `ets:lookup_element` in `try`/`catch error:badarg -> []`
+    /// and so return `[]` for an unknown scope. The asymmetry is in OTP
+    /// itself, not in this client.
     ///
     /// Reference: `lib/kernel/src/pg.erl::which_groups/1` spec, lines 403-413.
     pub fn which_groups(&mut self, scope: Atom) -> Result<Vec<Term>, PgLiveError> {
