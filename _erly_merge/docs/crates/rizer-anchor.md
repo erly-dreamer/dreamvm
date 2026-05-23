@@ -602,10 +602,16 @@ top-level `companion/rizer_companion/` directory of this
 repository (sibling of `crates/`). Its scope doc is
 `docs/companion/rizer_companion.md`. The library:
 
-- Is operator-deployed onto the peer's code path. This
-  crate does not load it; consumers do not load it; the
-  operator installs it as part of the BEAM application
-  release alongside their own code.
+- Is loaded onto the peer by this crate on every
+  `Anchor::install` call. The compiled `.beam` payloads
+  ship in the sibling `rizer-companion-beams` crate as
+  `include_bytes!()` constants -- one per supported
+  peer-OTP major. The install path queries
+  `erlang:system_info(otp_release)`, selects the matching
+  blob, and loads it via `code:load_binary/3` over rpc.
+  The peer needs no rebar3 dep, no mix dep, no
+  pre-deployed Erlang library; anchor brings its own
+  companion.
 - Exports the five functions named in *Wire-shape
   protocol*. Their signatures are part of the contract
   this scope doc declares; matching the companion's
@@ -655,9 +661,6 @@ Permanent, principled scope cuts.
 - **Discovery of the peer.** Cluster-strategy concern,
   not this crate's. The consumer brings a `NodeName`
   for the peer; how they found it is out of scope.
-- **Installing the companion library on the peer.**
-  Operator's job. This crate detects presence and
-  version; it does not deploy code.
 - **System-level cleanup actions.** `code:purge/1`,
   `application:stop/1`, `init:stop/0`, `file:close/_`,
   socket / port close, supervisor-tree teardown. These are
@@ -1010,17 +1013,22 @@ alternatives are tempting:
   *Performance budget*) and the recipe is uniform across
   initial connect and reconnect (see *Recipe: re-installing
   anchors on reconnect*).
-- **Companion library required; no in-band code load.**
-  The natural temptation is to ship a small Erlang
-  module from the Rust side via `code:load_binary/3` so
-  the operator does not have to deploy the companion
-  separately. We deliberately do not. Loading code on a
-  remote node is its own trust decision (the operator
-  who has not authorised that code is now running it);
-  it carries version-skew risk against the supported
-  OTP range; and it makes hot-code-reload semantics on
-  the peer this crate's problem instead of the
-  operator's. Requiring the operator to deploy
-  `rizer_companion` as part of the peer's release keeps
-  the trust boundary at the BEAM's code path, which is
-  where the operator already manages code provenance.
+- **Companion bundled and loaded in-band; no operator
+  deployment required.** The crate ships compiled
+  `rizer_companion.beam` payloads (one per supported
+  peer-OTP major, via the sibling `rizer-companion-beams`
+  crate) and loads the matching blob on every
+  `Anchor::install` via `code:load_binary/3` over rpc,
+  selecting by `erlang:system_info(otp_release)`. The
+  alternative -- requiring the operator to deploy a
+  rebar3 or mix companion dep before any tool built on
+  rizer-anchor can connect -- polls the wrong audience:
+  rizer's primary audience is tool builders, and a tool
+  builder who must first convince every operator to ship
+  a sidecar library has no tool to build. Version-skew
+  is bounded by the per-OTP-major matrix in
+  `rizer-companion-beams` plus a `vsn` probe on install
+  that enforces protocol-version agreement; mismatch
+  surfaces as a typed `CompanionVsnMismatch`. We accept
+  the trust cost of loading code on a remote node
+  because the alternative deadlocks adoption.
