@@ -179,6 +179,7 @@ proptest! {
             relup: None,
             release: None,
             code_server: None,
+            upgrade: None,
             app_resource: None,
             supervisor_child_specs: None,
         });
@@ -195,6 +196,7 @@ proptest! {
             relup: None,
             release: None,
             code_server: None,
+            upgrade: None,
             app_resource: None,
             supervisor_child_specs: None,
         });

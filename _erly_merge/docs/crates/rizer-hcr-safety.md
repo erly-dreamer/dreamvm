@@ -138,6 +138,27 @@ pub struct HcrSafetyInput<'a> {
     /// holding old code that block this upgrade?".
     pub code_server: Option<&'a rizer_code_server_model::Snapshot>,
 
+    /// The upgrade direction and base version, if known.
+    ///
+    /// Governs how `pre_purge_for_module` selects appup instruction
+    /// sequences when evaluating code-server findings:
+    ///
+    /// - `Some(UpgradeDirection::Up { base_vsn })`: OTP-faithful path,
+    ///   mirroring `systools_relup:get_script_from_appup` at
+    ///   `lib/sasl/src/systools_relup.erl:475-503`. Only the `upgrades`
+    ///   sequences are searched; entries are matched against `base_vsn`
+    ///   via `appup_search_for_version/2` at `:505-517` (exact-string
+    ///   comparison; `VersionMatch::Regex` entries are skipped).
+    /// - `Some(UpgradeDirection::Down { base_vsn })`: same but for the
+    ///   `downgrades` sequences.
+    /// - `None`: conservative aggregate. Both `upgrades` and `downgrades`
+    ///   sequences are searched; the most pessimistic `PurgeKind` found
+    ///   is returned (`BrutalPurge` > `SoftPurge`). Existing callers
+    ///   without direction information receive a maximally-cautious result
+    ///   rather than `None`, preventing misclassification of downgrade
+    ///   severity.
+    pub upgrade: Option<UpgradeDirection>,
+
     /// The parsed `.app` resource for the application that owns
     /// the module under upgrade, if available. When present, the
     /// analyzer checks whether the module being upgraded is the
@@ -153,6 +174,15 @@ pub struct HcrSafetyInput<'a> {
     /// in a child's `modules` list.
     /// Slice 2 finding: `SupervisorChildModuleUpgraded` (Risky).
     pub supervisor_child_specs: Option<&'a [SupervisorModuleSpecs]>,
+}
+
+pub enum UpgradeDirection {
+    /// Upgrading from `base_vsn` to the current version.
+    /// Selects the `upgrades` sequences in the appup.
+    Up { base_vsn: rizer_appup::Version },
+    /// Downgrading to `base_vsn` from the current version.
+    /// Selects the `downgrades` sequences in the appup.
+    Down { base_vsn: rizer_appup::Version },
 }
 ```
 

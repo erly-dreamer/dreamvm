@@ -80,6 +80,7 @@ fn analyze_pair(old: &[u8], new: &[u8]) -> rizer_hcr_safety::SafetyReport {
         relup: None,
         release: None,
         code_server: None,
+        upgrade: None,
         app_resource: None,
         supervisor_child_specs: None,
     })
@@ -352,6 +353,7 @@ fn load_would_kill_finding() {
         relup: None,
         release: None,
         code_server: Some(&snap),
+        upgrade: None,
         app_resource: None,
         supervisor_child_specs: None,
     });
@@ -412,6 +414,7 @@ fn soft_purge_would_block_finding() {
         relup: None,
         release: None,
         code_server: Some(&snap),
+        upgrade: None,
         app_resource: None,
         supervisor_child_specs: None,
     });
@@ -459,6 +462,7 @@ fn appup_action_without_diff_finding() {
         relup: None,
         release: None,
         code_server: None,
+        upgrade: None,
         app_resource: None,
         supervisor_child_specs: None,
     });
@@ -500,6 +504,7 @@ fn diff_without_appup_action_finding() {
         relup: None,
         release: None,
         code_server: None,
+        upgrade: None,
         app_resource: None,
         supervisor_child_specs: None,
     });
@@ -547,6 +552,7 @@ fn soft_update_with_state_change_finding() {
         relup: None,
         release: None,
         code_server: None,
+        upgrade: None,
         app_resource: None,
         supervisor_child_specs: None,
     });

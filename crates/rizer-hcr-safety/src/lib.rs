@@ -26,7 +26,7 @@ mod report;
 mod to_diagnostic;
 
 pub use analyze::{aggregate_verdict, analyze};
-pub use input::{HcrSafetyInput, SupervisorModuleSpecs};
+pub use input::{HcrSafetyInput, SupervisorModuleSpecs, UpgradeDirection};
 pub use report::{
     ChangeConfidence, ChildSpecRef, Finding, FindingKind, SafetyReport, Severity, Verdict,
 };

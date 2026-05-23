@@ -129,13 +129,20 @@ pub fn analyze(input: &HcrSafetyInput<'_>) -> SafetyReport {
 
     // -- Code-server-state findings ------------------------------------------
     if let Some(snap) = input.code_server {
-        if let Some(f) = detect::code_server::check_load_would_kill(snap, &module_atom, input.appup)
-        {
+        if let Some(f) = detect::code_server::check_load_would_kill(
+            snap,
+            &module_atom,
+            input.appup,
+            input.upgrade.as_ref(),
+        ) {
             findings.push(f);
         }
-        if let Some(f) =
-            detect::code_server::check_soft_purge_would_block(snap, &module_atom, input.appup)
-        {
+        if let Some(f) = detect::code_server::check_soft_purge_would_block(
+            snap,
+            &module_atom,
+            input.appup,
+            input.upgrade.as_ref(),
+        ) {
             findings.push(f);
         }
     } else {

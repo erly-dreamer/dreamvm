@@ -1,5 +1,31 @@
 //! Input shape: HcrSafetyInput.
 
+/// Whether the current operation is an upgrade or a downgrade, and which
+/// base version is being transitioned from (upgrade) or to (downgrade).
+///
+/// This mirrors the distinction OTP's `systools_relup:get_script_from_appup`
+/// makes at `lib/sasl/src/systools_relup.erl:475-503`: it selects either
+/// `UpVsnRUs` or `DnVsnRUs` based on direction, then matches the base
+/// version against the appup's `from_or_to` field via
+/// `appup_search_for_version/2` at `:505-517`.
+///
+/// When the caller does not know the direction, leave `HcrSafetyInput::upgrade`
+/// as `None`; the analyzer falls back to the conservative aggregate (see
+/// that field's documentation for details).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpgradeDirection {
+    /// Upgrading from `base_vsn` to the current version.
+    Up {
+        /// The version being upgraded from (the `UpFromVsn` key in the appup).
+        base_vsn: rizer_appup::Version,
+    },
+    /// Downgrading to `base_vsn` from the current version.
+    Down {
+        /// The version being downgraded to (the `DownToVsn` key in the appup).
+        base_vsn: rizer_appup::Version,
+    },
+}
+
 /// One supervisor module's extracted child specs, paired with the
 /// supervisor's module name (so a finding can name the supervisor).
 ///
@@ -31,6 +57,20 @@ pub struct HcrSafetyInput<'a> {
     pub release: Option<&'a rizer_release::Release<'a>>,
     /// A snapshot of a live cluster's code-server state, if available.
     pub code_server: Option<&'a rizer_code_server_model::Snapshot>,
+
+    /// The upgrade direction and base version, if known.
+    ///
+    /// When `Some`, `pre_purge_for_module` walks only the matching direction's
+    /// instruction sequences (OTP-faithful: `systools_relup.erl:475-503`
+    /// picks `UpVsnRUs` for Up and `DnVsnRUs` for Dn, then matches the base
+    /// version against the appup's `from_or_to` field).
+    ///
+    /// When `None`, the analyzer uses a conservative aggregate: it walks
+    /// instructions in BOTH upgrade and downgrade sequences and returns the
+    /// most pessimistic `PurgeKind` found (`BrutalPurge` > `SoftPurge`).
+    /// This ensures existing callers without direction information still
+    /// receive a safe (maximally-cautious) result.
+    pub upgrade: Option<UpgradeDirection>,
 
     /// The parsed `.app` resource for the application that owns the module
     /// under upgrade, if available.
