@@ -211,10 +211,21 @@ pub fn open(path: impl AsRef<Path>) -> Result<TtbSession, TtbError> {
     })
 }
 
-/// Map a per-node metadata-shape `IntegrityIssue` to the
-/// corresponding `TtbError` for strict `open()`. Only called for
-/// blocking variants: `MetadataReadFailed`, `MetadataParseFailed`,
-/// `NodeKeyMissing`. Other variants are filtered out by the caller.
+/// Map a per-node `IntegrityIssue` to a `TtbError` for strict
+/// `open()`.
+///
+/// By construction, the only variants that can appear in a
+/// `NodeIntegrity::issues` vec are `MetadataReadFailed`,
+/// `MetadataParseFailed`, `NodeKeyMissing`, and `TraceFileMissing`.
+/// Root-level variants (`NoMetadataFiles`, `OrphanTraceFile`,
+/// `UnsupportedWrapSegment`) are constructed directly on
+/// `SessionIntegrity` and never enter per-node issue lists. The
+/// caller's filter (`!matches!(i, IntegrityIssue::TraceFileMissing {
+/// .. })`) additionally drops `TraceFileMissing` because a missing
+/// trace file is non-blocking at open time (trace I/O is lazy). The
+/// three remaining variants are the only reachable arms below; the
+/// `unreachable!()` arm is sound by construction, not by the filter
+/// alone.
 fn issue_to_strict_error(issue: IntegrityIssue) -> TtbError {
     match issue {
         IntegrityIssue::MetadataReadFailed { path, source } => {

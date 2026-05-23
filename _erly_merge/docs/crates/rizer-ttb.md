@@ -296,30 +296,35 @@ pub enum TtbError {
 **`.ti` framing.** Each frame is one of:
 
 ```
-short form (size <= 255 bytes):
+short form (term ETF <= 255 bytes):
   [size:u8] [etf_blob (size bytes, 131-prefixed)]
 
-long form (size > 255 bytes):
-  [u8: 0]                 -- discriminator; size byte cannot be 0
-                              when there's a short term
-  [etf_blob: '$size' marker]
-  [etf_blob: actual term]
+long form (term ETF > 255 bytes):
+  [u8: byte_size(SB)]  -- byte length of the term_to_binary({'$size',N}) blob
+  [SB: etf_blob]       -- encodes {'$size', N}, where N = byte_size(actual ETF)
+  [etf_blob: actual term (N bytes)]
 ```
 
-The actual long-form encoding per `observer_backend.erl:925-935`
-emits the literal atom `'$size'` followed by the size as the
-first ETF term, then the real term as the second ETF term. The
-reader (`ttb.erl:1874-1884`) checks the leading byte: if it's
-zero, decode two ETF blobs and use the first to size the
-second; otherwise the leading byte is the size cap and one
-ETF blob follows.
+Per `observer_backend.erl:ttb_make_binary/1` (runtime_tools): when the
+encoded term exceeds 255 bytes, OTP emits
+`<<(byte_size(SB)):8, SB/binary, B/binary>>` where `SB =
+term_to_binary({'$size', byte_size(B)})`. The leading byte is therefore
+always the length of the `'$size'` blob (typically 12-22 bytes); it is
+never zero. The reader (`ttb.erl:1874-1884`) reads the leading byte as a
+field size, decodes one ETF term from that many bytes, and if the decoded
+term is `{'$size', Sz}` reads another `Sz` bytes and decodes the actual
+term; otherwise the first decoded term is the frame's term. There is no
+zero-discriminator check: the distinction is made on the decoded term's
+shape, not the size byte's value.
 
 **Frame term shapes.** Per `ttb.erl:1682-1693`:
 
 - `{pid, Info}` -- pid info, where `Info` is a 2-tuple `{Pid,
   Subject}` and `Subject` is one of: an atom (registered
-  name), `{global, Name}`, `{M, F, Arity}`, or `{M, F,
-  ArgList}`.
+  name), `{global, Name}`, or `{M, F, Arity}`. Note: OTP
+  reduces `{M, F, Args}` to `{M, F, length(Args)}` in
+  `observer_backend.erl:ttb_meta_tracer_loop` before writing
+  to the `.ti` file; `{M, F, ArgList}` never reaches disk.
 - `{Key, Value}` -- session config or user-supplied trace
   info (`Key` is always an atom; `Value` is open shape).
 
