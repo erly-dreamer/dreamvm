@@ -52,6 +52,9 @@ pub enum BeamError {
         offset: usize,
         /// Size declared by the chunk header.
         size: usize,
+        /// Bytes actually available from the chunk data start to the
+        /// form end.
+        actual: usize,
     },
     /// Neither the modern `AtU8` nor the legacy `Atom` chunk was
     /// present. Atoms are required by every real BEAM and absence
@@ -146,6 +149,15 @@ pub enum EncodeError {
         /// Payload length (in bytes) that overflowed `u32::MAX`.
         size: usize,
     },
+    /// A mandatory chunk (`Code`, `ExpT`, `ImpT`, or `StrT`) was not
+    /// present in the chunk list. `beam_lib:mandatory_chunks/0`
+    /// (OTP `lib/stdlib/src/beam_lib.erl:1391-1392`) names these four;
+    /// emitting a BEAM without one of them would produce a file that
+    /// `beam_lib` rejects on load.
+    MandatoryChunkMissing {
+        /// The 4-byte id of the missing mandatory chunk.
+        id: crate::iff::ChunkId,
+    },
 }
 
 impl fmt::Display for BeamError {
@@ -167,10 +179,15 @@ impl fmt::Display for BeamError {
             Self::NonAsciiChunkId { offset } => {
                 write!(f, "non-ASCII chunk id at offset {offset}")
             }
-            Self::BadChunkSize { id, offset, size } => {
+            Self::BadChunkSize {
+                id,
+                offset,
+                size,
+                actual,
+            } => {
                 write!(
                     f,
-                    "chunk {id:?} at offset {offset} declares oversized payload {size}"
+                    "chunk {id:?} at offset {offset} declares size {size} but only {actual} bytes available"
                 )
             }
             Self::AtomTableMissing => f.write_str("BEAM has neither an AtU8 nor an Atom chunk"),
@@ -256,6 +273,13 @@ impl fmt::Display for EncodeError {
                 write!(
                     f,
                     "chunk {:?} payload size {size} exceeds u32::MAX -- not representable in IFF",
+                    String::from_utf8_lossy(id)
+                )
+            }
+            Self::MandatoryChunkMissing { id } => {
+                write!(
+                    f,
+                    "mandatory chunk {:?} missing -- beam_lib will reject this file",
                     String::from_utf8_lossy(id)
                 )
             }

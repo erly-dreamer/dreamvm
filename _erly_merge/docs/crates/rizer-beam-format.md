@@ -142,14 +142,14 @@ reuses the same two-field guard as `ParsedBeam::parse` step 1.
   identity should use `module_md5`; consumers wanting the
   compiler-assigned `vsn` attribute should call `attributes()` and
   extract the `vsn` key from the resulting term.
-- **Opaque chunks.** `Code`, `StrT`, `FunT`, `Type`, `Spec`,
+- **Opaque chunks.** `Code`, `StrT`, `FunT`, `Type`,
   `Meta`, `Recs`, `DbgB`, and any unknown chunk id are exposed
   via `chunk(&ChunkId) -> Option<&RawChunk<'a>>` (returns the
   4-byte id plus the borrowed payload slice) and
   `chunks() -> &[RawChunk<'a>]`. `Code` in particular is bytecode
   and its semantic decode lives in interpreter territory, out
-  of scope here. `Type` and `Spec` are out of domain for this
-  crate -- their structural decoders belong in `rizer-spec`
+  of scope here. `Type` is out of domain for this
+  crate -- its structural decoder belongs in `rizer-spec`
   (phase 6), which pulls the raw bytes from this crate and
   decodes them; v0.1 surfaces them as raw bytes so consumers
   can index the chunk position now and decode in `rizer-spec`

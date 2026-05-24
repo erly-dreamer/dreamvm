@@ -128,6 +128,10 @@ impl<'a> ParsedBeam<'a> {
             let data_start = pos + 8;
 
             // Overflow-safe check that the chunk data fits inside the form.
+            // `actual` = bytes from data_start to form_end, i.e. how many
+            // bytes were actually available for the chunk payload. Matches
+            // OTP `beam_lib:chunk_too_big/4`'s `Len` field.
+            let available = form_end.saturating_sub(data_start);
             let data_end = data_start
                 .checked_add(size)
                 .filter(|&end| end <= form_end)
@@ -135,6 +139,7 @@ impl<'a> ParsedBeam<'a> {
                     id: String::from_utf8_lossy(&id).into_owned(),
                     offset: pos,
                     size,
+                    actual: available,
                 })?;
 
             chunks.push(RawChunk {
@@ -160,6 +165,18 @@ impl<'a> ParsedBeam<'a> {
         }
 
         Ok(ParsedBeam { chunks, atoms })
+    }
+
+    /// Construct a `ParsedBeam` directly from raw chunks, bypassing all parse
+    /// validation gates. Intended only for unit tests that need to exercise
+    /// `encode()` error paths (e.g. missing mandatory chunks) that `parse()`
+    /// would reject before `encode()` is ever reached.
+    #[cfg(test)]
+    pub(crate) fn from_chunks_for_test(chunks: Vec<RawChunk<'a>>) -> Self {
+        ParsedBeam {
+            chunks,
+            atoms: Vec::new(),
+        }
     }
 
     /// All chunks in their on-disk order. Order matters for the
@@ -290,12 +307,14 @@ impl<'a> ParsedBeam<'a> {
     /// Chunks re-emit their borrowed bytes verbatim. Padding bytes
     /// are zero; chunk order is preserved from the original.
     ///
-    /// Returns [`EncodeError::FormSizeOverflow`] or
-    /// [`EncodeError::ChunkSizeOverflow`] if the total form size or any
-    /// individual chunk payload exceeds the 4 GiB `u32::MAX` IFF limit.
-    /// These conditions cannot arise for any BEAM file that OTP itself
-    /// would emit, but the Result signature avoids a panic at the
-    /// encode boundary.
+    /// Returns [`EncodeError::FormSizeOverflow`],
+    /// [`EncodeError::ChunkSizeOverflow`], or
+    /// [`EncodeError::MandatoryChunkMissing`] if the total form size or any
+    /// individual chunk payload exceeds the 4 GiB `u32::MAX` IFF limit, or
+    /// if any of the OTP-mandatory chunks (`Code`, `ExpT`, `ImpT`, `StrT`)
+    /// are absent. These conditions cannot arise for a `ParsedBeam` obtained
+    /// via `parse()` (which enforces them at parse time), but may arise for
+    /// `ParsedBeam` values constructed by other means.
     ///
     /// Round-trip property: `parse(bytes).encode()? == bytes` for any
     /// fixture whose original emitter zeroed the pad bytes (every
@@ -304,6 +323,15 @@ impl<'a> ParsedBeam<'a> {
         // pad_len(n): number of zero bytes needed to align n to 4 bytes.
         fn pad_len(n: usize) -> usize {
             (4 - n % 4) % 4
+        }
+
+        // Validate mandatory chunks before allocating anything. OTP
+        // `beam_lib:mandatory_chunks/0` (`lib/stdlib/src/beam_lib.erl:1391-1392`)
+        // names these four; a BEAM missing any of them is rejected on load.
+        for required in [b"Code", b"ExpT", b"ImpT", b"StrT"] {
+            if !self.chunks.iter().any(|c| &c.id == required) {
+                return Err(EncodeError::MandatoryChunkMissing { id: *required });
+            }
         }
 
         // Validate each chunk's payload fits in a u32 before doing any
@@ -615,4 +643,44 @@ fn decode_atom_latin1(data: &[u8]) -> Result<Vec<Atom>, BeamError> {
         pos = end;
     }
     Ok(atoms)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // -----------------------------------------------------------------------
+    // encode() mandatory-chunk gate
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn encode_missing_strt_is_mandatory_chunk_missing() {
+        // Construct a ParsedBeam with Code, ExpT, ImpT but missing StrT.
+        // encode() must surface MandatoryChunkMissing { id: *b"StrT" }.
+        //
+        // parse() already enforces mandatory chunks, so we bypass it via the
+        // test-only constructor and hand the encoder the gap.
+        let payload: &[u8] = &[];
+        let chunks = vec![
+            RawChunk {
+                id: *b"Code",
+                data: payload,
+            },
+            RawChunk {
+                id: *b"ExpT",
+                data: payload,
+            },
+            RawChunk {
+                id: *b"ImpT",
+                data: payload,
+            },
+            // StrT intentionally absent.
+        ];
+        let beam = ParsedBeam::from_chunks_for_test(chunks);
+        let err = beam.encode().unwrap_err();
+        assert!(
+            matches!(err, EncodeError::MandatoryChunkMissing { id } if &id == b"StrT"),
+            "expected MandatoryChunkMissing {{ id: *b\"StrT\" }}, got: {err}"
+        );
+    }
 }
