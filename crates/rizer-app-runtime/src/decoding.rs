@@ -494,10 +494,14 @@ fn decode_env_proplist(
     Ok(pairs)
 }
 
-/// Decode the `mod` spec key: `[] | {atom(), [term()]}`.
+/// Decode the `mod` spec key: `[] | {atom(), term()}`.
 ///
 /// `[]` (Nil) -> `None` (library application).
-/// `{Module, [Args]}` -> `Some(ModCallback)`.
+/// `{Module, StartArgs}` -> `Some(ModCallback)`.
+///
+/// `StartArgs` is typed as `term()` per `application.erl:88-93` and stored
+/// verbatim by `application_controller.erl:make_appl_i/1` with no list
+/// validation. Accepting any term here matches OTP's own behaviour.
 fn decode_mod_callback(
     t: &Term,
     key: ErrorKey,
@@ -511,17 +515,7 @@ fn decode_mod_callback(
                 key: key.clone(),
                 got,
             })?;
-            let args = match &elems[1] {
-                Term::Nil => Vec::new(),
-                Term::List { elements, .. } => elements.clone(),
-                other => {
-                    return Err(AppRuntimeError::DecodeKey {
-                        call,
-                        key,
-                        got: describe_term(other),
-                    });
-                }
-            };
+            let args = elems[1].clone();
             Ok(Some(ModCallback { module, args }))
         }
         other => Err(AppRuntimeError::DecodeKey {
@@ -532,10 +526,14 @@ fn decode_mod_callback(
     }
 }
 
-/// Decode the `start_phases` spec key: `undefined | [{atom(), [term()]}]`.
+/// Decode the `start_phases` spec key: `undefined | [{atom(), term()}]`.
 ///
 /// Atom `undefined` -> `None`.
 /// List -> `Some(Vec<StartPhase>)`.
+///
+/// `PhaseArgs` is typed as `term()` per `application.erl:88-93` and stored
+/// verbatim by `application_controller.erl:make_appl_i/1` with no list
+/// validation. Accepting any term here matches OTP's own behaviour.
 fn decode_start_phases(
     t: &Term,
     key: ErrorKey,
@@ -562,17 +560,7 @@ fn decode_start_phases(
             key: key.clone(),
             got,
         })?;
-        let args = match &tup[1] {
-            Term::Nil => Vec::new(),
-            Term::List { elements, .. } => elements.clone(),
-            other => {
-                return Err(AppRuntimeError::DecodeKey {
-                    call,
-                    key,
-                    got: describe_term(other),
-                });
-            }
-        };
+        let args = tup[1].clone();
         phases.push(StartPhase { phase, args });
     }
     Ok(Some(phases))

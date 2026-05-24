@@ -613,13 +613,14 @@ fn get_key_mod_nil_is_library() {
 
 #[test]
 fn get_key_mod_with_callback() {
+    // {kernel, []} -- args is an empty list term (Term::Nil after encoding).
     let args = proper_list(vec![]);
     let reply = get_key_reply(ApplicationKey::Mod, tuple(vec![atom_term("kernel"), args]));
     let result = parse_get_key_reply(reply, ApplicationKey::Mod, GET_KEY).expect("get_key");
     match result {
         Some(ApplicationKeyValue::Mod(Some(ModCallback { module, args }))) => {
             assert_eq!(module.as_str(), "kernel");
-            assert!(args.is_empty());
+            assert_eq!(args, Term::Nil);
         }
         other => panic!("expected Mod(Some(ModCallback)), got {other:?}"),
     }
@@ -627,13 +628,20 @@ fn get_key_mod_with_callback() {
 
 #[test]
 fn get_key_mod_with_args() {
+    // {mymod, [42]} -- args is a proper list term; the whole list is the StartArgs term.
     let args = proper_list(vec![Term::SmallInteger(42)]);
     let reply = get_key_reply(ApplicationKey::Mod, tuple(vec![atom_term("mymod"), args]));
     let result = parse_get_key_reply(reply, ApplicationKey::Mod, GET_KEY).expect("get_key");
     match result {
         Some(ApplicationKeyValue::Mod(Some(ModCallback { module, args }))) => {
             assert_eq!(module.as_str(), "mymod");
-            assert_eq!(args.len(), 1);
+            assert_eq!(
+                args,
+                Term::List {
+                    elements: vec![Term::SmallInteger(42)],
+                    tail: Box::new(Term::Nil),
+                }
+            );
         }
         other => panic!("expected Mod(Some(ModCallback)), got {other:?}"),
     }
@@ -669,6 +677,7 @@ fn get_key_start_phases_undefined_is_none() {
 
 #[test]
 fn get_key_start_phases_list() {
+    // [{init, []}] -- phase args is an empty list (Term::Nil); stored as-is.
     let phase_args = proper_list(vec![]);
     let phases = proper_list(vec![tuple(vec![atom_term("init"), phase_args])]);
     let reply = get_key_reply(ApplicationKey::StartPhases, phases);
@@ -677,6 +686,7 @@ fn get_key_start_phases_list() {
         Some(ApplicationKeyValue::StartPhases(Some(v))) => {
             assert_eq!(v.len(), 1);
             assert_eq!(v[0].phase.as_str(), "init");
+            assert_eq!(v[0].args, Term::Nil);
         }
         other => panic!("expected StartPhases(Some(_)), got {other:?}"),
     }
@@ -698,47 +708,41 @@ fn get_key_start_phases_malformed() {
 }
 
 // ---------------------------------------------------------------------------
-// decode_mod_callback: {atom, non-list} shape
+// decode_mod_callback: non-list StartArgs are valid (term() per OTP spec)
 // ---------------------------------------------------------------------------
 
 #[test]
-fn get_key_mod_non_list_args_fails_loud() {
-    // {module, 42} -- second element is an integer, not a list or [].
-    // Previously untested: the `other => Err(DecodeKey)` arm at
-    // decoding.rs:429 was covered by the bare-atom test but not by the
-    // tuple-with-bad-second-element shape that the audit flagged.
-    let bad_mod = tuple(vec![atom_term("kernel"), Term::SmallInteger(42)]);
-    let reply = get_key_reply(ApplicationKey::Mod, bad_mod);
-    let err = parse_get_key_reply(reply, ApplicationKey::Mod, GET_KEY).expect_err("should fail");
-    assert!(
-        matches!(
-            err,
-            AppRuntimeError::DecodeKey {
-                key: ErrorKey::GetKey(ApplicationKey::Mod),
-                ..
-            }
+fn get_key_mod_non_list_args_accepted() {
+    // {kernel, 42} -- StartArgs is an integer. Per application.erl:88-93,
+    // StartArgs :: term(), so any Erlang term is valid. application_controller
+    // stores it verbatim with no list validation. The decoder accepts it.
+    let mod_term = tuple(vec![atom_term("kernel"), Term::SmallInteger(42)]);
+    let reply = get_key_reply(ApplicationKey::Mod, mod_term);
+    let result = parse_get_key_reply(reply, ApplicationKey::Mod, GET_KEY).expect("get_key");
+    match result {
+        Some(ApplicationKeyValue::Mod(Some(ModCallback { module, args }))) => {
+            assert_eq!(module.as_str(), "kernel");
+            assert_eq!(args, Term::SmallInteger(42));
+        }
+        other => panic!(
+            "expected Mod(Some(ModCallback {{ .., args: SmallInteger(42) }})), got {other:?}"
         ),
-        "expected DecodeKey(GetKey(Mod)), got {err:?}"
-    );
+    }
 }
 
 #[test]
-fn get_key_mod_non_list_atom_second_elem_fails_loud() {
-    // {module, bad_atom} -- second element is an atom, not a list.
-    // Exercises the same arm from a different direction.
-    let bad_mod = tuple(vec![atom_term("myapp"), atom_term("bad_args")]);
-    let reply = get_key_reply(ApplicationKey::Mod, bad_mod);
-    let err = parse_get_key_reply(reply, ApplicationKey::Mod, GET_KEY).expect_err("should fail");
-    assert!(
-        matches!(
-            err,
-            AppRuntimeError::DecodeKey {
-                key: ErrorKey::GetKey(ApplicationKey::Mod),
-                ..
-            }
-        ),
-        "expected DecodeKey(GetKey(Mod)), got {err:?}"
-    );
+fn get_key_mod_atom_second_elem_accepted() {
+    // {myapp, bad_args} -- StartArgs is an atom. Also valid per the term() spec.
+    let mod_term = tuple(vec![atom_term("myapp"), atom_term("bad_args")]);
+    let reply = get_key_reply(ApplicationKey::Mod, mod_term);
+    let result = parse_get_key_reply(reply, ApplicationKey::Mod, GET_KEY).expect("get_key");
+    match result {
+        Some(ApplicationKeyValue::Mod(Some(ModCallback { module, args }))) => {
+            assert_eq!(module.as_str(), "myapp");
+            assert_eq!(args, atom_term("bad_args"));
+        }
+        other => panic!("expected Mod(Some(ModCallback {{ .., args: Atom }})), got {other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------

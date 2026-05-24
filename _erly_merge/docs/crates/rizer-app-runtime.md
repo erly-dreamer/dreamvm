@@ -165,8 +165,8 @@ pub enum ApplicationKey {
     OptionalApplications,  // [atom()]  (OTP-26+)
     Applications,          // [atom()]
     Env,                   // [{atom(), term()}]
-    Mod,                   // [] | {atom(), [term()]}
-    StartPhases,           // undefined | [{atom(), [term()]}]
+    Mod,                   // [] | {atom(), term()}
+    StartPhases,           // undefined | [{atom(), term()}]
 }
 ```
 
@@ -195,8 +195,8 @@ pub enum ApplicationKeyValue {
 
 pub enum IntegerOrInfinity { Integer(i64), Infinity }
 
-pub struct ModCallback { pub module: Atom, pub args: Vec<Term> }
-pub struct StartPhase  { pub phase:  Atom, pub args: Vec<Term> }
+pub struct ModCallback { pub module: Atom, pub args: Term }
+pub struct StartPhase  { pub phase:  Atom, pub args: Term }
 
 pub struct AppKeys {
     pub description: Option<String>,

@@ -74,30 +74,32 @@ pub enum IntegerOrInfinity {
 /// The application callback module and its start arguments.
 ///
 /// Represents the non-library form of the `mod` spec key:
-/// `{Module, [StartArgs]}`.
+/// `{Module, StartArgs}`.
 ///
-/// Reference: OTP `.app` resource spec: `{mod, {Module, StartArgs}}`.
+/// Reference: OTP `.app` resource spec: `{mod, {Module, StartArgs}}`;
+/// `application.erl:88-93` types `StartArgs` as `term()`, not `[term()]`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModCallback {
     /// The callback module atom.
     pub module: Atom,
-    /// Start arguments list.
-    pub args: Vec<Term>,
+    /// Start arguments: any Erlang term (`term()`).
+    pub args: Term,
 }
 
 // ---------------------------------------------------------------------------
 // StartPhase
 // ---------------------------------------------------------------------------
 
-/// One phase in a `start_phases` list: `{Phase, [PhaseArgs]}`.
+/// One phase in a `start_phases` list: `{Phase, PhaseArgs}`.
 ///
-/// Reference: OTP `.app` resource spec: `{start_phases, [{Phase, PhaseArgs}]}`.
+/// Reference: OTP `.app` resource spec: `{start_phases, [{Phase, PhaseArgs}]}`;
+/// `application.erl:88-93` types `PhaseArgs` as `term()`, not `[term()]`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StartPhase {
     /// Phase name atom.
     pub phase: Atom,
-    /// Phase arguments list.
-    pub args: Vec<Term>,
+    /// Phase arguments: any Erlang term (`term()`).
+    pub args: Term,
 }
 
 // ---------------------------------------------------------------------------
