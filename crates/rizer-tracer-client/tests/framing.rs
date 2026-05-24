@@ -210,3 +210,29 @@ fn iterator_stops_after_error() {
     // Third call: None (finished flag set).
     assert!(client.next().is_none(), "iterator should stop after error");
 }
+
+#[test]
+fn consecutive_drop_frames_each_yield_drop_event() {
+    // Real-world pattern: the BEAM tracer can emit multiple Op==1 drop frames
+    // back-to-back when a tracee's message queue overflows repeatedly. Each
+    // drop frame must surface as its own TraceEvent::Drop event.
+    let mut data = Vec::new();
+    // Frame 1: Op==1, drop=3
+    data.push(1);
+    data.extend_from_slice(&3u32.to_be_bytes());
+    // Frame 2: Op==1, drop=11
+    data.push(1);
+    data.extend_from_slice(&11u32.to_be_bytes());
+    // Frame 3: Op==1, drop=42
+    data.push(1);
+    data.extend_from_slice(&42u32.to_be_bytes());
+
+    let client = TracerClient::new(Cursor::new(data));
+    let events: Vec<_> = client
+        .collect::<Result<Vec<_>, _>>()
+        .expect("all frames decode");
+    assert_eq!(events.len(), 3);
+    assert!(matches!(events[0], TraceEvent::Drop(3)));
+    assert!(matches!(events[1], TraceEvent::Drop(11)));
+    assert!(matches!(events[2], TraceEvent::Drop(42)));
+}
