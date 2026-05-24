@@ -1508,13 +1508,16 @@ the consumer-facing entry point: when rizer-node holds an
 alias `Reference` handed to it by a peer (typically the
 `[alias | Mref]` tag inside a `'$gen_call'` envelope), it
 encodes the outbound message as `DOP_ALIAS_SEND` (op 33).
-This is the *encode* side of the otherwise-deferred opcode;
-the decoder rejects inbound `DOP_ALIAS_SEND` because we have
-no analogue of `erlang:alias/0,1` on the Rust side and
-cannot accept messages addressed to aliases we did not
-create. Asymmetric handling is intentional: replying to a
-peer's gen_call requires the encode path, but receiving on
-an alias requires a richer process model than v0.1 carries.
+
+Inbound `DOP_ALIAS_SEND` is handled for the RPC-reply path:
+`NodeCore::is_rpc_reply` routes it to the hosted client's
+`Rpc` (the alias `Ref` in the message names the client's
+outstanding request reference). This covers the OTP 24-27
+gen_server/rpc reply carrier. General-purpose inbound alias
+delivery (a peer sending to an alias this node minted via
+`erlang:alias/0,1`) is deferred: rizer-node's process model
+does not yet mint outbound aliases, so no such inbound
+carrier arises in the exercised shape.
 
 ### Trace-token (`_TT`) pass-through
 
@@ -1605,12 +1608,18 @@ or not):
   `DOP_SPAWN_REQUEST` family. rizer-node advertises this
   because we handle inbound SPAWN_REQUEST.
 - `DFLAG_EXIT_PAYLOAD` (16#400000) -- payload variants of
-  exit signals. rizer-node advertises and uses the payload
-  variants outbound when negotiated; accepts both inbound.
+  exit signals. rizer-node advertises and accepts both
+  inbound variants; outbound exit paths always emit the
+  legacy (non-payload) DOP_EXIT / DOP_EXIT2 variants
+  regardless of negotiated flags. OTP accepts the legacy
+  variants unconditionally so this is not a wire-protocol
+  violation. Switching outbound to the payload variants is
+  deferred; no engineering blocker, low impact.
 - `DFLAG_SEND_SENDER` (16#80000) -- `DOP_SEND_SENDER`
-  variant for sends that carry an explicit sender pid (so
-  the receiver's `MailboxEvent::Message` can correlate
-  back). rizer-node advertises and uses when negotiated.
+  variant for sends that carry an explicit sender pid.
+  rizer-node advertises and accepts both inbound variants;
+  outbound `Node::send` always emits the legacy DOP_SEND
+  variant. Same deferral posture as DFLAG_EXIT_PAYLOAD.
 - `DFLAG_BIG_SEQTRACE_LABELS` (16#100000) -- large
   seq_trace labels. Forwarded verbatim through the
   decode path; rizer-node does not interpret seq_trace
@@ -1618,6 +1627,18 @@ or not):
 - `DFLAG_MANDATORY_25_DIGEST` (16#04000000) -- accepted
   as the shorthand for the OTP-25 mandatory set per
   `dist.hrl:65-78`. rizer-node advertises.
+- `DFLAG_ALIAS` (16#08 bsl 32) -- alias send/receive.
+  rizer-node advertises (it is in `DFlags::default()` as
+  part of `DFLAG_DIST_HOPEFULLY`). Inbound `DOP_ALIAS_SEND`
+  (op 33) is handled for the RPC-reply path: `is_rpc_reply`
+  routes it to the hosted client's `Rpc` (the alias Ref
+  names the client's outstanding request). Outbound
+  `SendTarget::AliasRef` emits `DOP_ALIAS_SEND` for the
+  callee-side `reply_gen_call` path. General-purpose inbound
+  alias routing (a peer sending to an alias we minted) is
+  deferred; the current process model does not mint
+  outbound aliases, so no such inbound carrier arises in
+  the exercised shape.
 
 Mode B vs Mode C difference:
 
@@ -1626,10 +1647,6 @@ Mode B vs Mode C difference:
 
 Not advertised:
 
-- `DFLAG_ALIAS` (16#08 bsl 32) -- alias receive surface is
-  deferred per the opcode-coverage section. We advertise
-  this only when we add a process-model analogue that can
-  back the receive side.
 - `DFLAG_ALTACT_SIG` (16#20 bsl 32) -- OTP 27+ alternative-
   action signal API. Deferred.
 - `DFLAG_NAME_ME` (16#02 bsl 32) -- dynamic node name
@@ -2317,20 +2334,18 @@ trigger for revisiting.
    `rizer-erldist-blocking` surface insufficient -- in
    which case the work lands there, not here.
 
-8. **`DOP_ALIAS_SEND` receive path.** An alias-ref resolves
-   to the pid that minted it
-   (`erts/preloaded/src/erlang.erl:2128-2207`); a peer
-   cannot send to our pid via `DOP_ALIAS_SEND` unless we
-   previously exported an alias-ref pointing at that pid
-   (`gen.erl:252-265` is the canonical mint -- caller-side
-   of `gen_server:call`). v0.1 emits the opcode (callee-
-   side `reply_gen_call`) but does not mint outbound
-   aliases, so no inbound `DOP_ALIAS_SEND` carrier exists
-   in the exercised shape. Inbound decode is straightforward
-   (~20 lines mirroring the outbound encode); the trigger
-   is the same as outbound alias creation -- a consumer
-   surfaces who issues outbound `gen_server:call`-style
-   requests to peers and needs the reply path back.
+8. **General-purpose `DOP_ALIAS_SEND` routing.** Inbound
+   `DOP_ALIAS_SEND` (op 33) is already handled for the
+   RPC-reply carrier path (`is_rpc_reply` routes it to the
+   hosted client's `Rpc`). What remains deferred is
+   general-purpose alias routing: delivering inbound alias
+   messages to arbitrary local pids that minted a ref via
+   `erlang:alias/0,1`. rizer-node's process model does not
+   yet mint outbound aliases (`gen.erl:252-265` is the
+   canonical caller-side mint), so no such inbound carrier
+   arises in the exercised shape. Trigger: a consumer
+   surfaces who needs to mint outbound aliases from
+   rizer-node processes for use as reply-to targets.
 
 9. **Companion-mediated outbound monitoring.**
    `net_kernel:monitor_nodes`
