@@ -389,6 +389,11 @@ hardening, no adversarial-input expectations.
 - **Real-OTP integration** (in `rizer-supervisor-live::tests::realotp`):
   end-to-end against an `OtpFixture` ephemeral node querying `kernel_sup`.
   Per ADR 0016, no separate codec oracle.
+- **Round-trip property tests** (`tests/proptest_round_trip.rs`): 3
+  proptest cases (256 each) covering the three BIF decoders:
+  `which_children` (Vec<ChildInfo> over all ChildState/ChildType/
+  ChildModules variant combinations), `count_children` (ChildCounts
+  proplist), and `get_childspec` (Some(Term)/None for present/not_found).
 
 ## Runtime stance
 
