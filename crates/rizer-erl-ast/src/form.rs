@@ -118,8 +118,11 @@ pub enum Form {
         /// Source position.
         anno: Anno,
     },
-    /// `-native_record(name, {field [= default], ...}).` (OTP 28+,
-    /// HiPE-style native record declaration). Semantically distinct
+    /// `-native_record(name, {field [= default], ...}).` (OTP 29+;
+    /// HiPE-style native record declaration; the pinned OTP 28.3
+    /// toolchain does not emit this form -- this variant is
+    /// forward-compat scaffolding for the forthcoming pin bump).
+    /// Semantically distinct
     /// from a user `-record` declaration: fields carry no type
     /// annotations (the absform grammar uses `af_field()` without
     /// `typed_record_field` wrappers), and the runtime representation

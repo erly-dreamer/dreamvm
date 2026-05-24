@@ -9,8 +9,8 @@
 #     record, type, opaque, spec, callback, function, wild attribute, eof)
 #   - Every expression category (literals, variables, construction, records,
 #     operators, calls, funs, control flow, comprehensions, patterns)
-#   - OTP 25+ maybe..else, OTP 26 map generator, OTP 28 strict generators,
-#     zip generators, multi-element list comprehensions
+#   - OTP 25+ maybe..else, OTP 26 map generator, OTP 28 strict generators
+#     and zip generators, OTP 29+ multi-element list/map comprehensions
 #   - Binary patterns with full type-spec lists
 #   - Multi-clause specs with constraints
 #

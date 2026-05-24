@@ -222,8 +222,8 @@ absform shape per `absform.md`; the typed shape is this crate's:
 - **Comprehensions.** `Lc { elements: Vec<Expr>, qualifiers }`,
   `Bc { element: Box<Expr>, qualifiers }`, `Mc { entries:
   Vec<MapEntry>, qualifiers }`. Multi-element list / map
-  comprehensions (OTP 28+) are a single-element `Vec` for
-  OTP 27 and earlier output, multi-element for OTP 28+ inputs.
+  comprehensions (OTP 29+) are a single-element `Vec` for
+  OTP 28.x and earlier output, multi-element for OTP 29+ inputs.
   `Qualifier` is `Generate { strict: bool, pattern, expr }`
   (`<-` and `<:-`; strict variants OTP 28+),
   `BinGenerate { strict: bool, pattern, expr }` (`<=` and
@@ -496,8 +496,9 @@ deferred for a concrete engineering reason.
   Oracle test asserts: decode the ETF, parse with our crate,
   re-compute the fingerprint, and verify it matches per case.
   The curated set covers every form variant, every expression
-  category, comprehensions through OTP 28 (multi-element + zip
-  qualifiers + strict generators), `maybe`, binary patterns,
+  category, comprehensions through OTP 28 (zip qualifiers + strict
+  generators; multi-element LC/MC are OTP 29+ and deferred to the
+  forthcoming pin bump), `maybe`, binary patterns,
   type and spec forms (including remote types and bounded
   function types).
 - Layer 2 entry in `crates/xtask/src/main.rs::layer_map`

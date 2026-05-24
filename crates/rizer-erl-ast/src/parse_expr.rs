@@ -952,8 +952,8 @@ fn parse_maybe_expr(term: Term) -> Result<Expr, ParseError> {
 
 fn parse_lc_expr(term: Term) -> Result<Expr, ParseError> {
     // Two shapes:
-    //   {lc, ANNO, E, [Q, ...]}          -- single element (OTP < 28)
-    //   {lc, ANNO, [E, ...], [Q, ...]}   -- multi-element (OTP 28+)
+    //   {lc, ANNO, E, [Q, ...]}          -- single element (OTP < 29)
+    //   {lc, ANNO, [E, ...], [Q, ...]}   -- multi-element (OTP 29+)
     let mut elems = untagged(term, 4, "lc")?;
     let anno = decode_anno(elems.remove(0))?;
     let elem_or_list = elems.remove(0);
@@ -1001,8 +1001,8 @@ fn parse_bc_expr(term: Term) -> Result<Expr, ParseError> {
 
 fn parse_mc_expr(term: Term) -> Result<Expr, ParseError> {
     // Two shapes:
-    //   {mc, ANNO, MapEntry, [Q, ...]}          -- single (OTP < 28)
-    //   {mc, ANNO, [MapEntry, ...], [Q, ...]}   -- multi (OTP 28+)
+    //   {mc, ANNO, MapEntry, [Q, ...]}          -- single (OTP < 29)
+    //   {mc, ANNO, [MapEntry, ...], [Q, ...]}   -- multi (OTP 29+)
     let mut elems = untagged(term, 4, "mc")?;
     let anno = decode_anno(elems.remove(0))?;
     let entry_or_list = elems.remove(0);

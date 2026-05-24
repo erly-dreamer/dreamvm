@@ -344,8 +344,9 @@ pub enum Expr {
     },
 
     // -- Comprehensions -------------------------------------------
-    /// List comprehension. Multi-element form (OTP 28+) carries
-    /// `elements.len() > 1`.
+    /// List comprehension. Multi-element form (OTP 29+; not currently
+    /// parseable from the pinned OTP 28.3 toolchain; scaffolding for
+    /// the forthcoming pin bump) carries `elements.len() > 1`.
     Lc {
         /// Result expressions (single element for OTP 27 and earlier).
         elements: Vec<Expr>,
@@ -363,8 +364,9 @@ pub enum Expr {
         /// Source position.
         anno: Anno,
     },
-    /// Map comprehension. Multi-element form (OTP 28+) carries
-    /// `entries.len() > 1`.
+    /// Map comprehension. Multi-element form (OTP 29+; not currently
+    /// parseable from the pinned OTP 28.3 toolchain; scaffolding for
+    /// the forthcoming pin bump) carries `entries.len() > 1`.
     Mc {
         /// Result map entries.
         entries: Vec<MapEntry>,
