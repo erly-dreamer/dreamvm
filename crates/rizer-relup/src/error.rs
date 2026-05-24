@@ -48,6 +48,25 @@ pub enum RelupError {
         tag: String,
     },
 
+    /// A tag that is recognised by `systools_rc:check_op/1` as a valid
+    /// action-level instruction appeared in a relup script. These tags
+    /// (`restart`, `reboot`) are accepted at the `install_release/2`
+    /// second-arg level but are never evaluated by
+    /// `release_handler_1:eval/2` -- they are not script instructions.
+    ///
+    /// Distinct from `UnknownInstructionTag` so consumers can tell
+    /// "completely unknown tag" (potential OTP-version drift or malformed
+    /// input) from "recognised tag at the wrong layer" (likely a mis-shaped
+    /// script or the wrong rizer crate for the job).
+    #[error("action-level instruction {tag:?} cannot appear in a relup script: {reason}")]
+    UnsupportedInScript {
+        /// The offending tag (e.g. `"restart"`, `"reboot"`).
+        tag: String,
+        /// Human-readable explanation of why the tag is rejected here, citing
+        /// the OTP functions that accept vs. decline it.
+        reason: &'static str,
+    },
+
     /// A recognised instruction tag appeared with a tuple arity that
     /// does not match any of the documented forms.
     #[error(

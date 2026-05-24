@@ -274,6 +274,48 @@ fn test_unknown_instruction_tag_bare_atom() {
 }
 
 // ---------------------------------------------------------------------------
+// UnsupportedInScript -- restart / reboot are action-level, not script-level
+// ---------------------------------------------------------------------------
+
+/// `{restart, ...}` is accepted by systools_rc:check_op/1 as a valid
+/// action-level tag but release_handler_1:eval/2 never handles it via script
+/// eval. The error must be `UnsupportedInScript`, not `UnknownInstructionTag`.
+#[test]
+fn restart_tag_in_script_returns_unsupported_in_script_error() {
+    let t = minimal_relup(tuple(vec![atom("restart"), atom("arg")]));
+    let err = from_term(&t).unwrap_err();
+    assert!(
+        matches!(&err, RelupError::UnsupportedInScript { tag, .. } if tag == "restart"),
+        "expected UnsupportedInScript {{ tag: \"restart\", .. }}, got {err:?}"
+    );
+}
+
+/// `{reboot, ...}` follows the same asymmetry as `restart`.
+#[test]
+fn reboot_tag_in_script_returns_unsupported_in_script_error() {
+    let t = minimal_relup(tuple(vec![atom("reboot"), atom("arg")]));
+    let err = from_term(&t).unwrap_err();
+    assert!(
+        matches!(&err, RelupError::UnsupportedInScript { tag, .. } if tag == "reboot"),
+        "expected UnsupportedInScript {{ tag: \"reboot\", .. }}, got {err:?}"
+    );
+}
+
+/// A completely fabricated tag must still return `UnknownInstructionTag`, not
+/// `UnsupportedInScript`, to preserve the semantic distinction.
+#[test]
+fn truly_unknown_tag_still_returns_unknown_instruction_tag() {
+    let t = minimal_relup(tuple(vec![atom("frobulate"), atom("arg")]));
+    let err = from_term(&t).unwrap_err();
+    assert_eq!(
+        err,
+        RelupError::UnknownInstructionTag {
+            tag: "frobulate".to_string(),
+        }
+    );
+}
+
+// ---------------------------------------------------------------------------
 // UnsupportedInstructionShape
 // ---------------------------------------------------------------------------
 
