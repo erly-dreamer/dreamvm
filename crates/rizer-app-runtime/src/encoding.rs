@@ -3,6 +3,7 @@
 //! One public encoder per covered `application` BIF:
 //!
 //! - [`encode_which_applications_call`] -- `application:which_applications()`
+//! - [`encode_which_applications_with_timeout_call`] -- `application:which_applications(Timeout)`
 //! - [`encode_loaded_applications_call`] -- `application:loaded_applications()`
 //! - [`encode_get_all_env_call`] -- `application:get_all_env(App)`
 //! - [`encode_get_all_key_call`] -- `application:get_all_key(App)`
@@ -13,7 +14,7 @@ use rizer_etf::Term;
 use rizer_symbols::Atom;
 
 use crate::keys::{ApplicationKey, known_atom};
-use crate::types::PidOrModule;
+use crate::types::{AppTimeout, PidOrModule};
 
 pub use rizer_rpc::RpcEnvelope;
 
@@ -33,6 +34,27 @@ pub fn encode_which_applications_call() -> RpcEnvelope {
         function: known_atom("which_applications"),
         args: Term::Nil,
         label: "application:which_applications",
+    }
+}
+
+/// Encode an `application:which_applications(Timeout)` envelope.
+///
+/// Passes `Timeout` to the `application_controller` gen_server call as its
+/// internal deadline (distinct from the RPC wire layer's timeout).
+/// Use [`AppTimeout::Millis`] to set an explicit millisecond bound or
+/// [`AppTimeout::Infinity`] to remove the AC's internal 5 000 ms default.
+///
+/// The reply shape is identical to `which_applications/0`:
+/// a list of `{Name, Description, Vsn}` 3-tuples.
+///
+/// Reference: `lib/kernel/src/application.erl::which_applications/1` spec,
+/// lines 729-738.
+pub fn encode_which_applications_with_timeout_call(timeout: AppTimeout) -> RpcEnvelope {
+    RpcEnvelope {
+        module: known_atom("application"),
+        function: known_atom("which_applications"),
+        args: list1(timeout.to_term()),
+        label: "application:which_applications/1",
     }
 }
 

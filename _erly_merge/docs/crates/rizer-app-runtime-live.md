@@ -28,11 +28,13 @@ connection-driving wrapper:
   wires this client to the Node-owned adapter, and returns
   `(AppRuntimeLive, Pid)` so the consumer can `recv` on the
   mailbox. See *Identity sources* below.
-- Six typed methods, one per BIF (`which_applications`,
-  `loaded_applications`, `get_all_env`, `get_all_key`,
-  `get_application`, `get_key`), each of which encodes its
-  arguments via the sans-io sibling's encoder, drives the RPC
-  round trip, and decodes the reply via the sibling's decoder.
+- Seven typed methods covering the six-BIF family plus the
+  timeout-aware arity-1 form (`which_applications`,
+  `which_applications_with_timeout`, `loaded_applications`,
+  `get_all_env`, `get_all_key`, `get_application`, `get_key`),
+  each of which encodes its arguments via the sans-io sibling's
+  encoder, drives the RPC round trip, and decodes the reply via
+  the sibling's decoder.
 - `AppRuntimeLiveError` -- the live error type, with eight
   variants covering both codec-side failures (re-surfaced via
   `From<AppRuntimeError>`: `BadRpc`, `UnexpectedReply`,
@@ -96,9 +98,10 @@ authority.
 What this crate adds on top of the codec:
 
 - The `AppRuntimeLive` type and its `connect` constructor.
-- The six live methods that drive each BIF round trip through
-  an `Adapter` (`which_applications`, `loaded_applications`,
-  `get_all_env`, `get_all_key`, `get_application`, `get_key`).
+- The seven live methods that drive each BIF round trip through
+  an `Adapter` (`which_applications`, `which_applications_with_timeout`,
+  `loaded_applications`, `get_all_env`, `get_all_key`,
+  `get_application`, `get_key`).
 - The five live-only `AppRuntimeLiveError` variants (`Connect`,
   `Adapter`, `RpcTimeout`, `NodeDown`, `ZeroCreation`).
 - `From<AppRuntimeError> for AppRuntimeLiveError` so codec
@@ -130,7 +133,8 @@ What this crate adds on top of the codec:
 
 ## Definition of done for v0.1
 
-- The six methods (`which_applications`, `loaded_applications`,
+- The seven methods (`which_applications`,
+  `which_applications_with_timeout`, `loaded_applications`,
   `get_all_env`, `get_all_key`, `get_application`, `get_key`)
   work end-to-end against a real OTP node (realotp integration
   test).

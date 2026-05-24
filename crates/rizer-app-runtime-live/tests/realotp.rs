@@ -23,8 +23,8 @@
 use std::time::Duration;
 
 use rizer_app_runtime_live::{
-    AppRuntimeLive, AppRuntimeLiveError, ApplicationKey, ApplicationKeyValue, IntegerOrInfinity,
-    PidOrModule,
+    AppRuntimeLive, AppRuntimeLiveError, AppTimeout, ApplicationKey, ApplicationKeyValue,
+    IntegerOrInfinity, PidOrModule,
 };
 use rizer_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep};
 use rizer_symbols::{Atom, Pid};
@@ -93,6 +93,24 @@ fn app_runtime_live_against_real_otp() {
     assert!(
         loaded.iter().any(|a| a.name.as_str() == "stdlib"),
         "stdlib should be in loaded_applications"
+    );
+
+    // -- which_applications_with_timeout(Millis(5000)) -> contains kernel --
+    let apps_millis = live
+        .which_applications_with_timeout(AppTimeout::Millis(5000))
+        .expect("which_applications_with_timeout(Millis(5000))");
+    assert!(
+        apps_millis.iter().any(|a| a.name.as_str() == "kernel"),
+        "kernel should be in which_applications_with_timeout(Millis(5000))"
+    );
+
+    // -- which_applications_with_timeout(Infinity) -> contains kernel --
+    let apps_inf = live
+        .which_applications_with_timeout(AppTimeout::Infinity)
+        .expect("which_applications_with_timeout(Infinity)");
+    assert!(
+        apps_inf.iter().any(|a| a.name.as_str() == "kernel"),
+        "kernel should be in which_applications_with_timeout(Infinity)"
     );
 
     // -- get_all_env(kernel) -> non-empty --

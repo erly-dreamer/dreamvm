@@ -41,10 +41,11 @@ pub use decoding::{
 pub use encoding::{
     RpcEnvelope, encode_get_all_env_call, encode_get_all_key_call, encode_get_application_call,
     encode_get_key_call, encode_loaded_applications_call, encode_which_applications_call,
+    encode_which_applications_with_timeout_call,
 };
 pub use error::{AppRuntimeError, ErrorKey, TermDescription};
 pub use keys::ApplicationKey;
 pub use types::{
-    AppKeys, ApplicationEntry, ApplicationKeyValue, IntegerOrInfinity, ModCallback, PidOrModule,
-    StartPhase,
+    AppKeys, AppTimeout, ApplicationEntry, ApplicationKeyValue, IntegerOrInfinity, ModCallback,
+    PidOrModule, StartPhase,
 };

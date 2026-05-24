@@ -8,6 +8,36 @@ use rizer_etf::Term;
 use rizer_symbols::{Atom, Pid};
 
 // ---------------------------------------------------------------------------
+// AppTimeout
+// ---------------------------------------------------------------------------
+
+/// The `timeout()` type accepted by `application:which_applications/1`.
+///
+/// OTP spec: `timeout() :: non_neg_integer() | infinity`.
+///
+/// `AppTimeout::Millis(n)` maps to a non-negative integer on the wire;
+/// `AppTimeout::Infinity` maps to the atom `infinity`.  This is the timeout
+/// passed to the `application_controller` gen_server call, **not** to the
+/// underlying RPC wire layer.  See `application.erl:729-738`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppTimeout {
+    /// A finite timeout in milliseconds (non-negative integer on the wire).
+    Millis(u32),
+    /// The atom `infinity` -- no internal AC deadline.
+    Infinity,
+}
+
+impl AppTimeout {
+    /// Convert to the ETF `Term` expected by the BIF argument list.
+    pub fn to_term(self) -> Term {
+        match self {
+            AppTimeout::Millis(n) => Term::Integer(n as i32),
+            AppTimeout::Infinity => Term::Atom(crate::keys::known_atom("infinity")),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // PidOrModule
 // ---------------------------------------------------------------------------
 

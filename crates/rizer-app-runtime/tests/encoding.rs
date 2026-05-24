@@ -4,9 +4,9 @@
 //! `RpcEnvelope`. The args list is decoded to confirm element shape.
 
 use rizer_app_runtime::{
-    ApplicationKey, PidOrModule, encode_get_all_env_call, encode_get_all_key_call,
+    AppTimeout, ApplicationKey, PidOrModule, encode_get_all_env_call, encode_get_all_key_call,
     encode_get_application_call, encode_get_key_call, encode_loaded_applications_call,
-    encode_which_applications_call,
+    encode_which_applications_call, encode_which_applications_with_timeout_call,
 };
 use rizer_etf::Term;
 use rizer_symbols::{Atom, Pid};
@@ -55,6 +55,53 @@ fn which_applications_args_nil() {
 fn which_applications_label() {
     let env = encode_which_applications_call();
     assert_eq!(env.label, "application:which_applications");
+}
+
+// ---------------------------------------------------------------------------
+// which_applications/1 (timeout form)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn which_applications_with_timeout_millis_module_and_function() {
+    let env = encode_which_applications_with_timeout_call(AppTimeout::Millis(1000));
+    assert_eq!(env.module.as_str(), "application");
+    assert_eq!(env.function.as_str(), "which_applications");
+}
+
+#[test]
+fn which_applications_with_timeout_millis_args_contains_integer() {
+    let env = encode_which_applications_with_timeout_call(AppTimeout::Millis(1000));
+    let elems = extract_list_elements(&env.args);
+    assert_eq!(elems.len(), 1, "expected one arg (the timeout)");
+    assert!(
+        matches!(&elems[0], Term::Integer(1000)),
+        "expected Integer(1000) for Millis(1000), got {:?}",
+        elems[0]
+    );
+}
+
+#[test]
+fn which_applications_with_timeout_millis_label() {
+    let env = encode_which_applications_with_timeout_call(AppTimeout::Millis(1000));
+    assert_eq!(env.label, "application:which_applications/1");
+}
+
+#[test]
+fn which_applications_with_timeout_infinity_args_contains_atom() {
+    let env = encode_which_applications_with_timeout_call(AppTimeout::Infinity);
+    let elems = extract_list_elements(&env.args);
+    assert_eq!(elems.len(), 1, "expected one arg (the timeout)");
+    assert!(
+        matches!(&elems[0], Term::Atom(a) if a.as_str() == "infinity"),
+        "expected Atom(infinity) for Infinity, got {:?}",
+        elems[0]
+    );
+}
+
+#[test]
+fn which_applications_with_timeout_infinity_label() {
+    let env = encode_which_applications_with_timeout_call(AppTimeout::Infinity);
+    assert_eq!(env.label, "application:which_applications/1");
 }
 
 // ---------------------------------------------------------------------------

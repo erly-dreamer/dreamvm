@@ -59,8 +59,9 @@ pub use rizer_erldist_blocking::Adapter;
 // ADR 0017's API-stability commitment, the type set surfaced from this
 // crate matches what the pre-split `rizer-app-runtime` exposed.
 pub use rizer_app_runtime::{
-    AppKeys, AppRuntimeError, ApplicationEntry, ApplicationKey, ApplicationKeyValue, ErrorKey,
-    IntegerOrInfinity, ModCallback, PidOrModule, RpcEnvelope, StartPhase, TermDescription,
+    AppKeys, AppRuntimeError, AppTimeout, ApplicationEntry, ApplicationKey, ApplicationKeyValue,
+    ErrorKey, IntegerOrInfinity, ModCallback, PidOrModule, RpcEnvelope, StartPhase,
+    TermDescription,
 };
 
 // Re-export upstream dist / connection types consumers compose with.
