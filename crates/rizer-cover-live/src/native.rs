@@ -522,7 +522,7 @@ pub fn parse_reset_coverage(reply: Term) -> Result<(), CoverLiveError> {
         Term::Tuple(elems) if elems.len() == 2 => {
             if matches!(&elems[0], Term::Atom(a) if a.as_str() == "error") {
                 let reason = format!("{:?}", rizer_etf::describe_term(&elems[1]));
-                Err(CoverLiveError::CoverNotAvailable { reason })
+                Err(CoverLiveError::ResetFailed { reason })
             } else {
                 Err(CoverLiveError::UnexpectedReply {
                     context: "code:reset_coverage/1",
@@ -601,7 +601,7 @@ mod tests {
         ]);
         assert!(matches!(
             parse_reset_coverage(reply),
-            Err(CoverLiveError::CoverNotAvailable { .. })
+            Err(CoverLiveError::ResetFailed { .. })
         ));
     }
 

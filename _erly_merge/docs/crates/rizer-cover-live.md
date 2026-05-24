@@ -379,14 +379,22 @@ pub enum CoverLiveError {
         term: rizer_etf::TermDescription,
     },
     /// Per-peer cluster-session error surfaced from the fan-out
-    /// layer.
-    Cluster(rizer_cluster::SessionError<String>),
+    /// layer. Carries a human-readable description.
+    Cluster(String),
     /// Form-patch path: module already instrumented by another
     /// cover-server session on the peer. Honour multi-tenancy.
     AlreadyCovered { module: Atom },
     /// `get_coverage/2` / equivalent called on a module that
     /// was never instrumented by this session.
     NotCovered { module: Atom },
+    /// `code:reset_coverage/1` returned `{error, Reason}`.
+    /// `CoverNotAvailable` is reserved for the
+    /// `coverage_support() = false` path only.
+    ResetFailed { reason: String },
+    /// Form-patch path not yet implemented (chunk B). Returned
+    /// when `CoverPath::FormPatch` (or `Auto` -> `FormPatch`)
+    /// is selected in chunk A.
+    FormPatchDeferred { reason: &'static str },
 }
 ```
 
