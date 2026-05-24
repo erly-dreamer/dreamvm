@@ -188,10 +188,10 @@ launcher level:
   `get_epmd_port/0` reads. We honour it directly.
 - `ERL_EPMD_ADDRESS` -> if set to a single IP, populates
   `address` so DNS is skipped; if set to a comma list, the
-  first entry wins. Honoured for parity with OTP's
-  `erl_epmd.erl`-equivalent in alternate-discovery setups
-  (the env var is read by the launcher and propagated as
-  application config; we read it directly).
+  first entry wins. This env var is read by the EPMD daemon
+  (`erts/epmd/src/epmd.c`) to configure its listen addresses;
+  rizer reads it client-side as a convenience so tool builders
+  can configure the connect address without code changes.
 
 Other env vars OTP honours (`ERL_EPMD_DIST_HIGH`,
 `ERL_EPMD_DIST_LOW`) belong on `RegisterRequest`'s

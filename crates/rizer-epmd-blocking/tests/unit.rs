@@ -17,6 +17,7 @@ use std::time::Duration;
 /// the test harness runs with multiple threads.
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
+use rizer_epmd::EpmdError;
 use rizer_epmd_blocking::{
     AddressFamily, CloseStage, ConnectOptions, EpmdBlockingError, KillResponse, NamesEntry,
     NodeType, PortResponse, Protocol, RegisterRequest, TimeoutStage, kill, names, port_please,
@@ -984,5 +985,82 @@ fn error_write_peer_closes_before_write() {
                 }
         ),
         "expected Write or Closed(BeforeReply), got: {err}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// F-0006: encode errors are classified as Encode, not Decode
+// ---------------------------------------------------------------------------
+
+/// An empty node name passed to `register` must produce `EpmdBlockingError::Encode`,
+/// not `Decode`. The error fires before any bytes reach the wire.
+#[test]
+fn register_empty_name_returns_encode_error() {
+    // Wire up a harness (it will not be reached, but register needs a port to
+    // attempt a connect to -- use a listener so the connect succeeds before
+    // the encode check, which happens after connect+apply_timeouts).
+    let (port, _handle) = spawn_register_harness(vec![]);
+
+    let req = RegisterRequest::new(String::new(), 7777);
+    let opts = opts_loopback(port);
+    let err = register(&req, &opts).expect_err("empty name should be rejected");
+    assert!(
+        matches!(
+            err,
+            EpmdBlockingError::Encode {
+                source: EpmdError::EmptyNodeName
+            }
+        ),
+        "expected Encode(EmptyNodeName), got: {err}"
+    );
+}
+
+/// An empty node name passed to `port_please` must produce `EpmdBlockingError::Encode`,
+/// not `Decode`.
+#[test]
+fn port_please_empty_name_returns_encode_error() {
+    let (addr, _handle) = spawn_epmd_emitter(vec![]);
+
+    let opts = opts_for(addr);
+    let err = port_please("", "127.0.0.1", &opts).expect_err("empty name should be rejected");
+    assert!(
+        matches!(
+            err,
+            EpmdBlockingError::Encode {
+                source: EpmdError::EmptyNodeName
+            }
+        ),
+        "expected Encode(EmptyNodeName), got: {err}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// F-0004: unknown register response tag produces BadResponseTag, not Truncated
+// ---------------------------------------------------------------------------
+
+/// When the daemon sends an unrecognised tag byte as the first byte of the
+/// register reply, `register` must return `Decode { BadResponseTag }`, not
+/// `Decode { Truncated }`. The old code passed the single tag byte to
+/// `decode_register_response`, which fired the len < 2 guard first and
+/// returned `Truncated { needed: 2, got: 1 }` instead.
+#[test]
+fn register_unknown_tag_returns_bad_response_tag() {
+    // Tag 0xAB is not 118 (ALIVE2_X_RESP) or 121 (ALIVE2_RESP).
+    let (port, _handle) = spawn_register_harness(vec![0xAB, 0x00, 0x00, 0x00, 0x00, 0x00]);
+
+    let req = RegisterRequest::new("testnode".to_owned(), 7777);
+    let opts = opts_loopback(port);
+    let err = register(&req, &opts).expect_err("unknown tag should be rejected");
+    assert!(
+        matches!(
+            err,
+            EpmdBlockingError::Decode {
+                source: EpmdError::BadResponseTag {
+                    expected: &[118, 121],
+                    got: 0xAB
+                }
+            }
+        ),
+        "expected Decode(BadResponseTag{{got:0xAB}}), got: {err}"
     );
 }

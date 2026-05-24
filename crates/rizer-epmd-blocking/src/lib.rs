@@ -240,6 +240,15 @@ pub enum EpmdBlockingError {
         /// When the closure was detected.
         stage: CloseStage,
     },
+    /// The request could not be encoded; invalid caller input.
+    ///
+    /// This error is returned before any bytes are sent to the daemon.
+    /// Common causes: empty node name, name too long, NUL in name, request
+    /// body too large.
+    Encode {
+        /// The underlying encode error.
+        source: rizer_epmd::EpmdError,
+    },
     /// The state machine rejected the reply bytes.
     Decode {
         /// The underlying state-machine error.
@@ -249,7 +258,9 @@ pub enum EpmdBlockingError {
     ///
     /// There is no socket to return; the daemon closed the connection.
     RegistrationRejected {
-        /// The raw non-zero result byte from `ALIVE2_X_RESP`.
+        /// The raw non-zero result byte from the registration response
+        /// (`ALIVE2_X_RESP` tag 118 on OTP 23+; `ALIVE2_RESP` tag 121 on OTP 22
+        /// and earlier).
         raw_result: u8,
     },
     /// `ConnectOptions::from_env()` read a malformed value for `var`.
@@ -280,6 +291,7 @@ impl fmt::Display for EpmdBlockingError {
             Self::Closed { stage } => {
                 write!(f, "EPMD connection closed {stage}")
             }
+            Self::Encode { source } => write!(f, "EPMD request encode error: {source}"),
             Self::Decode { source } => write!(f, "EPMD reply decode error: {source}"),
             Self::RegistrationRejected { raw_result } => write!(
                 f,
@@ -301,6 +313,7 @@ impl std::error::Error for EpmdBlockingError {
             Self::Connect { source, .. } => Some(source),
             Self::Write { source } => Some(source),
             Self::Read { source } => Some(source),
+            Self::Encode { source } => Some(source),
             Self::Decode { source } => Some(source),
             _ => None,
         }
@@ -690,7 +703,7 @@ pub fn register(
 
     apply_timeouts(&stream, options)?;
 
-    let frame = encode_register(request).map_err(|source| EpmdBlockingError::Decode { source })?;
+    let frame = encode_register(request).map_err(|source| EpmdBlockingError::Encode { source })?;
     write_all(&mut stream, &frame)?;
 
     // Read the fixed-size reply. `decode_register_response` handles both
@@ -701,13 +714,12 @@ pub fn register(
         118 => 6usize, // ALIVE2_X_RESP: tag(1) + result(1) + creation(4)
         121 => 4usize, // ALIVE2_RESP:   tag(1) + result(1) + creation(2)
         _ => {
-            // Unknown tag; pass the byte through to the decoder which will
-            // return a BadResponseTag error with the full context.
-            let resp = decode_register_response(&tag_byte)
-                .map_err(|source| EpmdBlockingError::Decode { source })?;
-            // If decode somehow succeeds (it should not for an unknown tag),
-            // handle the response anyway.
-            return finish_register(stream, resp, request);
+            return Err(EpmdBlockingError::Decode {
+                source: rizer_epmd::EpmdError::BadResponseTag {
+                    expected: &[118, 121],
+                    got: tag_byte[0],
+                },
+            });
         }
     };
     let mut reply = tag_byte;
@@ -754,7 +766,7 @@ pub fn port_please(
     let mut stream = connect_first(&addrs, options)?;
     apply_timeouts(&stream, options)?;
 
-    let frame = encode_port_please(name).map_err(|source| EpmdBlockingError::Decode { source })?;
+    let frame = encode_port_please(name).map_err(|source| EpmdBlockingError::Encode { source })?;
     write_all(&mut stream, &frame)?;
 
     let reply = read_to_eof(&mut stream)?;
