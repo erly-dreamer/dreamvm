@@ -271,7 +271,14 @@ impl<'a> Cursor<'a> {
                 Ok(Operand::List(items))
             }
             // z=2: fp register (nested `u`). decode_fr.
-            2 => Ok(Operand::FloatReg(self.decode_nested_u()? as u32)),
+            2 => {
+                let raw = self.decode_nested_u()?;
+                let reg = u32::try_from(raw).map_err(|_| DisasmError::IntegerTooWide {
+                    byte_len: 8,
+                    offset: start,
+                })?;
+                Ok(Operand::FloatReg(reg))
+            }
             // z=3: allocation list. decode_alloc_list.
             3 => self.decode_alloc_list(),
             // z=4: literal index (nested `u`), resolved against LitT.
@@ -283,7 +290,11 @@ impl<'a> Cursor<'a> {
             // operand, then a nested `u` type index carried raw.
             5 => {
                 let reg = self.decode_operand()?;
-                let type_index = self.decode_nested_u()? as u32;
+                let raw = self.decode_nested_u()?;
+                let type_index = u32::try_from(raw).map_err(|_| DisasmError::IntegerTooWide {
+                    byte_len: 8,
+                    offset: start,
+                })?;
                 Ok(Operand::TypedReg {
                     reg: Box::new(reg),
                     type_index,

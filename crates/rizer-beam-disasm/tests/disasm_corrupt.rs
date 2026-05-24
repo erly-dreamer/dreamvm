@@ -256,3 +256,52 @@ fn lambda_index_past_funt_is_typed_error() {
         Err(DisasmError::LambdaIndexOutOfRange { index: 0 })
     ));
 }
+
+/// Encode a nested-u value that exceeds u32::MAX (0x1_0000_0000 = 2^32).
+///
+/// The compact-int multi-byte form for 5 value bytes (n=3, byte_len=5):
+///   b0 = (3 << 5) | 0b1_1000 = 0x78 (u-tag=0, bit3=1, bit4=1, n=3 in high 3 bits)
+///   followed by 5 big-endian value bytes.
+fn nested_u_over_u32_max() -> Vec<u8> {
+    // Encode 0x1_0000_0000 (u32::MAX + 1) as a 5-byte BEAM compact-int (u-tag).
+    // b0 layout: NNN:1:1:TTT where NNN=3 (n+2=5 bytes), tag=0 (u).
+    // 0b011_1_1_000 = 0x78.
+    vec![0x78, 0x01, 0x00, 0x00, 0x00, 0x00]
+}
+
+#[test]
+fn float_reg_index_over_u32_max_is_typed_error() {
+    // fmove/2 (opcode 96): src=z=2 fp-register with index 2^32, dst=x0.
+    // A corrupted BEAM with a float-register index exceeding u32::MAX must
+    // surface as IntegerTooWide, not silently truncate.
+    let mut stream = func_info();
+    stream.extend(label1());
+    stream.push(96); // fmove/2
+    stream.push(0b0010_0_111); // z, sub=2 (fp-register)
+    stream.extend(nested_u_over_u32_max()); // nested-u: 2^32
+    stream.push(tagged(3, 0)); // x, value 0 (dst)
+    let payload = code_with_stream(&stream);
+    assert!(matches!(
+        disasm_patched(&payload),
+        Err(DisasmError::IntegerTooWide { .. })
+    ));
+}
+
+#[test]
+fn typed_reg_type_index_over_u32_max_is_typed_error() {
+    // move/2 (opcode 64): src=z=5 typed-reg (x0 with type-index 2^32), dst=x0.
+    // A corrupted BEAM with a type annotation index exceeding u32::MAX must
+    // surface as IntegerTooWide, not silently truncate.
+    let mut stream = func_info();
+    stream.extend(label1());
+    stream.push(64); // move/2
+    stream.push(0b0101_0_111); // z, sub=5 (typed-reg)
+    stream.push(tagged(3, 0)); // nested register: x0
+    stream.extend(nested_u_over_u32_max()); // nested-u type-index: 2^32
+    stream.push(tagged(3, 0)); // x, value 0 (dst)
+    let payload = code_with_stream(&stream);
+    assert!(matches!(
+        disasm_patched(&payload),
+        Err(DisasmError::IntegerTooWide { .. })
+    ));
+}
