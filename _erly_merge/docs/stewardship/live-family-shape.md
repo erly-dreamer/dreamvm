@@ -317,7 +317,10 @@ have no `BadRpc` to lift.
 **Crates that have lifted `BadRpc` top-level.** As of the sweep
 that established this rule: `rizer-supervisor-live` (canonical
 reference), `rizer-sys-live`, `rizer-app-runtime-live`,
-`rizer-system-info-live`, `rizer-code-live`.
+`rizer-system-info-live`, `rizer-code-live`,
+`rizer-global-live`, `rizer-pg-live`, `rizer-net-kernel-live`,
+`rizer-persistent-term-live`, `rizer-process-info-live`,
+`rizer-port-info-live`.
 
 ## What this doc is not
 

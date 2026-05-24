@@ -158,29 +158,35 @@ fn info_item_locking_port_level() {
 // Malformed reply paths
 // ---------------------------------------------------------------------------
 
-/// `ports` with a `{badrpc, Reason}` reply surfaces as `Codec(BadRpc)`.
+/// `ports` with a `{badrpc, Reason}` reply surfaces as top-level `BadRpc`.
 #[test]
-fn ports_badrpc_reply_surfaces_as_codec_badrpc() {
+fn ports_badrpc_reply_surfaces_as_top_level_bad_rpc() {
     let reply = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
     let mut live = build_live(vec![reply]);
     let err = live.ports().unwrap_err();
     assert!(
-        matches!(err, PortInfoLiveError::Codec(_)),
-        "expected Codec(BadRpc) error, got {err:?}"
+        matches!(
+            err,
+            PortInfoLiveError::BadRpc {
+                call: "erlang:ports",
+                ..
+            }
+        ),
+        "expected top-level BadRpc, got {err:?}"
     );
-    // Confirm the inner codec error is BadRpc, not UnexpectedReply.
-    if let PortInfoLiveError::Codec(inner) = err {
-        assert!(
-            inner.to_string().contains("badrpc"),
-            "inner error should mention badrpc, got {inner}"
-        );
-    }
+    assert!(
+        err.to_string().contains("badrpc"),
+        "error message should mention badrpc, got {err}"
+    );
 }
 
 /// `ports` with a non-list, non-badrpc reply surfaces as `Codec(UnexpectedReply)`.
 #[test]
 fn ports_non_list_reply_is_codec_error() {
-    let reply = atom_term("badrpc");
+    // Use a bare atom that isn't `badrpc` so the codec's is_badrpc check
+    // passes through to the success-shape match (which then surfaces
+    // UnexpectedReply for the wrong shape).
+    let reply = atom_term("not_a_list");
     let mut live = build_live(vec![reply]);
     let err = live.ports().unwrap_err();
     assert!(
@@ -193,7 +199,7 @@ fn ports_non_list_reply_is_codec_error() {
 #[test]
 fn info_non_list_reply_is_codec_error() {
     let port = make_port();
-    let reply = atom_term("badrpc");
+    let reply = atom_term("not_a_list");
     let mut live = build_live(vec![reply]);
     let err = live.info(port).unwrap_err();
     assert!(

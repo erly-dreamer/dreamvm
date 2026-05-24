@@ -4,11 +4,13 @@
 //! adds the live-drive-loop failure modes: `Connect`, `Adapter`,
 //! `RpcTimeout`, `NodeDown`. Additionally carries `PortDead` for the
 //! `info` method, which is the typed signal that `port_info/1` returned
-//! `undefined`.
+//! `undefined`. `BadRpc` is lifted to top level from the codec for
+//! family uniformity (see `docs/stewardship/live-family-shape.md`).
 
 use std::error::Error as StdError;
 
 use rizer_erldist_blocking::DistBlockingError;
+use rizer_etf::Term;
 use rizer_port_info::PortInfoError;
 use rizer_symbols::Port;
 
@@ -30,10 +32,27 @@ pub enum PortInfoLiveError {
     #[error("control-plane adapter failed: {0}")]
     Adapter(#[source] Box<dyn StdError + Send + Sync>),
 
+    /// Remote `{badrpc, Reason}` envelope -- the peer's `rex` worker
+    /// surfaced an exit reason for the call (system_limit on spawn,
+    /// code_server crash, peer-side `nodedown`, etc.). Lifted from
+    /// `rizer_port_info::PortInfoError::BadRpc` so consumers can match
+    /// remote-failure shapes at top level rather than through the
+    /// `Codec(_)` wrapper. See `docs/stewardship/live-family-shape.md`
+    /// for the canonical lifted-BadRpc pattern across the `-live` family.
+    #[error("remote RPC error in {call}: {{badrpc, {reason:?}}}")]
+    BadRpc {
+        /// The remote call we were waiting for.
+        call: &'static str,
+        /// The exit reason term from the `{badrpc, _}` envelope.
+        reason: Box<Term>,
+    },
+
     /// Codec error from the sans-io decoder (unexpected reply shape,
-    /// malformed property list, wrong value type, etc.).
+    /// malformed property list, wrong value type, etc.). `BadRpc` is
+    /// lifted to its own top-level variant and does NOT flow through
+    /// here.
     #[error(transparent)]
-    Codec(#[from] PortInfoError),
+    Codec(PortInfoError),
 
     /// Round-trip exceeded the per-call timeout.
     #[error("rpc round-trip timed out for {call}")]
@@ -66,6 +85,15 @@ pub enum PortInfoLiveError {
     /// [`HandshakeIdentity`]: rizer_erldist::HandshakeIdentity
     #[error("handshake identity has zero creation: {0}")]
     ZeroCreation(rizer_rpc::ZeroCreation),
+}
+
+impl From<PortInfoError> for PortInfoLiveError {
+    fn from(e: PortInfoError) -> Self {
+        match e {
+            PortInfoError::BadRpc { call, reason } => Self::BadRpc { call, reason },
+            other => Self::Codec(other),
+        }
+    }
 }
 
 impl rizer_rpc_live::LiveError for PortInfoLiveError {
@@ -162,7 +190,7 @@ mod tests {
     }
 
     #[test]
-    fn from_port_info_error_badrpc_becomes_codec_badrpc() {
+    fn from_port_info_error_lifts_bad_rpc() {
         use rizer_otp_harness::mock::atom_term;
         let codec_err = PortInfoError::BadRpc {
             call: "erlang:ports",
@@ -170,12 +198,32 @@ mod tests {
         };
         let live_err: PortInfoLiveError = codec_err.into();
         assert!(
-            matches!(live_err, PortInfoLiveError::Codec(_)),
-            "expected Codec(BadRpc), got {live_err:?}"
+            matches!(
+                live_err,
+                PortInfoLiveError::BadRpc {
+                    call: "erlang:ports",
+                    ..
+                }
+            ),
+            "expected top-level BadRpc, got {live_err:?}"
         );
         assert!(
             live_err.to_string().contains("badrpc"),
             "error message should mention badrpc, got {live_err}"
+        );
+    }
+
+    #[test]
+    fn from_port_info_error_non_badrpc_goes_to_codec() {
+        use rizer_etf::TermDescription;
+        let codec_err = PortInfoError::UnexpectedReply {
+            call: "erlang:ports",
+            got: TermDescription::Atom("garbage".to_owned()),
+        };
+        let live_err: PortInfoLiveError = codec_err.into();
+        assert!(
+            matches!(live_err, PortInfoLiveError::Codec(_)),
+            "expected Codec(UnexpectedReply), got {live_err:?}"
         );
     }
 }

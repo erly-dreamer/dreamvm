@@ -26,8 +26,12 @@ crate owns the connection-driving wrapper:
   arguments via the sans-io sibling's encoder, drives the RPC round
   trip, and decodes the reply via the sibling's decoder.
 - `PortInfoLiveError` -- wraps `PortInfoError` (the sans-io codec
-  error) via `#[from]` plus the live-only variants: `Connect`,
-  `Adapter`, `RpcTimeout`, `NodeDown`, `PortDead`.
+  error) via an explicit `From` impl plus the live-only variants:
+  `Connect`, `Adapter`, `RpcTimeout`, `NodeDown`, `PortDead`,
+  `ZeroCreation`. `BadRpc` is lifted to a top-level variant per the
+  canonical `-live` family pattern (see
+  `docs/stewardship/live-family-shape.md`); other codec variants flow
+  through `Codec(_)`.
 
 Per ADR 0017, the sans-io codec is `rizer-port-info`. Tool builders
 that want only the encoders / decoders without the I/O stack compose
