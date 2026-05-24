@@ -373,14 +373,16 @@ fn parse_record_field_inner(
             });
             Ok((name, default, anno))
         }
-        other => Err(ParseError::WrongArity {
+        // A tuple, but the wrong number of elements.
+        Term::Tuple(e) => Err(ParseError::WrongArity {
             expected: 3,
-            got: if let Term::Tuple(e) = other {
-                e.len()
-            } else {
-                0
-            },
+            got: e.len(),
             form: "record_field",
+        }),
+        // Not a tuple at all. Fabricating got: 0 masks the real shape;
+        // ExpectedTuple carries TermDescription so consumers can diagnose.
+        _ => Err(ParseError::ExpectedTuple {
+            got: describe(&term),
         }),
     }
 }

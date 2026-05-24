@@ -273,6 +273,52 @@ fn record_form_non_tuple_field_error() {
     }
 }
 
+// parse_record_field_inner error paths
+//
+// The inner record_field shape (inside typed_record_field) takes a different
+// code path to the outer field dispatch: it calls parse_record_field_inner
+// directly with the inner term.  A non-tuple inner term should produce
+// ExpectedTuple, not WrongArity{got: 0}.
+
+#[test]
+fn record_field_inner_non_tuple_gives_expected_tuple() {
+    // Build {typed_record_field, <atom>, <type>} where the inner shape is a
+    // bare atom instead of a record_field tuple.  parse_record_field_inner
+    // must return ExpectedTuple, not WrongArity{got: 0, ..}.
+    let inner = term_atom("not_a_record_field");
+    let typed = tuple(vec![term_atom("typed_record_field"), inner, type_any()]);
+    let value = tuple(vec![term_atom("r"), list(vec![typed])]);
+    let term = attribute(anno(1), "record", value);
+    match parse_form(term) {
+        Err(ParseError::ExpectedTuple { .. }) => {}
+        Err(ParseError::WrongArity { got: 0, .. }) => {
+            panic!(
+                "got fabricated WrongArity{{got: 0}} for non-tuple input; expected ExpectedTuple"
+            )
+        }
+        other => panic!("expected ExpectedTuple, got {other:?}"),
+    }
+}
+
+#[test]
+fn record_field_inner_tuple_wrong_arity_gives_wrong_arity() {
+    // A tuple with 2 elements (record_field + anno, missing name) should
+    // still produce WrongArity -- that path is for actual tuples with the
+    // wrong number of elements.
+    let inner = tuple(vec![term_atom("record_field"), anno(1)]);
+    let typed = tuple(vec![term_atom("typed_record_field"), inner, type_any()]);
+    let value = tuple(vec![term_atom("r"), list(vec![typed])]);
+    let term = attribute(anno(1), "record", value);
+    match parse_form(term) {
+        Err(ParseError::WrongArity {
+            expected: 3,
+            got: 2,
+            form: "record_field",
+        }) => {}
+        other => panic!("expected WrongArity{{3, 2, record_field}}, got {other:?}"),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Type / Opaque form tests
 // ---------------------------------------------------------------------------
