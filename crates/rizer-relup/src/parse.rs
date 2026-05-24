@@ -733,24 +733,32 @@ fn parse_suspend_timeout(
                 tag,
                 field,
                 detail: format!(
-                    "expected `default`, `infinity`, or integer >= 0; found atom {other:?}"
+                    "expected `default`, `infinity`, or integer > 0; found atom {other:?}"
                 ),
             }),
         },
-        // `SmallInteger` is u8 -- inherently non-negative, so no guard needed.
-        Term::SmallInteger(n) => Ok(SuspendTimeout::Millis(u64::from(*n))),
-        Term::Integer(n) if *n >= 0 => Ok(SuspendTimeout::Millis(*n as u64)),
-        Term::Integer(n) => Err(RelupError::BadInstructionField {
-            tag,
-            field,
-            detail: format!("timeout must be >= 0, got {n}"),
-        }),
+        Term::SmallInteger(n) => std::num::NonZeroU64::new(u64::from(*n))
+            .map(SuspendTimeout::Millis)
+            .ok_or_else(|| RelupError::BadInstructionField {
+                tag,
+                field,
+                detail: "timeout must be > 0".to_string(),
+            }),
+        Term::Integer(n) => u64::try_from(*n)
+            .ok()
+            .and_then(std::num::NonZeroU64::new)
+            .map(SuspendTimeout::Millis)
+            .ok_or_else(|| RelupError::BadInstructionField {
+                tag,
+                field,
+                detail: format!("timeout must be > 0, got {n}"),
+            }),
         Term::BigInt(big) => {
             if big.sign == Sign::Negative {
                 return Err(RelupError::BadInstructionField {
                     tag,
                     field,
-                    detail: "timeout must be >= 0 (negative bignum)".to_string(),
+                    detail: "timeout must be > 0 (negative bignum)".to_string(),
                 });
             }
             if big.digits.len() > 8 {
@@ -764,7 +772,13 @@ fn parse_suspend_timeout(
             for (i, &b) in big.digits.iter().enumerate() {
                 val |= (b as u64) << (8 * i);
             }
-            Ok(SuspendTimeout::Millis(val))
+            std::num::NonZeroU64::new(val)
+                .map(SuspendTimeout::Millis)
+                .ok_or_else(|| RelupError::BadInstructionField {
+                    tag,
+                    field,
+                    detail: "timeout must be > 0".to_string(),
+                })
         }
         other => Err(RelupError::BadInstructionField {
             tag,

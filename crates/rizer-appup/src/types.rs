@@ -225,10 +225,12 @@ pub enum SuspendTimeout {
     Default,
     /// Wait indefinitely (the atom `infinity`).
     Infinity,
-    /// Explicit milliseconds. OTP says `int() > 0`; we use `u64` which
-    /// is more than sufficient (~584 million years). Erlang bignums that
+    /// Explicit milliseconds. OTP says `int() > 0`; we use [`NonZeroU64`]
+    /// which makes the constraint structurally enforced. Erlang bignums that
     /// overflow `u64` surface as [`AppupError::BadInstructionField`].
-    Millis(u64),
+    ///
+    /// [`NonZeroU64`]: std::num::NonZeroU64
+    Millis(std::num::NonZeroU64),
 }
 
 /// Code-change mode for an `update` instruction.

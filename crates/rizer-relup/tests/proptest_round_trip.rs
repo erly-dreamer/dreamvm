@@ -64,16 +64,17 @@ fn suspend_timeout_term(t: &SuspendTimeout) -> Term {
         SuspendTimeout::Default => atom_term("default"),
         SuspendTimeout::Infinity => atom_term("infinity"),
         SuspendTimeout::Millis(ms) => {
-            if *ms <= 255 {
-                Term::SmallInteger(*ms as u8)
-            } else if *ms <= i32::MAX as u64 {
-                Term::Integer(*ms as i32)
+            let v = ms.get();
+            if v <= 255 {
+                Term::SmallInteger(v as u8)
+            } else if v <= i32::MAX as u64 {
+                Term::Integer(v as i32)
             } else {
                 let mut digits = Vec::new();
-                let mut v = *ms;
-                while v > 0 {
-                    digits.push((v & 0xFF) as u8);
-                    v >>= 8;
+                let mut rem = v;
+                while rem > 0 {
+                    digits.push((rem & 0xFF) as u8);
+                    rem >>= 8;
                 }
                 Term::BigInt(rizer_etf::BigInt {
                     sign: rizer_etf::Sign::Positive,
@@ -228,10 +229,12 @@ fn arb_suspend_timeout() -> impl Strategy<Value = SuspendTimeout> {
     prop_oneof![
         Just(SuspendTimeout::Default),
         Just(SuspendTimeout::Infinity),
-        // SmallInteger / Integer range (0..=i32::MAX)
-        (1u64..=100_000u64).prop_map(SuspendTimeout::Millis),
+        // SmallInteger / Integer range (1..=i32::MAX)
+        (1u64..=100_000u64)
+            .prop_map(|n| SuspendTimeout::Millis(std::num::NonZeroU64::new(n).unwrap())),
         // BigInt range (> i32::MAX): exercises the BigInt encode/decode path.
-        ((i32::MAX as u64 + 1)..=(i32::MAX as u64 + 100_000)).prop_map(SuspendTimeout::Millis),
+        ((i32::MAX as u64 + 1)..=(i32::MAX as u64 + 100_000))
+            .prop_map(|n| SuspendTimeout::Millis(std::num::NonZeroU64::new(n).unwrap())),
     ]
 }
 

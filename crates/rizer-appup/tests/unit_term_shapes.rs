@@ -229,7 +229,10 @@ fn test_update_7tuple() {
     ]));
     let instr = first_upgrade(&t);
     if let Instruction::Update(u) = instr {
-        assert_eq!(u.timeout, SuspendTimeout::Millis(5000));
+        assert_eq!(
+            u.timeout,
+            SuspendTimeout::Millis(std::num::NonZeroU64::new(5000).unwrap())
+        );
     } else {
         panic!("expected Update, got {instr:?}");
     }
@@ -618,7 +621,10 @@ fn test_suspend_with_timeout() {
         assert_eq!(targets.len(), 1);
         if let SuspendTarget::WithTimeout { module, timeout } = &targets[0] {
             assert_eq!(*module, sym("mymod"));
-            assert_eq!(*timeout, SuspendTimeout::Millis(5000));
+            assert_eq!(
+                *timeout,
+                SuspendTimeout::Millis(std::num::NonZeroU64::new(5000).unwrap())
+            );
         } else {
             panic!("expected WithTimeout");
         }

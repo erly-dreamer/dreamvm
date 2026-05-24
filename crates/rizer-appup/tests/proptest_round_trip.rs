@@ -16,8 +16,9 @@
 
 use proptest::prelude::*;
 use rizer_appup::{
-    ApplicationStartType, Change, CodeChangeMode, Instruction, ModType, PurgeKind, SuspendTarget,
-    SuspendTimeout, SyncNodesSource, UpdateInstruction, Version, VersionedInstructions, from_term,
+    AddModuleInstruction, ApplicationStartType, Change, CodeChangeMode, DeleteModuleInstruction,
+    Instruction, LoadModuleInstruction, ModType, PurgeKind, SuspendTarget, SuspendTimeout,
+    SyncNodesSource, UpdateInstruction, Version, VersionedInstructions, from_term,
     print_instruction,
 };
 use rizer_etf::Term;
@@ -70,17 +71,18 @@ fn suspend_timeout_term(t: &SuspendTimeout) -> Term {
         SuspendTimeout::Default => atom_term("default"),
         SuspendTimeout::Infinity => atom_term("infinity"),
         SuspendTimeout::Millis(ms) => {
-            if *ms <= 255 {
-                Term::SmallInteger(*ms as u8)
-            } else if *ms <= i32::MAX as u64 {
-                Term::Integer(*ms as i32)
+            let v = ms.get();
+            if v <= 255 {
+                Term::SmallInteger(v as u8)
+            } else if v <= i32::MAX as u64 {
+                Term::Integer(v as i32)
             } else {
                 // Use BigInt for large values -- the parser handles this
                 let mut digits = Vec::new();
-                let mut v = *ms;
-                while v > 0 {
-                    digits.push((v & 0xFF) as u8);
-                    v >>= 8;
+                let mut rem = v;
+                while rem > 0 {
+                    digits.push((rem & 0xFF) as u8);
+                    rem >>= 8;
                 }
                 Term::BigInt(rizer_etf::BigInt {
                     sign: rizer_etf::Sign::Positive,
@@ -304,12 +306,14 @@ fn arb_suspend_timeout() -> impl Strategy<Value = SuspendTimeout> {
         Just(SuspendTimeout::Default),
         Just(SuspendTimeout::Infinity),
         // SmallInteger range (<= 255)
-        (1u64..=255u64).prop_map(SuspendTimeout::Millis),
+        (1u64..=255u64).prop_map(|n| SuspendTimeout::Millis(std::num::NonZeroU64::new(n).unwrap())),
         // Integer range (256 ..= i32::MAX)
-        (256u64..=(i32::MAX as u64)).prop_map(SuspendTimeout::Millis),
+        (256u64..=(i32::MAX as u64))
+            .prop_map(|n| SuspendTimeout::Millis(std::num::NonZeroU64::new(n).unwrap())),
         // BigInt range (> i32::MAX): exercises the BigInt encoding path in
         // suspend_timeout_term and the BigInt parsing path in parse_timeout.
-        ((i32::MAX as u64 + 1)..=u64::MAX).prop_map(SuspendTimeout::Millis),
+        ((i32::MAX as u64 + 1)..=u64::MAX)
+            .prop_map(|n| SuspendTimeout::Millis(std::num::NonZeroU64::new(n).unwrap())),
     ]
 }
 
@@ -744,4 +748,300 @@ fn test_print_appup_version_regex() {
         printed_np.is_ascii(),
         "printed non-printable regex appup is not ASCII: {printed_np:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Short-form proptest
+//
+// The existing `prop_instruction_round_trip` only exercises the canonical
+// (fully-explicit) wire forms because `instruction_to_term` always emits
+// those. This block adds a second proptest that generates short wire forms
+// directly and verifies that the parser normalises them to the same struct
+// as the expanded form.
+//
+// Property: parse(short_form_term) == expected_struct_with_defaults_filled_in
+// ---------------------------------------------------------------------------
+
+/// Build a 2-tuple update: `{update, Mod}` -- all fields at defaults.
+fn update_2tuple(module: &Atom) -> Term {
+    Term::Tuple(vec![atom_term("update"), Term::Atom(module.clone())])
+}
+
+/// Build a 3-tuple supervisor update: `{update, Mod, supervisor}`.
+fn update_3tuple_supervisor(module: &Atom) -> Term {
+    Term::Tuple(vec![
+        atom_term("update"),
+        Term::Atom(module.clone()),
+        atom_term("supervisor"),
+    ])
+}
+
+/// Build a 3-tuple change update: `{update, Mod, Change}`.
+fn update_3tuple_change(module: &Atom, change: &Change) -> Term {
+    Term::Tuple(vec![
+        atom_term("update"),
+        Term::Atom(module.clone()),
+        change_term(change),
+    ])
+}
+
+/// Build a 4-tuple update: `{update, Mod, Change, DepMods}`.
+fn update_4tuple(module: &Atom, change: &Change, dep_modules: &[Atom]) -> Term {
+    Term::Tuple(vec![
+        atom_term("update"),
+        Term::Atom(module.clone()),
+        change_term(change),
+        atom_list_term(dep_modules),
+    ])
+}
+
+/// Build a 6-tuple update: `{update, Mod, Change, PrePurge, PostPurge, DepMods}`.
+fn update_6tuple(
+    module: &Atom,
+    change: &Change,
+    pre_purge: PurgeKind,
+    post_purge: PurgeKind,
+    dep_modules: &[Atom],
+) -> Term {
+    Term::Tuple(vec![
+        atom_term("update"),
+        Term::Atom(module.clone()),
+        change_term(change),
+        purge_kind_term(pre_purge),
+        purge_kind_term(post_purge),
+        atom_list_term(dep_modules),
+    ])
+}
+
+/// Build a 7-tuple update: `{update, Mod, Timeout, Change, PrePurge, PostPurge, DepMods}`.
+fn update_7tuple(
+    module: &Atom,
+    timeout: &SuspendTimeout,
+    change: &Change,
+    pre_purge: PurgeKind,
+    post_purge: PurgeKind,
+    dep_modules: &[Atom],
+) -> Term {
+    Term::Tuple(vec![
+        atom_term("update"),
+        Term::Atom(module.clone()),
+        suspend_timeout_term(timeout),
+        change_term(change),
+        purge_kind_term(pre_purge),
+        purge_kind_term(post_purge),
+        atom_list_term(dep_modules),
+    ])
+}
+
+/// Build a 2-tuple load_module: `{load_module, Mod}` -- all fields at defaults.
+fn load_module_2tuple(module: &Atom) -> Term {
+    Term::Tuple(vec![atom_term("load_module"), Term::Atom(module.clone())])
+}
+
+/// Build a 3-tuple load_module: `{load_module, Mod, DepMods}`.
+fn load_module_3tuple(module: &Atom, dep_modules: &[Atom]) -> Term {
+    Term::Tuple(vec![
+        atom_term("load_module"),
+        Term::Atom(module.clone()),
+        atom_list_term(dep_modules),
+    ])
+}
+
+/// Build a 2-tuple add_module: `{add_module, Mod}`.
+fn add_module_2tuple(module: &Atom) -> Term {
+    Term::Tuple(vec![atom_term("add_module"), Term::Atom(module.clone())])
+}
+
+/// Build a 2-tuple delete_module: `{delete_module, Mod}`.
+fn delete_module_2tuple(module: &Atom) -> Term {
+    Term::Tuple(vec![atom_term("delete_module"), Term::Atom(module.clone())])
+}
+
+/// Build a 2-tuple code_change: `{code_change, Targets}` (defaults to `up`).
+fn code_change_2tuple(targets: &[(Atom, Term)]) -> Term {
+    let target_terms = targets
+        .iter()
+        .map(|(m, e)| Term::Tuple(vec![Term::Atom(m.clone()), e.clone()]))
+        .collect();
+    Term::Tuple(vec![
+        atom_term("code_change"),
+        proper_list_term(target_terms),
+    ])
+}
+
+/// Parse a single-instruction appup term and return the first upgrade instruction.
+fn parse_single(term: Term) -> Instruction {
+    let appup = from_term(&wrap_in_appup(term)).expect("short-form term should parse successfully");
+    appup.upgrades[0].instructions[0].clone()
+}
+
+proptest! {
+    /// Short-form round-trip: for each instruction kind, generate a random
+    /// short-form wire term and verify `from_term` produces the expected struct.
+    /// This exercises parse paths that `prop_instruction_round_trip` skips
+    /// because `instruction_to_term` always emits the fully-explicit form.
+    #[test]
+    fn prop_short_form_round_trip(
+        module in arb_atom(),
+        change in arb_change(),
+        pre_purge in arb_purge_kind(),
+        post_purge in arb_purge_kind(),
+        timeout in arb_suspend_timeout(),
+        dep_modules in arb_atom_vec(),
+        shape in 0u8..7u8,
+    ) {
+        match shape {
+            // --- update short forms ---
+
+            0 => {
+                // {update, Mod} -- all defaults
+                let instr = parse_single(update_2tuple(&module));
+                let expected = Instruction::Update(UpdateInstruction {
+                    module: module.clone(),
+                    mod_type: ModType::Dynamic,
+                    timeout: SuspendTimeout::Default,
+                    change: Change::Soft,
+                    pre_purge: PurgeKind::BrutalPurge,
+                    post_purge: PurgeKind::BrutalPurge,
+                    dep_modules: vec![],
+                    supervisor: false,
+                });
+                prop_assert_eq!(&instr, &expected, "update 2-tuple mismatch");
+            }
+
+            1 => {
+                // {update, Mod, supervisor}
+                let instr = parse_single(update_3tuple_supervisor(&module));
+                let expected = Instruction::Update(UpdateInstruction {
+                    module: module.clone(),
+                    mod_type: ModType::Dynamic,
+                    timeout: SuspendTimeout::Default,
+                    change: Change::Soft,
+                    pre_purge: PurgeKind::BrutalPurge,
+                    post_purge: PurgeKind::BrutalPurge,
+                    dep_modules: vec![],
+                    supervisor: true,
+                });
+                prop_assert_eq!(&instr, &expected, "update 3-tuple supervisor mismatch");
+            }
+
+            2 => {
+                // {update, Mod, Change}
+                let instr = parse_single(update_3tuple_change(&module, &change));
+                let expected = Instruction::Update(UpdateInstruction {
+                    module: module.clone(),
+                    mod_type: ModType::Dynamic,
+                    timeout: SuspendTimeout::Default,
+                    change: change.clone(),
+                    pre_purge: PurgeKind::BrutalPurge,
+                    post_purge: PurgeKind::BrutalPurge,
+                    dep_modules: vec![],
+                    supervisor: false,
+                });
+                prop_assert_eq!(&instr, &expected, "update 3-tuple change mismatch");
+            }
+
+            3 => {
+                // {update, Mod, Change, DepMods}
+                let instr = parse_single(update_4tuple(&module, &change, &dep_modules));
+                let expected = Instruction::Update(UpdateInstruction {
+                    module: module.clone(),
+                    mod_type: ModType::Dynamic,
+                    timeout: SuspendTimeout::Default,
+                    change: change.clone(),
+                    pre_purge: PurgeKind::BrutalPurge,
+                    post_purge: PurgeKind::BrutalPurge,
+                    dep_modules: dep_modules.clone(),
+                    supervisor: false,
+                });
+                prop_assert_eq!(&instr, &expected, "update 4-tuple mismatch");
+            }
+
+            4 => {
+                // {update, Mod, Change, PrePurge, PostPurge, DepMods}
+                let instr = parse_single(update_6tuple(
+                    &module, &change, pre_purge, post_purge, &dep_modules,
+                ));
+                let expected = Instruction::Update(UpdateInstruction {
+                    module: module.clone(),
+                    mod_type: ModType::Dynamic,
+                    timeout: SuspendTimeout::Default,
+                    change: change.clone(),
+                    pre_purge,
+                    post_purge,
+                    dep_modules: dep_modules.clone(),
+                    supervisor: false,
+                });
+                prop_assert_eq!(&instr, &expected, "update 6-tuple mismatch");
+            }
+
+            5 => {
+                // {update, Mod, Timeout, Change, PrePurge, PostPurge, DepMods}
+                let instr = parse_single(update_7tuple(
+                    &module, &timeout, &change, pre_purge, post_purge, &dep_modules,
+                ));
+                let expected = Instruction::Update(UpdateInstruction {
+                    module: module.clone(),
+                    mod_type: ModType::Dynamic,
+                    timeout: timeout.clone(),
+                    change: change.clone(),
+                    pre_purge,
+                    post_purge,
+                    dep_modules: dep_modules.clone(),
+                    supervisor: false,
+                });
+                prop_assert_eq!(&instr, &expected, "update 7-tuple mismatch");
+            }
+
+            _ => {
+                // shape == 6: exercise load_module, add_module, delete_module,
+                // code_change short forms in a single arm to stay within the
+                // `shape < 7` bound without needing many extra parameters.
+
+                // load_module 2-tuple
+                let lm2 = parse_single(load_module_2tuple(&module));
+                let lm2_expected = Instruction::LoadModule(LoadModuleInstruction {
+                    module: module.clone(),
+                    pre_purge: PurgeKind::BrutalPurge,
+                    post_purge: PurgeKind::BrutalPurge,
+                    dep_modules: vec![],
+                });
+                prop_assert_eq!(&lm2, &lm2_expected, "load_module 2-tuple mismatch");
+
+                // load_module 3-tuple
+                let lm3 = parse_single(load_module_3tuple(&module, &dep_modules));
+                let lm3_expected = Instruction::LoadModule(LoadModuleInstruction {
+                    module: module.clone(),
+                    pre_purge: PurgeKind::BrutalPurge,
+                    post_purge: PurgeKind::BrutalPurge,
+                    dep_modules: dep_modules.clone(),
+                });
+                prop_assert_eq!(&lm3, &lm3_expected, "load_module 3-tuple mismatch");
+
+                // add_module 2-tuple
+                let am2 = parse_single(add_module_2tuple(&module));
+                let am2_expected = Instruction::AddModule(AddModuleInstruction {
+                    module: module.clone(),
+                    dep_modules: vec![],
+                });
+                prop_assert_eq!(&am2, &am2_expected, "add_module 2-tuple mismatch");
+
+                // delete_module 2-tuple
+                let dm2 = parse_single(delete_module_2tuple(&module));
+                let dm2_expected = Instruction::DeleteModule(DeleteModuleInstruction {
+                    module: module.clone(),
+                    dep_modules: vec![],
+                });
+                prop_assert_eq!(&dm2, &dm2_expected, "delete_module 2-tuple mismatch");
+
+                // code_change 2-tuple (defaults to CodeChangeMode::Up)
+                let cc2 = parse_single(code_change_2tuple(&[]));
+                let cc2_expected = Instruction::CodeChange {
+                    mode: CodeChangeMode::Up,
+                    targets: vec![],
+                };
+                prop_assert_eq!(&cc2, &cc2_expected, "code_change 2-tuple mismatch");
+            }
+        }
+    }
 }

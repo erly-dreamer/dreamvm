@@ -300,7 +300,7 @@ fn push_suspend_timeout(out: &mut String, t: &SuspendTimeout) {
     match t {
         SuspendTimeout::Default => out.push_str("default"),
         SuspendTimeout::Infinity => out.push_str("infinity"),
-        SuspendTimeout::Millis(ms) => out.push_str(&ms.to_string()),
+        SuspendTimeout::Millis(ms) => out.push_str(&ms.get().to_string()),
     }
 }
 

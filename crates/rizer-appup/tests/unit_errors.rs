@@ -449,3 +449,132 @@ fn test_etf_shape_mismatch_non_atom_tag() {
         "expected EtfShapeMismatch, got {err:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Fix 1: SuspendTimeout::Millis(NonZeroU64) -- zero rejected via Integer path
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_bad_timeout_integer_zero() {
+    // Term::Integer(0) must surface BadInstructionField with "must be > 0".
+    let err = from_term(&valid_appup(tuple(vec![
+        atom("update"),
+        atom("mod"),
+        Term::Integer(0),
+        atom("soft"),
+        atom("brutal_purge"),
+        atom("brutal_purge"),
+        Term::Nil,
+    ])))
+    .unwrap_err();
+    match &err {
+        AppupError::BadInstructionField {
+            tag: "update",
+            field: "timeout",
+            detail,
+        } => {
+            assert!(
+                detail.contains("must be > 0"),
+                "expected 'must be > 0' in detail, got: {detail:?}"
+            );
+        }
+        other => panic!("expected BadInstructionField timeout, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_bad_timeout_integer_negative() {
+    // Negative integers must also surface BadInstructionField.
+    let err = from_term(&valid_appup(tuple(vec![
+        atom("update"),
+        atom("mod"),
+        Term::Integer(-1),
+        atom("soft"),
+        atom("brutal_purge"),
+        atom("brutal_purge"),
+        Term::Nil,
+    ])))
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            AppupError::BadInstructionField {
+                tag: "update",
+                field: "timeout",
+                ..
+            }
+        ),
+        "expected BadInstructionField timeout for -1, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Fix 2: MalformedInstructionList -- instruction list slot is not a proper list
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_malformed_instruction_list_up_side() {
+    // The second slot of a versioned entry is an atom, not a list.
+    // The version slot is valid; the error must be MalformedInstructionList,
+    // NOT MalformedVersionMatch.
+    let err = from_term(&tuple(vec![
+        charlist("1.0"),
+        proper_list(vec![tuple(vec![charlist("0.9"), atom("not_a_list")])]),
+        Term::Nil,
+    ]))
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            AppupError::MalformedInstructionList {
+                side: VersionSide::Up,
+                ..
+            }
+        ),
+        "expected MalformedInstructionList Up, got {err:?}"
+    );
+}
+
+#[test]
+fn test_malformed_instruction_list_down_side() {
+    let err = from_term(&tuple(vec![
+        charlist("1.0"),
+        Term::Nil,
+        proper_list(vec![tuple(vec![charlist("0.9"), atom("not_a_list")])]),
+    ]))
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            AppupError::MalformedInstructionList {
+                side: VersionSide::Down,
+                ..
+            }
+        ),
+        "expected MalformedInstructionList Down, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Fix 3: actual_arity is usize -- verify the type via a 4-tuple toplevel
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_bad_arity_4tuple_is_usize() {
+    // A 4-element toplevel tuple -- actual_arity must be 4 (as usize).
+    let err = from_term(&tuple(vec![
+        charlist("1.0"),
+        Term::Nil,
+        Term::Nil,
+        atom("extra"),
+    ]))
+    .unwrap_err();
+    match err {
+        AppupError::MalformedToplevel {
+            detail: ToplevelDetail::BadArity { actual_arity },
+        } => {
+            assert_eq!(actual_arity, 4usize, "expected usize 4, got {actual_arity}");
+        }
+        other => panic!("expected BadArity, got {other:?}"),
+    }
+}

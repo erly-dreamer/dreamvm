@@ -17,12 +17,22 @@ pub enum AppupError {
     },
 
     /// A version-match entry (`UpFromVsn` or `DownToVsn`) could not be
-    /// parsed as a string (exact version) or binary (regex).
+    /// parsed as a string (exact version) or binary (regex). This variant
+    /// is specifically about the version-match slot, not the instruction list.
     #[error("malformed version match ({side}): {detail}")]
     MalformedVersionMatch {
         /// Which side of the appup (upgrades or downgrades) contained the error.
         side: VersionSide,
         /// Human-readable description of the problem.
+        detail: String,
+    },
+
+    /// The instructions list within a versioned entry was not a proper list.
+    #[error("malformed instruction list ({side}): {detail}")]
+    MalformedInstructionList {
+        /// Which side of the appup (upgrades or downgrades).
+        side: VersionSide,
+        /// Human-readable description.
         detail: String,
     },
 
@@ -48,7 +58,7 @@ pub enum AppupError {
         /// (the previous `expected_arity: u8` field) was misleading.
         expected_arities: &'static [u8],
         /// The actual tuple arity received.
-        actual_arity: u8,
+        actual_arity: usize,
     },
 
     /// A field within a recognised instruction contained a term that
@@ -91,7 +101,7 @@ pub enum ToplevelDetail {
     /// The tuple had the wrong number of elements (not 3).
     BadArity {
         /// The actual number of elements.
-        actual_arity: u8,
+        actual_arity: usize,
     },
     /// The first element (current version) was not a string.
     CurrentVsnNotString,

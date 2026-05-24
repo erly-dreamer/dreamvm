@@ -37,7 +37,7 @@ pub fn from_term(term: &Term) -> Result<Appup, AppupError> {
     if tuple.len() != 3 {
         return Err(AppupError::MalformedToplevel {
             detail: ToplevelDetail::BadArity {
-                actual_arity: tuple.len().min(255) as u8,
+                actual_arity: tuple.len(),
             },
         });
     }
@@ -162,7 +162,7 @@ fn parse_versioned_entry(
             .map(parse_instruction)
             .collect::<Result<Vec<_>, _>>()?,
         _ => {
-            return Err(AppupError::MalformedVersionMatch {
+            return Err(AppupError::MalformedInstructionList {
                 side,
                 detail: "instruction list must be a proper list".to_string(),
             });
@@ -260,7 +260,7 @@ fn parse_update(elems: &[Term]) -> Result<Instruction, AppupError> {
         return Err(AppupError::UnsupportedInstructionShape {
             tag: "update".to_string(),
             expected_arities: &[2, 3, 4, 6, 7, 8],
-            actual_arity: arity.min(255) as u8,
+            actual_arity: arity,
         });
     }
 
@@ -474,7 +474,7 @@ fn parse_load_module(elems: &[Term]) -> Result<Instruction, AppupError> {
         n => Err(AppupError::UnsupportedInstructionShape {
             tag: "load_module".to_string(),
             expected_arities: &[2, 3, 5],
-            actual_arity: n.min(255) as u8,
+            actual_arity: n,
         }),
     }
 }
@@ -503,7 +503,7 @@ fn parse_add_module(elems: &[Term]) -> Result<Instruction, AppupError> {
         n => Err(AppupError::UnsupportedInstructionShape {
             tag: "add_module".to_string(),
             expected_arities: &[2, 3],
-            actual_arity: n.min(255) as u8,
+            actual_arity: n,
         }),
     }
 }
@@ -532,7 +532,7 @@ fn parse_delete_module(elems: &[Term]) -> Result<Instruction, AppupError> {
         n => Err(AppupError::UnsupportedInstructionShape {
             tag: "delete_module".to_string(),
             expected_arities: &[2, 3],
-            actual_arity: n.min(255) as u8,
+            actual_arity: n,
         }),
     }
 }
@@ -561,7 +561,7 @@ fn parse_add_application(elems: &[Term]) -> Result<Instruction, AppupError> {
         n => Err(AppupError::UnsupportedInstructionShape {
             tag: "add_application".to_string(),
             expected_arities: &[2, 3],
-            actual_arity: n.min(255) as u8,
+            actual_arity: n,
         }),
     }
 }
@@ -597,7 +597,7 @@ fn parse_remove_application(elems: &[Term]) -> Result<Instruction, AppupError> {
         return Err(AppupError::UnsupportedInstructionShape {
             tag: "remove_application".to_string(),
             expected_arities: &[2],
-            actual_arity: elems.len().min(255) as u8,
+            actual_arity: elems.len(),
         });
     }
     let application = require_atom(elems, 1, "remove_application", "application")?;
@@ -609,7 +609,7 @@ fn parse_restart_application(elems: &[Term]) -> Result<Instruction, AppupError> 
         return Err(AppupError::UnsupportedInstructionShape {
             tag: "restart_application".to_string(),
             expected_arities: &[2],
-            actual_arity: elems.len().min(255) as u8,
+            actual_arity: elems.len(),
         });
     }
     let application = require_atom(elems, 1, "restart_application", "application")?;
@@ -626,7 +626,7 @@ fn parse_load_object_code(elems: &[Term]) -> Result<Instruction, AppupError> {
         return Err(AppupError::UnsupportedInstructionShape {
             tag: "load_object_code".to_string(),
             expected_arities: &[2],
-            actual_arity: elems.len().min(255) as u8,
+            actual_arity: elems.len(),
         });
     }
     let inner = as_tuple(&elems[1]).ok_or_else(|| AppupError::BadInstructionField {
@@ -672,7 +672,7 @@ fn parse_load_low(elems: &[Term]) -> Result<Instruction, AppupError> {
         return Err(AppupError::UnsupportedInstructionShape {
             tag: "load".to_string(),
             expected_arities: &[2],
-            actual_arity: elems.len().min(255) as u8,
+            actual_arity: elems.len(),
         });
     }
     let inner = as_tuple(&elems[1]).ok_or_else(|| AppupError::BadInstructionField {
@@ -711,7 +711,7 @@ fn parse_remove_low(elems: &[Term]) -> Result<Instruction, AppupError> {
         return Err(AppupError::UnsupportedInstructionShape {
             tag: "remove".to_string(),
             expected_arities: &[2],
-            actual_arity: elems.len().min(255) as u8,
+            actual_arity: elems.len(),
         });
     }
     let inner = as_tuple(&elems[1]).ok_or_else(|| AppupError::BadInstructionField {
@@ -749,7 +749,7 @@ fn parse_purge(elems: &[Term]) -> Result<Instruction, AppupError> {
         return Err(AppupError::UnsupportedInstructionShape {
             tag: "purge".to_string(),
             expected_arities: &[2],
-            actual_arity: elems.len().min(255) as u8,
+            actual_arity: elems.len(),
         });
     }
     let modules = parse_atom_list(&elems[1], "purge", "modules")?;
@@ -761,7 +761,7 @@ fn parse_resume(elems: &[Term]) -> Result<Instruction, AppupError> {
         return Err(AppupError::UnsupportedInstructionShape {
             tag: "resume".to_string(),
             expected_arities: &[2],
-            actual_arity: elems.len().min(255) as u8,
+            actual_arity: elems.len(),
         });
     }
     let modules = parse_atom_list(&elems[1], "resume", "modules")?;
@@ -773,7 +773,7 @@ fn parse_stop(elems: &[Term]) -> Result<Instruction, AppupError> {
         return Err(AppupError::UnsupportedInstructionShape {
             tag: "stop".to_string(),
             expected_arities: &[2],
-            actual_arity: elems.len().min(255) as u8,
+            actual_arity: elems.len(),
         });
     }
     let modules = parse_atom_list(&elems[1], "stop", "modules")?;
@@ -785,7 +785,7 @@ fn parse_start(elems: &[Term]) -> Result<Instruction, AppupError> {
         return Err(AppupError::UnsupportedInstructionShape {
             tag: "start".to_string(),
             expected_arities: &[2],
-            actual_arity: elems.len().min(255) as u8,
+            actual_arity: elems.len(),
         });
     }
     let modules = parse_atom_list(&elems[1], "start", "modules")?;
@@ -801,7 +801,7 @@ fn parse_suspend(elems: &[Term]) -> Result<Instruction, AppupError> {
         return Err(AppupError::UnsupportedInstructionShape {
             tag: "suspend".to_string(),
             expected_arities: &[2],
-            actual_arity: elems.len().min(255) as u8,
+            actual_arity: elems.len(),
         });
     }
     let targets = match &elems[1] {
@@ -867,7 +867,7 @@ fn parse_code_change(elems: &[Term]) -> Result<Instruction, AppupError> {
         n => Err(AppupError::UnsupportedInstructionShape {
             tag: "code_change".to_string(),
             expected_arities: &[2, 3],
-            actual_arity: n.min(255) as u8,
+            actual_arity: n,
         }),
     }
 }
@@ -935,7 +935,7 @@ fn parse_sync_nodes(elems: &[Term]) -> Result<Instruction, AppupError> {
         return Err(AppupError::UnsupportedInstructionShape {
             tag: "sync_nodes".to_string(),
             expected_arities: &[3],
-            actual_arity: elems.len().min(255) as u8,
+            actual_arity: elems.len(),
         });
     }
     let id = elems[1].clone();
@@ -999,7 +999,7 @@ fn parse_apply(elems: &[Term]) -> Result<Instruction, AppupError> {
         return Err(AppupError::UnsupportedInstructionShape {
             tag: "apply".to_string(),
             expected_arities: &[2],
-            actual_arity: elems.len().min(255) as u8,
+            actual_arity: elems.len(),
         });
     }
     let inner = as_tuple(&elems[1]).ok_or_else(|| AppupError::BadInstructionField {
@@ -1138,18 +1138,22 @@ pub(crate) fn parse_suspend_timeout(
                 ),
             }),
         },
-        Term::SmallInteger(n) if *n > 0 => Ok(SuspendTimeout::Millis(u64::from(*n))),
-        Term::SmallInteger(0) => Err(AppupError::BadInstructionField {
-            tag,
-            field,
-            detail: "timeout must be > 0".to_string(),
-        }),
-        Term::Integer(n) if *n > 0 => Ok(SuspendTimeout::Millis(*n as u64)),
-        Term::Integer(n) => Err(AppupError::BadInstructionField {
-            tag,
-            field,
-            detail: format!("timeout must be > 0, got {n}"),
-        }),
+        Term::SmallInteger(n) => std::num::NonZeroU64::new(u64::from(*n))
+            .map(SuspendTimeout::Millis)
+            .ok_or_else(|| AppupError::BadInstructionField {
+                tag,
+                field,
+                detail: "timeout must be > 0".to_string(),
+            }),
+        Term::Integer(n) => u64::try_from(*n)
+            .ok()
+            .and_then(std::num::NonZeroU64::new)
+            .map(SuspendTimeout::Millis)
+            .ok_or_else(|| AppupError::BadInstructionField {
+                tag,
+                field,
+                detail: format!("timeout must be > 0, got {n}"),
+            }),
         Term::BigInt(big) => {
             // Per Open Q3 in the scope doc: reject bignums that overflow u64.
             if big.sign == Sign::Negative {
@@ -1171,15 +1175,13 @@ pub(crate) fn parse_suspend_timeout(
             for (i, &b) in big.digits.iter().enumerate() {
                 val |= (b as u64) << (8 * i);
             }
-            if val == 0 {
-                Err(AppupError::BadInstructionField {
+            std::num::NonZeroU64::new(val)
+                .map(SuspendTimeout::Millis)
+                .ok_or_else(|| AppupError::BadInstructionField {
                     tag,
                     field,
                     detail: "timeout must be > 0".to_string(),
                 })
-            } else {
-                Ok(SuspendTimeout::Millis(val))
-            }
         }
         other => Err(AppupError::BadInstructionField {
             tag,

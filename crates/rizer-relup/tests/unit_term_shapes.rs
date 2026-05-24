@@ -233,7 +233,7 @@ fn test_suspend_with_timeout() {
             SuspendTarget::Module(sym("mod_a")),
             SuspendTarget::WithTimeout {
                 module: sym("mod_b"),
-                timeout: SuspendTimeout::Millis(5000),
+                timeout: SuspendTimeout::Millis(std::num::NonZeroU64::new(5000).unwrap()),
             },
             SuspendTarget::WithTimeout {
                 module: sym("mod_c"),
@@ -248,19 +248,25 @@ fn test_suspend_with_timeout() {
 }
 
 #[test]
-fn test_suspend_zero_timeout_accepted() {
-    // OTP's gen.erl:222 guard is `Timeout =:= infinity orelse is_integer(Timeout)
-    // andalso Timeout >= 0` -- zero is a valid timeout, not a parse error.
+fn test_suspend_zero_timeout_rejected() {
+    // OTP's systools_rc.erl:905 validates `is_integer(Int), Int > 0`.
+    // Zero is not a valid timeout in the appup/relup spec even though
+    // gen.erl's runtime suspend guard accepts >= 0.
+    use rizer_relup::RelupError;
     let t = relup_with_upgrade(tuple(vec![
         atom("suspend"),
         proper_list(vec![tuple(vec![atom("mymod"), Term::SmallInteger(0)])]),
     ]));
-    assert_eq!(
-        first_upgrade(&t),
-        LowLevelInstruction::Suspend(vec![SuspendTarget::WithTimeout {
-            module: sym("mymod"),
-            timeout: SuspendTimeout::Millis(0),
-        }])
+    let err = from_term(&t).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            RelupError::BadInstructionField {
+                field: "timeout",
+                ..
+            }
+        ),
+        "expected BadInstructionField timeout for zero, got {err:?}"
     );
 }
 
