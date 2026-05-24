@@ -6,7 +6,7 @@ use std::error::Error as StdError;
 
 use rizer_erldist_blocking::DistBlockingError;
 use rizer_etf::Term;
-use rizer_rpc::SpawnNotNegotiated;
+use rizer_rpc::{SpawnNotNegotiated, ZeroCreation};
 use rizer_tracer_client::TracerError;
 
 /// Errors returned by [`TraceLive`](crate::TraceLive) and
@@ -73,10 +73,61 @@ pub enum TraceLiveError {
         /// The remote function whose reply we were waiting for.
         call: &'static str,
     },
+    /// The caller-supplied [`HandshakeIdentity`] carried `creation == 0`,
+    /// which is not a valid distribution-tier caller identity (ADR 0012).
+    ///
+    /// [`HandshakeIdentity`]: rizer_erldist::HandshakeIdentity
+    #[error("handshake identity has zero creation: {0}")]
+    ZeroCreation(#[source] ZeroCreation),
 }
 
 impl From<SpawnNotNegotiated> for TraceLiveError {
     fn from(e: SpawnNotNegotiated) -> Self {
         TraceLiveError::SpawnNotNegotiated(e)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rizer_erldist::{DFlags, HandshakeIdentity, HandshakeRole};
+    use rizer_rpc::LocalCaller;
+    use rizer_symbols::NodeName;
+
+    /// A `HandshakeIdentity` with `creation == 0` must produce
+    /// `TraceLiveError::ZeroCreation` via the same `.map_err` path used in
+    /// `TraceLive::connect`.
+    ///
+    /// Full `connect` cannot run without a real EPMD / peer, so we exercise
+    /// the conversion logic directly -- it's the exact expression in
+    /// `session.rs`.
+    #[test]
+    fn zero_creation_identity_maps_to_zero_creation_error() {
+        let local = HandshakeIdentity::new(
+            NodeName::parse("rizer@127.0.0.1").unwrap(),
+            0, // zero creation -- the case we guard against
+            HandshakeRole::Initiator,
+            DFlags::default(),
+        );
+        let result = LocalCaller::try_from(&local).map_err(TraceLiveError::ZeroCreation);
+        assert!(
+            matches!(result, Err(TraceLiveError::ZeroCreation(_))),
+            "expected ZeroCreation error, got {result:?}"
+        );
+    }
+
+    /// `ZeroCreation` displays a human-readable message.
+    #[test]
+    fn zero_creation_error_displays_message() {
+        let err = TraceLiveError::ZeroCreation(ZeroCreation);
+        let msg = err.to_string();
+        assert!(
+            msg.contains("zero creation"),
+            "expected 'zero creation' in message, got: {msg}"
+        );
     }
 }

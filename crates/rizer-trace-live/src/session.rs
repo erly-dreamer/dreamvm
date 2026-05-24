@@ -67,8 +67,7 @@ impl TraceLive<DistConnection> {
         let conn = rizer_erldist_blocking::connect(local, peer, cookie, options)
             .map_err(TraceLiveError::Connect)?;
         let peer_info = conn.peer().clone();
-        let lc = LocalCaller::try_from(local)
-            .expect("caller-supplied HandshakeIdentity must carry non-zero creation for distribution-tier RPC");
+        let lc = LocalCaller::try_from(local).map_err(TraceLiveError::ZeroCreation)?;
         let rpc = Rpc::new(lc, false);
         Ok(Self {
             adapter: conn,
