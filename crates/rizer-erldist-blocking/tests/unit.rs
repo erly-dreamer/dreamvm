@@ -3325,8 +3325,10 @@ fn up_pending_with_resolver_err_aborts_handshake() {
     listener.set_accept_predicate(Box::new(|_| AcceptDecision::UpPending));
 
     // Spawn a raw peer that drives up to challenge_reply; after sending it the
-    // connection will be closed by the acceptor (no ack arrives).
-    let _raw_peer = thread::spawn(move || {
+    // connection will be closed by the acceptor (no ack arrives). The peer
+    // returns the bytes it received after challenge_reply -- this slice must be
+    // empty, proving the acceptor short-circuited before any ack write.
+    let raw_peer = thread::spawn(move || {
         let mut stream = TcpStream::connect(listen_addr).expect("connect");
         stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
         stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
@@ -3367,18 +3369,23 @@ fn up_pending_with_resolver_err_aborts_handshake() {
         reply_frame.extend_from_slice(&reply);
         let _ = stream.write_all(&reply_frame);
 
-        // The acceptor aborts; the connection closes before sending challenge_ack.
-        // Drain until EOF so the peer thread exits cleanly.
+        // 6. Drain until EOF and collect anything received. The acceptor's
+        // resolver returns Err before resolve_pending(), so the WriteBytes(ack)
+        // event is never produced and nothing should land here -- the EOF marks
+        // the acceptor closing the stream without sending an ack.
         stream
             .set_read_timeout(Some(Duration::from_millis(500)))
             .ok();
         let mut tmp = [0u8; 64];
+        let mut received_after_reply: Vec<u8> = Vec::new();
         loop {
             match stream.read(&mut tmp) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
+                Ok(0) => break,
+                Ok(n) => received_after_reply.extend_from_slice(&tmp[..n]),
+                Err(_) => break,
             }
         }
+        received_after_reply
     });
 
     let err = listener
@@ -3397,4 +3404,16 @@ fn up_pending_with_resolver_err_aborts_handshake() {
             "source message must match the resolver error: {source}"
         );
     }
+
+    // Peer-side confirmation: the acceptor closed the stream before writing
+    // any challenge_ack bytes. If a future change called resolve_pending()
+    // before propagating the resolver Err, the ack frame would land here and
+    // this assertion would fire.
+    let received_after_reply = raw_peer.join().expect("peer thread");
+    assert!(
+        received_after_reply.is_empty(),
+        "acceptor must not write anything after resolver Err; got {} bytes: {:02x?}",
+        received_after_reply.len(),
+        received_after_reply
+    );
 }
