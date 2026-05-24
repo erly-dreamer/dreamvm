@@ -20,7 +20,7 @@ pub enum GlobalStrategy {
 }
 
 /// A phase of the `global` name-registry handshake.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub enum GlobalPhase {
     /// Initial contact from a peer running `global:sync`.
     InitConnect {
@@ -28,10 +28,14 @@ pub enum GlobalPhase {
         version_tag: Term,
     },
     /// Peer has set the global lock.
+    ///
+    /// Wire: `{lock_is_set, Node, MyTag, LockId}` (global.erl:1192).
     LockIsSet {
-        /// The lock identifier term.
+        /// The sending node (position 1 in the wire tuple).
+        node: Term,
+        /// The lock identifier term (position 3 in the wire tuple).
         lock_id: Term,
-        /// Our tag as supplied by the peer.
+        /// Our tag as supplied by the peer (position 2 in the wire tuple).
         my_tag: Term,
     },
     /// Peer is exchanging name lists.
@@ -44,14 +48,19 @@ pub enum GlobalPhase {
         my_tag: Term,
     },
     /// Peer has resolved conflicts.
+    ///
+    /// Wire: `{resolved, Node, HisResolved, HisKnown, _Unused, Names_ext, MyTag}`
+    /// (global.erl:1256).
     Resolved {
-        /// Names the peer has resolved.
+        /// The sending node (position 1 in the wire tuple).
+        node: Term,
+        /// Names the peer has resolved (position 2).
         his_resolved: Term,
-        /// Names the peer knows about.
+        /// Names the peer knows about (position 3).
         his_known: Term,
-        /// Extended names list.
+        /// Extended names list (position 5; position 4 is `_Unused`).
         names_ext: Vec<Term>,
-        /// Our tag as supplied by the peer.
+        /// Our tag as supplied by the peer (position 6).
         my_tag: Term,
     },
     /// Peer signals synchronisation complete.

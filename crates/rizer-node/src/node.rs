@@ -1875,7 +1875,7 @@ impl NodeCore {
 
         // Emit observability event (always, including Hidden mode).
         self.pending_events.push_back(NodeEvent::GlobalProtocol {
-            phase: phase.clone(),
+            phase: Box::new(phase.clone()),
             from: from_peer.clone(),
         });
 
@@ -2925,9 +2925,11 @@ fn decode_global_phase(inner: &Term) -> Option<GlobalPhase> {
         "init_connect" if els.len() >= 2 => Some(GlobalPhase::InitConnect {
             version_tag: els[1].clone(),
         }),
-        "lock_is_set" if els.len() >= 3 => Some(GlobalPhase::LockIsSet {
-            lock_id: els[1].clone(),
+        // Wire: {lock_is_set, Node, MyTag, LockId} (global.erl:1192).
+        "lock_is_set" if els.len() >= 4 => Some(GlobalPhase::LockIsSet {
+            node: els[1].clone(),
             my_tag: els[2].clone(),
+            lock_id: els[3].clone(),
         }),
         "exchange" if els.len() >= 4 => {
             let name_list = match &els[1] {
@@ -2946,15 +2948,18 @@ fn decode_global_phase(inner: &Term) -> Option<GlobalPhase> {
                 my_tag: els[3].clone(),
             })
         }
-        "resolved" if els.len() >= 5 => Some(GlobalPhase::Resolved {
-            his_resolved: els[1].clone(),
-            his_known: els[2].clone(),
-            names_ext: match &els[3] {
+        // Wire: {resolved, Node, HisResolved, HisKnown, _Unused, Names_ext, MyTag}
+        // (global.erl:1256).  els[4] is `_Unused` and is skipped.
+        "resolved" if els.len() >= 7 => Some(GlobalPhase::Resolved {
+            node: els[1].clone(),
+            his_resolved: els[2].clone(),
+            his_known: els[3].clone(),
+            names_ext: match &els[5] {
                 Term::List { elements, .. } => elements.clone(),
                 Term::Nil => vec![],
                 other => vec![other.clone()],
             },
-            my_tag: els[4].clone(),
+            my_tag: els[6].clone(),
         }),
         "in_sync" if els.len() >= 3 => {
             let is_known = matches!(&els[2], Term::Atom(a) if a.as_str() == "true");
@@ -3084,5 +3089,147 @@ mod client_split_tests {
             trace_token: None,
         };
         assert!(!NodeCore::is_rpc_reply(&reg, &me));
+    }
+}
+
+#[cfg(test)]
+mod global_phase_decode_tests {
+    //! Coverage for `decode_global_phase`: field mapping against OTP's wire
+    //! shape (global.erl:1192 for lock_is_set; global.erl:1256 for resolved).
+    use super::*;
+
+    fn atom(s: &str) -> Atom {
+        Atom::from_utf8(s.as_bytes()).expect("test atom")
+    }
+
+    fn atom_term(s: &str) -> Term {
+        Term::Atom(atom(s))
+    }
+
+    fn make_tuple(els: Vec<Term>) -> Term {
+        Term::Tuple(els)
+    }
+
+    /// F-0005: `lock_is_set` is a 4-element tuple
+    /// `{lock_is_set, Node, MyTag, LockId}` (global.erl:1192).
+    /// Before the fix: guard `>= 3`, `els[1]` -> lock_id (should be node),
+    /// `els[3]` (LockId) dropped.
+    #[test]
+    fn lock_is_set_decodes_correct_fields() {
+        // {lock_is_set, some_node, my_tag_val, lock_id_val}
+        let inner = make_tuple(vec![
+            atom_term("lock_is_set"),
+            atom_term("some_node@host"),
+            atom_term("my_tag_val"),
+            atom_term("lock_id_val"),
+        ]);
+        let phase =
+            decode_global_phase(&inner).expect("should decode a 4-element lock_is_set tuple");
+        match phase {
+            GlobalPhase::LockIsSet {
+                node,
+                lock_id,
+                my_tag,
+            } => {
+                assert_eq!(
+                    node,
+                    atom_term("some_node@host"),
+                    "node field should be els[1]"
+                );
+                assert_eq!(my_tag, atom_term("my_tag_val"), "my_tag should be els[2]");
+                assert_eq!(
+                    lock_id,
+                    atom_term("lock_id_val"),
+                    "lock_id should be els[3]"
+                );
+            }
+            other => panic!("expected LockIsSet, got {other:?}"),
+        }
+    }
+
+    /// F-0005 boundary: a 3-element lock_is_set tuple must NOT decode
+    /// (the 4th element is required per global.erl:1192).
+    #[test]
+    fn lock_is_set_three_elements_is_rejected() {
+        let inner = make_tuple(vec![
+            atom_term("lock_is_set"),
+            atom_term("some_node@host"),
+            atom_term("my_tag_val"),
+            // LockId missing
+        ]);
+        assert!(
+            decode_global_phase(&inner).is_none(),
+            "3-element lock_is_set should not decode"
+        );
+    }
+
+    /// F-0006: `resolved` is a 7-element tuple
+    /// `{resolved, Node, HisResolved, HisKnown, _Unused, Names_ext, MyTag}`
+    /// (global.erl:1256).  Before the fix: guard `>= 5`, every field off by one.
+    #[test]
+    fn resolved_decodes_correct_fields() {
+        // {resolved, node_val, his_resolved_val, his_known_val, unused, names_ext_val, my_tag_val}
+        let names_ext_list = Term::List {
+            elements: vec![atom_term("name_a")],
+            tail: Box::new(Term::Nil),
+        };
+        let inner = make_tuple(vec![
+            atom_term("resolved"),
+            atom_term("node_val"),
+            atom_term("his_resolved_val"),
+            atom_term("his_known_val"),
+            atom_term("unused"),
+            names_ext_list.clone(),
+            atom_term("my_tag_val"),
+        ]);
+        let phase = decode_global_phase(&inner).expect("should decode a 7-element resolved tuple");
+        match phase {
+            GlobalPhase::Resolved {
+                node,
+                his_resolved,
+                his_known,
+                names_ext,
+                my_tag,
+            } => {
+                assert_eq!(node, atom_term("node_val"), "node should be els[1]");
+                assert_eq!(
+                    his_resolved,
+                    atom_term("his_resolved_val"),
+                    "his_resolved should be els[2]"
+                );
+                assert_eq!(
+                    his_known,
+                    atom_term("his_known_val"),
+                    "his_known should be els[3]"
+                );
+                // els[4] is _Unused, skipped
+                assert_eq!(
+                    names_ext,
+                    vec![atom_term("name_a")],
+                    "names_ext should be els[5]"
+                );
+                assert_eq!(my_tag, atom_term("my_tag_val"), "my_tag should be els[6]");
+            }
+            other => panic!("expected Resolved, got {other:?}"),
+        }
+    }
+
+    /// F-0006 boundary: a 6-element resolved tuple must NOT decode
+    /// (the 7th element MyTag is required).
+    #[test]
+    fn resolved_six_elements_is_rejected() {
+        let inner = make_tuple(vec![
+            atom_term("resolved"),
+            atom_term("node_val"),
+            atom_term("his_resolved_val"),
+            atom_term("his_known_val"),
+            atom_term("unused"),
+            Term::Nil, // names_ext
+                       // MyTag missing
+        ]);
+        assert!(
+            decode_global_phase(&inner).is_none(),
+            "6-element resolved should not decode"
+        );
     }
 }

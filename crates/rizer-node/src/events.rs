@@ -152,7 +152,7 @@ pub enum NodeEvent {
     /// A `global` protocol message arrived from a peer.
     GlobalProtocol {
         /// The phase of the global handshake.
-        phase: GlobalPhase,
+        phase: Box<GlobalPhase>,
         /// The peer that sent it.
         from: NodeName,
     },
