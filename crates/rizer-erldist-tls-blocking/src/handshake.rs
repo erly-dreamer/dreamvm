@@ -424,9 +424,9 @@ impl TlsListener {
             .set_nonblocking(true)
             .map_err(|source| TlsDistBlockingError::Accept { source })?;
 
-        let tcp = loop {
+        let (tcp, peer_addr) = loop {
             match self.listener.accept() {
-                Ok((stream, _)) => break stream,
+                Ok(pair) => break pair,
                 Err(e) if is_timeout_error(&e) || e.kind() == std::io::ErrorKind::WouldBlock => {
                     if Instant::now() >= deadline {
                         self.listener.set_nonblocking(false).ok();
@@ -444,6 +444,16 @@ impl TlsListener {
         };
 
         self.listener.set_nonblocking(false).ok();
+
+        if self.options.check_ip {
+            let local_ip = self.local_addr().ip();
+            if !is_same_subnet(local_ip, peer_addr.ip()) {
+                return Err(TlsDistBlockingError::PeerOutsideLocalSubnet {
+                    peer: peer_addr.ip(),
+                });
+            }
+        }
+
         self.run_tls_accept(tcp)
     }
 
@@ -458,10 +468,20 @@ impl TlsListener {
     /// On a verifier panic or error, returns a typed error and the listener
     /// continues serving subsequent connections.
     pub fn accept(&mut self) -> Result<TlsDistConnection, TlsDistBlockingError> {
-        let (tcp, _peer_addr) = self
+        let (tcp, peer_addr) = self
             .listener
             .accept()
             .map_err(|source| TlsDistBlockingError::Accept { source })?;
+
+        if self.options.check_ip {
+            let local_ip = self.local_addr().ip();
+            if !is_same_subnet(local_ip, peer_addr.ip()) {
+                return Err(TlsDistBlockingError::PeerOutsideLocalSubnet {
+                    peer: peer_addr.ip(),
+                });
+            }
+        }
+
         self.run_tls_accept(tcp)
     }
 
@@ -711,4 +731,133 @@ fn set_tcp_timeouts(stream: &TlsStream, dur: Duration) -> Result<(), TlsDistBloc
         .map_err(|source| TlsDistBlockingError::Read { source })?;
     tcp.set_write_timeout(Some(dur))
         .map_err(|source| TlsDistBlockingError::Write { source })
+}
+
+/// Check whether `local` and `peer` are in the same subnet.
+///
+/// Exposed for unit testing.
+///
+/// Uses a /24 prefix for IPv4 and a /64 prefix for IPv6 as an approximation
+/// of OTP's `check_ip/1` (`inet_tls_dist.erl:713-735`), which uses
+/// `inet:getifaddrs/0` to obtain the exact netmask for the listening interface.
+///
+/// **Approximation.** The exact netmask is not queried (that would require the
+/// `if-addrs` crate, which is not currently a workspace dependency). /24 and
+/// /64 cover the common case; see `TlsAcceptOptions::check_ip` for the full
+/// caveat. Loopback addresses (127.x.x.x, ::1) are always considered in the
+/// same subnet as any other loopback address, matching typical development
+/// setups where both ends are on 127.0.0.1.
+pub(crate) fn is_same_subnet(local: std::net::IpAddr, peer: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+
+    match (local, peer) {
+        (IpAddr::V4(l), IpAddr::V4(p)) => {
+            // Loopback: both 127.x.x.x addresses are in the same /8 block.
+            if l.is_loopback() && p.is_loopback() {
+                return true;
+            }
+            // /24 prefix comparison: first three octets must match.
+            let l = l.octets();
+            let p = p.octets();
+            l[0] == p[0] && l[1] == p[1] && l[2] == p[2]
+        }
+        (IpAddr::V6(l), IpAddr::V6(p)) => {
+            // Loopback: ::1 on both sides.
+            if l.is_loopback() && p.is_loopback() {
+                return true;
+            }
+            // /64 prefix comparison: first four u16 segments must match.
+            let l = l.segments();
+            let p = p.segments();
+            l[0] == p[0] && l[1] == p[1] && l[2] == p[2] && l[3] == p[3]
+        }
+        // Mixed IPv4/IPv6: treat as different subnets.
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests for is_same_subnet
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::is_same_subnet;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    fn v4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
+        IpAddr::V4(Ipv4Addr::new(a, b, c, d))
+    }
+
+    fn v6(segments: [u16; 8]) -> IpAddr {
+        IpAddr::V6(Ipv6Addr::new(
+            segments[0],
+            segments[1],
+            segments[2],
+            segments[3],
+            segments[4],
+            segments[5],
+            segments[6],
+            segments[7],
+        ))
+    }
+
+    #[test]
+    fn same_subnet_loopback_ipv4() {
+        // Both loopback: same subnet.
+        assert!(is_same_subnet(v4(127, 0, 0, 1), v4(127, 0, 0, 1)));
+        assert!(is_same_subnet(v4(127, 0, 0, 1), v4(127, 0, 0, 2)));
+        assert!(is_same_subnet(v4(127, 1, 2, 3), v4(127, 4, 5, 6)));
+    }
+
+    #[test]
+    fn same_subnet_loopback_ipv6() {
+        let lo = IpAddr::V6(Ipv6Addr::LOCALHOST);
+        assert!(is_same_subnet(lo, lo));
+    }
+
+    #[test]
+    fn same_subnet_ipv4_same_24() {
+        assert!(is_same_subnet(v4(192, 168, 1, 10), v4(192, 168, 1, 20)));
+        assert!(is_same_subnet(v4(10, 0, 0, 1), v4(10, 0, 0, 254)));
+    }
+
+    #[test]
+    fn different_subnet_ipv4_third_octet_differs() {
+        assert!(!is_same_subnet(v4(192, 168, 1, 1), v4(192, 168, 2, 1)));
+        assert!(!is_same_subnet(v4(10, 0, 1, 1), v4(10, 0, 2, 1)));
+    }
+
+    #[test]
+    fn different_subnet_ipv4_second_octet_differs() {
+        assert!(!is_same_subnet(v4(10, 1, 0, 1), v4(10, 2, 0, 1)));
+    }
+
+    #[test]
+    fn different_subnet_ipv4_loopback_vs_non_loopback() {
+        assert!(!is_same_subnet(v4(127, 0, 0, 1), v4(192, 168, 1, 1)));
+    }
+
+    #[test]
+    fn same_subnet_ipv6_same_64() {
+        // Same /64 prefix (first 4 segments identical).
+        let a = v6([0x2001, 0xdb8, 0x1, 0x2, 0, 0, 0, 1]);
+        let b = v6([0x2001, 0xdb8, 0x1, 0x2, 0xffff, 0xffff, 0xffff, 0xffff]);
+        assert!(is_same_subnet(a, b));
+    }
+
+    #[test]
+    fn different_subnet_ipv6_64_differs() {
+        let a = v6([0x2001, 0xdb8, 0x1, 0x2, 0, 0, 0, 1]);
+        let b = v6([0x2001, 0xdb8, 0x1, 0x3, 0, 0, 0, 1]);
+        assert!(!is_same_subnet(a, b));
+    }
+
+    #[test]
+    fn different_subnet_mixed_v4_v6() {
+        let v4_addr = v4(127, 0, 0, 1);
+        let v6_addr = IpAddr::V6(Ipv6Addr::LOCALHOST);
+        assert!(!is_same_subnet(v4_addr, v6_addr));
+        assert!(!is_same_subnet(v6_addr, v4_addr));
+    }
 }

@@ -301,6 +301,23 @@ pub struct TlsAcceptOptions {
     pub tick: TickConfig,
     /// TLS server configuration.
     pub tls: TlsServerConfig,
+    /// Reject inbound connections whose peer IP is outside the listener's
+    /// local subnet.
+    ///
+    /// Mirrors OTP's `application:get_env(kernel, check_ip)` / `check_ip/1`
+    /// in `inet_tls_dist.erl:713-735`. When `true`, the listener compares the
+    /// peer's IP against the local interface's network using a /24 prefix for
+    /// IPv4 and a /64 prefix for IPv6.
+    ///
+    /// **Approximation note.** OTP uses `inet:getifaddrs/0` to obtain the
+    /// exact netmask for the listening interface and applies it as a bitwise
+    /// mask. This implementation uses a fixed /24 (IPv4) or /64 (IPv6) prefix
+    /// as an approximation. Adding `if-addrs` for full netmask resolution is
+    /// deferred; the approximation is sufficient for the common case of class-C
+    /// subnets. Operators on non-standard subnets should note the difference.
+    ///
+    /// Default: `false` (matching OTP's default when `check_ip` env var is unset).
+    pub check_ip: bool,
 }
 
 // ---------------------------------------------------------------------------

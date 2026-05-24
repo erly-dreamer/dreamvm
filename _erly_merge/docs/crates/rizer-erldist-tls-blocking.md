@@ -258,6 +258,7 @@ pub struct TlsAcceptOptions {
     pub accept_timeout: Duration,         // default 30 s
     pub tick: TickConfig,                 // re-exported from rizer-erldist-blocking
     pub tls: TlsServerConfig,
+    pub check_ip: bool,                   // default false; see below
 }
 
 pub enum TlsServerMode {
@@ -331,6 +332,28 @@ sibling's acceptor; the dist-handshake driver is shared via
 `rizer-erldist::Handshake::accept`, and the TLS-specific
 machinery (server config, client cert verification hook) is
 small and isolated.
+
+#### check_ip -- opt-in subnet filter
+
+When `TlsAcceptOptions::check_ip = true`, `TlsListener::accept`
+and `accept_with_timeout` reject inbound connections whose peer
+IP is outside the listener's local subnet, returning
+`TlsDistBlockingError::PeerOutsideLocalSubnet { peer }`.
+
+This mirrors OTP's `application:get_env(kernel, check_ip)` /
+`check_ip/1` in `inet_tls_dist.erl:713-735`. OTP uses
+`inet:getifaddrs/0` to obtain the exact netmask for the
+listening interface and applies it as a bitwise mask
+(`inet_tls_dist.erl:749-757` `mask/2`). This adapter uses a
+/24 prefix for IPv4 and a /64 prefix for IPv6 as an
+approximation. Adding `if-addrs` for full netmask resolution
+is deferred (engineering bounded: the crate is not yet in the
+workspace). Operators on non-/24 or non-/64 subnets should
+note the difference. Loopback addresses (127.x.x.x, ::1) are
+always considered same-subnet with each other.
+
+Default: `false`, matching OTP's default when the `check_ip`
+env var is absent.
 
 ### `TlsConnectOptions` and `TlsConfig`
 

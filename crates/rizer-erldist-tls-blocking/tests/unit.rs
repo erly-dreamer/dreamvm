@@ -171,6 +171,7 @@ fn accept_opts(tls: TlsServerConfig) -> TlsAcceptOptions {
         accept_timeout: Duration::from_secs(10),
         tick: Default::default(),
         tls,
+        check_ip: false,
     }
 }
 
@@ -1292,6 +1293,7 @@ fn server_config_with_ocsp_staple_builds_rustls_config() {
         accept_timeout: Duration::from_secs(5),
         tick: Default::default(),
         tls: cfg,
+        check_ip: false,
     };
     let _listener = TlsListener::bind(addr, id, COOKIE.to_owned(), opts)
         .expect("TlsListener::bind with OCSP staple should succeed");
@@ -1631,6 +1633,7 @@ fn send_blocking_timeout_when_peer_never_reads() {
         accept_timeout: Duration::from_secs(10),
         tick: TickConfig::default(),
         tls: insecure_server_config(&certs),
+        check_ip: false,
     };
 
     let mut listener = TlsListener::bind(addr, acceptor_id, COOKIE.to_owned(), server_opts)
@@ -1734,6 +1737,75 @@ fn graceful_close_drains_peer_close_notify_and_completes() {
     assert!(
         elapsed < Duration::from_millis(400),
         "graceful close took too long ({elapsed:?}); drain loop may be blocking"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// check_ip subnet filter
+// ---------------------------------------------------------------------------
+
+/// When `check_ip = true` and the connecting peer is on the same subnet as
+/// the listener (loopback to loopback), the accept succeeds.
+///
+/// The subnet-membership logic is tested exhaustively in the unit tests inside
+/// `src/handshake.rs`. This integration test confirms the option wires through
+/// the `accept` path correctly.
+#[test]
+fn check_ip_true_allows_same_subnet_loopback_peer() {
+    let certs = generate_test_certs();
+    let port = free_port();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+
+    let acceptor_id = acceptor_identity("server@127.0.0.1");
+    let opts = TlsAcceptOptions {
+        accept_timeout: Duration::from_secs(10),
+        tick: Default::default(),
+        tls: insecure_server_config(&certs),
+        check_ip: true, // enabled; both sides are loopback
+    };
+
+    let mut listener =
+        TlsListener::bind(addr, acceptor_id, COOKIE.to_owned(), opts).expect("TlsListener::bind");
+    let server_handle = thread::spawn(move || listener.accept());
+
+    let (local_id, _) = local_identity("client@127.0.0.1");
+    let peer = NodeName::parse("server@127.0.0.1").expect("valid node name");
+    let connect_opts = rizer_erldist_tls_blocking::TlsConnectOptions {
+        epmd: Default::default(),
+        connect_timeout: Duration::from_secs(10),
+        address_family: rizer_erldist_tls_blocking::AddressFamily::V4,
+        address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        tick: Default::default(),
+        tls: insecure_tls_config(),
+    };
+
+    let client_result = connect_at(addr, &local_id, &peer, COOKIE, &connect_opts);
+    let server_result = server_handle.join().expect("accept thread panicked");
+
+    assert!(
+        client_result.is_ok(),
+        "check_ip=true with loopback peer: client connect should succeed, got: {client_result:?}"
+    );
+    assert!(
+        server_result.is_ok(),
+        "check_ip=true with loopback peer: server accept should succeed, got: {server_result:?}"
+    );
+}
+
+/// `TlsDistBlockingError::PeerOutsideLocalSubnet` is constructable and
+/// formats correctly.
+#[test]
+fn error_display_peer_outside_local_subnet() {
+    let peer: IpAddr = "10.0.1.5".parse().unwrap();
+    let err = TlsDistBlockingError::PeerOutsideLocalSubnet { peer };
+    let s = err.to_string();
+    assert!(
+        s.contains("10.0.1.5"),
+        "Display must include peer IP; got: {s:?}"
+    );
+    assert!(
+        s.contains("check_ip"),
+        "Display must mention check_ip; got: {s:?}"
     );
 }
 

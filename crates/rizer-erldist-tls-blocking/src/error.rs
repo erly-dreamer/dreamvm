@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
 pub use rizer_erldist::{DFlag, DistError};
@@ -267,6 +267,14 @@ pub enum TlsDistBlockingError {
     HealthCheckMismatch,
     /// Attempted to use a `TlsDistConnection` that has already been closed.
     Closed,
+    /// The peer's IP address is outside the listener's local subnet.
+    ///
+    /// Only produced when [`crate::TlsAcceptOptions::check_ip`] is `true`.
+    /// Mirrors OTP's `check_ip/1` in `inet_tls_dist.erl:713-735`.
+    PeerOutsideLocalSubnet {
+        /// The peer IP that was rejected.
+        peer: IpAddr,
+    },
 }
 
 impl fmt::Display for TlsDistBlockingError {
@@ -352,6 +360,12 @@ impl fmt::Display for TlsDistBlockingError {
                 write!(f, "health check reply did not match expected shape")
             }
             Self::Closed => write!(f, "connection is already closed"),
+            Self::PeerOutsideLocalSubnet { peer } => {
+                write!(
+                    f,
+                    "peer IP {peer} is outside the listener's local subnet (check_ip)"
+                )
+            }
         }
     }
 }

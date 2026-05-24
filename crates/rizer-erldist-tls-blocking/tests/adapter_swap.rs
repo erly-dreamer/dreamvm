@@ -150,6 +150,7 @@ fn build_tls_pair(
         accept_timeout: Duration::from_secs(10),
         tick: Default::default(),
         tls: server_config,
+        check_ip: false,
     };
 
     let mut listener = TlsListener::bind(addr, acceptor_id, COOKIE.to_owned(), accept_opts)
