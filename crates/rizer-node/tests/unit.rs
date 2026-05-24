@@ -41,6 +41,7 @@
 //!   - `kill` to trap_exit=false propagates as `killed` to linked process [F-0002]
 //!   - `normal` exit from link to non-trapping process is ignored [F-0003]
 //!   - explicit `exit(Pid, normal)` kills a non-trapping process [F-0003 regression guard]
+//! - `NodeError::DispatchFailed` preserves typed `PeerConnError` source chain.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -1790,4 +1791,49 @@ fn explicit_exit_normal_kills_non_trapping_process() {
     );
 
     node.shutdown().unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// NodeError::DispatchFailed source chain (F-0001 fix)
+// ---------------------------------------------------------------------------
+
+/// `NodeError::DispatchFailed` carries a typed `PeerConnError` rather than a
+/// stringified message, so callers can recover the underlying error via the
+/// `std::error::Error::source()` chain.
+///
+/// This test constructs the error directly (the production path requires a
+/// live dist peer that fails to accept a send, which is exercised by the
+/// real-OTP tests) and asserts:
+/// 1. `source()` returns a `Some(&dyn Error)` whose `to_string()` matches the
+///    inner `PeerConnError`'s display.
+/// 2. The `DispatchFailed` display still carries the inner error's message
+///    (regression guard: the thiserror `{reason}` format is intact).
+#[test]
+fn dispatch_failed_preserves_typed_peer_conn_error_source_chain() {
+    use rizer_erldist_blocking::DistBlockingError;
+    use rizer_node::{NodeError, PeerConnError};
+    use std::error::Error as StdError;
+
+    // Construct the typed error directly.
+    let inner = PeerConnError::Plain(DistBlockingError::Closed);
+    let inner_display = inner.to_string();
+
+    let err = NodeError::DispatchFailed { reason: inner };
+
+    // `Error::source()` must return the `PeerConnError`.
+    let source = err
+        .source()
+        .expect("DispatchFailed must have a typed source");
+    assert_eq!(
+        source.to_string(),
+        inner_display,
+        "source chain should preserve the inner PeerConnError display"
+    );
+
+    // Display must still contain the inner message (not a blank string).
+    let display = err.to_string();
+    assert!(
+        display.contains(&inner_display),
+        "DispatchFailed display must include the inner error message; got: {display}"
+    );
 }

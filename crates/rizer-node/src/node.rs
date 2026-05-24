@@ -767,9 +767,7 @@ impl NodeCore {
                     entry
                         .connection
                         .send(msg)
-                        .map_err(|e| NodeError::DispatchFailed {
-                            reason: e.to_string(),
-                        })?;
+                        .map_err(|e| NodeError::DispatchFailed { reason: e })?;
                 }
                 Ok(())
             }
@@ -791,9 +789,7 @@ impl NodeCore {
                     entry
                         .connection
                         .send(msg)
-                        .map_err(|e| NodeError::DispatchFailed {
-                            reason: e.to_string(),
-                        })?;
+                        .map_err(|e| NodeError::DispatchFailed { reason: e })?;
                 }
                 Ok(())
             }
@@ -820,9 +816,7 @@ impl NodeCore {
                     entry
                         .connection
                         .send(msg)
-                        .map_err(|e| NodeError::DispatchFailed {
-                            reason: e.to_string(),
-                        })?;
+                        .map_err(|e| NodeError::DispatchFailed { reason: e })?;
                 }
                 // Record symmetrically even if peer is absent so we track intent.
                 self.link_registry.add(from, to_pid);
@@ -882,9 +876,7 @@ impl NodeCore {
                     entry
                         .connection
                         .send(msg)
-                        .map_err(|e| NodeError::DispatchFailed {
-                            reason: e.to_string(),
-                        })?;
+                        .map_err(|e| NodeError::DispatchFailed { reason: e })?;
                 }
                 // Local pids: record only, no dist message needed.
             }
@@ -928,9 +920,7 @@ impl NodeCore {
             entry
                 .connection
                 .send(msg)
-                .map_err(|e| NodeError::DispatchFailed {
-                    reason: e.to_string(),
-                })?;
+                .map_err(|e| NodeError::DispatchFailed { reason: e })?;
         }
         Ok(())
     }

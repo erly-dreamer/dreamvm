@@ -1,6 +1,8 @@
 use rizer_symbols::{Atom, NodeName, Pid};
 use thiserror::Error;
 
+use crate::conn::PeerConnError;
+
 /// Errors returned by [`crate::node::Node`] operations.
 #[derive(Debug, Error)]
 pub enum NodeError {
@@ -68,10 +70,15 @@ pub enum NodeError {
     },
 
     /// A message or spawn-reply could not be dispatched.
+    ///
+    /// The typed [`PeerConnError`] source is preserved so callers can
+    /// downcast via [`Error::source`] to recover the underlying plaintext
+    /// or TLS error rather than reading a stringified summary.
     #[error("dispatch failed: {reason}")]
     DispatchFailed {
-        /// Description of the failure.
-        reason: String,
+        /// The underlying connection error.
+        #[source]
+        reason: PeerConnError,
     },
 
     /// Dist handshake failed.
