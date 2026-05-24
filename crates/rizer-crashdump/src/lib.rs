@@ -35,9 +35,10 @@ pub use types::{
     AllocatorInfo, AtomTable, BinaryData, CrashDump, CrashDumpHeader, DirtyRunQueue,
     DirtySchedulerInfo, DirtySchedulerType, DistributionSummary, EtsTableEntry, EtsTableSummary,
     FunEntry, HeapEntry, LiteralArea, LoadedModuleEntry, LoadedModulesSummary, MapData, MemoryInfo,
-    MfaArgs, MfaArgsKind, MonitorTarget, ParseWarning, PersistentTermEntry, PortEntry, PortState,
-    PortSummary, ProcessDictionary, ProcessEntry, ProcessHeap, ProcessMessages, ProcessStack,
-    ProcessState, ProcessSummary, SchedulerInfo, StackFrame, TermValue, TimerEntry, WarningTag,
+    MfaArgs, MfaArgsKind, MonitorTarget, ParseWarning, PersistentTermEntry, PortEntry, PortFlag,
+    PortState, PortSummary, ProcessDictionary, ProcessEntry, ProcessHeap, ProcessMessages,
+    ProcessStack, ProcessState, ProcessSummary, SchedulerInfo, StackFrame, TermValue, TimerEntry,
+    WarningTag,
 };
 
 use std::str::FromStr;

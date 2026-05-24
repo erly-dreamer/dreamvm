@@ -1,9 +1,11 @@
 //! Parser for `=port:Id` sections.
 
+use std::str::FromStr;
+
 use rizer_symbols::Atom;
 
 use super::pid_port::{parse_pid, parse_pid_list_space_separated, parse_port};
-use crate::types::{ParseWarning, PortEntry, PortState, PortSummary, WarningTag};
+use crate::types::{ParseWarning, PortEntry, PortFlag, PortState, PortSummary, WarningTag};
 
 /// Build a `PortSummary` from the section list.
 ///
@@ -49,10 +51,19 @@ fn parse_port_body<'a>(
     body: &'a str,
     local_node: &Atom,
 ) -> PortEntry<'a> {
-    let mut state = PortState::Other(String::new());
+    let mut state = PortState::default();
     let mut connected_pid: Option<rizer_symbols::Pid> = None;
     let mut driver: &'a str = "";
     let mut links: Vec<rizer_symbols::Pid> = Vec::new();
+    let mut task_flags: Option<&'a str> = None;
+    let mut slot: Option<u64> = None;
+    let mut monitors: Vec<rizer_symbols::Pid> = Vec::new();
+    let mut suspended: Vec<rizer_symbols::Pid> = Vec::new();
+    let mut registered_name: Option<rizer_symbols::Atom> = None;
+    let mut input_bytes: Option<u64> = None;
+    let mut output_bytes: Option<u64> = None;
+    let mut queue_bytes: Option<u64> = None;
+    let mut port_data: Option<&'a str> = None;
 
     // Walk raw lines to keep borrowed slices tied to `body`'s lifetime.
     let mut remaining = body;
@@ -85,6 +96,33 @@ fn parse_port_body<'a>(
                 // carries a space-separated list of pids.
                 links = parse_pid_list_space_separated(val.trim_end(), local_node);
             }
+            "Task Flags" => {
+                task_flags = Some(val.trim_end());
+            }
+            "Slot" => {
+                slot = val.trim_end().parse::<u64>().ok();
+            }
+            "Monitors" => {
+                monitors = parse_pid_list_space_separated(val.trim_end(), local_node);
+            }
+            "Suspended" => {
+                suspended = parse_pid_list_space_separated(val.trim_end(), local_node);
+            }
+            "Registered as" => {
+                registered_name = Atom::from_str(val.trim_end()).ok();
+            }
+            "Input" => {
+                input_bytes = val.trim_end().parse::<u64>().ok();
+            }
+            "Output" => {
+                output_bytes = val.trim_end().parse::<u64>().ok();
+            }
+            "Queue" => {
+                queue_bytes = val.trim_end().parse::<u64>().ok();
+            }
+            "Port Data" => {
+                port_data = Some(val.trim_end());
+            }
             _ => {
                 // Capture driver name from "Port controls <desc>:" pattern.
                 if key.starts_with("Port controls ") {
@@ -100,21 +138,85 @@ fn parse_port_body<'a>(
         connected_pid,
         driver,
         links,
+        task_flags,
+        slot,
+        monitors,
+        suspended,
+        registered_name,
+        input_bytes,
+        output_bytes,
+        queue_bytes,
+        port_data,
     }
 }
 
+/// Parse the `State:` line of a `=port` section into a [`PortState`].
+///
+/// OTP's `dump_port_state` (`erts/emulator/beam/io.c:5046-5088`) emits flag
+/// names in UPPER_CASE delimited by `|`. The no-flags sentinel is `0x0`.
+/// Unrecognised tokens (new OTP flags, raw hex) are preserved in `raw`.
 fn parse_port_state(s: &str) -> PortState {
-    match s.trim() {
-        "CONNECTED" | "Connected" => PortState::Connected,
-        "CLOSING" | "Closing" => PortState::Closing,
-        other => PortState::Other(other.to_string()),
+    use std::collections::BTreeSet;
+    let s = s.trim();
+    let mut flags: BTreeSet<PortFlag> = BTreeSet::new();
+    let mut all_known = true;
+
+    for token in s.split('|') {
+        let token = token.trim();
+        match token {
+            "CONNECTED" => {
+                flags.insert(PortFlag::Connected);
+            }
+            "EXITING" => {
+                flags.insert(PortFlag::Exiting);
+            }
+            "DISTR" => {
+                flags.insert(PortFlag::Distribution);
+            }
+            "BINARY_IO" => {
+                flags.insert(PortFlag::BinaryIo);
+            }
+            "SOFT_EOF" => {
+                flags.insert(PortFlag::SoftEof);
+            }
+            "CLOSING" => {
+                flags.insert(PortFlag::Closing);
+            }
+            "SEND_CLOSED" => {
+                flags.insert(PortFlag::SendClosed);
+            }
+            "LINEBUF_IO" => {
+                flags.insert(PortFlag::LinebufIo);
+            }
+            "FREE" => {
+                flags.insert(PortFlag::Free);
+            }
+            "INITIALIZING" => {
+                flags.insert(PortFlag::Initializing);
+            }
+            "PORT_LOCK" => {
+                flags.insert(PortFlag::PortSpecificLock);
+            }
+            "INVALID" => {
+                flags.insert(PortFlag::Invalid);
+            }
+            "HALT" => {
+                flags.insert(PortFlag::Halt);
+            }
+            _ => {
+                all_known = false;
+            }
+        }
     }
+
+    let raw = if all_known { None } else { Some(s.to_string()) };
+
+    PortState { flags, raw }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::PortState;
-    use crate::from_bytes;
+    use crate::{PortFlag, PortState, from_bytes};
 
     fn port_dump_with_links() -> Vec<u8> {
         b"=erl_crash_dump:0.5\n\
@@ -142,7 +244,11 @@ mod tests {
         let cd = from_bytes(&dump).expect("port dump with links should parse");
         assert_eq!(cd.ports.ports.len(), 1);
         let port = &cd.ports.ports[0];
-        assert_eq!(port.state, PortState::Connected);
+        assert!(
+            port.state.flags.contains(&PortFlag::Connected),
+            "expected Connected flag, got {:?}",
+            port.state
+        );
         assert_eq!(
             port.links.len(),
             2,
@@ -170,5 +276,50 @@ mod tests {
                      =end\n";
         let cd = from_bytes(dump).expect("port dump should parse");
         assert_eq!(cd.ports.ports[0].links.len(), 0);
+    }
+
+    // --- parse_port_state unit tests ---
+
+    fn make_port_state(state_line: &str) -> PortState {
+        super::parse_port_state(state_line)
+    }
+
+    #[test]
+    fn port_state_connected_single_flag() {
+        let s = make_port_state("CONNECTED");
+        assert_eq!(s.flags, [PortFlag::Connected].into_iter().collect());
+        assert_eq!(s.raw, None);
+    }
+
+    #[test]
+    fn port_state_connected_and_binary_io() {
+        let s = make_port_state("CONNECTED|BINARY_IO");
+        assert!(s.flags.contains(&PortFlag::Connected));
+        assert!(s.flags.contains(&PortFlag::BinaryIo));
+        assert_eq!(s.flags.len(), 2);
+        assert_eq!(s.raw, None);
+    }
+
+    #[test]
+    fn port_state_exiting_single_flag() {
+        let s = make_port_state("EXITING");
+        assert_eq!(s.flags, [PortFlag::Exiting].into_iter().collect());
+        assert_eq!(s.raw, None);
+    }
+
+    #[test]
+    fn port_state_no_flags_sentinel() {
+        let s = make_port_state("0x0");
+        assert!(s.flags.is_empty());
+        assert_eq!(s.raw, Some("0x0".to_string()));
+    }
+
+    #[test]
+    fn port_state_unknown_bit_preserves_original() {
+        let s = make_port_state("CONNECTED|0x40000000");
+        // Known flags still populated.
+        assert!(s.flags.contains(&PortFlag::Connected));
+        // Original verbatim input is preserved.
+        assert_eq!(s.raw, Some("CONNECTED|0x40000000".to_string()));
     }
 }

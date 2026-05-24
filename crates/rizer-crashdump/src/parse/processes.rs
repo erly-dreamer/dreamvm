@@ -146,7 +146,7 @@ fn parse_process_state(s: &str) -> ProcessState {
     let s = s.split('\n').next().unwrap_or(s).trim();
     match s {
         "Running" => ProcessState::Running,
-        "Runnable" => ProcessState::Runnable,
+        "Scheduled" => ProcessState::Scheduled,
         "Waiting" => ProcessState::Waiting,
         "Suspended" => ProcessState::Suspended,
         "Garbing" => ProcessState::Garbing,

@@ -709,7 +709,7 @@ pub struct PortSummary<'a> {
 pub struct PortEntry<'a> {
     /// Port identifier.
     pub port: rizer_symbols::Port,
-    /// Port state.
+    /// Port state flags.
     pub state: PortState,
     /// Pid connected to this port, when present.
     pub connected_pid: Option<rizer_symbols::Pid>,
@@ -717,6 +717,24 @@ pub struct PortEntry<'a> {
     pub driver: &'a str,
     /// Pids linked to this port.
     pub links: Vec<rizer_symbols::Pid>,
+    /// Hex-formatted task flag bitmask, verbatim from the `Task Flags:` line.
+    pub task_flags: Option<&'a str>,
+    /// Scheduler slot the port is assigned to (from `Slot:`).
+    pub slot: Option<u64>,
+    /// Monitor pids (space-separated; same shape as `links`).
+    pub monitors: Vec<rizer_symbols::Pid>,
+    /// Suspended pids (space-separated).
+    pub suspended: Vec<rizer_symbols::Pid>,
+    /// Registered name if the port has one (from `Registered as:`).
+    pub registered_name: Option<rizer_symbols::Atom>,
+    /// Bytes received from the port (from `Input:`).
+    pub input_bytes: Option<u64>,
+    /// Bytes sent to the port (from `Output:`).
+    pub output_bytes: Option<u64>,
+    /// Queued bytes pending send (from `Queue:`).
+    pub queue_bytes: Option<u64>,
+    /// Port-specific data verbatim (from `Port Data:`).
+    pub port_data: Option<&'a str>,
 }
 
 /// Summary of all ETS table sections (`=ets:Pid`).
@@ -822,8 +840,10 @@ pub struct MemoryInfo {
 pub enum ProcessState {
     /// Process is currently executing on a scheduler.
     Running,
-    /// Process is ready to run but not yet scheduled.
-    Runnable,
+    /// Process is ready to run but not yet executing. OTP's internal name for
+    /// this state is `am_runnable`; the crash dumper writes it as `Scheduled`
+    /// (per `erts/emulator/beam/erl_process_dump.c::dump_process_state`).
+    Scheduled,
     /// Process is waiting in a receive or timer.
     Waiting,
     /// Process has been suspended via `erlang:suspend_process/1`.
@@ -836,16 +856,54 @@ pub enum ProcessState {
     Other(String),
 }
 
-/// Port state from the "State:" line of a `=port` section.
+/// One of the 13 named flag bits OTP's `dump_port_state`
+/// (`erts/emulator/beam/io.c:5046-5088`) may emit for a port.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PortState {
-    /// Port is open and connected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PortFlag {
+    /// `CONNECTED` — port has an owner process.
     Connected,
-    /// Port is in the process of closing.
+    /// `EXITING` — port is shutting down.
+    Exiting,
+    /// `DISTR` — port is a distribution channel.
+    Distribution,
+    /// `BINARY_IO` — port uses binary I/O mode.
+    BinaryIo,
+    /// `SOFT_EOF` — port signals EOF softly.
+    SoftEof,
+    /// `CLOSING` — port close is in progress.
     Closing,
-    /// Verbatim string for states the parser does not classify.
-    Other(String),
+    /// `SEND_CLOSED` — send side has been closed.
+    SendClosed,
+    /// `LINEBUF_IO` — port uses line-buffered I/O.
+    LinebufIo,
+    /// `FREE` — port slot is free.
+    Free,
+    /// `INITIALIZING` — port is being initialised.
+    Initializing,
+    /// `PORT_LOCK` — port has an associated lock.
+    PortSpecificLock,
+    /// `INVALID` — port descriptor is invalid.
+    Invalid,
+    /// `HALT` — system halt is in progress.
+    Halt,
+}
+
+/// Port state from the `State:` line of a `=port` section.
+///
+/// OTP's `dump_port_state` emits up to 13 named flag tokens delimited by `|`
+/// (e.g. `CONNECTED|BINARY_IO`), the no-flags sentinel `0x0`, or a raw hex
+/// value for unrecognised bits. All well-known tokens map to [`PortFlag`]
+/// members in `flags`; anything unrecognised is preserved verbatim in `raw`.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PortState {
+    /// The set of well-known flags present on this port.
+    pub flags: std::collections::BTreeSet<PortFlag>,
+    /// Verbatim original value when OTP emits the no-flags `0x0` sentinel or
+    /// any unrecognised bit token. `None` when every token was a well-known
+    /// flag name.
+    pub raw: Option<String>,
 }
 
 /// Module:function/args triple as parsed from "Spawned as:" lines.

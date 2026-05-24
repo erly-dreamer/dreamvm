@@ -693,9 +693,62 @@ fn port_parses() {
     let cd = from_bytes(dump).expect("port dump should parse");
     assert_eq!(cd.ports.ports.len(), 1);
     let port = &cd.ports.ports[0];
-    use rizer_crashdump::PortState;
-    assert_eq!(port.state, PortState::Connected);
+    use rizer_crashdump::PortFlag;
+    assert!(
+        port.state.flags.contains(&PortFlag::Connected),
+        "expected Connected flag, got {:?}",
+        port.state
+    );
     assert!(port.connected_pid.is_some());
+}
+
+#[test]
+fn port_typed_fields_parse() {
+    let dump = b"=erl_crash_dump:0.5\n\
+                 Mon Jan  1 00:00:00 2025\n\
+                 Slogan: test\n\
+                 System version: Erlang/OTP 28\n\
+                 Atoms: 3\n\
+                 Calling Thread: scheduler:1\n\
+                 =no_distribution\n\
+                 =port:#Port<0.7>\n\
+                 State: CONNECTED\n\
+                 Connected: <0.0.0>\n\
+                 Links: \n\
+                 Task Flags: 0x42\n\
+                 Slot: 3\n\
+                 Monitors: <0.20.0> <0.21.0>\n\
+                 Suspended: <0.30.0>\n\
+                 Registered as: my_port\n\
+                 Input: 1024\n\
+                 Output: 2048\n\
+                 Queue: 0\n\
+                 Port Data: some_term\n\
+                 Port controls forker process: forker\n\
+                 =atoms\n\
+                 nonode@nohost\n\
+                 erlang\n\
+                 my_port\n\
+                 =end\n";
+    let cd = from_bytes(dump).expect("port typed fields dump should parse");
+    assert_eq!(cd.ports.ports.len(), 1);
+    let port = &cd.ports.ports[0];
+    assert_eq!(port.task_flags, Some("0x42"), "task_flags");
+    assert_eq!(port.slot, Some(3), "slot");
+    assert_eq!(port.monitors.len(), 2, "monitors count");
+    assert_eq!(port.monitors[0].id(), 20, "monitors[0] pid id");
+    assert_eq!(port.monitors[1].id(), 21, "monitors[1] pid id");
+    assert_eq!(port.suspended.len(), 1, "suspended count");
+    assert_eq!(port.suspended[0].id(), 30, "suspended[0] pid id");
+    assert_eq!(
+        port.registered_name.as_ref().map(|a| a.as_str()),
+        Some("my_port"),
+        "registered_name"
+    );
+    assert_eq!(port.input_bytes, Some(1024), "input_bytes");
+    assert_eq!(port.output_bytes, Some(2048), "output_bytes");
+    assert_eq!(port.queue_bytes, Some(0), "queue_bytes");
+    assert_eq!(port.port_data, Some("some_term"), "port_data");
 }
 
 // ===========================================================================
@@ -796,6 +849,18 @@ fn process_state_running() {
     let dump = build_proc_dump("Running");
     let cd = from_bytes(&dump).expect("should parse");
     assert_eq!(cd.processes.processes[0].state, ProcessState::Running);
+}
+
+#[test]
+fn process_state_scheduled() {
+    use rizer_crashdump::ProcessState;
+    let dump = build_proc_dump("Scheduled");
+    let cd = from_bytes(&dump).expect("should parse");
+    assert_eq!(
+        cd.processes.processes[0].state,
+        ProcessState::Scheduled,
+        "OTP emits 'Scheduled' for am_runnable; must map to ProcessState::Scheduled"
+    );
 }
 
 #[test]
