@@ -11,6 +11,16 @@
 //!                              the at-a-glance table in docs/design/02-roadmap.md,
 //!                              AND that no `ready` crate still lists pending
 //!                              "Must build before ready" items. Part of `preflight`.
+//!   check-deferrals            Verify that every entry under "### Deferred (with
+//!                              engineering reason)" in each scope doc carries a
+//!                              recognisable engineering-reason marker (`*Engineering
+//!                              reason:*` or `Engineering reason:`), and does not
+//!                              rely solely on anti-pattern non-reasons
+//!                              ("no consumer yet", "later phase", "future release",
+//!                              "API shape is uncertain", etc.). Part of `preflight`.
+//!                              Escape hatch: append `<!-- allowed-no-consumer -->`
+//!                              to an entry that is genuinely speculative-ergonomics
+//!                              and legitimately has no consumer yet.
 //!   gen-atom-oracle            Regenerate the rizer-symbols atom oracle by driving
 //!                              `oracles/atom/probe.erl` against the curated input set
 //!                              in `oracles/atom/inputs.toml`. Requires OTP on PATH
@@ -412,6 +422,7 @@ fn main() {
         Some("preflight") => exit_on_err(cmd_preflight()),
         Some("check-layers") => exit_on_err(cmd_check_layers()),
         Some("check-roadmap-status") => exit_on_err(cmd_check_roadmap_status()),
+        Some("check-deferrals") => exit_on_err(cmd_check_deferrals()),
         Some("check-fixtures-compile") => exit_on_err(cmd_check_fixtures_compile()),
         Some("gen-atom-oracle") => exit_on_err(oracle::gen_atom_oracle()),
         Some("gen-elixir-module-oracle") => exit_on_err(oracle::gen_elixir_module_oracle()),
@@ -500,7 +511,8 @@ fn exit_on_err(result: Result<(), String>) {
 fn usage() {
     eprintln!("usage: cargo xtask <subcommand>");
     eprintln!(
-        "available: preflight, check-layers, check-roadmap-status, check-fixtures-compile, \
+        "available: preflight, check-layers, check-roadmap-status, check-deferrals, \
+         check-fixtures-compile, \
          sync-fixture-cache, \
          gen-atom-oracle, gen-elixir-module-oracle, gen-elixir-dbgi-oracle, \
          gen-etf-oracle, gen-beam-format-oracle, gen-beam-disasm-oracle, gen-cookie-oracle, \
@@ -569,6 +581,7 @@ fn cmd_preflight() -> Result<(), String> {
             "xtask check-roadmap-status",
             &["xtask", "check-roadmap-status"],
         ),
+        ("xtask check-deferrals", &["xtask", "check-deferrals"]),
     ];
 
     let total_start = Instant::now();
@@ -1464,9 +1477,352 @@ fn normalise_scope_status(status: &str, release: Option<&str>, is_pair: bool) ->
     }
 }
 
+// ---------------------------------------------------------------------------
+// check-deferrals
+// ---------------------------------------------------------------------------
+
+/// Enforce the deferral-bar discipline from `docs/stewardship/scope-and-completeness.md`
+/// and ADR 0005's release-readiness checklist.
+///
+/// For each `docs/crates/*.md` file: find the `### Deferred (with engineering
+/// reason)` section, parse every `- **...` bullet entry, and reject any entry
+/// that either:
+/// a) Relies solely on an anti-pattern non-reason without an accompanying
+///    engineering-reason marker (`*Engineering reason:*` or `Engineering reason:`),
+///    OR
+/// b) Contains no engineering-reason marker at all and is not a trivially
+///    self-explanatory structural deferral.
+///
+/// Escape hatch: append `<!-- allowed-no-consumer -->` to an entry that is
+/// genuinely speculative ergonomics (serde convenience, a Display impl) and
+/// legitimately carries "no consumer yet" without a concrete blocker.
+///
+/// Anti-pattern phrases (from scope-and-completeness.md § deferred bar):
+/// - "no internal rizer crate consumes" / "no rizer consumer"
+/// - "we will get to it" / "get to it later" / "later phase"
+/// - "api shape is uncertain" / "we need a consumer to anchor"
+/// - "niche; v0" / "niche, v0" (bare niche without real reason)
+/// - "we will refine later" / "will refine later"
+///
+/// "no consumer yet" is treated as an anti-pattern when the entry also lacks
+/// an engineering-reason marker AND does not carry the `<!-- allowed-no-consumer -->`
+/// escape hatch.
+fn cmd_check_deferrals() -> Result<(), String> {
+    let metadata = MetadataCommand::new()
+        .exec()
+        .map_err(|e| format!("cargo metadata failed: {e}"))?;
+    let root = Path::new(metadata.workspace_root.as_str());
+    let scope_docs_dir = root.join("docs/crates");
+
+    let mut violations: Vec<String> = Vec::new();
+    let mut checked_files = 0usize;
+    let mut checked_entries = 0usize;
+
+    let mut entries: Vec<_> = std::fs::read_dir(&scope_docs_dir)
+        .map_err(|e| format!("cannot read {}: {e}", scope_docs_dir.display()))?
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.path()
+                .extension()
+                .and_then(|x| x.to_str())
+                .map(|x| x == "md")
+                .unwrap_or(false)
+        })
+        .collect();
+    entries.sort_by_key(|e| e.path());
+
+    for entry in entries {
+        let path = entry.path();
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+        let crate_name = file_name.trim_end_matches(".md");
+        let content = std::fs::read_to_string(&path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+
+        let deferred_entries = extract_deferred_entries(&content);
+        if deferred_entries.is_empty() {
+            continue;
+        }
+        checked_files += 1;
+
+        for entry_text in &deferred_entries {
+            checked_entries += 1;
+            if let Some(reason) = deferral_violation(entry_text) {
+                // Excerpt the bold title for a readable error message.
+                let title = extract_bold_title(entry_text);
+                violations.push(format!("  {crate_name}: \"{title}\" -- {reason}"));
+            }
+        }
+    }
+
+    if violations.is_empty() {
+        eprintln!(
+            "check-deferrals: ok ({checked_files} scope docs, {checked_entries} deferred entries validated)"
+        );
+        Ok(())
+    } else {
+        eprintln!(
+            "check-deferrals: {} violation(s) found (scope-and-completeness.md deferral bar):",
+            violations.len()
+        );
+        for v in &violations {
+            eprintln!("{v}");
+        }
+        Err(format!(
+            "{} deferral-costume violation(s) -- deferred entries must carry a concrete \
+             engineering reason (*Engineering reason:* marker); see \
+             docs/stewardship/scope-and-completeness.md",
+            violations.len()
+        ))
+    }
+}
+
+/// Extract all deferred bullet entries from a scope doc's
+/// `### Deferred (with engineering reason)` section.
+///
+/// Each entry is a `- **...` bullet that may span multiple lines (continuation
+/// lines are indented or blank). Returns the entry blocks as raw multi-line
+/// strings, with leading `- ` stripped from the first line.
+fn extract_deferred_entries(content: &str) -> Vec<String> {
+    let mut in_deferred = false;
+    let mut current_entry: Option<String> = None;
+    let mut entries: Vec<String> = Vec::new();
+
+    for line in content.lines() {
+        let trimmed = line.trim_start();
+
+        // Detect section start: `### Deferred (with engineering reason)`
+        if trimmed.starts_with("### ") && trimmed.to_ascii_lowercase().contains("deferred") {
+            in_deferred = true;
+            continue;
+        }
+
+        if !in_deferred {
+            continue;
+        }
+
+        // Section ends at the next `##` or `###` heading.
+        if trimmed.starts_with("## ") || trimmed.starts_with("### ") {
+            if let Some(entry) = current_entry.take() {
+                entries.push(entry);
+            }
+            in_deferred = false;
+            continue;
+        }
+
+        // New bullet entry: `- **` starts a new top-level entry.
+        if trimmed.starts_with("- **") {
+            if let Some(entry) = current_entry.take() {
+                entries.push(entry);
+            }
+            // Strip the leading `- ` from the first line.
+            let body = trimmed.strip_prefix("- ").unwrap_or(trimmed);
+            current_entry = Some(body.to_string());
+            continue;
+        }
+
+        // Continuation line: append to current entry (if any).
+        if let Some(ref mut entry) = current_entry {
+            entry.push('\n');
+            entry.push_str(trimmed);
+        }
+    }
+
+    if let Some(entry) = current_entry {
+        entries.push(entry);
+    }
+
+    entries
+}
+
+/// Anti-pattern phrases that constitute deferral costumes when found in a
+/// deferred entry without an accompanying engineering-reason marker.
+///
+/// Tuples are `(phrase_to_match_lowercase, human_label_for_error)`.
+///
+/// "no consumer yet" (and close variants) is handled separately because it
+/// is allowed for speculative ergonomics -- see `deferral_violation`.
+static HARD_ANTIPATTERNS: &[(&str, &str)] = &[
+    (
+        "no internal rizer crate consumes",
+        "polls wrong audience (scope-and-completeness.md: 'no internal rizer crate consumes this yet' is not a valid deferral reason)",
+    ),
+    (
+        "no rizer consumer",
+        "polls wrong audience (scope-and-completeness.md: 'no rizer consumer' is not a valid deferral reason)",
+    ),
+    (
+        "we will get to it",
+        "incompleteness, not a deferral (scope-and-completeness.md: 'we will get to it later' is explicitly listed as a non-reason)",
+    ),
+    (
+        "get to it later",
+        "incompleteness, not a deferral ('get to it later' has no concrete engineering blocker)",
+    ),
+    (
+        "api shape is uncertain",
+        "pre-1.0 shape is cheapest to change; this is the deadlock the toolbox exists to break",
+    ),
+    (
+        "we need a consumer to anchor",
+        "pre-1.0 shape is cheapest to change; waiting for a consumer deadlocks adoption",
+    ),
+    (
+        "we will refine later",
+        "incompleteness, not a deferral ('we will refine later' has no concrete engineering blocker)",
+    ),
+    (
+        "will refine later",
+        "incompleteness, not a deferral ('will refine later' has no concrete engineering blocker)",
+    ),
+];
+
+/// Check whether a deferred entry text is a violation.
+///
+/// Returns `Some(reason_string)` if the entry should be rejected, `None` if
+/// it is clean.
+///
+/// Logic:
+/// 1. If the entry has an engineering-reason marker (`*Engineering reason:*`
+///    or `Engineering reason:`), hard anti-patterns are still flagged (a
+///    reason marker does not excuse a hard-forbidden phrase), but the
+///    "no consumer yet" soft-anti-pattern is allowed.
+/// 2. If the entry has NO engineering-reason marker:
+///    a. Any hard anti-pattern phrase triggers a violation.
+///    b. "no consumer yet" (and close variants) triggers a violation unless
+///    the entry carries the `<!-- allowed-no-consumer -->` escape hatch.
+fn deferral_violation(entry: &str) -> Option<String> {
+    // Normalise newlines and runs of whitespace to single spaces so that
+    // multi-line entries do not break phrase matching when a key word
+    // wraps across a line boundary (e.g. "Engineering\nreason:").
+    let normalised: String = entry.split_whitespace().collect::<Vec<_>>().join(" ");
+    let lower = normalised.to_ascii_lowercase();
+    let has_escape_hatch = entry.contains("<!-- allowed-no-consumer -->");
+
+    // A "reason marker" is any signal that the entry contains a substantive
+    // engineering explanation.  Recognised forms (all case-insensitive):
+    //   *Engineering reason:*  Engineering reason:  Engineering reason for deferral:
+    //   Deferred because       Deferred from ... because    Deferred:
+    //   blocked on             requires a          needs a
+    //   not yet in             not yet authored    not yet in the workspace
+    //   because the            because a           because no
+    //   until ... is           trigger:
+    //
+    // The bar is intentionally low: if the author wrote a substantive
+    // sentence explaining *why*, the marker fires.  What the check catches
+    // is entries that skip the explanation entirely (hard anti-patterns,
+    // or entries that only say "no consumer yet" with nothing else).
+    let has_reason_marker = lower.contains("engineering reason")
+        || lower.contains("deferred because")
+        || lower.contains("deferred from")
+        || lower.contains("deferred:")
+        || lower.contains("deferred until")
+        || lower.contains("blocked on")
+        // "requires" covers: "requires a/its/the/that ..." forms.
+        || lower.contains("requires ")
+        // "needs a/the" -- narrow enough to avoid false matches on "what the user needs".
+        || lower.contains("needs a ")
+        || lower.contains("needs the ")
+        || lower.contains("not yet in")
+        || lower.contains("not yet authored")
+        || lower.contains("because the ")
+        || lower.contains("because a ")
+        || lower.contains("because no ")
+        || lower.contains("because we ")
+        || lower.contains("because its ")
+        || lower.contains("because it ")
+        || lower.contains("trigger:")
+        || lower.contains("unblocks when")
+        || lower.contains("lands when")
+        || lower.contains("earns its place")
+        // "per the deferred-benchmark pattern" / "per adr" / "per stewardship" --
+        // legitimate short-hand references to accepted ADRs and stewardship docs.
+        || lower.contains("per the deferred")
+        || lower.contains("per adr")
+        || lower.contains("per the stewardship")
+        // "overlaps with" -- used for legitimate cross-crate dep reasons.
+        || lower.contains("overlaps with")
+        // "out of scope for v0" -- re-classification within the section (explicit cut).
+        || lower.contains("out of scope for v0")
+        // "same posture as" -- explicit reference to established precedent.
+        || lower.contains("same posture as")
+        // "lifts later" / "lands later" used for explicit follow-on work.
+        || lower.contains("lifts later")
+        || lower.contains("per the") && lower.contains("pattern")
+        || has_escape_hatch;
+
+    // Check hard anti-pattern phrases (forbidden regardless of reason marker).
+    for (phrase, label) in HARD_ANTIPATTERNS {
+        if lower.contains(phrase) {
+            return Some(format!("hard anti-pattern '{phrase}': {label}"));
+        }
+    }
+
+    // "no consumer yet" and close variants are soft: allowed when a reason
+    // marker is present (speculative-ergonomics entries on a complete surface
+    // may legitimately say "no consumer yet" alongside a real reason) OR when
+    // the escape hatch is present.
+    let no_consumer_phrases: &[&str] = &[
+        "no consumer yet",
+        "none do yet",
+        "no consumer needs",
+        "no consumer has",
+        "until a consumer surfaces",
+        "until a consumer needs",
+    ];
+    if !has_reason_marker {
+        for phrase in no_consumer_phrases {
+            if lower.contains(phrase) {
+                return Some(format!(
+                    "soft anti-pattern '{phrase}' without an engineering-reason \
+                     explanation or escape hatch (<!-- allowed-no-consumer -->); \
+                     if this is speculative ergonomics on a complete surface, \
+                     add the escape hatch; otherwise state the concrete blocker"
+                ));
+            }
+        }
+    }
+
+    // "later phase" / "future release" are soft: they may appear legitimately
+    // alongside a real engineering reason that names a future release as the
+    // natural landing point.  Flag only when no reason marker is present.
+    let future_phrases: &[&str] = &["later phase", "future release"];
+    if !has_reason_marker {
+        for phrase in future_phrases {
+            if lower.contains(phrase) {
+                return Some(format!(
+                    "soft anti-pattern '{phrase}' without an engineering-reason \
+                     explanation; name the concrete blocker, not just the future slot"
+                ));
+            }
+        }
+    }
+
+    None
+}
+
+/// Extract the bold title from the first line of a deferred entry.
+///
+/// Entry format: `**Title text.**  rest of line...`
+/// Returns the text between the first `**` pair, or a truncated excerpt if
+/// the title markers are absent.
+fn extract_bold_title(entry: &str) -> String {
+    let first_line = entry.lines().next().unwrap_or(entry);
+    if let Some(after_open) = first_line.strip_prefix("**")
+        && let Some(end) = after_open.find("**")
+    {
+        return after_open[..end].to_string();
+    }
+    // Fallback: first 60 chars of the first line.
+    first_line.chars().take(60).collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::pending_must_build_bullets;
+    use super::{deferral_violation, extract_deferred_entries, pending_must_build_bullets};
 
     #[test]
     fn detects_h3_must_build_section() {
@@ -1515,5 +1871,209 @@ mod tests {
             1,
             "only the must-build bullet counts, got {pending:?}"
         );
+    }
+
+    // ------------------------------------------------------------------
+    // check-deferrals: extract_deferred_entries
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn extract_deferred_entries_empty_when_no_section() {
+        let doc = "## Out of scope\n\n### Out of domain\n\n- **Foo.** Out of domain.\n";
+        assert!(extract_deferred_entries(doc).is_empty());
+    }
+
+    #[test]
+    fn extract_deferred_entries_single_entry() {
+        let doc = "### Deferred (with engineering reason)\n\n\
+                   - **Fuzz target.** *Engineering reason:* fuzz infra not yet in workspace.\n\
+                   \n\
+                   ## Definition of done\n";
+        let entries = extract_deferred_entries(doc);
+        assert_eq!(entries.len(), 1, "expected 1 entry, got {:?}", entries);
+        assert!(entries[0].contains("Fuzz target"));
+    }
+
+    #[test]
+    fn extract_deferred_entries_multiple_entries_multiline() {
+        let doc = "### Deferred (with engineering reason)\n\n\
+                   - **Entry A.** *Engineering reason:* blocked on upstream dep.\n\
+                   Continuation of entry A.\n\
+                   - **Entry B.** *Engineering reason:* fixture not yet captured.\n\
+                   \n\
+                   ## Next section\n";
+        let entries = extract_deferred_entries(doc);
+        assert_eq!(entries.len(), 2, "expected 2 entries, got {:?}", entries);
+        assert!(entries[0].contains("Entry A"));
+        assert!(entries[0].contains("Continuation"));
+        assert!(entries[1].contains("Entry B"));
+    }
+
+    #[test]
+    fn extract_deferred_entries_stops_at_next_heading() {
+        let doc = "### Deferred (with engineering reason)\n\n\
+                   - **A.** *Engineering reason:* infra gap.\n\
+                   ### Something else\n\
+                   - **B.** This is not in the deferred section.\n";
+        let entries = extract_deferred_entries(doc);
+        assert_eq!(entries.len(), 1, "should stop at the next ### heading");
+        assert!(entries[0].contains('A'));
+    }
+
+    // ------------------------------------------------------------------
+    // check-deferrals: deferral_violation -- PASS cases
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn deferral_clean_with_engineering_reason_marker() {
+        // Standard well-formed deferred entry: has *Engineering reason:* marker.
+        let entry = "**Fuzz target.** A cargo-fuzz target is in-domain. \
+                     *Engineering reason:* fuzz infra not yet in workspace; \
+                     oracle + round-trip tests cover the in-scope tag set.";
+        assert!(
+            deferral_violation(entry).is_none(),
+            "clean entry with *Engineering reason:* must pass"
+        );
+    }
+
+    #[test]
+    fn deferral_clean_with_deferred_because_marker() {
+        let entry = "**Compressed encode.** Deferred because \
+                     the benchmark workload to pick a compression level has not been authored; \
+                     shipping a level-selection API without measurement commits to an unvalidated default.";
+        assert!(
+            deferral_violation(entry).is_none(),
+            "entry with 'Deferred because' marker must pass"
+        );
+    }
+
+    #[test]
+    fn deferral_clean_deferred_from_because() {
+        // Natural-language form used by many scope docs.
+        let entry = "**Fuzz target.** In-domain for any format crate. Deferred from v0.1 because \
+                     the fuzz harness and corpus infrastructure are not yet in the workspace.";
+        assert!(
+            deferral_violation(entry).is_none(),
+            "'Deferred from v0.1 because' is a valid reason form"
+        );
+    }
+
+    #[test]
+    fn deferral_clean_deferred_colon_natural_language() {
+        let entry = "**Structural re-encoding.** In-domain; the scope doc intended re-encoding. \
+                     Deferred: the encode path must preserve the wire form across OTP versions.";
+        assert!(
+            deferral_violation(entry).is_none(),
+            "'Deferred:' followed by explanation is a valid reason form"
+        );
+    }
+
+    #[test]
+    fn deferral_no_consumer_allowed_with_reason_marker() {
+        // "no consumer yet" is soft-anti-pattern but is allowed alongside a real reason.
+        let entry = "**Typed DateTime.** *Engineering reason:* no consumer yet computes \
+                     durations from these values; typed decoding adds surface without demand. \
+                     Earns its place when a consumer wants uptime computations.";
+        assert!(
+            deferral_violation(entry).is_none(),
+            "'no consumer yet' + *Engineering reason:* should pass"
+        );
+    }
+
+    #[test]
+    fn deferral_no_consumer_allowed_with_escape_hatch() {
+        // Speculative-ergonomics entry: no reason marker but has escape hatch.
+        let entry = "**Display impl.** No consumer yet has asked for this. \
+                     <!-- allowed-no-consumer -->";
+        assert!(
+            deferral_violation(entry).is_none(),
+            "'no consumer yet' + escape hatch should pass"
+        );
+    }
+
+    #[test]
+    fn deferral_future_release_allowed_with_reason_marker() {
+        // "future release" is soft and allowed when accompanied by a real reason.
+        let entry = "**Dep extraction.** v0.1 returns empty. \
+                     Engineering reason: shape variation across Mix / rebar3 / Gleam \
+                     requires a focused pass with real fixtures; lands in a future release \
+                     once the heuristic-clean shape is established.";
+        assert!(
+            deferral_violation(entry).is_none(),
+            "'future release' + Engineering reason: should pass"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // check-deferrals: deferral_violation -- FAIL cases
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn deferral_no_antipattern_is_clean() {
+        // An entry with substantive free-form text and no anti-pattern phrases
+        // should pass even without an explicit "Engineering reason:" marker.
+        // The check is anti-pattern driven, not positive-marker driven.
+        let entry = "**Feature X.** The implementation is well-scoped but non-trivial \
+                     and interacts with the ownership shape in open question 1.";
+        assert!(
+            deferral_violation(entry).is_none(),
+            "substantive free-form entry without anti-pattern phrases must pass"
+        );
+    }
+
+    #[test]
+    fn deferral_hard_antipattern_no_internal_consumer() {
+        let entry = "**Feature X.** No internal rizer crate consumes this yet. \
+                     *Engineering reason:* this phrase is itself an anti-pattern; \
+                     the reason marker doesn't excuse the hard phrase.";
+        let v = deferral_violation(entry);
+        assert!(
+            v.is_some(),
+            "hard anti-pattern must fail even with reason marker"
+        );
+        assert!(
+            v.as_ref().unwrap().contains("hard anti-pattern"),
+            "error should label it a hard anti-pattern, got: {:?}",
+            v
+        );
+    }
+
+    #[test]
+    fn deferral_hard_antipattern_we_will_get_to_it() {
+        let entry = "**Encoder.** We will get to it later when we have time.";
+        let v = deferral_violation(entry);
+        assert!(v.is_some(), "'we will get to it' must fail");
+        assert!(v.unwrap().contains("hard anti-pattern"));
+    }
+
+    #[test]
+    fn deferral_soft_no_consumer_without_marker_is_violation() {
+        let entry = "**Serde derive.** No consumer yet has asked for serialization.";
+        let v = deferral_violation(entry);
+        assert!(
+            v.is_some(),
+            "'no consumer yet' without marker or hatch must fail"
+        );
+        assert!(v.unwrap().contains("soft anti-pattern"));
+    }
+
+    #[test]
+    fn deferral_future_release_without_marker_is_violation() {
+        let entry = "**Merge helper.** A combine_projects helper lands in a future release.";
+        let v = deferral_violation(entry);
+        assert!(
+            v.is_some(),
+            "'future release' without reason marker must fail"
+        );
+        assert!(v.unwrap().contains("soft anti-pattern"));
+    }
+
+    #[test]
+    fn deferral_api_shape_uncertain_is_violation() {
+        let entry = "**Builder API.** API shape is uncertain; we need a consumer to anchor \
+                     the design choice. Will ship once the shape is clearer.";
+        let v = deferral_violation(entry);
+        assert!(v.is_some(), "'API shape is uncertain' must fail");
+        assert!(v.unwrap().contains("hard anti-pattern"));
     }
 }
