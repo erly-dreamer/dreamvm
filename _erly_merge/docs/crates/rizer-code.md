@@ -4,12 +4,13 @@ Status: ready (ADR 0017 pair)
 Release: v0.1
 Layer: 4 (depends on `rizer-symbols`, `rizer-etf`, `rizer-rpc`)
 Peer-OTP: 26.0+ (per `docs/stewardship/peer-otp-range.md` default; all
-eight BIFs covered here are stable since well before OTP 26.)
+BIF surfaces covered here are stable since well before OTP 26.)
 
 ## What this crate is
 
 The sans-io codec half of the ADR-0017 pair for OTP's `code` module BIFs.
-Covers eight BIFs across two concerns:
+Covers eight BIFs across two concerns, plus the list form of
+`module_status/1`:
 
 Read-only inspection:
 
@@ -17,8 +18,13 @@ Read-only inspection:
   source locations.
 - `code:which/1` -- find where a module's object code lives (file path,
   `preloaded`, `cover_compiled`, or not-found).
-- `code:module_status/1` -- check whether a loaded module matches its
-  on-disk BEAM file (`loaded`, `modified`, `removed`, `not_loaded`).
+- `code:module_status/1` (single-module form) -- check whether a loaded
+  module matches its on-disk BEAM file (`loaded`, `modified`, `removed`,
+  `not_loaded`). Reference: `lib/kernel/src/code.erl:2083-2089`.
+- `code:module_status/1` (list form) -- check the status of a list of
+  modules in one call; returns `[{module(), module_status()}]` in the same
+  order as the input list. Reference: `lib/kernel/src/code.erl:2085-2087`.
+- `code:module_status/0` -- status of every loaded module in one call.
 - `code:get_path/0` -- retrieve the current code path as a list of
   directory strings.
 - `code:get_mode/0` -- retrieve the code-server mode (`interactive` or
@@ -49,10 +55,9 @@ Reference: `lib/kernel/src/code.erl` and
 
 ### Crate-wide shape
 
-Eight public encoders, eight public decoders, eight typed reply shapes, and
-one error type. All functions are pure: `Term` in,
-`Result<T, CodeError>` out. No I/O, no `Adapter`, no connection
-management.
+Nine public encoders, nine public decoders, one shared error type. All
+functions are pure: `Term` in, `Result<T, CodeError>` out. No I/O, no
+`Adapter`, no connection management.
 
 The live consumer `rizer-code-live` calls these encoders, drives the
 round trip through an `Adapter`, and feeds replies to these decoders.
@@ -64,7 +69,15 @@ round trip through an `Adapter`, and feeds replies to these decoders.
 - `encode_which_call(module: &Atom) -> RpcEnvelope` -- the
   `code:which(Module)` form.
 - `encode_module_status_call(module: &Atom) -> RpcEnvelope` -- the
-  `code:module_status(Module)` form.
+  single-atom `code:module_status(Module)` form.
+  Reference: `lib/kernel/src/code.erl:2083-2089`.
+- `encode_module_status_list_call(modules: &[Atom]) -> RpcEnvelope` -- the
+  list `code:module_status(Modules)` form. Encodes the slice as a proper
+  Erlang list passed as the single argument; OTP returns
+  `[{module(), module_status()}]` in input order.
+  Reference: `lib/kernel/src/code.erl:2085-2087`.
+- `encode_module_status_all_call() -> RpcEnvelope` -- the no-arg
+  `code:module_status()` form. Returns status for every loaded module.
 - `encode_purge_call(module: &Atom) -> RpcEnvelope` -- the
   `code:purge(Module)` form. Caller understands this is destructive.
 - `encode_soft_purge_call(module: &Atom) -> RpcEnvelope` -- the
@@ -108,8 +121,15 @@ OTP type: `[{module(), loaded_filename()}]` where
 - `Some(ModuleSource::Preloaded)` for the atom `preloaded`.
 - `Some(ModuleSource::CoverCompiled)` for the atom `cover_compiled`.
 
-**`module_status`** -- `ModuleStatus` enum: `NotLoaded`, `Loaded`,
-`Modified`, or `Removed`. Maps directly to the four OTP atoms.
+**`module_status` (single-module form)** -- `ModuleStatus` enum:
+`NotLoaded`, `Loaded`, `Modified`, or `Removed`. Maps directly to the
+four OTP atoms. Reference: `lib/kernel/src/code.erl:2083-2089`.
+
+**`module_status` (list form)** -- `Vec<(Atom, ModuleStatus)>`. One entry
+per module in the same order as the input list; each entry pairs the module
+atom with its status. Reply shape is `[{module(), module_status()}]`,
+identical to the no-arg bulk form. Reference:
+`lib/kernel/src/code.erl:2085-2087`.
 
 **`purge`** -- `PurgeResult { did_kill: bool }`:
 - `did_kill: true` when at least one process running old code was killed.
@@ -213,16 +233,20 @@ place here.)
 ## Definition of done for v0.1
 
 - [x] `encode_all_loaded_call`, `encode_which_call`,
-  `encode_module_status_call`, `encode_purge_call`,
-  `encode_soft_purge_call`, `encode_module_status_all_call`,
-  `encode_get_path_call`, `encode_get_mode_call` produce correct
-  `RpcEnvelope` values (module, function, args, label).
+  `encode_module_status_call`, `encode_module_status_list_call`,
+  `encode_module_status_all_call`, `encode_purge_call`,
+  `encode_soft_purge_call`, `encode_get_path_call`, `encode_get_mode_call`
+  produce correct `RpcEnvelope` values (module, function, args, label).
 - [x] `parse_all_loaded_reply` decodes module/source lists and typed
   errors including the three `ModuleSource` variants.
 - [x] `parse_which_reply` decodes `non_existing` as `None`, file charlists
   as `File(path)`, and the two special atoms.
 - [x] `parse_module_status_reply` maps all four OTP atoms and surfaces
   unknown atoms as `UnknownAtomValue`.
+- [x] `parse_module_status_list_reply` decodes `[{module(), module_status()}]`
+  in input order; surfaces `BadRpc`, wrong-element-type, wrong-value-type,
+  and unknown-status-atom errors. Shares the element decoder with
+  `parse_module_status_all_reply` via a private helper.
 - [x] `parse_purge_reply` decodes `true`/`false` as typed `PurgeResult`
   with `did_kill` field; both are `Ok`.
 - [x] `parse_soft_purge_reply` decodes `true` as `Purged` and `false` as
@@ -270,16 +294,19 @@ consumer whose performance profile makes the codec a bottleneck.
 ## Test strategy
 
 **Unit tests in `tests/encoding.rs`.** Verify module, function, args, and
-label for all eight encoders. Pure-function; no `Adapter`, no `CodeLive`.
+label for all nine encoders. Pure-function; no `Adapter`, no `CodeLive`.
 
 **Unit tests in `tests/decoding.rs`.** Verify happy paths and typed-error
-paths for all eight parse functions. Covers:
+paths for all nine parse functions. Covers:
 - `all_loaded/0`: empty, `File`, `Preloaded`, `CoverCompiled`, multiple
   entries, non-list, non-tuple element, wrong module type, unknown loaded
   atom.
 - `which/1`: `non_existing` -> `None`, `preloaded`, `cover_compiled`,
   charlist path, empty charlist, unknown atom, integer term, tuple.
-- `module_status/1`: all four atoms, unknown atom, non-atom.
+- `module_status/1` (single): all four atoms, unknown atom, non-atom.
+- `module_status/1` (list): happy path with two modules, all four status
+  atoms, empty list, `{badrpc, {'EXIT', noproc}}`, wrong-arity tuple,
+  non-atom module, unknown status atom, non-list.
 - `purge/1`: `true`, `false`, unexpected term.
 - `soft_purge/1`: `true` -> Purged, `false` -> BlockedByProcess (not
   error), unexpected term, unknown atom.

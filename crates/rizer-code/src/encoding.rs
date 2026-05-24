@@ -1,15 +1,17 @@
 //! ETF encoding for `code:all_loaded/0`, `code:which/1`,
-//! `code:module_status/0`, `code:module_status/1`, `code:get_path/0`,
-//! `code:get_mode/0`, `code:purge/1`, and `code:soft_purge/1`
-//! RPC envelopes.
+//! `code:module_status/0`, `code:module_status/1` (single and list forms),
+//! `code:get_path/0`, `code:get_mode/0`, `code:purge/1`, and
+//! `code:soft_purge/1` RPC envelopes.
 //!
-//! Eight entry points:
+//! Nine entry points:
 //! - [`encode_all_loaded_call`]: `code:all_loaded()` -- list all loaded
 //!   modules with their source paths.
 //! - [`encode_which_call`]: `code:which(Module)` -- find where a module's
 //!   object code lives.
 //! - [`encode_module_status_call`]: `code:module_status(Module)` -- check
 //!   whether a loaded module matches its on-disk file.
+//! - [`encode_module_status_list_call`]: `code:module_status(Modules)` --
+//!   check the status of a list of modules in one call.
 //! - [`encode_module_status_all_call`]: `code:module_status()` -- status
 //!   of every loaded module in one call.
 //! - [`encode_get_path_call`]: `code:get_path()` -- the current code path.
@@ -20,7 +22,7 @@
 //!   code only if no processes are still using it. Destructive but safe;
 //!   returns `BlockedByProcess` rather than killing processes.
 //!
-//! All eight return an [`RpcEnvelope`] ready to feed to `Rpc::call`.
+//! All nine return an [`RpcEnvelope`] ready to feed to `Rpc::call`.
 
 use rizer_etf::Term;
 use rizer_symbols::Atom;
@@ -78,6 +80,35 @@ pub fn encode_module_status_call(module: &Atom) -> RpcEnvelope {
         function: known_atom("module_status"),
         args: list1(Term::Atom(module.clone())),
         label: "code:module_status",
+    }
+}
+
+/// Encode a `code:module_status(Modules)` (list form) envelope.
+///
+/// `Modules` is a list of module atoms. OTP's `module_status/1` list clause
+/// dispatches on `is_list(Modules)` and returns `[{module(), module_status()}]`
+/// -- one entry per module in the same order as the input list.
+///
+/// This is the same function name and arity as the single-module form
+/// (`module_status(Module :: module())`); OTP distinguishes the two clauses
+/// by guard: `is_list(Modules)` vs `is_atom(Module)`. Both are arity-1 on
+/// the wire; use [`encode_module_status_call`] for the single-atom form.
+///
+/// Reference: `lib/kernel/src/code.erl:2085-2087`.
+pub fn encode_module_status_list_call(modules: &[Atom]) -> RpcEnvelope {
+    let module_list = if modules.is_empty() {
+        Term::Nil
+    } else {
+        Term::List {
+            elements: modules.iter().map(|m| Term::Atom(m.clone())).collect(),
+            tail: Box::new(Term::Nil),
+        }
+    };
+    RpcEnvelope {
+        module: known_atom("code"),
+        function: known_atom("module_status"),
+        args: list1(module_list),
+        label: "code:module_status/1[list]",
     }
 }
 

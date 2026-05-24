@@ -8,8 +8,8 @@
 use rizer_code::{
     CodeError, CodeMode, ModuleEntry, ModuleSource, ModuleStatus, PurgeResult, SoftPurgeResult,
     parse_all_loaded_reply, parse_get_mode_reply, parse_get_path_reply,
-    parse_module_status_all_reply, parse_module_status_reply, parse_purge_reply,
-    parse_soft_purge_reply, parse_which_reply,
+    parse_module_status_all_reply, parse_module_status_list_reply, parse_module_status_reply,
+    parse_purge_reply, parse_soft_purge_reply, parse_which_reply,
 };
 use rizer_etf::Term;
 use rizer_symbols::Atom;
@@ -340,6 +340,119 @@ fn module_status_non_atom_is_unexpected_reply() {
                 ..
             })
         ),
+        "{result:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// code:module_status/1 (list form)
+// ---------------------------------------------------------------------------
+
+const LIST_CALL: &str = "code:module_status/1[list]";
+
+/// Happy path: two modules with distinct statuses.
+#[test]
+fn module_status_list_happy_path_decodes_in_order() {
+    let reply = proper_list(vec![
+        tuple2(atom_term("mymod"), atom_term("loaded")),
+        tuple2(atom_term("othermod"), atom_term("removed")),
+    ]);
+    let result = parse_module_status_list_reply(reply, LIST_CALL).unwrap();
+    assert_eq!(result.len(), 2);
+    assert_eq!(result[0].0.as_str(), "mymod");
+    assert_eq!(result[0].1, ModuleStatus::Loaded);
+    assert_eq!(result[1].0.as_str(), "othermod");
+    assert_eq!(result[1].1, ModuleStatus::Removed);
+}
+
+/// All four status atoms decode correctly.
+#[test]
+fn module_status_list_all_four_status_atoms_decode() {
+    let reply = proper_list(vec![
+        tuple2(atom_term("a"), atom_term("not_loaded")),
+        tuple2(atom_term("b"), atom_term("loaded")),
+        tuple2(atom_term("c"), atom_term("modified")),
+        tuple2(atom_term("d"), atom_term("removed")),
+    ]);
+    let result = parse_module_status_list_reply(reply, LIST_CALL).unwrap();
+    assert_eq!(result[0].1, ModuleStatus::NotLoaded);
+    assert_eq!(result[1].1, ModuleStatus::Loaded);
+    assert_eq!(result[2].1, ModuleStatus::Modified);
+    assert_eq!(result[3].1, ModuleStatus::Removed);
+}
+
+/// Empty list (caller passed an empty module slice) decodes to empty vec.
+#[test]
+fn module_status_list_empty_list_returns_empty_vec() {
+    let result = parse_module_status_list_reply(Term::Nil, LIST_CALL).unwrap();
+    assert_eq!(result, vec![]);
+}
+
+/// `{badrpc, {'EXIT', noproc}}` surfaces as `BadRpc` with the correct call
+/// label.
+#[test]
+fn module_status_list_badrpc_exit_noproc_returns_bad_rpc() {
+    let reason = Term::Tuple(vec![atom_term("EXIT"), atom_term("noproc")]);
+    let badrpc = Term::Tuple(vec![atom_term("badrpc"), reason.clone()]);
+    let result = parse_module_status_list_reply(badrpc, LIST_CALL);
+    let Err(CodeError::BadRpc { call, reason: got }) = result else {
+        panic!("expected BadRpc, got {result:?}");
+    };
+    assert_eq!(call, LIST_CALL);
+    assert_eq!(*got, reason);
+}
+
+/// A tuple with the wrong arity inside the list surfaces as `WrongElementType`.
+#[test]
+fn module_status_list_wrong_tuple_arity_is_wrong_element_type() {
+    // A 3-tuple instead of a 2-tuple.
+    let bad_elem = Term::Tuple(vec![
+        atom_term("mymod"),
+        atom_term("loaded"),
+        atom_term("extra"),
+    ]);
+    let reply = proper_list(vec![bad_elem]);
+    let result = parse_module_status_list_reply(reply, LIST_CALL);
+    assert!(
+        matches!(result, Err(CodeError::WrongElementType { .. })),
+        "expected WrongElementType for 3-tuple element, got {result:?}"
+    );
+}
+
+/// A non-atom in the module position is `WrongValueType`.
+#[test]
+fn module_status_list_non_atom_module_is_wrong_value_type() {
+    let reply = proper_list(vec![tuple2(Term::SmallInteger(99), atom_term("loaded"))]);
+    let result = parse_module_status_list_reply(reply, LIST_CALL);
+    assert!(
+        matches!(result, Err(CodeError::WrongValueType { key: "module", .. })),
+        "{result:?}"
+    );
+}
+
+/// An unknown status atom surfaces as `UnknownAtomValue`.
+#[test]
+fn module_status_list_unknown_status_atom_is_unknown_atom_value() {
+    let reply = proper_list(vec![tuple2(atom_term("mymod"), atom_term("future_status"))]);
+    let result = parse_module_status_list_reply(reply, LIST_CALL);
+    assert!(
+        matches!(
+            result,
+            Err(CodeError::UnknownAtomValue {
+                what: "module_status",
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+}
+
+/// Non-list reply is `UnexpectedReply`.
+#[test]
+fn module_status_list_non_list_is_unexpected_reply() {
+    let result = parse_module_status_list_reply(atom_term("unexpected"), LIST_CALL);
+    assert!(
+        matches!(result, Err(CodeError::UnexpectedReply { .. })),
         "{result:?}"
     );
 }

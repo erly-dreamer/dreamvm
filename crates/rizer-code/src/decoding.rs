@@ -1,14 +1,17 @@
-//! Decoding of `code:all_loaded/0`, `code:which/1`, `code:module_status/1`,
-//! `code:module_status/0`, `code:get_path/0`, `code:get_mode/0`,
-//! `code:purge/1`, and `code:soft_purge/1` RPC replies.
+//! Decoding of `code:all_loaded/0`, `code:which/1`, `code:module_status/1`
+//! (single and list forms), `code:module_status/0`, `code:get_path/0`,
+//! `code:get_mode/0`, `code:purge/1`, and `code:soft_purge/1` RPC replies.
 //!
-//! Eight public entry points:
+//! Nine public entry points:
 //! - [`parse_all_loaded_reply`]: decodes the `all_loaded/0` module list.
 //! - [`parse_which_reply`]: decodes the `which/1` source location.
 //!   Returns `Ok(None)` when OTP returned `non_existing`.
-//! - [`parse_module_status_reply`]: decodes the `module_status/1` atom.
+//! - [`parse_module_status_reply`]: decodes the `module_status/1` atom
+//!   (single-module form).
+//! - [`parse_module_status_list_reply`]: decodes the `module_status/1` list
+//!   of `{module, status}` pairs (list-of-modules form).
 //! - [`parse_module_status_all_reply`]: decodes the `module_status/0`
-//!   list of `{module, status}` pairs.
+//!   list of `{module, status}` pairs (no-arg bulk form).
 //! - [`parse_get_path_reply`]: decodes the `get_path/0` path list.
 //! - [`parse_get_mode_reply`]: decodes the `get_mode/0` atom as a typed
 //!   `CodeMode`.
@@ -239,6 +242,38 @@ pub fn parse_soft_purge_reply(term: Term) -> Result<SoftPurgeResult, CodeError> 
 // code:module_status/0
 // ---------------------------------------------------------------------------
 
+/// Parse the reply from `code:module_status(Modules)` (list-of-modules form).
+///
+/// `Modules` is a list of module atoms passed as the argument. OTP returns
+/// `[{Module, ModuleStatus}]` -- one entry per module, in the same order as
+/// the input list. The `ModuleStatus` atoms are the same set used by the
+/// single-module form: `not_loaded`, `loaded`, `modified`, `removed`.
+///
+/// Returns `Ok(vec![])` for an empty list.
+/// Returns `Err(CodeError::BadRpc)` when OTP wraps the reply in a
+/// `{badrpc, Reason}` envelope (e.g. node down, remote exception).
+/// Returns `Err(CodeError::UnexpectedReply)` when the term is not a list.
+/// Returns `Err(CodeError::WrongElementType)` when an element is not a
+/// two-tuple.
+/// Returns `Err(CodeError::WrongValueType)` when the module field is not an
+/// atom.
+/// Returns `Err(CodeError::UnknownAtomValue)` when the status atom is not
+/// one of the four known values.
+///
+/// Reference: `lib/kernel/src/code.erl:2085-2087`.
+pub fn parse_module_status_list_reply(
+    term: Term,
+    call: &'static str,
+) -> Result<Vec<(rizer_symbols::Atom, ModuleStatus)>, CodeError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(CodeError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    decode_module_status_pair_list(term, call)
+}
+
 /// Parse the reply from `code:module_status()` (no-arg form).
 ///
 /// OTP returns `[{Module, ModuleStatus}]` -- a list of two-element tuples
@@ -266,48 +301,7 @@ pub fn parse_module_status_all_reply(
             reason: Box::new(reason.clone()),
         });
     }
-    let elements = match term {
-        Term::Nil => return Ok(vec![]),
-        Term::List { elements, .. } => elements,
-        other => {
-            return Err(CodeError::UnexpectedReply {
-                call,
-                got: describe_term(&other),
-            });
-        }
-    };
-    let mut pairs = Vec::with_capacity(elements.len());
-    for elem in elements {
-        let (module_term, status_term) = match elem {
-            Term::Tuple(ref fields) if fields.len() == 2 => match elem {
-                Term::Tuple(mut fields) => {
-                    let status = fields.remove(1);
-                    let module = fields.remove(0);
-                    (module, status)
-                }
-                _ => unreachable!(),
-            },
-            other => {
-                return Err(CodeError::WrongElementType {
-                    call,
-                    got: describe_term(&other),
-                });
-            }
-        };
-        let module = match module_term {
-            Term::Atom(a) => a,
-            other => {
-                return Err(CodeError::WrongValueType {
-                    key: "module",
-                    call,
-                    got: describe_term(&other),
-                });
-            }
-        };
-        let status = decode_module_status_atom(status_term, call)?;
-        pairs.push((module, status));
-    }
-    Ok(pairs)
+    decode_module_status_pair_list(term, call)
 }
 
 // ---------------------------------------------------------------------------
@@ -401,6 +395,60 @@ pub fn parse_get_mode_reply(term: Term) -> Result<CodeMode, CodeError> {
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
+
+/// Decode a `[{module(), module_status()}]` list to a typed pair vec.
+///
+/// Shared by [`parse_module_status_list_reply`] and
+/// [`parse_module_status_all_reply`]; both return the same OTP shape with
+/// different `call` labels. The `is_badrpc` guard lives in each public
+/// entry point, not here.
+fn decode_module_status_pair_list(
+    term: Term,
+    call: &'static str,
+) -> Result<Vec<(rizer_symbols::Atom, ModuleStatus)>, CodeError> {
+    let elements = match term {
+        Term::Nil => return Ok(vec![]),
+        Term::List { elements, .. } => elements,
+        other => {
+            return Err(CodeError::UnexpectedReply {
+                call,
+                got: describe_term(&other),
+            });
+        }
+    };
+    let mut pairs = Vec::with_capacity(elements.len());
+    for elem in elements {
+        let (module_term, status_term) = match elem {
+            Term::Tuple(ref fields) if fields.len() == 2 => match elem {
+                Term::Tuple(mut fields) => {
+                    let status = fields.remove(1);
+                    let module = fields.remove(0);
+                    (module, status)
+                }
+                _ => unreachable!(),
+            },
+            other => {
+                return Err(CodeError::WrongElementType {
+                    call,
+                    got: describe_term(&other),
+                });
+            }
+        };
+        let module = match module_term {
+            Term::Atom(a) => a,
+            other => {
+                return Err(CodeError::WrongValueType {
+                    key: "module",
+                    call,
+                    got: describe_term(&other),
+                });
+            }
+        };
+        let status = decode_module_status_atom(status_term, call)?;
+        pairs.push((module, status));
+    }
+    Ok(pairs)
+}
 
 /// Decode a `module_status()` atom to a typed `ModuleStatus`.
 ///
@@ -1026,6 +1074,35 @@ mod tests {
         let reason = exit_tuple(atom_term("badarg"));
         let Err(CodeError::BadRpc { reason: got, .. }) =
             parse_module_status_reply(badrpc(reason.clone()))
+        else {
+            panic!("expected BadRpc");
+        };
+        assert_eq!(*got, reason);
+    }
+
+    #[test]
+    fn module_status_list_badrpc_nodedown_returns_bad_rpc() {
+        let result = parse_module_status_list_reply(
+            badrpc(atom_term("nodedown")),
+            "code:module_status/1[list]",
+        );
+        assert!(
+            matches!(
+                result,
+                Err(CodeError::BadRpc {
+                    call: "code:module_status/1[list]",
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn module_status_list_badrpc_exit_preserves_reason() {
+        let reason = exit_tuple(atom_term("system_limit"));
+        let Err(CodeError::BadRpc { reason: got, .. }) =
+            parse_module_status_list_reply(badrpc(reason.clone()), "code:module_status/1[list]")
         else {
             panic!("expected BadRpc");
         };
