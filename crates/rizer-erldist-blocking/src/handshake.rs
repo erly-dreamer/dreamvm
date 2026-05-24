@@ -306,10 +306,31 @@ fn run_handshake(
 
     // If the peer pipelined post-handshake bytes, process them now so they
     // are available on the first poll rather than waiting for the next read.
+    //
+    // If any pipelined byte yields a BadFrame event, mirror the steady-state
+    // poll loop (driver.rs): set closed_signaled, push DistConnectionEvent::Closed
+    // to the lifecycle queue, push DistEvent::Closed to the event queue, then
+    // return an error. This prevents the connection from lingering with
+    // Connection::failed=true and no Closed event until the dead-peer timer fires.
     if !remainder.is_empty()
         && let Some(conn) = dist_conn.state.connection.as_mut()
     {
         for event in conn.feed_bytes(&remainder) {
+            if let rizer_erldist::DistEvent::BadFrame { source } = event {
+                // Inline signal_closed_or_err for the remainder path (DistError
+                // does not implement Clone so we cannot use the helper directly).
+                dist_conn.state.closed_signaled = true;
+                dist_conn
+                    .state
+                    .push_lifecycle(crate::events::DistConnectionEvent::Closed);
+                dist_conn
+                    .state
+                    .event_queue
+                    .push_back(rizer_erldist::DistEvent::Closed {
+                        reason: rizer_erldist::NodeDownReason::ConnectionClosed,
+                    });
+                return Err(DistBlockingError::DecodeAfterHandshake { source });
+            }
             dist_conn.state.event_queue.push_back(event);
         }
     }
@@ -527,10 +548,26 @@ pub(crate) fn run_acceptor_state_machine_inner(
     );
 
     // Feed any bytes the peer pipelined after the final challenge_reply frame.
+    // BadFrame events from remainder bytes are routed through the same close path
+    // as the steady-state poll loop (driver.rs) so closed_signaled is set and
+    // DistEvent::Closed is emitted rather than the connection lingering.
     if !remainder.is_empty()
         && let Some(conn) = dist_conn.state.connection.as_mut()
     {
         for event in conn.feed_bytes(&remainder) {
+            if let rizer_erldist::DistEvent::BadFrame { source } = event {
+                dist_conn.state.closed_signaled = true;
+                dist_conn
+                    .state
+                    .push_lifecycle(crate::events::DistConnectionEvent::Closed);
+                dist_conn
+                    .state
+                    .event_queue
+                    .push_back(rizer_erldist::DistEvent::Closed {
+                        reason: rizer_erldist::NodeDownReason::ConnectionClosed,
+                    });
+                return Err(DistBlockingError::DecodeAfterHandshake { source });
+            }
             dist_conn.state.event_queue.push_back(event);
         }
     }

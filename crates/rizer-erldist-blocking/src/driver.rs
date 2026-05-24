@@ -592,7 +592,14 @@ pub fn poll<T: BlockingTransport>(
         let _ = transport.set_read_timeout(Some(read_timeout));
         let n = match transport.read(&mut state.read_buf) {
             Ok(0) => {
-                // Peer closed the TCP connection cleanly.
+                // Peer closed the TCP connection cleanly (sent TCP FIN).
+                // Emit PeerClosed BEFORE Closed so the lifecycle stream
+                // distinguishes a peer-initiated clean close from other causes.
+                // Mirrors OTP's `{tcp_closed, Socket}` arm in con_loop
+                // (dist_util.erl:671-672) which shuts down with `connection_closed`.
+                state.push_lifecycle(DistConnectionEvent::PeerClosed {
+                    reason: NodeDownReason::ConnectionClosed,
+                });
                 return state.signal_closed_or_err(
                     NodeDownReason::ConnectionClosed,
                     DriverError::Read {
@@ -1709,5 +1716,117 @@ mod tests {
         let (pid_b, ref_b) = probe_identity(&local(), 1, 7, 2);
         assert_eq!(pid_a, pid_b, "same connection keeps one from-pid");
         assert_ne!(ref_a, ref_b, "successive probes get distinct references");
+    }
+
+    // -----------------------------------------------------------------------
+    // F-0006: PeerClosed lifecycle event emitted before Closed on peer TCP FIN
+    //
+    // Pre-fix: the Ok(0) read branch called signal_closed_or_err directly,
+    // which pushed only Closed. Consumers could not distinguish "peer sent TCP
+    // FIN" from a dead-peer timeout in the lifecycle stream.
+    //
+    // Post-fix: PeerClosed { reason: ConnectionClosed } is pushed to the
+    // lifecycle queue immediately before signal_closed_or_err, so consumers
+    // see PeerClosed then Closed.
+    // -----------------------------------------------------------------------
+
+    /// When the transport returns Ok(0) (peer TCP FIN), the lifecycle queue
+    /// contains `PeerClosed { reason: ConnectionClosed }` before `Closed`.
+    ///
+    /// Fail-when-reverted: without the push_lifecycle(PeerClosed) line,
+    /// only `Closed` appears and the assertion fails.
+    #[test]
+    fn peer_eof_lifecycle_event_includes_peer_closed_before_closed() {
+        let t0 = Instant::now();
+        let (clock, _shared) = FakeClock::new(t0);
+        let flags = DFlags::default();
+        let mut state = make_state(flags, clock, t0);
+
+        // Transport: immediately return Ok(0) on the first read (peer TCP FIN).
+        let mut read_queue: std::collections::VecDeque<io::Result<Vec<u8>>> =
+            std::collections::VecDeque::new();
+        read_queue.push_back(Ok(Vec::new())); // Ok(0) == TCP FIN
+
+        struct EofTransport {
+            queue: std::cell::RefCell<std::collections::VecDeque<io::Result<Vec<u8>>>>,
+        }
+
+        impl io::Read for EofTransport {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                match self.queue.borrow_mut().pop_front() {
+                    Some(Ok(bytes)) => {
+                        let n = bytes.len().min(buf.len());
+                        buf[..n].copy_from_slice(&bytes[..n]);
+                        Ok(n)
+                    }
+                    Some(Err(e)) => Err(e),
+                    None => Err(io::Error::from(io::ErrorKind::TimedOut)),
+                }
+            }
+        }
+
+        impl io::Write for EofTransport {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl crate::transport::BlockingTransport for EofTransport {
+            fn set_read_timeout(&mut self, _t: Option<Duration>) -> io::Result<()> {
+                Ok(())
+            }
+            fn set_write_timeout(&mut self, _t: Option<Duration>) -> io::Result<()> {
+                Ok(())
+            }
+            fn write_timeout(&self) -> io::Result<Option<Duration>> {
+                Ok(None)
+            }
+            fn shutdown_write(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut transport = EofTransport {
+            queue: std::cell::RefCell::new(read_queue),
+        };
+
+        // poll returns Ok (Closed event in the vec) on first peer-EOF.
+        let events = poll(&mut state, &mut transport, Duration::from_millis(100))
+            .expect("peer-EOF poll should return Ok with Closed event");
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, rizer_erldist::DistEvent::Closed { .. })),
+            "expected DistEvent::Closed in poll result after peer EOF; got: {events:?}"
+        );
+
+        // The lifecycle queue must contain PeerClosed before Closed.
+        // (HandshakeBegin and HandshakeComplete are pre-seeded; skip them.)
+        let lifecycle: Vec<_> = state.drain_lifecycle_events();
+        let peer_closed_pos = lifecycle
+            .iter()
+            .position(|e| matches!(e, crate::events::DistConnectionEvent::PeerClosed { .. }));
+        let closed_pos = lifecycle
+            .iter()
+            .position(|e| matches!(e, crate::events::DistConnectionEvent::Closed));
+
+        assert!(
+            peer_closed_pos.is_some(),
+            "PeerClosed must be in lifecycle queue after peer TCP FIN; got: {lifecycle:?}"
+        );
+        assert!(
+            closed_pos.is_some(),
+            "Closed must be in lifecycle queue after peer TCP FIN; got: {lifecycle:?}"
+        );
+        assert!(
+            peer_closed_pos.unwrap() < closed_pos.unwrap(),
+            "PeerClosed must precede Closed in lifecycle queue; \
+             PeerClosed at {}, Closed at {}",
+            peer_closed_pos.unwrap(),
+            closed_pos.unwrap()
+        );
     }
 }

@@ -1,7 +1,7 @@
 use std::fmt;
 use std::time::Instant;
 
-use rizer_erldist::{AtomCacheStats, CloseReason, DFlags};
+use rizer_erldist::{AtomCacheStats, DFlags, NodeDownReason};
 use rizer_symbols::NodeName;
 
 /// Lifecycle events emitted by a [`crate::DistConnection`].
@@ -34,10 +34,15 @@ pub enum DistConnectionEvent {
     BackpressureRecovered,
     /// No inbound data received within `net_ticktime`; peer may be dead.
     PeerNotResponding,
-    /// The peer closed the connection.
+    /// The peer closed the connection cleanly (sent TCP FIN).
+    ///
+    /// Carries [`NodeDownReason`] per ADR 0026: post-handshake close reasons
+    /// use `NodeDownReason` (OTP's `nodedown_reason`-faithful type), not the
+    /// handshake-phase `CloseReason`. The normal value is
+    /// [`NodeDownReason::ConnectionClosed`].
     PeerClosed {
-        /// The reason for closure.
-        reason: CloseReason,
+        /// The OTP-`nodedown_reason`-faithful cause.
+        reason: NodeDownReason,
     },
     /// The connection has been closed.
     Closed,

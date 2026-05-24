@@ -558,7 +558,7 @@ pub enum DistConnectionEvent {
     BackpressureWarning { pending_bytes: usize, threshold: usize },
     BackpressureRecovered,
     PeerNotResponding,
-    PeerClosed { reason: CloseReason },
+    PeerClosed { reason: NodeDownReason },
     Closed,
 }
 ```
@@ -569,7 +569,8 @@ keepalive cycle (`tick_intensity` per `net_ticktime`).
 `BackpressureWarning` / `BackpressureRecovered` follow the
 hysteresis rule described above. `PeerNotResponding` is the
 lifecycle twin of the `Err(PeerNotResponding)` return.
-`PeerClosed` fires when the peer closes its side cleanly;
+`PeerClosed` fires when the peer sends TCP FIN (clean close),
+carrying `NodeDownReason::ConnectionClosed` per ADR 0026;
 `Closed` fires when the adapter itself transitions to the
 closed state. Events accumulate in a bounded internal queue;
 `lifecycle_events()` drains and returns them as a `Vec`. The

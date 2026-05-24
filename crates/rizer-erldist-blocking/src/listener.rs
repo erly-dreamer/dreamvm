@@ -310,10 +310,26 @@ impl DistListener {
         );
 
         // Feed any bytes the peer pipelined after the final challenge_reply frame.
+        // BadFrame events from remainder bytes are routed through the same close path
+        // as the steady-state poll loop (driver.rs) so closed_signaled is set and
+        // DistEvent::Closed is emitted rather than the connection lingering.
         if !remainder.is_empty()
             && let Some(conn) = dist_conn.state.connection.as_mut()
         {
             for event in conn.feed_bytes(&remainder) {
+                if let rizer_erldist::DistEvent::BadFrame { source } = event {
+                    dist_conn.state.closed_signaled = true;
+                    dist_conn
+                        .state
+                        .push_lifecycle(crate::events::DistConnectionEvent::Closed);
+                    dist_conn
+                        .state
+                        .event_queue
+                        .push_back(rizer_erldist::DistEvent::Closed {
+                            reason: rizer_erldist::NodeDownReason::ConnectionClosed,
+                        });
+                    return Err(DistBlockingError::DecodeAfterHandshake { source });
+                }
                 dist_conn.state.event_queue.push_back(event);
             }
         }
