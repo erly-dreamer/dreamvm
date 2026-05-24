@@ -409,14 +409,24 @@ in *Behavioural guarantees* below.
    lists. A consumer that wants a single coalesced
    cleanup set should `update()` rather than installing a
    second anchor.
-5. **Companion version is checked once on install.**
-   `Anchor::install` loads the bundled `.beam` for the peer's
-   OTP major via `code:load_binary/3`, then probes
-   `rizer_companion:version/0`. If the version is below the
-   crate's `MIN_COMPANION_VERSION`, `install` returns
-   `CompanionError::CompanionVsnMismatch` without sending the
-   `install_anchor` RPC. Subsequent `update` / `ping` /
-   `cleanup_now` calls trust the install-time check.
+5. **Companion version is checked first; load only if absent.**
+   `Anchor::install` probes `rizer_companion:version/0` BEFORE
+   loading any `.beam`. Three outcomes:
+   - The probe returns an integer >= `MIN_COMPANION_VERSION`:
+     the companion is already loaded at an acceptable version
+     and the load is skipped entirely.
+   - The probe returns an integer below `MIN_COMPANION_VERSION`:
+     `install` returns `CompanionError::CompanionVsnMismatch`
+     WITHOUT loading -- a wrong-version peer's existing
+     companion stays untouched.
+   - The probe surfaces `{badrpc, {'EXIT', {undef, _}}}` (the
+     companion is not loaded): `install` loads the bundled
+     `.beam` for the peer's OTP major via `code:load_binary/3`,
+     then re-probes `version/0`. A re-probe below
+     `MIN_COMPANION_VERSION` still surfaces
+     `CompanionVsnMismatch` (now the binary IS loaded).
+   Subsequent `update` / `ping` / `cleanup_now` calls trust
+   the install-time check.
 6. **`cleanup_now` and `dismiss` both consume the anchor;
    `nodedown` after either is a no-op.** `cleanup_now`
    sends `{cleanup, From}` to the anchor pid; the anchor
@@ -435,10 +445,12 @@ in *Behavioural guarantees* below.
 
 ## Install failure semantics
 
-`Anchor::install` does five observable steps: OTP-release probe
-(`erlang:system_info(otp_release)`), `.beam` load
-(`code:load_binary/3` with the matrix-selected blob), companion
-version probe (`rizer_companion:version/0`), `install_anchor`
+`Anchor::install` does up to five observable steps in this order:
+OTP-release probe (`erlang:system_info(otp_release)`), companion
+version probe (`rizer_companion:version/0`), conditional `.beam`
+load (`code:load_binary/3` with the matrix-selected blob -- skipped
+when the first version probe already shows an acceptable version),
+conditional re-probe of `version/0` after a load, `install_anchor`
 RPC dispatch, receipt of the `{ok, AnchorPid}` reply. The
 recovery posture depends on where the failure lands.
 

@@ -52,32 +52,33 @@ fn make_pid() -> Pid {
     Pid::new(a("target@127.0.0.1"), 42, 0, 1)
 }
 
-/// Build the RequireAnchor begin replies in the correct order:
+/// Build the RequireAnchor begin replies. Per F-0006 (probe-first
+/// ordering), `Anchor::install` probes `version/0` BEFORE loading; the
+/// "companion already loaded" path is the shorter one and scripts here
+/// for stability.
+///
 /// 1. coverage_support -> true
 /// 2. system_info -> "27" charlist
-/// 3. load_binary -> `{module, rizer_companion}`
-/// 4. version -> COMPANION_PROTOCOL_VSN
-/// 5. install_anchor -> `{ok, AnchorPid}`
-/// 6. erlang:loaded -> `[my_worker]`
-/// 7. set_coverage_mode -> previous mode atom
-/// 8. update_anchor -> ok
+/// 3. version -> COMPANION_PROTOCOL_VSN (companion already loaded)
+/// 4. install_anchor -> `{ok, AnchorPid}`
+/// 5. erlang:loaded -> `[my_worker]`
+/// 6. set_coverage_mode -> previous mode atom
+/// 7. update_anchor -> ok
 fn require_anchor_begin_replies(anchor_pid: &Pid) -> Vec<Term> {
     vec![
         // 1. code:coverage_support/0 -> true
         atom_term("true"),
         // 2. erlang:system_info(otp_release) -> "27" charlist
         charlist("27"),
-        // 3. code:load_binary -> {module, rizer_companion}
-        Term::Tuple(vec![atom_term("module"), atom_term("rizer_companion")]),
-        // 4. rizer_companion:version/0 -> COMPANION_PROTOCOL_VSN
+        // 3. rizer_companion:version/0 -> COMPANION_PROTOCOL_VSN
         Term::SmallInteger(COMPANION_PROTOCOL_VSN as u8),
-        // 5. rizer_companion:install_anchor/2 -> {ok, AnchorPid}
+        // 4. rizer_companion:install_anchor/2 -> {ok, AnchorPid}
         ok_reply(Term::Pid(anchor_pid.clone())),
-        // 6. erlang:loaded/0 -> [my_worker]
+        // 5. erlang:loaded/0 -> [my_worker]
         proper_list(vec![atom_term("my_worker")]),
-        // 7. code:set_coverage_mode/1 -> previous mode (some atom)
+        // 6. code:set_coverage_mode/1 -> previous mode (some atom)
         atom_term("none"),
-        // 8. rizer_companion:update_anchor/2 -> ok
+        // 7. rizer_companion:update_anchor/2 -> ok
         atom_term("ok"),
     ]
 }
@@ -172,8 +173,9 @@ fn begin_sends_coverage_support_then_anchor_install_then_native_setup() {
         CoverSession::begin(&mut rpc, &mut adapter, config, TIMEOUT).expect("begin should succeed");
 
     let msgs = sent.borrow();
-    // 1 coverage_support + 4 anchor + 1 loaded + 1 set_coverage_mode + 1 update_anchor = 8
-    assert_eq!(msgs.len(), 8, "expected 8 RPCs, got {}", msgs.len());
+    // 1 coverage_support + 3 anchor (probe-first, companion already loaded)
+    // + 1 loaded + 1 set_coverage_mode + 1 update_anchor = 7
+    assert_eq!(msgs.len(), 7, "expected 7 RPCs, got {}", msgs.len());
 
     let (m0, f0) = extract_mf(&msgs[0]);
     assert_eq!(m0, "code");
@@ -184,28 +186,24 @@ fn begin_sends_coverage_support_then_anchor_install_then_native_setup() {
     assert_eq!(f1, "system_info");
 
     let (m2, f2) = extract_mf(&msgs[2]);
-    assert_eq!(m2, "code");
-    assert_eq!(f2, "load_binary");
+    assert_eq!(m2, "rizer_companion");
+    assert_eq!(f2, "version");
 
     let (m3, f3) = extract_mf(&msgs[3]);
     assert_eq!(m3, "rizer_companion");
-    assert_eq!(f3, "version");
+    assert_eq!(f3, "install_anchor");
 
     let (m4, f4) = extract_mf(&msgs[4]);
-    assert_eq!(m4, "rizer_companion");
-    assert_eq!(f4, "install_anchor");
+    assert_eq!(m4, "erlang");
+    assert_eq!(f4, "loaded");
 
     let (m5, f5) = extract_mf(&msgs[5]);
-    assert_eq!(m5, "erlang");
-    assert_eq!(f5, "loaded");
+    assert_eq!(m5, "code");
+    assert_eq!(f5, "set_coverage_mode");
 
     let (m6, f6) = extract_mf(&msgs[6]);
-    assert_eq!(m6, "code");
-    assert_eq!(f6, "set_coverage_mode");
-
-    let (m7, f7) = extract_mf(&msgs[7]);
-    assert_eq!(m7, "rizer_companion");
-    assert_eq!(f7, "update_anchor");
+    assert_eq!(m6, "rizer_companion");
+    assert_eq!(f6, "update_anchor");
 
     // Confirm resolved path.
     assert!(matches!(session.path(), CoverPath::Native));
@@ -235,9 +233,9 @@ fn snapshot_sends_get_coverage_per_module() {
     let snap = session.snapshot(TIMEOUT).expect("snapshot");
 
     let msgs = sent.borrow();
-    // 8 begin + 1 snapshot
-    assert_eq!(msgs.len(), 9, "expected 9 RPCs, got {}", msgs.len());
-    let (ms, fs) = extract_mf(&msgs[8]);
+    // 7 begin + 1 snapshot
+    assert_eq!(msgs.len(), 8, "expected 8 RPCs, got {}", msgs.len());
+    let (ms, fs) = extract_mf(&msgs[7]);
     assert_eq!(ms, "code");
     assert_eq!(fs, "get_coverage");
 
@@ -272,9 +270,9 @@ fn reset_sends_reset_coverage_per_module() {
     session.reset(TIMEOUT).expect("reset");
 
     let msgs = sent.borrow();
-    // 8 begin + 1 reset
-    assert_eq!(msgs.len(), 9, "expected 9 RPCs, got {}", msgs.len());
-    let (mr, fr) = extract_mf(&msgs[8]);
+    // 7 begin + 1 reset
+    assert_eq!(msgs.len(), 8, "expected 8 RPCs, got {}", msgs.len());
+    let (mr, fr) = extract_mf(&msgs[7]);
     assert_eq!(mr, "code");
     assert_eq!(fr, "reset_coverage");
 }
@@ -306,14 +304,14 @@ fn snapshot_and_reset_sends_get_then_reset() {
         .expect("snapshot_and_reset");
 
     let msgs = sent.borrow();
-    // 8 begin + 1 get_coverage + 1 reset_coverage
-    assert_eq!(msgs.len(), 10, "expected 10 RPCs, got {}", msgs.len());
+    // 7 begin + 1 get_coverage + 1 reset_coverage
+    assert_eq!(msgs.len(), 9, "expected 9 RPCs, got {}", msgs.len());
+    let (m7, f7) = extract_mf(&msgs[7]);
+    assert_eq!(m7, "code");
+    assert_eq!(f7, "get_coverage");
     let (m8, f8) = extract_mf(&msgs[8]);
     assert_eq!(m8, "code");
-    assert_eq!(f8, "get_coverage");
-    let (m9, f9) = extract_mf(&msgs[9]);
-    assert_eq!(m9, "code");
-    assert_eq!(f9, "reset_coverage");
+    assert_eq!(f8, "reset_coverage");
 
     assert!(!snap.modules.is_empty());
 }
@@ -343,14 +341,14 @@ fn end_sends_final_snapshot_and_cleanup_anchor() {
     let _snap = session.end(TIMEOUT).expect("end");
 
     let msgs = sent.borrow();
-    // 8 begin + 1 get_coverage + 1 cleanup_anchor
-    assert_eq!(msgs.len(), 10, "expected 10 RPCs, got {}", msgs.len());
+    // 7 begin + 1 get_coverage + 1 cleanup_anchor
+    assert_eq!(msgs.len(), 9, "expected 9 RPCs, got {}", msgs.len());
+    let (m7, f7) = extract_mf(&msgs[7]);
+    assert_eq!(m7, "code");
+    assert_eq!(f7, "get_coverage");
     let (m8, f8) = extract_mf(&msgs[8]);
-    assert_eq!(m8, "code");
-    assert_eq!(f8, "get_coverage");
-    let (m9, f9) = extract_mf(&msgs[9]);
-    assert_eq!(m9, "rizer_companion");
-    assert_eq!(f9, "cleanup_anchor");
+    assert_eq!(m8, "rizer_companion");
+    assert_eq!(f8, "cleanup_anchor");
 }
 
 // ---------------------------------------------------------------------------
@@ -380,14 +378,14 @@ fn drop_without_end_emits_cleanup_anchor_when_anchor_pid_is_some() {
     }
 
     let msgs = sent.borrow();
-    // 8 begin + 1 cleanup_anchor from Drop
+    // 7 begin + 1 cleanup_anchor from Drop
     assert!(
-        msgs.len() >= 9,
-        "expected at least 9 RPCs (8 begin + 1 drop cleanup), got {}",
+        msgs.len() >= 8,
+        "expected at least 8 RPCs (7 begin + 1 drop cleanup), got {}",
         msgs.len()
     );
     // The last message should be the cleanup_anchor fire-and-forget.
-    let (mlast, flast) = extract_mf(&msgs[8]);
+    let (mlast, flast) = extract_mf(&msgs[7]);
     assert_eq!(mlast, "rizer_companion");
     assert_eq!(flast, "cleanup_anchor");
 }
@@ -540,42 +538,41 @@ fn fp_no_anchor_begin_replies() -> Vec<Term> {
     ]
 }
 
-/// Build the RequireAnchor FormPatch begin replies for one module (bool_ops):
+/// Build the RequireAnchor FormPatch begin replies for one module (bool_ops).
+/// Per F-0006 (probe-first ordering), the install path scripts the
+/// "companion already loaded" branch (3 anchor RPCs, no load_binary):
 ///
 ///  1. coverage_support -> false
 ///  2. system_info(otp_release) -> "27"
-///  3. code:load_binary -> {module, rizer_companion}
-///  4. rizer_companion:version -> COMPANION_PROTOCOL_VSN
-///  5. rizer_companion:install_anchor -> {ok, AnchorPid}
-///  6. erlang:loaded -> [bool_ops]
-///  7. erlang:function_exported -> true (companion probe)
-///  8. persistent_term:get({cover, bool_ops}, undefined) -> undefined (not yet covered)
-///  9. code:get_object_code -> {bool_ops, Beam, Path}
-/// 10. rizer_companion:cover_instrument -> {ok, bool_ops}
-/// 11. rizer_companion:update_anchor -> ok
+///  3. rizer_companion:version -> COMPANION_PROTOCOL_VSN
+///  4. rizer_companion:install_anchor -> {ok, AnchorPid}
+///  5. erlang:loaded -> [bool_ops]
+///  6. erlang:function_exported -> true (companion probe)
+///  7. persistent_term:get({cover, bool_ops}, undefined) -> undefined (not yet covered)
+///  8. code:get_object_code -> {bool_ops, Beam, Path}
+///  9. rizer_companion:cover_instrument -> {ok, bool_ops}
+/// 10. rizer_companion:update_anchor -> ok
 fn fp_require_anchor_begin_replies(anchor_pid: &Pid) -> Vec<Term> {
     vec![
         // 1. code:coverage_support -> false
         atom_term("false"),
         // 2. erlang:system_info(otp_release) -> "27"
         charlist("27"),
-        // 3. code:load_binary -> {module, rizer_companion}
-        Term::Tuple(vec![atom_term("module"), atom_term("rizer_companion")]),
-        // 4. rizer_companion:version -> COMPANION_PROTOCOL_VSN
+        // 3. rizer_companion:version -> COMPANION_PROTOCOL_VSN
         Term::SmallInteger(COMPANION_PROTOCOL_VSN as u8),
-        // 5. rizer_companion:install_anchor -> {ok, AnchorPid}
+        // 4. rizer_companion:install_anchor -> {ok, AnchorPid}
         ok_reply(Term::Pid(anchor_pid.clone())),
-        // 6. erlang:loaded -> [bool_ops]
+        // 5. erlang:loaded -> [bool_ops]
         proper_list(vec![atom_term("bool_ops")]),
-        // 7. erlang:function_exported(rizer_companion, cover_instrument, 3) -> true
+        // 6. erlang:function_exported(rizer_companion, cover_instrument, 3) -> true
         atom_term("true"),
-        // 8. persistent_term:get({cover, bool_ops}, undefined) -> undefined
+        // 7. persistent_term:get({cover, bool_ops}, undefined) -> undefined
         atom_term("undefined"),
-        // 9. code:get_object_code -> {bool_ops, Beam, Path}
+        // 8. code:get_object_code -> {bool_ops, Beam, Path}
         get_object_code_reply("bool_ops", BOOL_OPS_BEAM),
-        // 10. rizer_companion:cover_instrument -> {ok, bool_ops}
+        // 9. rizer_companion:cover_instrument -> {ok, bool_ops}
         cover_instrument_ok("bool_ops"),
-        // 11. rizer_companion:update_anchor -> ok
+        // 10. rizer_companion:update_anchor -> ok
         atom_term("ok"),
     ]
 }
@@ -656,35 +653,35 @@ fn fp_begin_require_anchor_sends_probe_then_get_object_code() {
         CoverSession::begin(&mut rpc, &mut adapter, config, TIMEOUT).expect("begin should succeed");
 
     let msgs = sent.borrow();
-    // 1 coverage_support + 4 anchor + 1 loaded + 1 function_exported
-    // + 1 persistent_term:get + 1 get_object_code + 1 cover_instrument
-    // + 1 update_anchor = 11
-    assert_eq!(msgs.len(), 11, "expected 11 RPCs, got {}", msgs.len());
+    // 1 coverage_support + 3 anchor (probe-first, companion already loaded)
+    // + 1 loaded + 1 function_exported + 1 persistent_term:get
+    // + 1 get_object_code + 1 cover_instrument + 1 update_anchor = 10
+    assert_eq!(msgs.len(), 10, "expected 10 RPCs, got {}", msgs.len());
 
-    // msg[6] = function_exported (companion probe)
+    // msg[5] = function_exported (companion probe)
+    let (m5, f5) = extract_mf(&msgs[5]);
+    assert_eq!(m5, "erlang");
+    assert_eq!(f5, "function_exported");
+
+    // msg[6] = persistent_term:get (already-covered check)
     let (m6, f6) = extract_mf(&msgs[6]);
-    assert_eq!(m6, "erlang");
-    assert_eq!(f6, "function_exported");
+    assert_eq!(m6, "persistent_term");
+    assert_eq!(f6, "get");
 
-    // msg[7] = persistent_term:get (already-covered check)
+    // msg[7] = get_object_code
     let (m7, f7) = extract_mf(&msgs[7]);
-    assert_eq!(m7, "persistent_term");
-    assert_eq!(f7, "get");
+    assert_eq!(m7, "code");
+    assert_eq!(f7, "get_object_code");
 
-    // msg[8] = get_object_code
+    // msg[8] = cover_instrument
     let (m8, f8) = extract_mf(&msgs[8]);
-    assert_eq!(m8, "code");
-    assert_eq!(f8, "get_object_code");
+    assert_eq!(m8, "rizer_companion");
+    assert_eq!(f8, "cover_instrument");
 
-    // msg[9] = cover_instrument
+    // msg[9] = update_anchor
     let (m9, f9) = extract_mf(&msgs[9]);
     assert_eq!(m9, "rizer_companion");
-    assert_eq!(f9, "cover_instrument");
-
-    // msg[10] = update_anchor
-    let (m10, f10) = extract_mf(&msgs[10]);
-    assert_eq!(m10, "rizer_companion");
-    assert_eq!(f10, "update_anchor");
+    assert_eq!(f9, "update_anchor");
 
     assert!(matches!(session.path(), CoverPath::FormPatch));
 }

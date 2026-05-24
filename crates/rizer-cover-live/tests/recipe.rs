@@ -32,11 +32,13 @@ fn make_pid() -> Pid {
     Pid::new(a("target@127.0.0.1"), 42, 0, 1)
 }
 
+/// Per F-0006: install probes `version/0` before loading. We script the
+/// "companion already loaded" branch (3 anchor RPCs: system_info ->
+/// version -> install_anchor; no load_binary).
 fn require_anchor_begin_replies(anchor_pid: &Pid) -> Vec<Term> {
     vec![
         atom_term("true"),
         charlist("27"),
-        Term::Tuple(vec![atom_term("module"), atom_term("rizer_companion")]),
         Term::SmallInteger(COMPANION_PROTOCOL_VSN as u8),
         ok_reply(Term::Pid(anchor_pid.clone())),
         proper_list(vec![atom_term("my_worker")]),

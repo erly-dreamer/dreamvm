@@ -1,14 +1,18 @@
 //! Per-variant decode-coverage tests for `rizer-anchor`.
 //!
 //! Each test exercises one `AnchorError` or `CompanionError` variant using a
-//! scripted `MockAdapter`. The install sequence sends four RPCs; tests that
-//! want to fail at an earlier stage supply fewer replies.
+//! scripted `MockAdapter`. Tests that want to fail at an earlier stage
+//! supply fewer replies.
 //!
-//! Install RPC order:
+//! Install RPC order (probe-first ordering per F-0006). For the
+//! "companion already loaded" branch (3 RPCs):
 //!  1. `erlang:system_info(otp_release)` -> OTP major charlist
-//!  2. `code:load_binary(rizer_companion, _, Bytes)` -> `{module, rizer_companion}`
-//!  3. `rizer_companion:version/0` -> version integer
-//!  4. `rizer_companion:install_anchor/2` -> `{ok, AnchorPid}`
+//!  2. `rizer_companion:version/0` -> version integer
+//!  3. `rizer_companion:install_anchor/2` -> `{ok, AnchorPid}`
+//!
+//! For the "companion not loaded" branch (5 RPCs), step 2 returns
+//! `{badrpc, {'EXIT', {undef, _}}}` and we then load the .beam and
+//! re-probe before step 3.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -45,19 +49,34 @@ fn count_sent(sent: &Rc<RefCell<Vec<DistMessage>>>) -> usize {
     sent.borrow().len()
 }
 
+/// `{badrpc, {'EXIT', {undef, _}}}` -- the wire shape OTP's
+/// `rpc:call/4` produces for a call to an undefined module. Drives
+/// the probe-first install path's "companion not loaded" branch.
+fn badrpc_undef() -> Term {
+    Term::Tuple(vec![
+        atom_term("badrpc"),
+        Term::Tuple(vec![
+            atom_term("EXIT"),
+            Term::Tuple(vec![atom_term("undef"), Term::Nil]),
+        ]),
+    ])
+}
+
 // ---------------------------------------------------------------------------
 // Pre-install failures
 // ---------------------------------------------------------------------------
 
-/// Version probe below MIN_COMPANION_VERSION surfaces as CompanionVsnMismatch;
-/// no install_anchor RPC is sent (only 3 envelopes total).
+/// Version probe below MIN_COMPANION_VERSION surfaces as CompanionVsnMismatch.
+///
+/// Per F-0006 (probe-first ordering): the version probe runs BEFORE
+/// `code:load_binary/3`, so a peer with an older companion already
+/// loaded surfaces a typed mismatch without the load RPC firing.
+/// Two envelopes total (system_info + version).
 #[test]
 fn version_too_low_surfaces_version_mismatch_no_install_rpc() {
     let replies = vec![
         // system_info -> OTP 27
         charlist("27"),
-        // load_binary -> ok
-        Term::Tuple(vec![atom_term("module"), atom_term("rizer_companion")]),
         // version/0 -> version 0 (below MIN_COMPANION_VERSION)
         Term::SmallInteger(0),
     ];
@@ -80,11 +99,51 @@ fn version_too_low_surfaces_version_mismatch_no_install_rpc() {
         "expected CompanionVsnMismatch"
     );
 
-    // Only 3 RPCs sent (system_info + load_binary + version); install_anchor NOT sent.
+    // Only 2 RPCs sent (system_info + version probe); load_binary and
+    // install_anchor are NOT sent because the probe runs first and the
+    // mismatch short-circuits.
     assert_eq!(
         count_sent(&sent),
-        3,
-        "install_anchor must NOT be sent when version check fails"
+        2,
+        "load_binary / install_anchor must NOT be sent when first version probe fails"
+    );
+}
+
+/// F-0006 (probe-first): when the FIRST `rizer_companion:version/0`
+/// probe returns a too-low integer, `Anchor::install` must NOT send the
+/// `code:load_binary/3` RPC. This pins the "wrong-version peer's
+/// existing companion stays untouched" contract.
+#[test]
+fn version_mismatch_on_first_probe_does_not_load_binary() {
+    let replies = vec![
+        charlist("27"),
+        // version probe returns a wrong-but-valid integer (no badrpc,
+        // so the not-loaded branch does NOT fire)
+        Term::SmallInteger(0),
+    ];
+    let (adapter, sent) = MockAdapter::new(replies);
+    let mut rpc = mock_rpc();
+    let mut adapter = adapter;
+
+    let _ = Anchor::install(&mut rpc, &mut adapter, local_node(), vec![], TIMEOUT);
+
+    let messages = sent.borrow();
+    assert!(
+        messages.iter().all(|msg| {
+            if let DistMessage::RegSend { message, .. } = msg
+                && let Term::Tuple(envelope) = message
+                && envelope.len() == 3
+                && let Term::Tuple(request) = &envelope[2]
+                && request.len() >= 3
+                && let Term::Atom(m) = &request[1]
+                && let Term::Atom(f) = &request[2]
+            {
+                !(m.as_str() == "code" && f.as_str() == "load_binary")
+            } else {
+                true
+            }
+        }),
+        "code:load_binary must not be sent when first version probe surfaces mismatch"
     );
 }
 
@@ -116,10 +175,15 @@ fn unsupported_otp_major_surfaces_peer_otp_unsupported() {
 }
 
 /// `code:load_binary` returns `{error, Reason}` -> CompanionLoadFailed.
+///
+/// Per F-0006: the load runs only when the initial version probe
+/// returns `{badrpc, {'EXIT', {undef, _}}}` (companion not loaded).
 #[test]
 fn load_binary_error_surfaces_companion_load_failed() {
     let replies = vec![
         charlist("27"),
+        // first probe -> companion not loaded, triggers the load branch
+        badrpc_undef(),
         Term::Tuple(vec![atom_term("error"), atom_term("badfile")]),
     ];
     let (adapter, _sent) = MockAdapter::new(replies);
@@ -143,7 +207,7 @@ fn load_binary_error_surfaces_companion_load_failed() {
 fn install_with_peer_error_reply_surfaces_peer_error() {
     let replies = vec![
         charlist("27"),
-        Term::Tuple(vec![atom_term("module"), atom_term("rizer_companion")]),
+        // probe returns version directly (companion already loaded)
         Term::SmallInteger(COMPANION_PROTOCOL_VSN as u8),
         // install_anchor -> {error, noproc}
         Term::Tuple(vec![atom_term("error"), atom_term("noproc")]),
@@ -167,7 +231,6 @@ fn install_with_peer_error_reply_surfaces_peer_error() {
 fn unexpected_reply_from_install_anchor_surfaces_unexpected_reply() {
     let replies = vec![
         charlist("27"),
-        Term::Tuple(vec![atom_term("module"), atom_term("rizer_companion")]),
         Term::SmallInteger(COMPANION_PROTOCOL_VSN as u8),
         // unexpected: an atom instead of {ok, Pid} or {error, _}
         atom_term("wat"),
@@ -187,19 +250,21 @@ fn unexpected_reply_from_install_anchor_surfaces_unexpected_reply() {
 // Mid-install failures (OrphanedInstall)
 // ---------------------------------------------------------------------------
 
-/// `MockAdapter::replies_then_drop`: replies normally for the first 3
-/// install RPCs (system_info, load_binary, version), then on the 4th
-/// send (install_anchor) drops the reply and the next poll emits
-/// `Closed`. The peer is presumed to have spawned the anchor process
-/// before the channel died -- exactly the `OrphanedInstall::DisconnectFired`
+/// `MockAdapter::replies_then_drop`: replies normally for the first 2
+/// install RPCs (system_info, version), then on the 3rd send
+/// (install_anchor) drops the reply and the next poll emits `Closed`.
+/// The peer is presumed to have spawned the anchor process before the
+/// channel died -- exactly the `OrphanedInstall::DisconnectFired`
 /// scenario the scope doc names.
+///
+/// Uses the "companion already loaded" install branch so install fires
+/// only 3 RPCs.
 #[test]
 fn mid_install_disconnect_surfaces_orphaned_install_disconnect_fired() {
     let replies = vec![
         charlist("27"),
-        Term::Tuple(vec![atom_term("module"), atom_term("rizer_companion")]),
         Term::SmallInteger(COMPANION_PROTOCOL_VSN as u8),
-        // No 4th reply -- the adapter drops the channel after the 4th
+        // No 3rd reply -- the adapter drops the channel after the 3rd
         // send (install_anchor) and the next poll emits Closed.
     ];
     let (adapter, sent) = MockAdapter::replies_then_drop(replies);
@@ -219,19 +284,18 @@ fn mid_install_disconnect_surfaces_orphaned_install_disconnect_fired() {
     );
     assert_eq!(
         count_sent(&sent),
-        4,
-        "all four install RPCs should have been sent before the close"
+        3,
+        "all three install RPCs should have been sent before the close"
     );
 }
 
 /// No reply and no close -> timeout -> OrphanedInstall with Unknown state.
-/// We test this by giving only 3 replies (system_info, load_binary, version)
-/// and letting the 4th RPC (install_anchor) time out.
+/// We test this by giving only 2 replies (system_info, version) and
+/// letting the 3rd RPC (install_anchor) time out.
 #[test]
 fn mid_install_timeout_surfaces_orphaned_install_unknown() {
     let replies = vec![
         charlist("27"),
-        Term::Tuple(vec![atom_term("module"), atom_term("rizer_companion")]),
         Term::SmallInteger(COMPANION_PROTOCOL_VSN as u8),
         // No reply for install_anchor -> timeout fires
     ];
@@ -263,7 +327,6 @@ fn install_bad_action_reply_surfaces_invalid_action() {
         Term::Tuple(vec![atom_term("bad_action"), atom_term("unknown_variant")]);
     let replies = vec![
         charlist("27"),
-        Term::Tuple(vec![atom_term("module"), atom_term("rizer_companion")]),
         Term::SmallInteger(COMPANION_PROTOCOL_VSN as u8),
         Term::Tuple(vec![atom_term("error"), bad_action_reason]),
     ];
@@ -291,7 +354,6 @@ fn ping_noproc_surfaces_peer_error() {
     let pid = make_pid();
     let replies = vec![
         charlist("27"),
-        Term::Tuple(vec![atom_term("module"), atom_term("rizer_companion")]),
         Term::SmallInteger(COMPANION_PROTOCOL_VSN as u8),
         ok_reply(Term::Pid(pid.clone())),
         // ping -> {error, noproc}
@@ -324,7 +386,6 @@ fn update_timeout_surfaces_peer_error() {
     let pid = make_pid();
     let replies = vec![
         charlist("27"),
-        Term::Tuple(vec![atom_term("module"), atom_term("rizer_companion")]),
         Term::SmallInteger(COMPANION_PROTOCOL_VSN as u8),
         ok_reply(Term::Pid(pid)),
         Term::Tuple(vec![atom_term("error"), atom_term("timeout")]),
@@ -358,7 +419,6 @@ fn cleanup_now_timeout_surfaces_still_running() {
     let pid = make_pid();
     let replies = vec![
         charlist("27"),
-        Term::Tuple(vec![atom_term("module"), atom_term("rizer_companion")]),
         Term::SmallInteger(COMPANION_PROTOCOL_VSN as u8),
         ok_reply(Term::Pid(pid)),
         // cleanup_anchor -> {error, timeout}
@@ -399,7 +459,6 @@ fn cleanup_now_action_failures_surfaces_cleanup_failed() {
     let failures_reason = Term::Tuple(vec![atom_term("action_failures"), failures_list]);
     let replies = vec![
         charlist("27"),
-        Term::Tuple(vec![atom_term("module"), atom_term("rizer_companion")]),
         Term::SmallInteger(COMPANION_PROTOCOL_VSN as u8),
         ok_reply(Term::Pid(pid)),
         // cleanup_anchor -> {error, {action_failures, [{stop_tracer, notsup}]}}
@@ -440,20 +499,19 @@ fn cleanup_now_action_failures_surfaces_cleanup_failed() {
 
 /// `cleanup_now` with a timeout shorter than `min_cleanup_timeout` for the
 /// registered action count surfaces `CleanupTimeoutTooShort` WITHOUT
-/// invoking the adapter. The MockAdapter is supplied with only the four
+/// invoking the adapter. The MockAdapter is supplied with only the three
 /// install replies; if the validation failed to short-circuit, the adapter
 /// would attempt to dispatch the cleanup RPC and the test would observe a
-/// fifth send.
+/// fourth send.
 #[test]
 fn cleanup_now_with_too_short_timeout_rejects_without_adapter_call() {
     use rizer_anchor::min_cleanup_timeout;
 
     let pid = make_pid();
-    // Only install replies -- no reply scripted for cleanup, since the
-    // RPC must not be sent.
+    // Only install replies (companion already loaded path) -- no reply
+    // scripted for cleanup, since the RPC must not be sent.
     let replies = vec![
         charlist("27"),
-        Term::Tuple(vec![atom_term("module"), atom_term("rizer_companion")]),
         Term::SmallInteger(COMPANION_PROTOCOL_VSN as u8),
         ok_reply(Term::Pid(pid)),
     ];
@@ -482,11 +540,11 @@ fn cleanup_now_with_too_short_timeout_rejects_without_adapter_call() {
         other => panic!("expected CleanupTimeoutTooShort, got {other:?}"),
     }
 
-    // Only the four install envelopes were sent; cleanup_anchor must NOT
-    // have been dispatched.
+    // Only the three install envelopes were sent (companion already
+    // loaded path); cleanup_anchor must NOT have been dispatched.
     assert_eq!(
         count_sent(&sent),
-        4,
+        3,
         "cleanup_now must short-circuit on too-short timeout"
     );
 }

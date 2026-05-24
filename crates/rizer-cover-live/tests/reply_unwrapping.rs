@@ -42,10 +42,11 @@ fn make_pid() -> Pid {
     Pid::new(a("target@127.0.0.1"), 77, 0, 1)
 }
 
+/// Per F-0006 (probe-first): scripts the "companion already loaded"
+/// branch -- 3 anchor RPCs (system_info -> version -> install_anchor).
 fn anchor_install_replies(pid: &Pid) -> Vec<Term> {
     vec![
         charlist("27"),
-        Term::Tuple(vec![atom_term("module"), atom_term("rizer_companion")]),
         Term::SmallInteger(COMPANION_PROTOCOL_VSN as u8),
         ok_reply(Term::Pid(pid.clone())),
     ]
@@ -54,7 +55,7 @@ fn anchor_install_replies(pid: &Pid) -> Vec<Term> {
 fn complete_native_begin_after_anchor(pid: &Pid, module_list: Vec<Term>) -> Vec<Term> {
     let mut v = Vec::new();
     v.push(atom_term("true")); // coverage_support
-    v.extend(anchor_install_replies(pid)); // 4 anchor RPCs
+    v.extend(anchor_install_replies(pid)); // 3 anchor RPCs (probe-first)
     v.push(proper_list(module_list)); // erlang:loaded
     v.push(atom_term("none")); // set_coverage_mode
     v.push(atom_term("ok")); // update_anchor
@@ -335,14 +336,15 @@ fn not_covered_error_tuple_skipped_in_survey() {
 
 #[test]
 fn anchor_required_when_companion_absent() {
-    // Simulate companion absent: version/0 returns wrong version number.
+    // Simulate companion absent: version/0 returns wrong version number
+    // on the FIRST probe (per F-0006 probe-first ordering).
     // rizer-anchor surfaces AnchorError::Companion on version mismatch,
     // which maps to CoverLiveError::AnchorRequired.
     let replies = vec![
         atom_term("true"), // coverage_support -> true (comes first)
         charlist("27"),    // system_info
-        Term::Tuple(vec![atom_term("module"), atom_term("rizer_companion")]),
-        // Wrong version: 0 < COMPANION_PROTOCOL_VSN -> companion incompatible.
+        // Wrong version (no load_binary in the probe-first flow when the
+        // peer responds with an integer, even a too-low one).
         Term::SmallInteger(0),
     ];
 

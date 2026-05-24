@@ -87,16 +87,26 @@ impl<'a, A: Adapter> Anchor<'a, A> {
     ///
     /// Steps (in order):
     /// 1. Query `erlang:system_info(otp_release)` to determine the peer's
-    ///    OTP major.
+    ///    OTP major (used to pick the bundled `.beam` if a load is
+    ///    needed).
     /// 2. Pick the matching `.beam` from `rizer-companion-beams`; surface
     ///    [`CompanionError::PeerOtpUnsupported`] if none matches.
-    /// 3. Load the `.beam` via `code:load_binary/3`.
-    /// 4. Probe `rizer_companion:version/0`; surface
-    ///    [`CompanionError::CompanionVsnMismatch`] if below
-    ///    [`MIN_COMPANION_VERSION`].
-    /// 5. Call `rizer_companion:install_anchor/2`; return handle.
+    /// 3. Probe `rizer_companion:version/0` BEFORE loading. Branch:
+    ///    - integer matching [`MIN_COMPANION_VERSION`] or higher: the
+    ///      companion is already loaded at the right version; skip the
+    ///      load and proceed.
+    ///    - integer below [`MIN_COMPANION_VERSION`]: surface
+    ///      [`CompanionError::CompanionVsnMismatch`] WITHOUT loading
+    ///      (a probe-first ordering keeps a wrong-version peer's
+    ///      existing companion untouched).
+    ///    - `{badrpc, {'EXIT', {undef, _}}}` (companion not loaded):
+    ///      load the bundled `.beam` via `code:load_binary/3` and
+    ///      re-probe `version/0`. If still wrong,
+    ///      [`CompanionError::CompanionVsnMismatch`] surfaces (now the
+    ///      binary IS loaded).
+    /// 4. Call `rizer_companion:install_anchor/2`; return handle.
     ///
-    /// If step 5's reply fails mid-flight (adapter closed, timeout),
+    /// If step 4's reply fails mid-flight (adapter closed, timeout),
     /// returns [`AnchorError::OrphanedInstall`] -- the peer-side process
     /// is alive and will run cleanup on disconnect.
     pub fn install(
@@ -107,7 +117,8 @@ impl<'a, A: Adapter> Anchor<'a, A> {
         timeout: Duration,
     ) -> Result<Self, AnchorError<A::Error>> {
         let action_count = actions.len();
-        // Step 1: query OTP major version.
+        // Step 1: query OTP major version. Done first so we can pick the
+        // matching bundled .beam if step 3 determines we need to load one.
         let (pending_id, msg) = rpc.call(
             atom("erlang"),
             atom("system_info"),
@@ -120,7 +131,8 @@ impl<'a, A: Adapter> Anchor<'a, A> {
         let supported_range = otp_range(beams);
         let otp_major = decode_otp_release(release_reply, supported_range)?;
 
-        // Step 2: pick matching .beam.
+        // Step 2: pick matching .beam (eagerly, so a missing OTP version
+        // surfaces before we waste an RPC on the version probe).
         let companion_beam = rizer_companion_beams::for_otp_major(otp_major).ok_or_else(|| {
             AnchorError::Companion(CompanionError::PeerOtpUnsupported {
                 saw: otp_major,
@@ -128,28 +140,64 @@ impl<'a, A: Adapter> Anchor<'a, A> {
             })
         })?;
 
-        // Step 3: load the .beam onto the peer.
-        let (pending_id, msg) = rpc.call(
-            atom("code"),
-            atom("load_binary"),
-            args_load_binary(companion_beam.bytes),
-        );
-        send_msg(adapter, msg)?;
-        let load_reply = drive_pending(adapter, rpc, pending_id, timeout)?;
-        decode_load_binary(load_reply)?;
+        // Step 3: probe companion version BEFORE loading the .beam. A
+        // wrong-version peer's existing companion stays untouched.
+        let initial_probe = probe_companion_version(adapter, rpc, timeout)?;
+        match initial_probe {
+            ProbeOutcome::Loaded { peer_vsn } if peer_vsn >= MIN_COMPANION_VERSION => {
+                // Already loaded at acceptable version: skip the load.
+            }
+            ProbeOutcome::Loaded { peer_vsn } => {
+                // Loaded but wrong version: surface mismatch WITHOUT loading.
+                return Err(AnchorError::Companion(
+                    CompanionError::CompanionVsnMismatch {
+                        peer_vsn,
+                        our_vsn: MIN_COMPANION_VERSION,
+                    },
+                ));
+            }
+            ProbeOutcome::NotLoaded => {
+                // Companion absent: load the bundled .beam, then re-probe.
+                let (pending_id, msg) = rpc.call(
+                    atom("code"),
+                    atom("load_binary"),
+                    args_load_binary(companion_beam.bytes),
+                );
+                send_msg(adapter, msg)?;
+                let load_reply = drive_pending(adapter, rpc, pending_id, timeout)?;
+                decode_load_binary(load_reply)?;
 
-        // Step 4: probe companion version.
-        let (pending_id, msg) = rpc.call(atom("rizer_companion"), atom("version"), args_version());
-        send_msg(adapter, msg)?;
-        let vsn_reply = drive_pending(adapter, rpc, pending_id, timeout)?;
-        let peer_vsn: u32 = decode_version(vsn_reply)?;
-        if peer_vsn < MIN_COMPANION_VERSION {
-            return Err(AnchorError::Companion(
-                CompanionError::CompanionVsnMismatch {
-                    peer_vsn,
-                    our_vsn: MIN_COMPANION_VERSION,
-                },
-            ));
+                // Re-probe; if still wrong the binary IS loaded but we
+                // surface a mismatch (a stale or otherwise wrong version
+                // is now on the peer's code path, deliberately so we
+                // observe the actual mismatch shape).
+                let post_load = probe_companion_version(adapter, rpc, timeout)?;
+                match post_load {
+                    ProbeOutcome::Loaded { peer_vsn } if peer_vsn >= MIN_COMPANION_VERSION => {
+                        // Loaded at acceptable version: proceed.
+                    }
+                    ProbeOutcome::Loaded { peer_vsn } => {
+                        return Err(AnchorError::Companion(
+                            CompanionError::CompanionVsnMismatch {
+                                peer_vsn,
+                                our_vsn: MIN_COMPANION_VERSION,
+                            },
+                        ));
+                    }
+                    ProbeOutcome::NotLoaded => {
+                        // Load succeeded but version probe still says undef --
+                        // surface as CompanionVsnMismatch { peer_vsn = 0 } so
+                        // the consumer sees a typed companion error rather
+                        // than a raw BadRpc on a freshly-loaded module.
+                        return Err(AnchorError::Companion(
+                            CompanionError::CompanionVsnMismatch {
+                                peer_vsn: 0,
+                                our_vsn: MIN_COMPANION_VERSION,
+                            },
+                        ));
+                    }
+                }
+            }
         }
 
         // Step 5: install the anchor. This is the mid-install failure zone:
@@ -404,6 +452,75 @@ fn drive_install_pending<A: Adapter>(
             }
         }
     }
+}
+
+/// Outcome of probing `rizer_companion:version/0` over RPC.
+///
+/// Used by [`Anchor::install`] to branch on the probe-first ordering:
+/// a wrong-version peer's existing companion stays untouched, while a
+/// not-loaded companion triggers the bundled `.beam` load.
+enum ProbeOutcome {
+    /// Companion responded with a version integer.
+    Loaded { peer_vsn: u32 },
+    /// Companion responded with `{badrpc, {'EXIT', {undef, _}}}` --
+    /// the module is not loaded on the peer.
+    NotLoaded,
+}
+
+/// Probe `rizer_companion:version/0` and classify the reply into a
+/// [`ProbeOutcome`].
+///
+/// Catches the specific `{badrpc, {'EXIT', {undef, _}}}` shape that
+/// indicates the companion is not loaded (`code_server` translates a
+/// call to an undefined module into an `undef` exception, which OTP's
+/// `rpc:call/4` wraps in `{badrpc, {'EXIT', {undef, _}}}` per
+/// `rpc.erl::rpcify_exception/1`). Any other `BadRpc` shape
+/// (nodedown, system_limit, ...) propagates unchanged.
+fn probe_companion_version<A: Adapter>(
+    adapter: &mut A,
+    rpc: &mut Rpc,
+    timeout: Duration,
+) -> Result<ProbeOutcome, AnchorError<A::Error>> {
+    let (pending_id, msg) = rpc.call(atom("rizer_companion"), atom("version"), args_version());
+    send_msg(adapter, msg)?;
+    let reply = drive_pending(adapter, rpc, pending_id, timeout)?;
+    match decode_version::<A::Error>(reply) {
+        Ok(peer_vsn) => Ok(ProbeOutcome::Loaded { peer_vsn }),
+        Err(AnchorError::BadRpc { call, reason }) => {
+            if is_badrpc_undef(&reason) {
+                Ok(ProbeOutcome::NotLoaded)
+            } else {
+                Err(AnchorError::BadRpc { call, reason })
+            }
+        }
+        Err(other) => Err(other),
+    }
+}
+
+/// `true` when `reason` matches `{'EXIT', {undef, _}}` -- the inner
+/// shape that OTP's `rpc:call/4` produces for a call to an undefined
+/// module (`code_server` raises `undef`, `rpcify_exception/1` wraps it
+/// with the `EXIT` envelope).
+fn is_badrpc_undef(reason: &Term) -> bool {
+    let Term::Tuple(outer) = reason else {
+        return false;
+    };
+    if outer.len() != 2 {
+        return false;
+    }
+    let Term::Atom(tag) = &outer[0] else {
+        return false;
+    };
+    if tag.as_str() != "EXIT" {
+        return false;
+    }
+    let Term::Tuple(inner) = &outer[1] else {
+        return false;
+    };
+    if inner.len() != 2 {
+        return false;
+    }
+    matches!(&inner[0], Term::Atom(a) if a.as_str() == "undef")
 }
 
 /// Compute the (min, max) OTP major range from the bundled beams slice.
