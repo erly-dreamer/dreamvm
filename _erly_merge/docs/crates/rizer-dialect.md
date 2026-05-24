@@ -91,6 +91,18 @@ output. `rizer-dialect` is where they converge.
 | Reference | `#Ref<node.id0.id1>` | `#Ref<node.id0.id1>` | `#Ref<node.id0.id1>` |
 | Map | `#{k => v}` | `%{k => v}` | `#{k => v}` |
 | List | `[a, b]` | `[a, b]` | `[a, b]` |
+| Tuple | `{a, b}` | `{a, b}` | `{a, b}` |
+| Binary (UTF-8 printable, <=32 bytes) | `<<"hello">>` | `<<"hello">>` | `<<"hello">>` |
+| Binary (non-UTF-8 or >32 bytes) | `<<1, 2, 3>>` | `<<1, 2, 3>>` | `<<1, 2, 3>>` |
+| BitBinary | `<<N bits>>` | `<<N bits>>` | `<<N bits>>` |
+| Float (e.g. 1.5) | `1.5` (Rust `{:?}`) | `1.5` | `1.5` |
+| SmallInteger / Integer | `42` | `42` | `42` |
+| BigInt (<=16 bytes) | decimal | decimal | decimal |
+| BigInt (>16 bytes) | decimal (arbitrary-precision) | decimal | decimal |
+| Nil | `[]` | `[]` | `[]` |
+| Export (`fun M:F/A`) | `fun m:f/0` | `fun m:f/0` | `fun m:f/0` |
+| NewFun (`#Fun<M.I.A>`) | `#Fun<m.0.0>` | `#Fun<m.0.0>` | `#Fun<m.0.0>` |
+| AtomCacheRef | `<<atom_cache_ref:N>>` | `<<atom_cache_ref:N>>` | `<<atom_cache_ref:N>>` |
 
 Notes:
 
@@ -119,6 +131,19 @@ Notes:
 - **`Elixir` bare module** (`ModuleRef::elixir(&[])` normalises to `["Elixir"]`)
   displays as `Elixir` in Elixir dialect, consistent with how Elixir source
   spells the module.
+- **BigInt decimal rendering.** Values with up to 16 bytes are accumulated into
+  a `u128` and rendered with Rust's built-in decimal formatter. Values wider
+  than 16 bytes use repeated divmod-by-10 (schoolbook long division on the
+  base-256 digit array) to produce a decimal string without external crates.
+  Both paths produce the same output as the OTP shell (`io:format("~w", [N])`).
+  The previous hex fallback (`0x...`) for large integers is removed; tool output
+  now matches OTP shell output for all integer sizes.
+- **Float rendering uses Rust `{:?}`**, which matches OTP for most values
+  (e.g. `1.5`) but diverges for some edge cases (e.g. OTP prints `1.0e10`
+  while Rust `{:?}` prints `10000000000.0`). This is an intentional v0.1
+  choice -- switching to `ryu` or Grisu3 introduces a dep and a behaviour
+  change that needs its own scope. Documented here as an intentional
+  divergence so tool builders are aware.
 
 ## Out of scope
 
@@ -191,10 +216,12 @@ Notes:
 - Workload: display formatting in tool output paths (crash dump rendering,
   trace output, cluster inspection). Not a hot inner loop; called at human-
   output rate.
-- Budget: constant-factor formatter cost per identifier. No heap allocations
-  beyond the `Display` target's own buffer (which may be a `BufWriter` or a
-  `String`). Wrapper types hold borrows; no cloning of identity types.
-  "Don't be embarrassing" is the v0.1 bar per ADR 0015.
+- Budget: constant-factor formatter cost per identifier. Allocations are
+  bounded and transient: wrapper types hold borrows (no cloning of identity
+  types), but some paths allocate internally (Elixir module part join,
+  large-BigInt decimal conversion, atom-quoting scratch buffer). The
+  `Display` target's own buffer is always externally supplied. "Don't be
+  embarrassing" is the v0.1 bar per ADR 0015.
 - Benchmarks: deferred per ADR 0015; trigger is a hot-path profile from a
   consumer workload. No benchmark authoring required before v0.1 ships.
 

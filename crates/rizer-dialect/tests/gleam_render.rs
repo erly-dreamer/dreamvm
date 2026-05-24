@@ -6,7 +6,7 @@
 //! `mod/sub.function/arity`.
 
 use rizer_dialect::Dialect;
-use rizer_etf::Term;
+use rizer_etf::{BitBinary, Term};
 use rizer_symbols::{Atom, FunctionRef, Mfa, ModuleRef, NodeName, Pid, Port, Ref};
 
 fn gleam() -> Dialect {
@@ -267,4 +267,12 @@ fn gleam_term_map_uses_hash_brace() {
 #[test]
 fn gleam_term_atom_erlang_form() {
     assert_eq!(gleam().term(&Term::Atom(atom("ok"))).to_string(), "ok");
+}
+
+#[test]
+fn gleam_term_bit_binary() {
+    // F-0008: BitBinary renders as "<<N bits>>" in Gleam dialect (same as
+    // Erlang; no dialect-specific shape in v0.1).
+    let bb = BitBinary::new(vec![0b11100000], 3).unwrap();
+    assert_eq!(gleam().term(&Term::BitBinary(bb)).to_string(), "<<3 bits>>");
 }

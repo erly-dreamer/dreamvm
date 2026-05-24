@@ -27,9 +27,10 @@ pub(crate) fn fmt_term(
         Term::Integer(n) => write!(f, "{n}"),
         Term::BigInt(b) => {
             // Display as a signed decimal string. Digits are little-endian
-            // base-256; accumulate into a u128 for values that fit (typical
-            // case for OTP bigints encountered in tool output), else fall back
-            // to a hex representation.
+            // base-256. Values that fit in u128 (up to 16 bytes) use a
+            // direct accumulation; larger values use repeated divmod-by-10
+            // to produce digits without any allocation beyond the digit
+            // buffer. Both paths match OTP shell output (decimal).
             use rizer_etf::Sign;
             let sign_str = match b.sign {
                 Sign::Negative => "-",
@@ -42,12 +43,11 @@ pub(crate) fn fmt_term(
                 }
                 write!(f, "{sign_str}{val}")
             } else {
-                // Too wide for u128; emit hex for diagnostic purposes.
-                write!(f, "{sign_str}0x")?;
-                for d in b.digits.iter().rev() {
-                    write!(f, "{d:02x}")?;
-                }
-                Ok(())
+                // Arbitrary-precision decimal via repeated divmod by 10.
+                // Work on a mutable copy of the digits (big-endian for
+                // long division, then convert back).
+                let decimal_str = bigint_to_decimal(b.digits.as_slice());
+                write!(f, "{sign_str}{decimal_str}")
             }
         }
         Term::Float(ef) => {
@@ -145,6 +145,45 @@ pub(crate) fn fmt_term(
         // resolved before a term reaches display code.
         Term::AtomCacheRef(tix) => write!(f, "<<atom_cache_ref:{tix}>>"),
     }
+}
+
+/// Convert a little-endian base-256 byte slice to a decimal string.
+///
+/// Used for BigInt values wider than 16 bytes (> u128 range). Implements
+/// repeated divide-by-10 (long division in base 256) to extract decimal
+/// digits from least-significant to most-significant, then reverses them.
+/// Matches OTP shell output which always renders integers in decimal.
+fn bigint_to_decimal(digits_le: &[u8]) -> String {
+    if digits_le.is_empty() {
+        return "0".to_string();
+    }
+    // Work with a big-endian copy so that long division is left-to-right.
+    let mut num: Vec<u8> = digits_le.iter().rev().copied().collect();
+    let mut decimal_digits: Vec<u8> = Vec::new();
+
+    // Repeat: divide num by 10, collect the remainder as the next decimal digit.
+    loop {
+        let mut remainder: u32 = 0;
+        let mut all_zero = true;
+        for byte in num.iter_mut() {
+            let cur = remainder * 256 + *byte as u32;
+            *byte = (cur / 10) as u8;
+            remainder = cur % 10;
+            if *byte != 0 {
+                all_zero = false;
+            }
+        }
+        decimal_digits.push(remainder as u8);
+        if all_zero {
+            break;
+        }
+    }
+    // Digits are least-significant first; reverse and convert to chars.
+    decimal_digits
+        .iter()
+        .rev()
+        .map(|&d| (b'0' + d) as char)
+        .collect()
 }
 
 /// Render a binary as Erlang/Elixir `<<...>>`.

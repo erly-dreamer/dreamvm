@@ -5,7 +5,7 @@
 //! (ADR 0021, ADR 0008).
 
 use rizer_dialect::Dialect;
-use rizer_etf::Term;
+use rizer_etf::{BitBinary, Term};
 use rizer_symbols::{Atom, FunctionRef, Mfa, ModuleRef, NodeName, Pid, Port, Ref};
 
 fn elx() -> Dialect {
@@ -84,6 +84,16 @@ fn elixir_gleam_module_is_atom_with_at() {
     // rendering is `:mod@sub` (no inner quotes needed).
     let m = ModuleRef::gleam(&["mod", "sub"]);
     assert_eq!(elx().module(&m).to_string(), ":mod@sub");
+}
+
+#[test]
+fn elixir_gleam_module_uppercase_parts_are_single_quoted() {
+    // F-0003: ModuleRef::Gleam with uppercase parts. The BEAM atom is
+    // `Mod@Sub` (uppercase first char), which `push_atom_name` must
+    // single-quote. Elixir prefix `:` then wraps the quoted atom:
+    // `:'Mod@Sub'`.
+    let m = ModuleRef::gleam(&["Mod", "Sub"]);
+    assert_eq!(elx().module(&m).to_string(), ":'Mod@Sub'");
 }
 
 // ---------------------------------------------------------------------------
@@ -308,4 +318,12 @@ fn elixir_term_nested() {
     };
     let outer = Term::Tuple(vec![Term::Atom(atom("ok")), inner_list]);
     assert_eq!(elx().term(&outer).to_string(), "{:ok, [1, %{:a => :b}]}");
+}
+
+#[test]
+fn elixir_term_bit_binary() {
+    // F-0008: BitBinary renders as "<<N bits>>" in Elixir dialect (same as
+    // Erlang; no dialect-specific shape in v0.1).
+    let bb = BitBinary::new(vec![0b11100000], 3).unwrap();
+    assert_eq!(elx().term(&Term::BitBinary(bb)).to_string(), "<<3 bits>>");
 }

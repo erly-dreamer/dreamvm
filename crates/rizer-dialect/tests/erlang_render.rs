@@ -316,9 +316,9 @@ fn erlang_term_integer() {
 
 #[test]
 fn erlang_term_float() {
+    // F-0005: Rust `{:?}` for 1.5f64 produces exactly "1.5".
     let f = EtfFloat::try_from(1.5f64).unwrap();
-    let s = erl().term(&Term::Float(f)).to_string();
-    assert!(s.starts_with("1.5"), "expected float repr, got: {s}");
+    assert_eq!(erl().term(&Term::Float(f)).to_string(), "1.5");
 }
 
 #[test]
@@ -430,6 +430,24 @@ fn erlang_term_bigint_negative() {
     assert_eq!(erl().term(&b).to_string(), "-1000");
 }
 
+#[test]
+fn erlang_term_bigint_large_decimal() {
+    // F-0004: value wider than 16 bytes triggers the arbitrary-precision
+    // decimal path (previously hex fallback). 17-byte little-endian value:
+    // bytes [0]*16 ++ [1] encodes 256^16 = 2^128 = 340282366920938463463374607431768211456.
+    // Verified: `math:pow(2, 128)` in Erlang shell.
+    let mut digits = vec![0u8; 16];
+    digits.push(1);
+    let b = Term::BigInt(BigInt {
+        sign: Sign::Positive,
+        digits,
+    });
+    assert_eq!(
+        erl().term(&b).to_string(),
+        "340282366920938463463374607431768211456"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // BitBinary display -- empty bit string must not underflow
 // ---------------------------------------------------------------------------
@@ -455,6 +473,20 @@ fn erlang_term_bit_binary_full_byte() {
     // 2 bytes, all 8 bits in last byte: 2*8 - (8-8) = 16.
     let bb = BitBinary::new(vec![0xFF, 0xFF], 8).unwrap();
     assert_eq!(erl().term(&Term::BitBinary(bb)).to_string(), "<<16 bits>>");
+}
+
+// ---------------------------------------------------------------------------
+// AtomCacheRef rendering
+// ---------------------------------------------------------------------------
+
+#[test]
+fn erlang_term_atom_cache_ref() {
+    // F-0007: AtomCacheRef is a distribution-layer artifact rendered as a
+    // diagnostic tag. Index 7 -> "<<atom_cache_ref:7>>".
+    assert_eq!(
+        erl().term(&Term::AtomCacheRef(7)).to_string(),
+        "<<atom_cache_ref:7>>"
+    );
 }
 
 // ---------------------------------------------------------------------------
