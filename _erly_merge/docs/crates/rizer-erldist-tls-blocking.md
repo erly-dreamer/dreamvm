@@ -142,8 +142,13 @@ consumers that hold the trait-erased value.
 `TlsDistConnection::close(self)` is the explicit graceful-close
 entry point. It flushes pending writes, sends a TLS
 `close_notify` alert (`conn.send_close_notify()` followed by
-`conn.complete_io(&mut sock)`), then half-closes the underlying
-TCP via `shutdown(Write)`. Errors are returned to the caller.
+`conn.complete_io(&mut sock)`), half-closes the underlying
+TCP via `shutdown(Write)`, and then drains the peer's inbound
+`close_notify` from the read side with a 500 ms timeout (matching
+OTP's `tls_gen_connection:close/2` at `tls_gen_connection.erl:562-574`).
+The drain is best-effort; drain errors are discarded silently since
+the local close has already been initiated. Errors from the flush,
+`send_close_notify`, or `shutdown` steps are returned to the caller.
 `Drop` runs the same close path best-effort and swallows errors;
 consumers wanting to observe close failures call `close()`
 explicitly. Discarding the `Result` via `let _ = conn.close();`

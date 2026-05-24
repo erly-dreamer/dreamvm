@@ -78,7 +78,11 @@ pub fn connect(
             }
         }
     })?;
-    tcp.set_nodelay(true).ok();
+    tcp.set_nodelay(true)
+        .map_err(|source| TlsDistBlockingError::Connect {
+            addr: peer_addr,
+            source,
+        })?;
 
     connect_over_tcp(tcp, local, peer, cookie, options)
 }
@@ -103,7 +107,8 @@ pub fn connect_at(
             TlsDistBlockingError::Connect { addr, source: e }
         }
     })?;
-    tcp.set_nodelay(true).ok();
+    tcp.set_nodelay(true)
+        .map_err(|source| TlsDistBlockingError::Connect { addr, source })?;
 
     connect_over_tcp(tcp, local, peer, cookie, options)
 }
@@ -464,10 +469,12 @@ impl TlsListener {
         &self,
         tcp: std::net::TcpStream,
     ) -> Result<TlsDistConnection, TlsDistBlockingError> {
-        tcp.set_nodelay(true).ok();
-        tcp.set_read_timeout(Some(self.options.accept_timeout)).ok();
+        tcp.set_nodelay(true)
+            .map_err(|source| TlsDistBlockingError::Accept { source })?;
+        tcp.set_read_timeout(Some(self.options.accept_timeout))
+            .map_err(|source| TlsDistBlockingError::Accept { source })?;
         tcp.set_write_timeout(Some(self.options.accept_timeout))
-            .ok();
+            .map_err(|source| TlsDistBlockingError::Accept { source })?;
 
         let server_conn = rustls::ServerConnection::new(Arc::clone(&self.server_config))
             .map_err(|source| TlsDistBlockingError::TlsHandshake { source })?;

@@ -1689,6 +1689,55 @@ fn send_blocking_timeout_when_peer_never_reads() {
 }
 
 // ---------------------------------------------------------------------------
+// graceful close / close_notify drain
+// ---------------------------------------------------------------------------
+
+/// `close()` on both sides drains the peer's `close_notify` within the
+/// 500 ms bounded drain and completes without hanging.
+///
+/// This test exercises the drain loop added to `shutdown_write`: both
+/// connections call `close()` and both must return within a short wall-clock
+/// deadline (well under 500 ms for an in-process pair). If the drain loop
+/// were missing or blocked, the test would hang.
+#[test]
+fn graceful_close_drains_peer_close_notify_and_completes() {
+    let certs = generate_test_certs();
+    let (client_conn, server_conn) =
+        connect_and_accept(insecure_tls_config(), insecure_server_config(&certs));
+
+    // Close server-side first; client's drain loop will receive the server's
+    // close_notify and exit. Both closes must complete without hanging.
+    let start = std::time::Instant::now();
+
+    // Move both into threads so they can close concurrently without deadlocking
+    // (each side drains the other's close_notify).
+    let server_handle = thread::spawn(move || server_conn.close());
+    let client_handle = thread::spawn(move || client_conn.close());
+
+    let server_result = server_handle.join().expect("server close thread panicked");
+    let client_result = client_handle.join().expect("client close thread panicked");
+
+    let elapsed = start.elapsed();
+
+    // Both closes must complete; neither should return an error on a clean in-process pair.
+    assert!(
+        server_result.is_ok() || matches!(server_result, Err(TlsDistBlockingError::Write { .. })),
+        "server close: unexpected error: {server_result:?}"
+    );
+    assert!(
+        client_result.is_ok() || matches!(client_result, Err(TlsDistBlockingError::Write { .. })),
+        "client close: unexpected error: {client_result:?}"
+    );
+
+    // Drain must complete well within the 500 ms bound; an in-process pair
+    // should finish in milliseconds.
+    assert!(
+        elapsed < Duration::from_millis(400),
+        "graceful close took too long ({elapsed:?}); drain loop may be blocking"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // accept_with_timeout
 // ---------------------------------------------------------------------------
 

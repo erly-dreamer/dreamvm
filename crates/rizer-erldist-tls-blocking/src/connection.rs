@@ -138,20 +138,41 @@ impl BlockingTransport for TlsStream {
     /// `conn.send_close_notify()` queues the alert;
     /// `conn.complete_io(&mut sock)` drives it onto the wire.
     /// The TCP `shutdown(Write)` signals EOF on the plaintext side after the
-    /// TLS record is flushed. OTP's `ssl:close` handles the inbound
-    /// `close_notify` correctly.
+    /// TLS record is flushed.
+    ///
+    /// After the write half-close, the peer's `close_notify` is drained from
+    /// the read side with a bounded 500 ms timeout, mirroring OTP's
+    /// `tls_gen_connection:close/2` (`tls_gen_connection.erl:562-574`).
+    /// Drain errors are not fatal -- the close is already in progress; they
+    /// are discarded silently.
     fn shutdown_write(&mut self) -> io::Result<()> {
+        // Macro-like helper to avoid repeating the drain logic for each arm.
+        macro_rules! do_shutdown {
+            ($s:expr) => {{
+                $s.conn.send_close_notify();
+                let _ = $s.conn.complete_io(&mut $s.sock);
+                $s.sock.shutdown(Shutdown::Write)?;
+
+                // Bounded drain of the peer's close_notify. 500 ms matches
+                // the posture OTP's tls_gen_connection uses for its
+                // read-side drain. Failure (timeout, broken pipe) is
+                // intentionally ignored -- the close is already in progress
+                // and a drain error does not change the outcome for the caller.
+                let _ = $s.sock.set_read_timeout(Some(Duration::from_millis(500)));
+                let mut drain_buf = [0u8; 256];
+                loop {
+                    match $s.read(&mut drain_buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {} // discard peer bytes until EOF or error
+                    }
+                }
+                Ok(())
+            }};
+        }
+
         match self {
-            TlsStream::Client(s) => {
-                s.conn.send_close_notify();
-                let _ = s.conn.complete_io(&mut s.sock);
-                s.sock.shutdown(Shutdown::Write)
-            }
-            TlsStream::Server(s) => {
-                s.conn.send_close_notify();
-                let _ = s.conn.complete_io(&mut s.sock);
-                s.sock.shutdown(Shutdown::Write)
-            }
+            TlsStream::Client(s) => do_shutdown!(s),
+            TlsStream::Server(s) => do_shutdown!(s),
         }
     }
 }
