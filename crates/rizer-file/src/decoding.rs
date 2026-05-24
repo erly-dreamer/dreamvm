@@ -12,6 +12,7 @@
 //! an error; unknown posix atoms surface as `PosixError::Other(atom)`.
 
 use rizer_etf::{Term, term_to_u64};
+use rizer_rpc::is_badrpc;
 
 use crate::error::{FileError, PosixError, describe_term};
 use crate::types::{Access, FileInfo, FileTime, FileType};
@@ -33,6 +34,12 @@ use crate::types::{Access, FileInfo, FileTime, FileType};
 /// Reference: `kernel/src/file.erl:1075-1076`.
 pub fn parse_read_file_reply(term: Term, max_bytes: Option<usize>) -> Result<Vec<u8>, FileError> {
     const CALL: &str = "file:read_file/1";
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(FileError::BadRpc {
+            call: CALL,
+            reason: Box::new(reason.clone()),
+        });
+    }
     let (tag, payload) = split_ok_error_tuple(term, CALL)?;
     match tag.as_str() {
         "ok" => match payload {
@@ -77,6 +84,12 @@ pub fn parse_read_file_reply(term: Term, max_bytes: Option<usize>) -> Result<Vec
 /// Reference: `kernel/src/file.erl:1044-1045`.
 pub fn parse_list_dir_reply(term: Term) -> Result<Vec<String>, FileError> {
     const CALL: &str = "file:list_dir/1";
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(FileError::BadRpc {
+            call: CALL,
+            reason: Box::new(reason.clone()),
+        });
+    }
     let (tag, payload) = split_ok_error_tuple(term, CALL)?;
     match tag.as_str() {
         "ok" => {
@@ -124,6 +137,12 @@ pub fn parse_list_dir_reply(term: Term) -> Result<Vec<String>, FileError> {
 /// Reference: `kernel/include/file.hrl`, `kernel/src/file.erl:665-666`.
 pub fn parse_read_file_info_reply(term: Term) -> Result<FileInfo, FileError> {
     const CALL: &str = "file:read_file_info/1";
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(FileError::BadRpc {
+            call: CALL,
+            reason: Box::new(reason.clone()),
+        });
+    }
     let (tag, payload) = split_ok_error_tuple(term, CALL)?;
     match tag.as_str() {
         "ok" => decode_file_info_tuple(payload, CALL),

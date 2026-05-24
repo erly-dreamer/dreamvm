@@ -130,6 +130,8 @@ set is not expected to grow.
 ### Error type
 
 `FileError` covers the codec-side failure modes:
+- `BadRpc { call, reason }` -- `{badrpc, Reason}` remote-crash envelope
+  from `rpc:call/4`; preserves the full reason term.
 - `Posix { call, reason: PosixError }` -- OTP returned `{error, atom}`.
 - `FileTooLarge { call, size, cap }` -- `max_bytes` cap exceeded.
 - `UnexpectedReply { call, got }` -- wrong top-level reply shape.

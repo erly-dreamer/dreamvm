@@ -12,6 +12,8 @@
 //! The canonical `TermDescription` lives in `rizer-etf`; this module
 //! re-exports it per the pitfall note in AGENTS.md.
 
+use rizer_etf::Term;
+
 pub use rizer_etf::TermDescription;
 pub(crate) use rizer_etf::describe_term;
 
@@ -243,12 +245,28 @@ impl PosixError {
 
 /// Errors returned by the sans-io codec for the `file` BIF family.
 ///
-/// Covers the failure modes that surface without I/O: `{error, Reason}`
-/// replies from OTP, decoder shape mismatches, and the correctness-bound
-/// `FileTooLarge` cap. Live-drive-loop failures live in
-/// `rizer_file_live::FileLiveError`.
+/// Covers the failure modes that surface without I/O: the `{badrpc, Reason}`
+/// remote-crash envelope (`BadRpc`), `{error, Reason}` replies from OTP,
+/// decoder shape mismatches, and the correctness-bound `FileTooLarge` cap.
+/// Live-drive-loop failures live in `rizer_file_live::FileLiveError`.
 #[derive(Debug, thiserror::Error)]
 pub enum FileError {
+    /// The remote node wrapped the reply in a `{badrpc, Reason}` envelope.
+    ///
+    /// OTP's `rpc:call/4` wraps remote crashes and nodedown failures in this
+    /// shape (`rpc.erl::execute_call/3` lines 306-323 and
+    /// `rpcify_exception/1` lines 550-563). The `reason` field preserves the
+    /// full reason term so consumers can distinguish `nodedown` from
+    /// `{'EXIT', system_limit}` and other crash shapes.
+    #[error("remote RPC error in {call}: {{badrpc, {reason:?}}}")]
+    BadRpc {
+        /// The remote call that returned the badrpc envelope.
+        call: &'static str,
+        /// The reason term from `{badrpc, Reason}`. Boxed so this variant
+        /// stays the same size as the others.
+        reason: Box<Term>,
+    },
+
     /// OTP returned `{error, Reason}` where `Reason` is a posix atom.
     ///
     /// The most common variants are `Enoent` (no such file), `Eacces`

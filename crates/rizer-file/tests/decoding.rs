@@ -658,3 +658,95 @@ fn timestamp_second_over_u8_max_is_wrong_field_type() {
 // Suppress dead-code warning for FileInfo and FileTime in tests.
 #[allow(dead_code)]
 fn _use_types(_: FileInfo, _: FileTime) {}
+
+// ===========================================================================
+// BadRpc detection -- every parse_*_reply must surface FileError::BadRpc
+// before attempting shape-level decoding.
+//
+// OTP's rpc:call/4 wraps remote crashes and nodedown in {badrpc, Reason}
+// (rpc.erl::execute_call/3 lines 306-323). Without first-check detection,
+// a {badrpc, nodedown} 2-tuple would be fed to split_ok_error_tuple, tagged
+// "badrpc", and hit the unreachable!() arm -- a panic instead of a typed error.
+// ===========================================================================
+
+fn badrpc(reason: Term) -> Term {
+    Term::Tuple(vec![atom_term("badrpc"), reason])
+}
+
+#[test]
+fn read_file_badrpc_nodedown_surfaces_bad_rpc() {
+    let reply = badrpc(atom_term("nodedown"));
+    let err = parse_read_file_reply(reply, None).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            FileError::BadRpc {
+                call: "file:read_file/1",
+                ..
+            }
+        ),
+        "expected BadRpc, got {err:?}"
+    );
+}
+
+#[test]
+fn read_file_badrpc_exit_preserves_reason() {
+    let reason = Term::Tuple(vec![atom_term("EXIT"), atom_term("system_limit")]);
+    let err = parse_read_file_reply(badrpc(reason.clone()), None).unwrap_err();
+    let FileError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
+}
+
+#[test]
+fn list_dir_badrpc_nodedown_surfaces_bad_rpc() {
+    let reply = badrpc(atom_term("nodedown"));
+    let err = parse_list_dir_reply(reply).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            FileError::BadRpc {
+                call: "file:list_dir/1",
+                ..
+            }
+        ),
+        "expected BadRpc, got {err:?}"
+    );
+}
+
+#[test]
+fn list_dir_badrpc_exit_preserves_reason() {
+    let reason = Term::Tuple(vec![atom_term("EXIT"), atom_term("system_limit")]);
+    let err = parse_list_dir_reply(badrpc(reason.clone())).unwrap_err();
+    let FileError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
+}
+
+#[test]
+fn read_file_info_badrpc_nodedown_surfaces_bad_rpc() {
+    let reply = badrpc(atom_term("nodedown"));
+    let err = parse_read_file_info_reply(reply).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            FileError::BadRpc {
+                call: "file:read_file_info/1",
+                ..
+            }
+        ),
+        "expected BadRpc, got {err:?}"
+    );
+}
+
+#[test]
+fn read_file_info_badrpc_exit_preserves_reason() {
+    let reason = Term::Tuple(vec![atom_term("EXIT"), atom_term("system_limit")]);
+    let err = parse_read_file_info_reply(badrpc(reason.clone())).unwrap_err();
+    let FileError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
+}
