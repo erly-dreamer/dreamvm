@@ -28,10 +28,14 @@ pub struct BumpCall {
 
 /// How to compute the argument list for a bump call.
 pub enum BumpArgsTemplate {
-    /// Modern OTP cover shape: `counters:add(Cref, Index, 1)`.
+    /// Modern OTP cover-distributed shape:
+    /// `counters:add(persistent_term:get({cover, Mod}), Index, 1)`.
     ///
-    /// Emits `counters:add(Cref, <per_site_index>, 1)` where `Cref` is
-    /// a variable the caller is expected to have in scope.
+    /// Emits the counter reference inline via `persistent_term:get({cover, Mod})`
+    /// (where `Mod` is the module being instrumented), matching OTP's
+    /// `cover.erl::patch_code1/2` distributed mode (lines 2270-2277).
+    /// This avoids requiring an ambient `Cref` variable in scope at every
+    /// bump site and prevents silent reference to a user-defined `Cref` binding.
     CounterAdd,
     /// Caller-supplied arg-list builder. Use this when the counter
     /// mechanism is anything other than `counters` (e.g. `ets:update_counter`,
@@ -341,11 +345,41 @@ impl Instrument {
 fn make_bump_call_expr(bump: &BumpCall, ctx: &InstrumentContext, index: u32, anno: Anno) -> Expr {
     let args = match &bump.args_template {
         BumpArgsTemplate::CounterAdd => {
-            vec![
-                Expr::Var {
-                    name: "Cref".parse().expect("static atom"),
+            // OTP cover.erl distributed mode (patch_code1/2, lines 2270-2277):
+            // counters:add(persistent_term:get({cover, Mod}), Index, 1).
+            // The counter reference is embedded inline to avoid requiring an
+            // ambient `Cref` binding and to prevent silent capture of any
+            // user-defined variable of the same name.
+            let cover_key = Expr::Tuple {
+                elements: vec![
+                    Expr::Atom {
+                        value: "cover".parse().expect("static atom"),
+                        anno: anno.clone(),
+                    },
+                    Expr::Atom {
+                        value: ctx.module.clone(),
+                        anno: anno.clone(),
+                    },
+                ],
+                anno: anno.clone(),
+            };
+            let get_cref = Expr::Call {
+                callee: Box::new(Expr::Remote {
+                    module: Box::new(Expr::Atom {
+                        value: "persistent_term".parse().expect("static atom"),
+                        anno: anno.clone(),
+                    }),
+                    function: Box::new(Expr::Atom {
+                        value: "get".parse().expect("static atom"),
+                        anno: anno.clone(),
+                    }),
                     anno: anno.clone(),
-                },
+                }),
+                args: vec![cover_key],
+                anno: anno.clone(),
+            };
+            vec![
+                get_cref,
                 Expr::Integer {
                     value: index as i64,
                     anno: anno.clone(),

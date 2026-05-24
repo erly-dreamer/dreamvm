@@ -455,6 +455,69 @@ fn every_line_bump_has_remote_call_shape() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// F-0001: CounterAdd embeds persistent_term:get instead of free Cref var
+// ---------------------------------------------------------------------------
+
+/// When a function parameter is named `Cref`, the `CounterAdd` bump must NOT
+/// reference it -- it must embed `persistent_term:get({cover, Mod})` inline.
+///
+/// Pre-fix: the bump emits `Expr::Var { name: "Cref" }` as its first arg,
+/// which would silently reference the parameter.  Post-fix: the first arg is
+/// a `persistent_term:get(...)` `Call`.
+#[test]
+fn counter_add_embeds_persistent_term_get_not_free_cref_var() {
+    // f(Cref) -> ok.
+    // The parameter is named Cref -- the bump must NOT reference it.
+    let module = Module {
+        name: "test".parse::<Atom>().unwrap(),
+        forms: vec![Form::Function {
+            name: "f".parse::<Atom>().unwrap(),
+            arity: 1,
+            clauses: vec![Clause {
+                patterns: vec![Expr::Var {
+                    name: "Cref".parse::<Atom>().unwrap(),
+                    anno: Anno::new(1),
+                }],
+                guards: vec![],
+                body: vec![atom_expr("ok")],
+                anno: Anno::new(1),
+            }],
+            anno: Anno::new(1),
+        }],
+    };
+    let pass = Instrument {
+        bump_call: counter_bump_call(),
+        sites: vec![InstrumentSite::EveryClauseBody],
+    };
+    let result = pass.run(module).unwrap();
+    let bump = match &result.forms[0] {
+        Form::Function { clauses, .. } => &clauses[0].body[0],
+        _ => panic!("expected Function"),
+    };
+    // The bump must be counters:add(...)
+    match bump {
+        Expr::Call { callee, args, .. } => {
+            assert!(
+                is_remote_call(bump, "counters", "add"),
+                "bump callee must be counters:add"
+            );
+            let _ = callee;
+            // The FIRST arg must NOT be a Var named "Cref".
+            assert!(
+                !matches!(&args[0], Expr::Var { name, .. } if name.as_str() == "Cref"),
+                "first arg must NOT be Var(Cref) -- it must be persistent_term:get(...)"
+            );
+            // The FIRST arg must be a persistent_term:get(...) call.
+            assert!(
+                is_remote_call(&args[0], "persistent_term", "get"),
+                "first arg must be persistent_term:get({{cover, Mod}}) call"
+            );
+        }
+        other => panic!("expected Call, got {other:?}"),
+    }
+}
+
 /// `EveryLine` does not affect a module when combined with no other sites;
 /// existing `EveryClauseBody` and `EveryBranch` tests still pass (see other
 /// tests above).  This test verifies the two modes can coexist on the same
