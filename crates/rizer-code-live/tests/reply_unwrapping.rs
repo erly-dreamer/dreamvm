@@ -351,3 +351,19 @@ fn get_mode_unknown_atom_surfaces_typed_error() {
         "expected codec-error wrap, got {err:?}"
     );
 }
+
+/// `get_path` with a non-list reply (bare atom) surfaces as `Codec`.
+///
+/// OTP's `code:get_path/0` always returns a list of charlists. A bare atom
+/// or any other non-list reply is an unexpected shape and must surface as a
+/// typed codec error, not a panic or a silent fabrication.
+#[test]
+fn get_path_non_list_reply_is_codec_error() {
+    let reply = atom_term("not_a_list");
+    let mut live = build_live(vec![reply]);
+    let err = live.get_path().unwrap_err();
+    assert!(
+        matches!(err, CodeLiveError::Codec(_)),
+        "expected Codec error for non-list get_path reply, got {err:?}"
+    );
+}
