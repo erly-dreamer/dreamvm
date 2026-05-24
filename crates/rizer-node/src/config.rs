@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use rizer_symbols::NodeName;
 
@@ -38,6 +39,16 @@ pub struct NodeConfig {
     pub system_message_handler: Option<Box<dyn SystemMessageHandler>>,
     /// Default mailbox overflow policy used by `subscribe`.
     pub mailbox_overflow_default: MailboxOverflowPolicy,
+    /// Net tick time: the inactivity period after which a peer is considered
+    /// dead. Default: 60 s (matching OTP's `net_ticktime` default).
+    ///
+    /// Threaded through to [`rizer_erldist_blocking::ConnectOptions::tick`] and
+    /// [`rizer_erldist_blocking::AcceptOptions::tick`] so the operator's setting
+    /// actually controls the tick behaviour at the connection layer.
+    ///
+    /// Reference: `dist_util.erl` tick convention; OTP `net_ticktime` kernel
+    /// application env var default is 60 s.
+    pub net_ticktime: Duration,
     /// Optional TLS accept configuration.
     ///
     /// When `Some`, [`crate::node::Node::start`] binds a TLS listener instead of

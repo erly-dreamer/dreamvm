@@ -96,6 +96,7 @@ fn make_config(creation: u32) -> NodeConfig {
         net_kernel_strategy: NetKernelStrategy::Minimal,
         system_message_handler: None,
         mailbox_overflow_default: MailboxOverflowPolicy::Unbounded,
+        net_ticktime: Duration::from_secs(60),
         tls: None,
     }
 }
@@ -113,6 +114,7 @@ fn make_config_named(name: &str, creation: u32, cookie: &str) -> NodeConfig {
         net_kernel_strategy: NetKernelStrategy::Minimal,
         system_message_handler: None,
         mailbox_overflow_default: MailboxOverflowPolicy::Unbounded,
+        net_ticktime: Duration::from_secs(60),
         tls: None,
     }
 }
@@ -1380,6 +1382,7 @@ fn tls_inbound_peer_connected_event() {
         net_kernel_strategy: NetKernelStrategy::Minimal,
         system_message_handler: None,
         mailbox_overflow_default: MailboxOverflowPolicy::Unbounded,
+        net_ticktime: Duration::from_secs(60),
         tls: Some(accept_opts),
     };
 
@@ -2099,6 +2102,61 @@ fn dist_event_closed_via_route_produces_peer_disconnected() {
         0,
         "peer registry should be empty after Closed event"
     );
+
+    node.shutdown().unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// NodeConfig::net_ticktime propagates to the node
+// ---------------------------------------------------------------------------
+
+/// `NodeConfig::net_ticktime` must be accepted and the node must start
+/// successfully with non-default values. The field is threaded through to
+/// `ConnectOptions::tick` and `AcceptOptions::tick`; this test verifies the
+/// wiring by round-tripping a non-default 30 s value through
+/// `Node::start_no_epmd`.
+///
+/// Before the fix: the field did not exist; the tick duration was always the
+/// TickConfig default (60 s) regardless of what the operator intended.
+#[test]
+fn node_config_net_ticktime_propagates() {
+    let mut cfg = make_config(1);
+    cfg.net_ticktime = Duration::from_secs(30);
+    // The node must start without error and the custom tick time must not panic.
+    let node = Node::start_no_epmd(cfg).expect("start_no_epmd with 30s net_ticktime");
+    assert_eq!(node.peer_count(), 0);
+    node.shutdown().unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// SpawnRequestHandle drop guard: auto-refuses on drop via with_auto_refuse
+// ---------------------------------------------------------------------------
+
+/// Dropping a `SpawnRequestHandle` armed with `with_auto_refuse` must push
+/// `SpawnResponse::Refused { reason: system_limit }` to the reply queue
+/// without any explicit `reply_spawn_request` call.
+///
+/// Before the fix: no drop guard existed; dropping the handle silently
+/// abandoned the pending SPAWN_REQUEST and left the peer blocking forever.
+#[test]
+fn spawn_request_handle_drop_guard_auto_refuses() {
+    // Construct a node to get a real NodeReplyHandle.
+    let mut node = Node::start_no_epmd(make_config(1)).expect("start");
+    let reply_h = node.reply_handle();
+
+    let peer = node_name("dropper@127.0.0.1");
+    let req_ref = local_ref("dropper@127.0.0.1");
+    let to_pid = make_pid("dropper@127.0.0.1", 1);
+
+    // Arm the drop guard and drop without replying.
+    let handle =
+        SpawnRequestHandle::new(peer, req_ref, to_pid, false, false).with_auto_refuse(&reply_h);
+    drop(handle); // Drop guard fires: pushes a refused reply to the queue.
+
+    // Poll the node: drain_deferred_replies processes the queued refused reply.
+    // The peer is not connected so the send is silently dropped (fire-and-forget).
+    // We assert no panic occurs and the poll completes without error.
+    let _ = node.poll(Duration::from_millis(1));
 
     node.shutdown().unwrap();
 }

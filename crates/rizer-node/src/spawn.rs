@@ -88,8 +88,15 @@ impl SpawnResponse {
 /// Opaque handle for a deferred SPAWN_REQUEST reply.
 ///
 /// Obtained via `SpawnDecision::Defer`. `Send + Sync` so worker threads can
-/// hold and reply through it. If dropped without replying, the slot leaks
-/// until the underlying dist connection drops.
+/// hold and reply through it.
+///
+/// **Drop guard**: if the handle is dropped without a reply being sent, the
+/// node automatically sends `SpawnResponse::Refused { reason: system_limit }`
+/// to prevent the peer from blocking indefinitely. The guard fires when the
+/// internal reply queue (injected by `dispatch_spawn_request`) is present.
+/// Handles constructed via [`SpawnRequestHandle::new`] without an injected
+/// queue have no guard and drop silently (consumer-constructed handles for
+/// the explicit-reply path).
 ///
 /// Construct via [`SpawnRequestHandle::new`] inside a [`SpawnHandler::handle`]
 /// implementation when returning [`SpawnDecision::Defer`].
@@ -106,6 +113,17 @@ pub struct SpawnRequestHandle {
     /// Whether the original SPAWN_REQUEST requested a monitor from the
     /// requester on the spawned process (erl_process.c:13099-13103).
     pub(crate) monitor: bool,
+    /// Drop-guard queue. `Some` when the node's `dispatch_spawn_request` has
+    /// injected the reply queue (i.e., this handle was returned from a
+    /// `SpawnHandler` as `SpawnDecision::Defer`). `None` for consumer-
+    /// constructed handles used in the explicit-reply path.
+    ///
+    /// On drop: if `Some`, pushes `DeferredReply::Spawn { ..., response:
+    /// default_refused() }` so the peer is not left waiting.
+    ///
+    /// `NodeReplyHandle::reply_spawn_request` takes the queue out before
+    /// pushing the actual reply, leaving `None` so the Drop is a no-op.
+    pub(crate) reply_queue: Option<Arc<Mutex<VecDeque<DeferredReply>>>>,
 }
 
 impl SpawnRequestHandle {
@@ -123,6 +141,48 @@ impl SpawnRequestHandle {
             to,
             link,
             monitor,
+            reply_queue: None,
+        }
+    }
+
+    /// Arm the drop guard: attach the node's `NodeReplyHandle` so that if
+    /// this handle is dropped without a reply being sent, the guard
+    /// automatically queues `SpawnResponse::Refused { reason: system_limit }`.
+    ///
+    /// Call this immediately after constructing the handle inside
+    /// [`SpawnHandler::handle`] to ensure no peer is left waiting if the
+    /// reply path is interrupted (panic, early return, etc.).
+    pub fn with_auto_refuse(mut self, reply_handle: &NodeReplyHandle) -> Self {
+        self.reply_queue = Some(Arc::clone(&reply_handle.queue));
+        self
+    }
+}
+
+impl Drop for SpawnRequestHandle {
+    /// Auto-refuse on drop if the reply queue is present and no reply has
+    /// been sent yet. Prevents the peer from blocking indefinitely when a
+    /// `SpawnHandler` defers but the consumer never calls `reply_spawn_request`.
+    fn drop(&mut self) {
+        // Take the queue out: if Some, no reply was sent (reply_spawn_request
+        // takes it before pushing the real response). If None, either the
+        // reply was sent or this is a consumer-constructed handle -- either
+        // way, nothing to do.
+        if let Some(queue) = self.reply_queue.take() {
+            let refused = SpawnResponse::default_refused();
+            let handle = SpawnRequestHandle {
+                peer: self.peer.clone(),
+                request_id: self.request_id.clone(),
+                to: self.to.clone(),
+                link: self.link,
+                monitor: self.monitor,
+                reply_queue: None,
+            };
+            if let Ok(mut q) = queue.lock() {
+                q.push_back(DeferredReply::Spawn {
+                    handle,
+                    response: refused,
+                });
+            }
         }
     }
 }
@@ -154,7 +214,13 @@ impl NodeReplyHandle {
     /// connection; if the peer disconnected between defer and reply, the
     /// resulting `PeerDisconnected` event is the signal (no error is returned
     /// here since the queue insert itself cannot fail).
-    pub fn reply_spawn_request(&self, handle: SpawnRequestHandle, response: SpawnResponse) {
+    ///
+    /// Takes the handle's internal reply-queue field (if any) before pushing,
+    /// so the handle's `Drop` guard does not fire a spurious refused reply
+    /// when `handle` is dropped at the end of this call.
+    pub fn reply_spawn_request(&self, mut handle: SpawnRequestHandle, response: SpawnResponse) {
+        // Disarm the drop guard: take the queue out before the borrow.
+        let _ = handle.reply_queue.take();
         let mut q = self.queue.lock().expect("reply queue lock poisoned");
         q.push_back(DeferredReply::Spawn { handle, response });
     }

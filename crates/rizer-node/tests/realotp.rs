@@ -88,6 +88,7 @@ fn node_config_for_fixture(short_name: &str, fixture: &OtpFixture, mode: NodeMod
         net_kernel_strategy: NetKernelStrategy::Participate,
         system_message_handler: None,
         mailbox_overflow_default: MailboxOverflowPolicy::Unbounded,
+        net_ticktime: Duration::from_secs(60),
         tls: None,
     }
 }

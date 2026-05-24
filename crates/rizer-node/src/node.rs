@@ -216,6 +216,9 @@ pub struct Node {
     cookie: String,
     listener: NodeListener,
     epmd_opts: rizer_epmd_blocking::ConnectOptions,
+    /// Operator-configured net tick time, used when building `ConnectOptions`
+    /// and `AcceptOptions` for each new connection. Mirrors `NodeConfig::net_ticktime`.
+    net_ticktime: Duration,
     /// Peers we have an outbound handshake in flight to.
     ///
     /// Populated by [`Node::connect`] / [`Node::connect_at_addr`] before the
@@ -316,6 +319,10 @@ impl Node {
         } else {
             let accept_opts = AcceptOptions {
                 epmd: config.epmd.clone(),
+                tick: rizer_erldist_blocking::TickConfig {
+                    net_ticktime: config.net_ticktime,
+                    ..rizer_erldist_blocking::TickConfig::default()
+                },
                 ..AcceptOptions::default()
             };
             let listener = bind(config.bind, identity, config.cookie.clone(), accept_opts)
@@ -352,7 +359,13 @@ impl Node {
                 config.bind,
                 identity,
                 config.cookie.clone(),
-                AcceptOptions::default(),
+                AcceptOptions {
+                    tick: rizer_erldist_blocking::TickConfig {
+                        net_ticktime: config.net_ticktime,
+                        ..rizer_erldist_blocking::TickConfig::default()
+                    },
+                    ..AcceptOptions::default()
+                },
             )
             .map_err(map_bind_error)?;
             Self::from_parts(config, NodeListener::NoEpmd(listener))
@@ -394,6 +407,7 @@ impl Node {
             cookie: config.cookie,
             listener,
             epmd_opts: config.epmd,
+            net_ticktime: config.net_ticktime,
             pending_outbounds,
             core: Rc::new(RefCell::new(core)),
         })
@@ -1289,6 +1303,10 @@ impl Node {
         );
         let conn_opts = ConnectOptions {
             epmd: self.epmd_opts.clone(),
+            tick: rizer_erldist_blocking::TickConfig {
+                net_ticktime: self.net_ticktime,
+                ..rizer_erldist_blocking::TickConfig::default()
+            },
             ..ConnectOptions::default()
         };
         // Register pending outbound for the simultaneous-connect tiebreak;
@@ -1331,7 +1349,13 @@ impl Node {
             &identity,
             peer,
             &self.cookie,
-            &ConnectOptions::default(),
+            &ConnectOptions {
+                tick: rizer_erldist_blocking::TickConfig {
+                    net_ticktime: self.net_ticktime,
+                    ..rizer_erldist_blocking::TickConfig::default()
+                },
+                ..ConnectOptions::default()
+            },
         )
         .map_err(|e| NodeError::ConnectFailed {
             node: peer.clone(),
@@ -1839,7 +1863,10 @@ impl NodeCore {
                             ref_: request_id,
                             fingerprint,
                         });
-                    // Reply ownership transferred to consumer via handle.
+                    // The handle's reply_queue field is None here (consumer
+                    // constructed it via SpawnRequestHandle::new without
+                    // injection). The drop guard fires only when the consumer
+                    // calls inject_reply_queue themselves -- see NodeReplyHandle.
                     let _ = handle;
                     return;
                 }
@@ -2578,8 +2605,8 @@ impl NodeCore {
                             ),
                         };
                         let msg = DistMessage::SpawnReply {
-                            request_id: handle.request_id,
-                            to: handle.to,
+                            request_id: handle.request_id.clone(),
+                            to: handle.to.clone(),
                             flags,
                             result,
                             trace_token: None,
