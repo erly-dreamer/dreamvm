@@ -226,7 +226,8 @@ pub enum Pattern {
     Mfa {
         module: Atom,
         function: Atom,
-        arity: Arity,
+        /// OTP caps arity at 255; enforced at encode time.
+        arity: u32,
         action: PatternAction,
         scope: PatternScope,
     },
@@ -287,8 +288,9 @@ pub struct Limits {
     /// Read timeout per `next_event` call. Bounded so a
     /// quiet node does not hang the iterator past
     /// `max_duration`. `None` is allowed for advanced
-    /// consumers; `trace()` rejects an all-`None` `Limits`
-    /// where `max_duration` is set without `read_timeout`
+    /// consumers; `Limits::validate()` rejects when both
+    /// `max_duration` and `read_timeout` are `Some` and
+    /// `read_timeout > max_duration`
     /// (see *Behavioural guarantees*).
     pub read_timeout: Option<Duration>,
 }
