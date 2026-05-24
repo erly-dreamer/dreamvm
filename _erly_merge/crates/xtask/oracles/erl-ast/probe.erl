@@ -155,6 +155,7 @@ form_tag({attribute, _Anno, compile, _}) -> "compile";
 form_tag({attribute, _Anno, record, _}) -> "record";
 form_tag({attribute, _Anno, type, _}) -> "type";
 form_tag({attribute, _Anno, opaque, _}) -> "opaque";
+form_tag({attribute, _Anno, nominal, _}) -> "nominal";
 form_tag({attribute, _Anno, spec, _}) -> "spec";
 form_tag({attribute, _Anno, callback, _}) -> "callback";
 form_tag({function, _Anno, _N, _A, _}) -> "function";
