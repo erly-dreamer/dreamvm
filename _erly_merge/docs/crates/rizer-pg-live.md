@@ -33,10 +33,12 @@ connection-driving wrapper:
   its arguments via the sans-io sibling's encoder, drives the
   RPC round trip, and decodes the reply via the sibling's
   decoder.
-- `PgLiveError` -- the live error type, with seven variants
+- `PgLiveError` -- the live error type, with eight variants
   covering both codec-side failures (re-surfaced via
   `From<PgError>`) and live-only failures (`Connect`,
-  `Adapter`, `RpcTimeout`, `NodeDown`).
+  `Adapter`, `RpcTimeout`, `NodeDown`). Includes `BadRpc` lifted
+  from the codec so remote crash envelopes are visible at the top
+  level.
 
 Per ADR 0017, the sans-io codec is `rizer-pg`. Tool builders
 that want only the encoders / decoders without the I/O stack
@@ -94,7 +96,9 @@ What this crate adds on top of the codec:
 - The `PgLive` type and its `connect` constructor.
 - The three live methods that drive each BIF round trip
   through an `Adapter`.
-- The four live-only `PgLiveError` variants.
+- The four live-only `PgLiveError` variants (`Connect`,
+  `Adapter`, `RpcTimeout`, `NodeDown`) plus `BadRpc` lifted from
+  the codec for top-level visibility.
 - `From<PgError> for PgLiveError` so codec errors flatten
   naturally into the live error during `?` propagation.
 

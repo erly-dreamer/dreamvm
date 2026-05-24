@@ -30,6 +30,19 @@ pub enum PgLiveError {
     #[error("control-plane adapter failed: {0}")]
     Adapter(#[source] Box<dyn StdError + Send + Sync>),
 
+    /// The remote node wrapped the reply in a `{badrpc, Reason}` envelope.
+    ///
+    /// Lifted from `rizer_pg::PgError::BadRpc`; see that type for the full
+    /// OTP source reference.
+    #[error("remote RPC error in {call}: {{badrpc, {reason:?}}}")]
+    BadRpc {
+        /// The remote call that returned the badrpc envelope.
+        call: &'static str,
+        /// The reason term from `{badrpc, Reason}`. Boxed so this variant
+        /// stays the same size as the others.
+        reason: Box<Term>,
+    },
+
     /// RPC reply was an unexpected shape. Two triggers:
     ///
     /// 1. `{badrpc, {'EXIT', {badarg, _}}}` from an unknown scope in
@@ -101,6 +114,7 @@ impl rizer_rpc_live::LiveError for PgLiveError {
 impl From<PgError> for PgLiveError {
     fn from(e: PgError) -> Self {
         match e {
+            PgError::BadRpc { call, reason } => Self::BadRpc { call, reason },
             PgError::UnexpectedReply { call, term } => Self::UnexpectedReply { call, term },
             PgError::DecodeMember { call, got } => Self::DecodeMember { call, got },
         }
@@ -144,6 +158,41 @@ mod tests {
 
         let err = PgLiveError::Adapter(Box::new(MockErr));
         assert!(err.to_string().contains("mock adapter failure"));
+    }
+
+    #[test]
+    fn from_pg_error_lifts_bad_rpc() {
+        use rizer_otp_harness::mock::atom_term;
+        let reason = Box::new(atom_term("nodedown"));
+        let codec_err = PgError::BadRpc {
+            call: "pg:which_groups",
+            reason: reason.clone(),
+        };
+        let live_err: PgLiveError = codec_err.into();
+        assert!(
+            matches!(
+                live_err,
+                PgLiveError::BadRpc {
+                    call: "pg:which_groups",
+                    ..
+                }
+            ),
+            "expected BadRpc, got {live_err:?}"
+        );
+    }
+
+    #[test]
+    fn from_pg_error_non_badrpc_goes_to_unexpected_reply() {
+        use rizer_otp_harness::mock::atom_term;
+        let codec_err = PgError::UnexpectedReply {
+            call: "pg:get_members",
+            term: Box::new(atom_term("weird")),
+        };
+        let live_err: PgLiveError = codec_err.into();
+        assert!(
+            matches!(live_err, PgLiveError::UnexpectedReply { .. }),
+            "expected UnexpectedReply, got {live_err:?}"
+        );
     }
 
     #[test]

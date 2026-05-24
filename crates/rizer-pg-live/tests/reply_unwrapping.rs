@@ -107,10 +107,11 @@ fn get_local_members_pid_list_reply_returns_pids() {
 // Malformed reply paths
 // ---------------------------------------------------------------------------
 
-/// `which_groups` with a non-list reply surfaces as `UnexpectedReply`.
+/// `which_groups` with a non-list, non-badrpc reply surfaces as `UnexpectedReply`.
 #[test]
 fn which_groups_non_list_reply_is_unexpected_reply() {
-    let reply = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
+    // A bare integer is not a list and not a {badrpc, _} envelope.
+    let reply = Term::SmallInteger(42);
     let mut live = build_live(vec![reply]);
     let err = live.which_groups(atom("pg")).unwrap_err();
     assert!(
