@@ -466,6 +466,11 @@ pub fn poll<T: BlockingTransport>(
         // Step 2: dead-peer detection.
         let now = state.tick.clock_now();
         if now > state.last_read_at + state.tick.net_ticktime {
+            // Emit PeerNotResponding BEFORE Closed so the lifecycle stream
+            // distinguishes "peer went silent" from a clean TCP close.
+            // The scope doc states "PeerNotResponding fires alongside the error";
+            // OTP logs "Node ~p not responding" then shuts down (dist_util.erl:655-659).
+            state.push_lifecycle(DistConnectionEvent::PeerNotResponding);
             return state.signal_closed_or_err(
                 NodeDownReason::NetTickTimeout,
                 DriverError::PeerNotResponding,
@@ -1627,6 +1632,72 @@ mod tests {
         assert_ne!(
             ref0, ref1,
             "distinct instances must yield distinct tag references"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // F-0007: PeerNotResponding lifecycle event emitted before Closed
+    //
+    // Pre-fix: dead-peer detection called signal_closed_or_err directly,
+    // which pushed only Closed. Consumers could not distinguish "peer went
+    // silent" from a clean TCP close via the lifecycle stream.
+    //
+    // Post-fix: PeerNotResponding is pushed to the lifecycle queue immediately
+    // before signal_closed_or_err, so consumers see both events in order.
+    // -----------------------------------------------------------------------
+
+    /// When the dead-peer deadline fires, the lifecycle queue contains
+    /// `PeerNotResponding` immediately followed by `Closed`.
+    ///
+    /// Fail-when-reverted: without the `push_lifecycle(PeerNotResponding)`
+    /// line, only `Closed` appears and the assertion fails.
+    #[test]
+    fn peer_not_responding_lifecycle_event_precedes_closed() {
+        let t0 = Instant::now();
+        let (clock, shared) = FakeClock::new(t0);
+        let flags = DFlags::default();
+        let mut state = make_state(flags, clock, t0);
+        let mut transport = ScriptedTransport::idle();
+
+        // Advance the fake clock past net_ticktime (200ms) so the dead-peer
+        // check fires on the next poll iteration.
+        FakeClock::advance(&shared, Duration::from_millis(250));
+
+        // poll returns Ok (Closed event in the vec), not Err, on first fire.
+        let events = poll(&mut state, &mut transport, Duration::from_millis(10))
+            .expect("first poll should return Ok with Closed event");
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, rizer_erldist::DistEvent::Closed { .. })),
+            "expected DistEvent::Closed in poll result after dead-peer timeout; got: {events:?}"
+        );
+
+        // The lifecycle queue must contain PeerNotResponding before Closed.
+        let lifecycle: Vec<_> = state.drain_lifecycle_events();
+        let peer_not_responding_pos = lifecycle
+            .iter()
+            .position(|e| matches!(e, crate::events::DistConnectionEvent::PeerNotResponding));
+        let closed_pos = lifecycle
+            .iter()
+            .position(|e| matches!(e, crate::events::DistConnectionEvent::Closed));
+
+        assert!(
+            peer_not_responding_pos.is_some(),
+            "PeerNotResponding must be in lifecycle queue after dead-peer timeout; \
+             got: {lifecycle:?}"
+        );
+        assert!(
+            closed_pos.is_some(),
+            "Closed must be in lifecycle queue after dead-peer timeout; \
+             got: {lifecycle:?}"
+        );
+        assert!(
+            peer_not_responding_pos.unwrap() < closed_pos.unwrap(),
+            "PeerNotResponding must precede Closed in lifecycle queue; \
+             PeerNotResponding at {}, Closed at {}",
+            peer_not_responding_pos.unwrap(),
+            closed_pos.unwrap()
         );
     }
 
