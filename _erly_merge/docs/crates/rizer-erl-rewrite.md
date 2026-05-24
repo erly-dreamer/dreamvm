@@ -110,8 +110,12 @@ annotation; the third clause (the `{badarg, X}` arm) carries
 catch-all clause in `sys_coverage.erl:207`. The synthesised `Var`
 (`X` above) gets a fresh name via a collision-avoidance scheme
 over the input module's variable set, mirroring OTP's
-`aux_var(AllVars, N)` (it iterates `cov1`, `cov2`, ... and skips
-any name already bound in the surrounding scope). A monotonic
+`aux_var(AllVars, N)` (it iterates `Cov1`, `Cov2`, ... and skips
+any name already bound in the surrounding scope). OTP's
+`sys_coverage.erl` uses lowercase `'cov1'` (an atom produced by
+`list_to_atom`) in its own context; the crate synthesises an
+Erlang *variable*, which by Erlang grammar must start with an
+uppercase letter, hence `Cov<n>`. A monotonic
 counter alone is not sufficient: a module that already uses `X1`
 through `Xk` would shadow on naive numbering. Nested `andalso` /
 `orelse` are handled by recursing into the rewritten operands.
