@@ -3796,6 +3796,92 @@ fn check_ip_true_allows_same_subnet_loopback_peer() {
     );
 }
 
+/// Custom `IfaceProvider` for integration tests: returns a scripted
+/// interface list so the test can construct a scenario where the kernel-
+/// provided peer IP (always loopback in a test) falls OUTSIDE every
+/// "interface" the filter sees, exercising the rejection path of the
+/// accept code that no real-system test can reach.
+struct FakeIfaceProvider(Vec<if_addrs::Interface>);
+
+impl rizer_erldist_blocking::IfaceProvider for FakeIfaceProvider {
+    fn get_ifaces(&self) -> std::io::Result<Vec<if_addrs::Interface>> {
+        Ok(self.0.clone())
+    }
+}
+
+/// End-to-end check that `check_ip = true` actually REJECTS a peer that
+/// is outside the listener's configured subnet. The helper unit tests
+/// in `src/check_ip.rs` cover the bitwise logic; this test confirms the
+/// accept path returns `PeerOutsideLocalSubnet` rather than proceeding
+/// to the handshake.
+///
+/// Without an injected `IfaceProvider`, every integration test runs on
+/// loopback-to-loopback and the kernel-provided peer IP is always
+/// `127.0.0.1`, which lives in every real system's `lo` subnet. The
+/// fake provider hands out a single `10.99.99.x/24` interface so the
+/// loopback peer falls outside every "interface" the filter sees and
+/// the accept must reject.
+#[test]
+fn check_ip_true_rejects_peer_outside_scripted_subnet() {
+    use std::net::Ipv4Addr;
+
+    // Fake interface list: just one entry in 10.99.99.x/24. A loopback
+    // peer at 127.0.0.1 is not in this subnet.
+    let fake_iface = if_addrs::Interface {
+        name: "fake0".to_owned(),
+        addr: if_addrs::IfAddr::V4(if_addrs::Ifv4Addr {
+            ip: Ipv4Addr::new(10, 99, 99, 1),
+            netmask: Ipv4Addr::new(255, 255, 255, 0),
+            prefixlen: 24,
+            broadcast: None,
+        }),
+        index: None,
+        oper_status: if_addrs::IfOperStatus::Up,
+        is_p2p: false,
+    };
+
+    let local = HandshakeIdentity::new(
+        NodeName::parse("acceptor@127.0.0.1").expect("valid"),
+        HARNESS_CREATION,
+        HandshakeRole::Acceptor,
+        DFlags::default(),
+    );
+    let bind_addr: SocketAddr = "127.0.0.1:0".parse().expect("valid addr");
+
+    let opts = AcceptOptions {
+        handshake_timeout: Duration::from_secs(5),
+        check_ip: true,
+        iface_provider: std::sync::Arc::new(FakeIfaceProvider(vec![fake_iface])),
+        ..Default::default()
+    };
+
+    let mut listener = bind_without_epmd(bind_addr, local, COOKIE.to_owned(), opts).expect("bind");
+    let listen_addr = listener.local_addr();
+
+    // Open a plain TCP connection from loopback. The accept-side check_ip
+    // fires before any handshake bytes are read, so the initiator just
+    // needs to land a TCP connect; the connection-refused / RST that
+    // follows the rejection is the dist layer's problem, not ours.
+    let initiator_handle = thread::spawn(move || {
+        // Best-effort TCP connect; the server-side accept rejects before
+        // any handshake bytes flow.
+        let _ = std::net::TcpStream::connect_timeout(&listen_addr, Duration::from_secs(2));
+    });
+
+    let server_result = listener.accept_with_timeout(Duration::from_secs(5));
+    let _ = initiator_handle.join();
+
+    match server_result {
+        Err(DistBlockingError::PeerOutsideLocalSubnet { peer }) => {
+            assert!(
+                peer.is_loopback(),
+                "expected loopback peer in the rejection, got {peer}"
+            );
+        }
+        other => panic!("expected PeerOutsideLocalSubnet, got {other:?}"),
+    }
+}
+
 /// `DistBlockingError::PeerOutsideLocalSubnet` is constructable and
 /// formats correctly.
 #[test]

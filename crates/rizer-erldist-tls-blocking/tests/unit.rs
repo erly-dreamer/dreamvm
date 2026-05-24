@@ -172,6 +172,7 @@ fn accept_opts(tls: TlsServerConfig) -> TlsAcceptOptions {
         tick: Default::default(),
         tls,
         check_ip: false,
+        iface_provider: rizer_erldist_blocking::system_iface_provider(),
     }
 }
 
@@ -1301,6 +1302,7 @@ fn server_config_with_ocsp_staple_builds_rustls_config() {
         tick: Default::default(),
         tls: cfg,
         check_ip: false,
+        iface_provider: rizer_erldist_blocking::system_iface_provider(),
     };
     let _listener = TlsListener::bind(addr, id, COOKIE.to_owned(), opts)
         .expect("TlsListener::bind with OCSP staple should succeed");
@@ -1641,6 +1643,7 @@ fn send_blocking_timeout_when_peer_never_reads() {
         tick: TickConfig::default(),
         tls: insecure_server_config(&certs),
         check_ip: false,
+        iface_provider: rizer_erldist_blocking::system_iface_provider(),
     };
 
     let mut listener = TlsListener::bind(addr, acceptor_id, COOKIE.to_owned(), server_opts)
@@ -1769,6 +1772,7 @@ fn check_ip_true_allows_same_subnet_loopback_peer() {
         tick: Default::default(),
         tls: insecure_server_config(&certs),
         check_ip: true, // enabled; both sides are loopback
+        iface_provider: rizer_erldist_blocking::system_iface_provider(),
     };
 
     let mut listener =

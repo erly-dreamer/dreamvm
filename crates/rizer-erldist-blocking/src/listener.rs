@@ -9,7 +9,7 @@ use rizer_erldist::{
 };
 use rizer_symbols::NodeName;
 
-use crate::check_ip::check_ip_for_peer;
+use crate::check_ip::check_ip_for_peer_with_provider;
 use crate::connection::DistConnection;
 use crate::error::DistBlockingError;
 use crate::events::TimeoutStage;
@@ -127,7 +127,12 @@ impl DistListener {
         };
         self.listener.set_nonblocking(false).ok();
 
-        if self.options.check_ip && !check_ip_for_peer(peer_addr.ip()) {
+        if self.options.check_ip
+            && !check_ip_for_peer_with_provider(
+                peer_addr.ip(),
+                self.options.iface_provider.as_ref(),
+            )
+        {
             return Err(DistBlockingError::PeerOutsideLocalSubnet {
                 peer: peer_addr.ip(),
             });
@@ -792,7 +797,12 @@ impl DistListenerNoEpmd {
         };
         self.listener.set_nonblocking(false).ok();
 
-        if self.options.check_ip && !check_ip_for_peer(peer_addr.ip()) {
+        if self.options.check_ip
+            && !check_ip_for_peer_with_provider(
+                peer_addr.ip(),
+                self.options.iface_provider.as_ref(),
+            )
+        {
             return Err(DistBlockingError::PeerOutsideLocalSubnet {
                 peer: peer_addr.ip(),
             });

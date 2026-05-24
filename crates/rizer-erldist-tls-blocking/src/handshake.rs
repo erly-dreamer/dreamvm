@@ -18,7 +18,7 @@ use rustls::pki_types::ServerName;
 
 use rizer_epmd_blocking::{AddressFamily, PortResponse};
 use rizer_erldist::{DFlags, Framing, Handshake, HandshakeEvent};
-use rizer_erldist_blocking::{TickConfig, check_ip_for_peer, is_timeout_error};
+use rizer_erldist_blocking::{TickConfig, check_ip_for_peer_with_provider, is_timeout_error};
 use rizer_symbols::NodeName;
 
 use crate::config::{
@@ -447,7 +447,12 @@ impl TlsListener {
 
         self.listener.set_nonblocking(false).ok();
 
-        if self.options.check_ip && !check_ip_for_peer(peer_addr.ip()) {
+        if self.options.check_ip
+            && !check_ip_for_peer_with_provider(
+                peer_addr.ip(),
+                self.options.iface_provider.as_ref(),
+            )
+        {
             return Err(TlsDistBlockingError::PeerOutsideLocalSubnet {
                 peer: peer_addr.ip(),
             });
@@ -472,7 +477,12 @@ impl TlsListener {
             .accept()
             .map_err(|source| TlsDistBlockingError::Accept { source })?;
 
-        if self.options.check_ip && !check_ip_for_peer(peer_addr.ip()) {
+        if self.options.check_ip
+            && !check_ip_for_peer_with_provider(
+                peer_addr.ip(),
+                self.options.iface_provider.as_ref(),
+            )
+        {
             return Err(TlsDistBlockingError::PeerOutsideLocalSubnet {
                 peer: peer_addr.ip(),
             });

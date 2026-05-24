@@ -1330,6 +1330,7 @@ fn server_tls_accept_opts(certs: &TestCerts) -> TlsAcceptOptions {
             ocsp_response: None,
         },
         check_ip: false,
+        iface_provider: rizer_erldist_blocking::system_iface_provider(),
     }
 }
 

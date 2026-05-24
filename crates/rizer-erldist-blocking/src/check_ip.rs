@@ -32,6 +32,46 @@
 //! eventually delegates to the same netmask comparison.
 
 use std::net::IpAddr;
+use std::sync::Arc;
+
+/// Source of the local-interface list the `check_ip` filter scans.
+///
+/// Production code uses [`SystemIfaceProvider`], which calls
+/// `if_addrs::get_if_addrs()`. Integration tests can substitute a fake
+/// implementation that returns a scripted interface list -- the only
+/// reliable way to exercise the rejection path of the acceptor without
+/// being able to spoof the kernel's peer IP. See
+/// `tests/check_ip_injection.rs` for the test pattern.
+pub trait IfaceProvider: Send + Sync {
+    /// Return the list of interfaces the filter should scan.
+    ///
+    /// An empty list rejects every peer (mirroring OTP's terminating
+    /// `check_ip(_Driver, [], PeerIP) -> {false, PeerIP}` clause); a
+    /// best-effort `Err` from the underlying enumeration surfaces as
+    /// the soft-permit fallback in [`check_ip_for_peer`].
+    fn get_ifaces(&self) -> std::io::Result<Vec<if_addrs::Interface>>;
+}
+
+/// Default `IfaceProvider` impl that calls `if_addrs::get_if_addrs()`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemIfaceProvider;
+
+impl IfaceProvider for SystemIfaceProvider {
+    fn get_ifaces(&self) -> std::io::Result<Vec<if_addrs::Interface>> {
+        if_addrs::get_if_addrs()
+    }
+}
+
+/// Type alias for the shareable provider held on [`crate::AcceptOptions`].
+pub type SharedIfaceProvider = Arc<dyn IfaceProvider>;
+
+/// Construct a `SharedIfaceProvider` backed by the real system enumeration.
+///
+/// Cheap (one allocation); the resulting `Arc` clones on every accept
+/// without re-creating the inner `SystemIfaceProvider`.
+pub fn system_iface_provider() -> SharedIfaceProvider {
+    Arc::new(SystemIfaceProvider)
+}
 
 /// Check whether `peer` falls in the subnet of any interface in `ifaces`.
 ///
@@ -87,7 +127,15 @@ pub fn is_same_subnet(peer: IpAddr, ifaces: &[if_addrs::Interface]) -> bool {
 /// `?shutdown(no_node)` at `inet_tcp_dist.erl:566` on a `get_ifs` failure,
 /// which is harsher than we want for a filter that is itself best-effort.
 pub fn check_ip_for_peer(peer: IpAddr) -> bool {
-    match if_addrs::get_if_addrs() {
+    check_ip_for_peer_with_provider(peer, &SystemIfaceProvider)
+}
+
+/// Same as [`check_ip_for_peer`] but takes the [`IfaceProvider`]
+/// explicitly. The acceptor uses this overload to honour a custom
+/// provider attached to [`crate::AcceptOptions`] (production: system;
+/// tests: scripted list).
+pub fn check_ip_for_peer_with_provider(peer: IpAddr, provider: &dyn IfaceProvider) -> bool {
+    match provider.get_ifaces() {
         Ok(ifaces) => is_same_subnet(peer, &ifaces),
         // Interface enumeration failed: permit rather than block.
         Err(_) => true,

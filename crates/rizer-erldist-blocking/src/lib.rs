@@ -40,7 +40,10 @@ pub use rizer_erldist::{
 pub use rizer_epmd_blocking::AddressFamily;
 
 // Per-module public surface.
-pub use check_ip::{check_ip_for_peer, is_same_subnet};
+pub use check_ip::{
+    IfaceProvider, SharedIfaceProvider, SystemIfaceProvider, check_ip_for_peer,
+    check_ip_for_peer_with_provider, is_same_subnet, system_iface_provider,
+};
 pub use clock::ClockSource;
 pub use connection::DistConnection;
 pub use driver::{BlockingDistState, DriverError};

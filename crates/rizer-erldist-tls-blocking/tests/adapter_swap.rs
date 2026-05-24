@@ -151,6 +151,7 @@ fn build_tls_pair(
         tick: Default::default(),
         tls: server_config,
         check_ip: false,
+        iface_provider: rizer_erldist_blocking::system_iface_provider(),
     };
 
     let mut listener = TlsListener::bind(addr, acceptor_id, COOKIE.to_owned(), accept_opts)

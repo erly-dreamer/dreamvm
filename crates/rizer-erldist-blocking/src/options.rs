@@ -165,6 +165,14 @@ pub struct AcceptOptions {
     /// Default: `false` (matching OTP's default when `check_ip` env var is
     /// unset).
     pub check_ip: bool,
+    /// Source of the local-interface list the `check_ip` filter scans.
+    ///
+    /// Defaults to [`crate::system_iface_provider`], which calls
+    /// `if_addrs::get_if_addrs()`. Integration tests substitute a fake
+    /// provider (returning a scripted interface list) to exercise the
+    /// rejection path of the acceptor without spoofing the kernel's
+    /// peer IP. Ignored when `check_ip == false`.
+    pub iface_provider: crate::check_ip::SharedIfaceProvider,
 }
 
 impl Default for AcceptOptions {
@@ -176,6 +184,7 @@ impl Default for AcceptOptions {
             max_simultaneous_handshakes: 16,
             wait_pending_resolver: None,
             check_ip: false,
+            iface_provider: crate::check_ip::system_iface_provider(),
         }
     }
 }
@@ -199,6 +208,7 @@ impl fmt::Debug for AcceptOptions {
                     .map(|_| "<WaitPendingResolver>"),
             )
             .field("check_ip", &self.check_ip)
+            .field("iface_provider", &"<dyn IfaceProvider>")
             .finish()
     }
 }

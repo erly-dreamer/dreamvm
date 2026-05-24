@@ -314,6 +314,14 @@ pub struct TlsAcceptOptions {
     /// Default: `false` (matching OTP's default when `check_ip` env var is
     /// unset).
     pub check_ip: bool,
+    /// Source of the local-interface list the `check_ip` filter scans.
+    ///
+    /// Defaults to `rizer_erldist_blocking::system_iface_provider()`,
+    /// which calls `if_addrs::get_if_addrs()`. Integration tests substitute
+    /// a fake provider (returning a scripted interface list) to exercise
+    /// the rejection path of the acceptor without spoofing the kernel's
+    /// peer IP. Ignored when `check_ip == false`.
+    pub iface_provider: rizer_erldist_blocking::SharedIfaceProvider,
 }
 
 // ---------------------------------------------------------------------------
