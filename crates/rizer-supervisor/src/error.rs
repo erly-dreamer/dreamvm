@@ -16,14 +16,30 @@ pub use rizer_etf::TermDescription;
 
 /// Errors returned by the sans-io codec for the `supervisor` BIF family.
 ///
-/// Covers the failure modes that surface without I/O: decoder-shape
-/// mismatches (`UnexpectedReply`), malformed child-list entries
-/// (`DecodeChild`), and missing required counter keys (`MissingCountKey`).
-/// The live-drive-loop failures (Connect, Adapter, RpcTimeout, NodeDown)
-/// live in `rizer_supervisor_live::SupervisorLiveError`, which wraps this
-/// type.
+/// Covers the failure modes that surface without I/O: the `{badrpc, Reason}`
+/// remote-crash envelope (`BadRpc`), decoder-shape mismatches
+/// (`UnexpectedReply`), malformed child-list entries (`DecodeChild`), and
+/// missing required counter keys (`MissingCountKey`). The live-drive-loop
+/// failures (Connect, Adapter, RpcTimeout, NodeDown) live in
+/// `rizer_supervisor_live::SupervisorLiveError`, which wraps this type.
 #[derive(Debug, thiserror::Error)]
 pub enum SupervisorError {
+    /// The remote node wrapped the reply in a `{badrpc, Reason}` envelope.
+    ///
+    /// OTP's `rpc:call/4` wraps remote crashes and nodedown failures in this
+    /// shape (`rpc.erl::execute_call/3` lines 306-323 and
+    /// `rpcify_exception/1` lines 550-563). The `reason` field preserves the
+    /// full reason term so consumers can distinguish `nodedown` from
+    /// `{'EXIT', system_limit}` and other crash shapes.
+    #[error("remote RPC error in {call}: {{badrpc, {reason:?}}}")]
+    BadRpc {
+        /// The remote call that returned the badrpc envelope.
+        call: &'static str,
+        /// The reason term from `{badrpc, Reason}`. Boxed so this variant
+        /// stays the same size as the others.
+        reason: Box<Term>,
+    },
+
     /// RPC reply was an unexpected shape (e.g. a non-list from
     /// `which_children`, or a non-proplist from `count_children`).
     #[error("unexpected reply to {call}: {term:?}")]
@@ -85,6 +101,17 @@ mod tests {
     use super::*;
     use rizer_etf::Term;
     use rizer_otp_harness::mock::atom_term;
+
+    #[test]
+    fn bad_rpc_displays_call_name_and_reason() {
+        let err = SupervisorError::BadRpc {
+            call: "supervisor:which_children",
+            reason: Box::new(atom_term("nodedown")),
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("supervisor:which_children"), "{msg}");
+        assert!(msg.contains("badrpc"), "{msg}");
+    }
 
     #[test]
     fn unexpected_reply_displays_call_name() {

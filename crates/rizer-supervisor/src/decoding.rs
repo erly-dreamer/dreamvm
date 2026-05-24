@@ -10,6 +10,7 @@
 //! not an error.
 
 use rizer_etf::{Term, describe_term, term_to_u64};
+use rizer_rpc::is_badrpc;
 use rizer_symbols::{Atom, Pid};
 
 use crate::error::SupervisorError;
@@ -48,6 +49,12 @@ pub fn parse_which_children_reply(
     term: Term,
     call: &'static str,
 ) -> Result<Vec<ChildInfo>, SupervisorError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(SupervisorError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
     let elements = match term {
         Term::Nil => return Ok(vec![]),
         Term::List { elements, .. } => elements,
@@ -188,6 +195,12 @@ pub fn parse_count_children_reply(
     term: Term,
     call: &'static str,
 ) -> Result<ChildCounts, SupervisorError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(SupervisorError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
     let elements = match term {
         Term::List { elements, .. } => elements,
         // OTP never returns an empty list for `count_children` (always 4
@@ -277,6 +290,12 @@ pub fn parse_get_childspec_reply(
     term: Term,
     call: &'static str,
 ) -> Result<Option<Term>, SupervisorError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(SupervisorError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
     match &term {
         Term::Tuple(fields) if fields.len() == 2 => match &fields[0] {
             Term::Atom(a) if a.as_str() == "ok" => Ok(Some(fields[1].clone())),
@@ -331,6 +350,12 @@ pub fn parse_start_child_reply(
     term: Term,
     call: &'static str,
 ) -> Result<StartChildResult, SupervisorError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(SupervisorError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
     let unexpected = || SupervisorError::UnexpectedReply {
         call,
         term: Box::new(term.clone()),
@@ -432,6 +457,12 @@ pub fn parse_restart_child_reply(
     term: Term,
     call: &'static str,
 ) -> Result<RestartChildOk, SupervisorError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(SupervisorError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
     let unexpected = || SupervisorError::UnexpectedReply {
         call,
         term: Box::new(term.clone()),
@@ -466,6 +497,12 @@ pub fn parse_restart_child_reply(
 ///
 /// Reference: `lib/stdlib/src/supervisor.erl::terminate_child/2`.
 pub fn parse_terminate_child_reply(term: Term, call: &'static str) -> Result<(), SupervisorError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(SupervisorError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
     match &term {
         Term::Atom(a) if a.as_str() == "ok" => Ok(()),
         Term::Tuple(fields) if fields.len() == 2 => match &fields[0] {
@@ -492,6 +529,12 @@ pub fn parse_terminate_child_reply(term: Term, call: &'static str) -> Result<(),
 ///
 /// Reference: `lib/stdlib/src/supervisor.erl::delete_child/2`.
 pub fn parse_delete_child_reply(term: Term, call: &'static str) -> Result<(), SupervisorError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(SupervisorError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
     match &term {
         Term::Atom(a) if a.as_str() == "ok" => Ok(()),
         Term::Tuple(fields) if fields.len() == 2 => match &fields[0] {
@@ -523,6 +566,12 @@ pub fn parse_get_callback_module_reply(
     term: Term,
     call: &'static str,
 ) -> Result<Atom, SupervisorError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(SupervisorError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
     match term {
         Term::Atom(module) => Ok(module),
         other => Err(SupervisorError::UnexpectedReply {

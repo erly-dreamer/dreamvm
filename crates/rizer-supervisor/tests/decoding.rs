@@ -7,6 +7,9 @@
 //! - `count_children` reply: happy path, all-zero, unknown extra keys
 //!   tolerated, missing required key, nil reply.
 //! - `get_childspec` reply: found (ok), not_found (None), unexpected shape.
+//! - `{badrpc, Reason}` detection: every `parse_*_reply` must surface
+//!   `SupervisorError::BadRpc` rather than a downstream shape error when
+//!   the reply is a badrpc envelope.
 //!
 //! Per ADR 0017's test-allocation discipline, these tests are pure-function
 //! sans-io; no `Adapter`, no `SupervisorLive`. Lifecycle, reply-envelope
@@ -194,7 +197,9 @@ fn which_children_non_list_reply_is_unexpected_reply() {
 
 #[test]
 fn which_children_tuple_reply_is_unexpected_reply() {
-    let reply = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
+    // A 2-tuple that is NOT a badrpc envelope is UnexpectedReply.
+    // (badrpc tuples now surface as BadRpc; tested in the badrpc section below.)
+    let reply = Term::Tuple(vec![atom_term("ok"), atom_term("something")]);
     let err = parse_which_children_reply(reply, WHICH_CHILDREN).expect_err("should fail");
     assert!(matches!(err, SupervisorError::UnexpectedReply { .. }));
 }
@@ -798,4 +803,233 @@ fn start_child_unrecognised_child_slot_is_unexpected_reply() {
         matches!(err, SupervisorError::UnexpectedReply { .. }),
         "expected UnexpectedReply for a bad already_started child, got {err:?}"
     );
+}
+
+// ===========================================================================
+// BadRpc detection -- every parse_*_reply must surface SupervisorError::BadRpc
+// before attempting shape-level decoding.
+//
+// OTP's rpc:call/4 wraps remote crashes and nodedown in {badrpc, Reason}
+// (rpc.erl::execute_call/3 lines 306-323). Without first-check detection,
+// a {badrpc, nodedown} tuple would either decode as `Ok(...)` via fabrication
+// or be swallowed as `UnexpectedReply` -- both discard the typed source.
+// ===========================================================================
+
+/// Build a `{badrpc, Reason}` envelope.
+fn badrpc(reason: Term) -> Term {
+    Term::Tuple(vec![atom_term("badrpc"), reason])
+}
+
+/// Build a `{'EXIT', Reason}` tuple (common inner shape for badrpc envelopes).
+fn exit_tuple(reason: Term) -> Term {
+    Term::Tuple(vec![atom_term("EXIT"), reason])
+}
+
+#[test]
+fn which_children_badrpc_nodedown_surfaces_bad_rpc() {
+    let reply = badrpc(atom_term("nodedown"));
+    let err = parse_which_children_reply(reply, WHICH_CHILDREN).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            SupervisorError::BadRpc {
+                call: "supervisor:which_children",
+                ..
+            }
+        ),
+        "expected BadRpc, got {err:?}"
+    );
+}
+
+#[test]
+fn which_children_badrpc_exit_preserves_reason() {
+    let reason = exit_tuple(atom_term("system_limit"));
+    let err = parse_which_children_reply(badrpc(reason.clone()), WHICH_CHILDREN).unwrap_err();
+    let SupervisorError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
+}
+
+#[test]
+fn count_children_badrpc_nodedown_surfaces_bad_rpc() {
+    let reply = badrpc(atom_term("nodedown"));
+    let err = parse_count_children_reply(reply, COUNT_CHILDREN).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            SupervisorError::BadRpc {
+                call: "supervisor:count_children",
+                ..
+            }
+        ),
+        "expected BadRpc, got {err:?}"
+    );
+}
+
+#[test]
+fn count_children_badrpc_exit_preserves_reason() {
+    let reason = exit_tuple(atom_term("system_limit"));
+    let err = parse_count_children_reply(badrpc(reason.clone()), COUNT_CHILDREN).unwrap_err();
+    let SupervisorError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
+}
+
+#[test]
+fn get_childspec_badrpc_nodedown_surfaces_bad_rpc() {
+    let reply = badrpc(atom_term("nodedown"));
+    let err = parse_get_childspec_reply(reply, GET_CHILDSPEC).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            SupervisorError::BadRpc {
+                call: "supervisor:get_childspec",
+                ..
+            }
+        ),
+        "expected BadRpc, got {err:?}"
+    );
+}
+
+#[test]
+fn get_childspec_badrpc_exit_preserves_reason() {
+    let reason = exit_tuple(atom_term("undef"));
+    let err = parse_get_childspec_reply(badrpc(reason.clone()), GET_CHILDSPEC).unwrap_err();
+    let SupervisorError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
+}
+
+#[test]
+fn start_child_badrpc_nodedown_surfaces_bad_rpc() {
+    let reply = badrpc(atom_term("nodedown"));
+    let err = parse_start_child_reply(reply, START_CHILD).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            SupervisorError::BadRpc {
+                call: "supervisor:start_child",
+                ..
+            }
+        ),
+        "expected BadRpc, got {err:?}"
+    );
+}
+
+#[test]
+fn start_child_badrpc_exit_preserves_reason() {
+    let reason = exit_tuple(atom_term("system_limit"));
+    let err = parse_start_child_reply(badrpc(reason.clone()), START_CHILD).unwrap_err();
+    let SupervisorError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
+}
+
+#[test]
+fn restart_child_badrpc_nodedown_surfaces_bad_rpc() {
+    let reply = badrpc(atom_term("nodedown"));
+    let err = parse_restart_child_reply(reply, RESTART_CHILD).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            SupervisorError::BadRpc {
+                call: "supervisor:restart_child",
+                ..
+            }
+        ),
+        "expected BadRpc, got {err:?}"
+    );
+}
+
+#[test]
+fn restart_child_badrpc_exit_preserves_reason() {
+    let reason = exit_tuple(atom_term("badarg"));
+    let err = parse_restart_child_reply(badrpc(reason.clone()), RESTART_CHILD).unwrap_err();
+    let SupervisorError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
+}
+
+#[test]
+fn terminate_child_badrpc_nodedown_surfaces_bad_rpc() {
+    let reply = badrpc(atom_term("nodedown"));
+    let err = parse_terminate_child_reply(reply, TERMINATE_CHILD).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            SupervisorError::BadRpc {
+                call: "supervisor:terminate_child",
+                ..
+            }
+        ),
+        "expected BadRpc, got {err:?}"
+    );
+}
+
+#[test]
+fn terminate_child_badrpc_exit_preserves_reason() {
+    let reason = exit_tuple(atom_term("badarg"));
+    let err = parse_terminate_child_reply(badrpc(reason.clone()), TERMINATE_CHILD).unwrap_err();
+    let SupervisorError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
+}
+
+#[test]
+fn delete_child_badrpc_nodedown_surfaces_bad_rpc() {
+    let reply = badrpc(atom_term("nodedown"));
+    let err = parse_delete_child_reply(reply, DELETE_CHILD).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            SupervisorError::BadRpc {
+                call: "supervisor:delete_child",
+                ..
+            }
+        ),
+        "expected BadRpc, got {err:?}"
+    );
+}
+
+#[test]
+fn delete_child_badrpc_exit_preserves_reason() {
+    let reason = exit_tuple(atom_term("badarg"));
+    let err = parse_delete_child_reply(badrpc(reason.clone()), DELETE_CHILD).unwrap_err();
+    let SupervisorError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
+}
+
+#[test]
+fn get_callback_module_badrpc_nodedown_surfaces_bad_rpc() {
+    let reply = badrpc(atom_term("nodedown"));
+    let err = parse_get_callback_module_reply(reply, GET_CALLBACK_MODULE).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            SupervisorError::BadRpc {
+                call: "supervisor:get_callback_module",
+                ..
+            }
+        ),
+        "expected BadRpc, got {err:?}"
+    );
+}
+
+#[test]
+fn get_callback_module_badrpc_exit_preserves_reason() {
+    let reason = exit_tuple(atom_term("undef"));
+    let err =
+        parse_get_callback_module_reply(badrpc(reason.clone()), GET_CALLBACK_MODULE).unwrap_err();
+    let SupervisorError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
 }
