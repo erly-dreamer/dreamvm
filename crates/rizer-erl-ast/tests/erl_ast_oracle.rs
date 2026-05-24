@@ -98,7 +98,12 @@ fn fingerprint(module: &rizer_erl_ast::Module) -> String {
                     Form::Type { kind, .. } => match kind {
                         TypeKind::Type => "type".to_string(),
                         TypeKind::Opaque => "opaque".to_string(),
-                        TypeKind::Nominal => "nominal".to_string(),
+                        // The Erlang probe's form_tag does not have an explicit
+                        // clause for 'nominal'; it falls through to the
+                        // catch-all "attr:" ++ atom_to_list(Name) arm,
+                        // producing "attr:nominal". Mirror that here so both
+                        // sides of the oracle comparison use the same label.
+                        TypeKind::Nominal => "attr:nominal".to_string(),
                     },
                     Form::Spec { target, .. } => match target {
                         SpecTarget::Callback => "callback".to_string(),

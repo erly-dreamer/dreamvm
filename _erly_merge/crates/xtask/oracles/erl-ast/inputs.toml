@@ -962,3 +962,12 @@ source = '''
 -type t() :: lists:list(integer()) | none.
 t() -> [].
 '''
+
+[[input]]
+description = "type: nominal (OTP 28)"
+source = '''
+-module(type_nominal).
+-nominal user_id() :: integer().
+-export_type([user_id/0]).
+f() -> ok.
+'''
