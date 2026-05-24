@@ -17,14 +17,34 @@ pub use rizer_etf::TermDescription;
 
 /// Errors returned by the sans-io codec for the `persistent_term` BIF family.
 ///
-/// Covers the failure modes that surface without I/O: decoder-shape
-/// mismatches (`UnexpectedReply`) and missing required info keys
-/// (`MissingInfoKey`). The live-drive-loop failures (Connect, Adapter,
-/// RpcTimeout, NodeDown) live in
+/// Covers the failure modes that surface without I/O: the `{badrpc, Reason}`
+/// remote-crash envelope (`BadRpc`), decoder-shape mismatches
+/// (`UnexpectedReply`), and missing required info keys (`MissingInfoKey`). The
+/// live-drive-loop failures (Connect, Adapter, RpcTimeout, NodeDown) live in
 /// `rizer_persistent_term_live::PersistentTermLiveError`, which wraps this
 /// type.
 #[derive(Debug, thiserror::Error)]
 pub enum PersistentTermError {
+    /// The remote node wrapped the reply in a `{badrpc, Reason}` envelope.
+    ///
+    /// OTP's `rpc:call/4` wraps remote crashes and nodedown failures in this
+    /// shape (`rpc.erl::execute_call/3` lines 306-323 and
+    /// `rpcify_exception/1` lines 550-563). The `reason` field preserves the
+    /// full reason term so consumers can distinguish `nodedown` from
+    /// `{'EXIT', system_limit}` and other crash shapes.
+    ///
+    /// Note: `parse_get_reply` maps `{badrpc, {'EXIT', {badarg, _}}}` to
+    /// `Ok(None)` (key absent) before this variant can fire. Other `{badrpc,
+    /// _}` shapes (nodedown, undef, ...) surface here.
+    #[error("remote RPC error in {call}: {{badrpc, {reason:?}}}")]
+    BadRpc {
+        /// The remote call that returned the badrpc envelope.
+        call: &'static str,
+        /// The reason term from `{badrpc, Reason}`. Boxed so this variant
+        /// stays the same size as the others.
+        reason: Box<Term>,
+    },
+
     /// RPC reply was an unexpected shape.
     ///
     /// Examples: a non-list from `get/0`, a non-map from `info/0`, or

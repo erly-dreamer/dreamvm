@@ -113,7 +113,7 @@ impl<A: Adapter> PersistentTermLive<A> {
     /// lines 192-196.
     pub fn get(&mut self, key: Term) -> Result<Option<Term>, PersistentTermLiveError> {
         let reply = self.0.run_rpc(encode_get_call(key))?;
-        Ok(parse_get_reply(reply))
+        Ok(parse_get_reply(reply, "persistent_term:get/1")?)
     }
 
     // ----- get/2 -----

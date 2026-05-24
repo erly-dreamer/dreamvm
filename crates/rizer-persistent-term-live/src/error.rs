@@ -31,6 +31,19 @@ pub enum PersistentTermLiveError {
     #[error("control-plane adapter failed: {0}")]
     Adapter(#[source] Box<dyn StdError + Send + Sync>),
 
+    /// The remote node wrapped the reply in a `{badrpc, Reason}` envelope.
+    ///
+    /// Lifted from `rizer_persistent_term::PersistentTermError::BadRpc`; see
+    /// that type for the full OTP source reference.
+    #[error("remote RPC error in {call}: {{badrpc, {reason:?}}}")]
+    BadRpc {
+        /// The remote call that returned the badrpc envelope.
+        call: &'static str,
+        /// The reason term from `{badrpc, Reason}`. Boxed so this variant
+        /// stays the same size as the others.
+        reason: Box<Term>,
+    },
+
     /// RPC reply was an unexpected shape (e.g. a non-list from `get/0`, or a
     /// non-map from `info/0`).
     #[error("unexpected reply to {call}: {term:?}")]
@@ -92,6 +105,7 @@ impl rizer_rpc_live::LiveError for PersistentTermLiveError {
 impl From<PersistentTermError> for PersistentTermLiveError {
     fn from(e: PersistentTermError) -> Self {
         match e {
+            PersistentTermError::BadRpc { call, reason } => Self::BadRpc { call, reason },
             PersistentTermError::UnexpectedReply { call, term } => {
                 Self::UnexpectedReply { call, term }
             }

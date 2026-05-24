@@ -113,15 +113,27 @@ fn get_with_default_returns_term() {
 // Malformed reply paths
 // ---------------------------------------------------------------------------
 
-/// `get_all` with a non-list reply surfaces as `UnexpectedReply`.
+/// `get_all` with a non-list, non-badrpc reply surfaces as `UnexpectedReply`.
 #[test]
 fn get_all_non_list_reply_is_unexpected_reply() {
-    let reply = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
+    let reply = Term::Tuple(vec![atom_term("some_tag"), atom_term("value")]);
     let mut live = build_live(vec![reply]);
     let err = live.get_all().unwrap_err();
     assert!(
         matches!(err, PersistentTermLiveError::UnexpectedReply { .. }),
         "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+/// `get_all` with a `{badrpc, nodedown}` reply surfaces as `BadRpc`.
+#[test]
+fn get_all_badrpc_nodedown_surfaces_bad_rpc() {
+    let reply = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
+    let mut live = build_live(vec![reply]);
+    let err = live.get_all().unwrap_err();
+    assert!(
+        matches!(err, PersistentTermLiveError::BadRpc { .. }),
+        "expected BadRpc, got {err:?}"
     );
 }
 
@@ -152,17 +164,20 @@ fn info_missing_count_key_is_missing_info_key() {
     );
 }
 
-/// `get/1` with a `{badrpc, nodedown}` shape passes through as `Some`.
-/// The live layer's drive loop detects nodedown via `Status::Unknown` before
-/// reaching the codec; this test exercises the codec layer directly via
-/// MockAdapter (which queues the reply as if it were a successful RPC reply).
+/// `get/1` with a `{badrpc, nodedown}` shape surfaces as `BadRpc`.
+///
+/// Previously this passed through as `Some({badrpc, nodedown})` (silent
+/// fabrication). Now the codec surfaces it as a typed `BadRpc` error so
+/// callers can distinguish remote crashes from legitimate values.
 #[test]
-fn get_badrpc_nodedown_passes_through_as_some() {
+fn get_badrpc_nodedown_surfaces_bad_rpc() {
     let reply = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
-    let mut live = build_live(vec![reply.clone()]);
-    let result = live.get(atom_term("k")).expect("get");
-    // Not the badarg EXIT shape; passes through as Some.
-    assert_eq!(result, Some(reply));
+    let mut live = build_live(vec![reply]);
+    let err = live.get(atom_term("k")).unwrap_err();
+    assert!(
+        matches!(err, PersistentTermLiveError::BadRpc { .. }),
+        "expected BadRpc, got {err:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------

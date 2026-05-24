@@ -122,7 +122,8 @@ fn get_all_non_list_reply_is_unexpected_reply() {
 
 #[test]
 fn get_all_tuple_reply_is_unexpected_reply() {
-    let reply = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
+    // A non-badrpc tuple is not a valid reply shape.
+    let reply = Term::Tuple(vec![atom_term("some_tag"), atom_term("value")]);
     let err = parse_get_all_reply(reply, GET_ALL).expect_err("should fail");
     assert!(matches!(err, PersistentTermError::UnexpectedReply { .. }));
 }
@@ -151,34 +152,35 @@ fn get_all_wrong_arity_tuple_entry_is_unexpected_reply() {
 // get/1
 // ===========================================================================
 
-/// Happy path: any term that is not the badarg EXIT shape is returned as
-/// `Some(term)`.
+const GET: &str = "persistent_term:get/1";
+
+/// Happy path: any term that is not a badrpc shape is returned as `Ok(Some(term))`.
 #[test]
 fn get_present_atom_returns_some() {
     let value = atom_term("hello");
-    let result = parse_get_reply(value.clone());
+    let result = parse_get_reply(value.clone(), GET).expect("get/1");
     assert_eq!(result, Some(value));
 }
 
 #[test]
 fn get_present_integer_returns_some() {
     let value = Term::SmallInteger(99);
-    let result = parse_get_reply(value.clone());
+    let result = parse_get_reply(value.clone(), GET).expect("get/1");
     assert_eq!(result, Some(value));
 }
 
 #[test]
 fn get_present_tuple_value_returns_some() {
     let value = Term::Tuple(vec![atom_term("a"), Term::SmallInteger(1)]);
-    let result = parse_get_reply(value.clone());
+    let result = parse_get_reply(value.clone(), GET).expect("get/1");
     assert_eq!(result, Some(value));
 }
 
-/// Absent key: `{badrpc, {'EXIT', {badarg, []}}}` -> `None`.
+/// Absent key: `{badrpc, {'EXIT', {badarg, []}}}` -> `Ok(None)`.
 #[test]
 fn get_absent_key_badarg_exit_returns_none() {
     let reply = badarg_exit_reply();
-    let result = parse_get_reply(reply);
+    let result = parse_get_reply(reply, GET).expect("get/1 absent key");
     assert_eq!(result, None, "badarg EXIT shape should decode to None");
 }
 
@@ -198,37 +200,41 @@ fn get_absent_key_badarg_exit_with_stacktrace_returns_none() {
             Term::Tuple(vec![atom_term("badarg"), stacktrace]),
         ]),
     ]);
-    let result = parse_get_reply(reply);
+    let result = parse_get_reply(reply, GET).expect("get/1 absent key");
     assert_eq!(result, None);
 }
 
-/// A `{badrpc, nodedown}` is NOT a badarg EXIT -- it is an adapter-level
-/// failure that the live layer routes differently. At the codec level, this
-/// falls through as `Some({badrpc, nodedown})` rather than `None`. The live
-/// client's drive loop does not hand nodedown replies to the decoder at all;
-/// it detects `Status::Unknown` first. This test documents the codec's
-/// conservative pass-through behaviour.
+/// A `{badrpc, nodedown}` is NOT a badarg EXIT -- it surfaces as
+/// `Err(PersistentTermError::BadRpc)` rather than `Ok(None)` or `Ok(Some(_))`.
 #[test]
-fn get_badrpc_nodedown_is_some_not_none() {
+fn get_badrpc_nodedown_surfaces_bad_rpc() {
     let reply = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
-    let result = parse_get_reply(reply.clone());
-    // Not a badarg EXIT shape; passes through as Some.
-    assert_eq!(result, Some(reply));
+    let err = parse_get_reply(reply, GET).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            PersistentTermError::BadRpc {
+                call: "persistent_term:get/1",
+                ..
+            }
+        ),
+        "expected BadRpc, got {err:?}"
+    );
 }
 
-/// `{badrpc, {'EXIT', {undef, _}}}` is NOT a badarg EXIT; it should pass
-/// through as Some.
+/// `{badrpc, {'EXIT', {undef, _}}}` is NOT a badarg EXIT; it surfaces as BadRpc.
 #[test]
-fn get_badrpc_exit_undef_is_some_not_none() {
-    let reply = Term::Tuple(vec![
-        atom_term("badrpc"),
-        Term::Tuple(vec![
-            atom_term("EXIT"),
-            Term::Tuple(vec![atom_term("undef"), Term::Nil]),
-        ]),
+fn get_badrpc_exit_undef_surfaces_bad_rpc() {
+    let reason = Term::Tuple(vec![
+        atom_term("EXIT"),
+        Term::Tuple(vec![atom_term("undef"), Term::Nil]),
     ]);
-    let result = parse_get_reply(reply.clone());
-    assert_eq!(result, Some(reply));
+    let reply = Term::Tuple(vec![atom_term("badrpc"), reason.clone()]);
+    let err = parse_get_reply(reply, GET).unwrap_err();
+    let PersistentTermError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
 }
 
 // ===========================================================================
@@ -455,4 +461,74 @@ fn info_negative_memory_surfaces_unexpected_reply_not_missing_key() {
         matches!(err, PersistentTermError::UnexpectedReply { .. }),
         "expected UnexpectedReply, got {err:?}"
     );
+}
+
+// ===========================================================================
+// BadRpc detection -- parse_get_all_reply and parse_info_reply must surface
+// PersistentTermError::BadRpc before attempting shape-level decoding.
+//
+// OTP's rpc:call/4 wraps remote crashes and nodedown in {badrpc, Reason}
+// (rpc.erl::execute_call/3 lines 306-323). Without first-check detection,
+// a {badrpc, nodedown} envelope would surface as UnexpectedReply -- typed
+// source discarded.
+//
+// parse_get_reply is also tested here; nodedown and undef EXIT shapes that
+// are NOT the badarg EXIT shape must surface as BadRpc, not Ok(Some(_)).
+// ===========================================================================
+
+/// Build a `{badrpc, Reason}` envelope.
+fn badrpc(reason: Term) -> Term {
+    Term::Tuple(vec![atom_term("badrpc"), reason])
+}
+
+#[test]
+fn get_all_badrpc_nodedown_surfaces_bad_rpc() {
+    let reply = badrpc(atom_term("nodedown"));
+    let err = parse_get_all_reply(reply, GET_ALL).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            PersistentTermError::BadRpc {
+                call: "persistent_term:get/0",
+                ..
+            }
+        ),
+        "expected BadRpc, got {err:?}"
+    );
+}
+
+#[test]
+fn get_all_badrpc_exit_preserves_reason() {
+    let reason = Term::Tuple(vec![atom_term("EXIT"), atom_term("system_limit")]);
+    let err = parse_get_all_reply(badrpc(reason.clone()), GET_ALL).unwrap_err();
+    let PersistentTermError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
+}
+
+#[test]
+fn info_badrpc_nodedown_surfaces_bad_rpc() {
+    let reply = badrpc(atom_term("nodedown"));
+    let err = parse_info_reply(reply, INFO).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            PersistentTermError::BadRpc {
+                call: "persistent_term:info",
+                ..
+            }
+        ),
+        "expected BadRpc, got {err:?}"
+    );
+}
+
+#[test]
+fn info_badrpc_exit_preserves_reason() {
+    let reason = Term::Tuple(vec![atom_term("EXIT"), atom_term("system_limit")]);
+    let err = parse_info_reply(badrpc(reason.clone()), INFO).unwrap_err();
+    let PersistentTermError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
 }

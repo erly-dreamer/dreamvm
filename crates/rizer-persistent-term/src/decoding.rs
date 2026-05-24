@@ -3,7 +3,7 @@
 //! Entry points:
 //! - [`parse_get_all_reply`]: decodes `get/0` list of `{Key, Value}` 2-tuples.
 //! - [`parse_get_reply`]: decodes `get/1` reply; maps the `badarg` EXIT shape
-//!   to `None`.
+//!   to `Ok(None)` and other badrpc envelopes to `Err(BadRpc)`.
 //! - [`parse_get_default_reply`]: decodes `get/2` reply; returns the term
 //!   unconditionally (cannot distinguish present-with-value-equal-to-default
 //!   from absent).
@@ -14,17 +14,15 @@
 //! `persistent_term:get/1` raises `error:badarg` when the key is absent.
 //! When called via `rpc:call/4`, this surfaces as the reply term
 //! `{badrpc, {'EXIT', {badarg, _Stacktrace}}}`. The decoder recognises this
-//! exact shape (two-element tuple whose first element is the atom `badrpc`
-//! and whose second element is the atom `'EXIT'` wrapped in a 2-tuple whose
-//! first element is a 2-tuple beginning with `badarg`) and maps it to
-//! `Ok(None)`. Any other shape that is not a valid value term returns
-//! `Err(PersistentTermError::UnexpectedReply)`.
+//! exact shape and maps it to `Ok(None)`. Other `{badrpc, _}` envelopes
+//! (nodedown, undef, ...) surface as `Err(PersistentTermError::BadRpc)`.
 //!
 //! This is the same semantic as `supervisor:get_childspec/2`'s
 //! `{error, not_found}` -> `Ok(None)` mapping, but implemented via the
 //! BIF-raises-badarg path instead of an explicit ok/error protocol.
 
 use rizer_etf::{Sign, Term};
+use rizer_rpc::is_badrpc;
 
 use crate::error::PersistentTermError;
 use crate::types::PersistentTermInfo;
@@ -50,6 +48,12 @@ pub fn parse_get_all_reply(
     term: Term,
     call: &'static str,
 ) -> Result<Vec<(Term, Term)>, PersistentTermError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(PersistentTermError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
     let elements = match term {
         Term::Nil => return Ok(vec![]),
         Term::List { elements, .. } => elements,
@@ -93,8 +97,9 @@ fn decode_kv_tuple(elem: Term, call: &'static str) -> Result<(Term, Term), Persi
 /// delivers as `{badrpc, {'EXIT', {badarg, _Stacktrace}}}`.
 ///
 /// This decoder maps:
-/// - Any term that is NOT `{badrpc, {'EXIT', {badarg, _}}}` -> `Some(Term)`.
-/// - `{badrpc, {'EXIT', {badarg, _}}}` -> `None`.
+/// - `{badrpc, {'EXIT', {badarg, _}}}` -> `Ok(None)` (key absent).
+/// - Any other `{badrpc, _}` shape -> `Err(BadRpc)` (remote crash or nodedown).
+/// - Any other term -> `Ok(Some(term))` (key present, value returned).
 ///
 /// Note: because `get/1` returns the value directly (not wrapped in `{ok, V}`),
 /// there is no safe structural guard against accidentally treating an atom
@@ -104,26 +109,22 @@ fn decode_kv_tuple(elem: Term, call: &'static str) -> Result<(Term, Term), Persi
 /// that nested form to trigger a false positive -- an effectively impossible
 /// collision in practice.
 ///
-/// **Channel-down handling:** other `{badrpc, _}` shapes (notably
-/// `{badrpc, nodedown}` and `{badrpc, {'EXIT', {undef, _}}}`) reach this
-/// decoder only when the remote `rex` process actually delivers them as a
-/// reply payload. Dist-channel closure mid-call surfaces upstream as
-/// `Status::Unknown` -> `NodeDown` (in the live wrapper's `drive_pending`)
-/// before the decoder is invoked, not here. The catch-all `Some(term)`
-/// path is therefore reachable only for genuine values that just happen
-/// to be `{badrpc, _}` tuples in user data.
-///
-/// This function cannot produce an error: the only distinction is
-/// present-key vs absent-key, indicated by the `{badrpc, {'EXIT', {badarg,
-/// _}}}` shape. There is no other wire shape to reject.
-///
 /// Reference: `erts/preloaded/src/persistent_term.erl::get/1` spec,
 /// lines 192-196.
-pub fn parse_get_reply(term: Term) -> Option<Term> {
+pub fn parse_get_reply(
+    term: Term,
+    call: &'static str,
+) -> Result<Option<Term>, PersistentTermError> {
     if is_badarg_exit(&term) {
-        return None;
+        return Ok(None);
     }
-    Some(term)
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(PersistentTermError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    Ok(Some(term))
 }
 
 /// Return true iff `term` matches `{badrpc, {'EXIT', {badarg, _}}}`.
@@ -211,6 +212,12 @@ pub fn parse_info_reply(
     term: Term,
     call: &'static str,
 ) -> Result<PersistentTermInfo, PersistentTermError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(PersistentTermError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
     let pairs = match term {
         Term::Map(pairs) => pairs,
         other => {
