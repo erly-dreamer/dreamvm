@@ -272,7 +272,7 @@ fn classify_file_type(ft: std::fs::FileType) -> FileKind {
 /// The body excludes any trailing `\n`, `\r`, or space bytes that
 /// appear after the first non-body character.
 fn validate_cookie_bytes(bytes: &[u8]) -> Result<Vec<u8>, CookieError> {
-    let mut body: Vec<u8> = Vec::new();
+    let mut body: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut in_trailing = false;
 
     for (pos, &byte) in bytes.iter().enumerate() {
