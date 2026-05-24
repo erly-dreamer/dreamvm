@@ -223,22 +223,93 @@ fn read_file_error_non_atom_reason_is_unexpected() {
     );
 }
 
-/// `system_limit` is a documented atom error reason that is NOT in the
-/// posix set; it must surface as `PosixError::Other("system_limit")`
-/// wrapped in `FileError::Posix`, never as `UnexpectedErrorReason`.
-/// Regression: catches the antipattern where documented atom reasons
-/// get routed to "unexpected" buckets.
+// ---------------------------------------------------------------------------
+// parse_read_file_reply -- badarg / terminated / system_limit routing
+//
+// OTP `file.erl:1073` specs the return type as
+// `{error, posix() | badarg | terminated | system_limit}`.
+// The three non-posix atoms are documented alternatives to the posix set
+// and must route to their own typed variants, not to FileError::Posix.
+// ---------------------------------------------------------------------------
+
+/// `badarg` routes to `FileError::BadArg`, not `FileError::Posix`.
 #[test]
-fn read_file_error_system_limit_routes_to_posix_other() {
+fn decode_badarg_routes_to_bad_arg_variant() {
+    let reply = error_reply(atom_term("badarg"));
+    let err = parse_read_file_reply(reply, None).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            FileError::BadArg {
+                call: "file:read_file/1"
+            }
+        ),
+        "expected BadArg, got {err:?}"
+    );
+}
+
+/// `terminated` routes to `FileError::Terminated`, not `FileError::Posix`.
+#[test]
+fn decode_terminated_routes_to_terminated_variant() {
+    let reply = error_reply(atom_term("terminated"));
+    let err = parse_read_file_reply(reply, None).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            FileError::Terminated {
+                call: "file:read_file/1"
+            }
+        ),
+        "expected Terminated, got {err:?}"
+    );
+}
+
+/// `system_limit` routes to `FileError::SystemLimit`, not `FileError::Posix`.
+#[test]
+fn decode_system_limit_routes_to_system_limit_variant() {
     let reply = error_reply(atom_term("system_limit"));
     let err = parse_read_file_reply(reply, None).unwrap_err();
-    match err {
-        FileError::Posix {
-            reason: PosixError::Other(s),
-            ..
-        } => assert_eq!(s, "system_limit"),
-        other => panic!("expected Posix(Other(system_limit)), got {other:?}"),
-    }
+    assert!(
+        matches!(
+            err,
+            FileError::SystemLimit {
+                call: "file:read_file/1"
+            }
+        ),
+        "expected SystemLimit, got {err:?}"
+    );
+}
+
+/// The three non-posix atoms also route correctly through `list_dir`.
+#[test]
+fn list_dir_badarg_routes_to_bad_arg_variant() {
+    let reply = error_reply(atom_term("badarg"));
+    let err = parse_list_dir_reply(reply).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            FileError::BadArg {
+                call: "file:list_dir/1"
+            }
+        ),
+        "expected BadArg from list_dir, got {err:?}"
+    );
+}
+
+/// The three non-posix atoms also route correctly through `read_file_info`.
+#[test]
+fn read_file_info_system_limit_routes_to_system_limit_variant() {
+    let reply = error_reply(atom_term("system_limit"));
+    let err = parse_read_file_info_reply(reply).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            FileError::SystemLimit {
+                call: "file:read_file_info/1"
+            }
+        ),
+        "expected SystemLimit from read_file_info, got {err:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------

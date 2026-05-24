@@ -28,7 +28,10 @@ use crate::types::{Access, FileInfo, FileTime, FileType};
 /// - `Err(FileError::FileTooLarge { size, cap })` when `max_bytes` is set and
 ///   the binary's length exceeds it. The cap is a correctness bound, not a
 ///   security limit.
-/// - `Err(FileError::Posix { reason })` when OTP returned `{error, atom}`.
+/// - `Err(FileError::Posix { reason })` when OTP returned `{error, posix_atom}`.
+/// - `Err(FileError::BadArg { .. })` for `{error, badarg}`.
+/// - `Err(FileError::Terminated { .. })` for `{error, terminated}`.
+/// - `Err(FileError::SystemLimit { .. })` for `{error, system_limit}`.
 /// - `Err(...)` on any other shape mismatch.
 ///
 /// Reference: `kernel/src/file.erl:1075-1076`.
@@ -74,7 +77,10 @@ pub fn parse_read_file_reply(term: Term, max_bytes: Option<usize>) -> Result<Vec
 /// Returns:
 /// - `Ok(names)` when OTP returned `{ok, [Filename]}`. Each filename is
 ///   decoded from a charlist to a Rust `String`.
-/// - `Err(FileError::Posix { reason })` when OTP returned `{error, atom}`.
+/// - `Err(FileError::Posix { reason })` when OTP returned `{error, posix_atom}`.
+/// - `Err(FileError::BadArg { .. })` for `{error, badarg}`.
+/// - `Err(FileError::Terminated { .. })` for `{error, terminated}`.
+/// - `Err(FileError::SystemLimit { .. })` for `{error, system_limit}`.
 /// - `Err(...)` on any other shape mismatch.
 ///
 /// OTP's `list_dir/1` always returns filenames as charlists; per
@@ -129,7 +135,10 @@ pub fn parse_list_dir_reply(term: Term) -> Result<Vec<String>, FileError> {
 ///
 /// Returns:
 /// - `Ok(FileInfo)` when OTP returned `{ok, #file_info{...}}`.
-/// - `Err(FileError::Posix { reason })` when OTP returned `{error, atom}`.
+/// - `Err(FileError::Posix { reason })` when OTP returned `{error, posix_atom}`.
+/// - `Err(FileError::BadArg { .. })` for `{error, badarg}`.
+/// - `Err(FileError::Terminated { .. })` for `{error, terminated}`.
+/// - `Err(FileError::SystemLimit { .. })` for `{error, system_limit}`.
 /// - `Err(...)` on any shape mismatch.
 ///
 /// On the dist wire `#file_info{}` arrives as a 14-element tuple
@@ -188,12 +197,12 @@ fn split_ok_error_tuple(term: Term, call: &'static str) -> Result<(String, Term)
 /// Decode the `Reason` side of `{error, Reason}` into the appropriate
 /// `FileError` variant.
 ///
-/// OTP's `file` module returns:
+/// OTP's `file` module returns (`file.erl:1073`):
+/// - `badarg` -- decoded into [`FileError::BadArg`].
+/// - `terminated` -- decoded into [`FileError::Terminated`].
+/// - `system_limit` -- decoded into [`FileError::SystemLimit`].
 /// - posix atoms (`enoent`, `eacces`, ...) -- decoded into a typed
 ///   [`PosixError`] variant and wrapped in [`FileError::Posix`].
-/// - non-posix atoms documented as valid reasons (e.g. `badarg`,
-///   `system_limit`, `terminated`) -- preserved verbatim via
-///   `PosixError::Other(atom)`, still wrapped in [`FileError::Posix`].
 /// - `{no_translation, Filename}` from `list_dir/1` when filename
 ///   encoding mismatches the VM's filename mode (`file.erl:1041`) --
 ///   decoded into [`FileError::NoTranslation`] with the latin-1
@@ -204,9 +213,14 @@ fn split_ok_error_tuple(term: Term, call: &'static str) -> Result<(String, Term)
 /// The function always returns `Err`; the caller propagates with `?`.
 fn decode_error_reason(reason: Term, call: &'static str) -> FileError {
     match &reason {
-        Term::Atom(a) => FileError::Posix {
-            call,
-            reason: PosixError::from_atom_str(a.as_str()),
+        Term::Atom(a) => match a.as_str() {
+            "badarg" => FileError::BadArg { call },
+            "terminated" => FileError::Terminated { call },
+            "system_limit" => FileError::SystemLimit { call },
+            _ => FileError::Posix {
+                call,
+                reason: PosixError::from_atom_str(a.as_str()),
+            },
         },
         Term::Tuple(fields) if fields.len() == 2 => {
             if let (Term::Atom(tag), Term::Binary(bytes)) = (&fields[0], &fields[1])

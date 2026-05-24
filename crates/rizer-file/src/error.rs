@@ -267,6 +267,41 @@ pub enum FileError {
         reason: Box<Term>,
     },
 
+    /// OTP returned `{error, badarg}` -- API misuse on the remote side.
+    ///
+    /// `badarg` is a documented non-posix error reason for the `file` BIF
+    /// family (`file.erl:1073`). Routing it through `FileError::Posix`
+    /// would be semantically wrong; it gets its own variant.
+    #[error("badarg from {call}")]
+    BadArg {
+        /// The remote call that returned `badarg`.
+        call: &'static str,
+    },
+
+    /// OTP returned `{error, terminated}` -- the file process or port was
+    /// terminated mid-call.
+    ///
+    /// `terminated` is a documented non-posix error reason for the `file`
+    /// BIF family (`file.erl:1073`). Routing it through `FileError::Posix`
+    /// would be semantically wrong; it gets its own variant.
+    #[error("file process terminated during {call}")]
+    Terminated {
+        /// The remote call during which the file process was terminated.
+        call: &'static str,
+    },
+
+    /// OTP returned `{error, system_limit}` -- e.g. too many open file
+    /// descriptors or another OS-level resource limit.
+    ///
+    /// `system_limit` is a documented non-posix error reason for the `file`
+    /// BIF family (`file.erl:1073`). Routing it through `FileError::Posix`
+    /// would be semantically wrong; it gets its own variant.
+    #[error("system limit hit during {call}")]
+    SystemLimit {
+        /// The remote call that hit the system limit.
+        call: &'static str,
+    },
+
     /// OTP returned `{error, Reason}` where `Reason` is a posix atom.
     ///
     /// The most common variants are `Enoent` (no such file), `Eacces`
@@ -344,16 +379,18 @@ pub enum FileError {
     },
 
     /// OTP returned `{error, T}` where `T` is a term shape this decoder
-    /// does not classify (neither an atom nor a documented tuple shape
-    /// like `{no_translation, Binary}`).
+    /// does not classify (neither a documented atom nor a documented tuple
+    /// shape like `{no_translation, Binary}`).
     ///
-    /// Atom reasons -- including `badarg`, `system_limit`, `terminated`,
-    /// and the full `posix()` set -- always route through [`FileError::Posix`]
-    /// (typed posix variants for the documented set, `PosixError::Other`
-    /// for the long tail). Documented tuple reasons route through their
-    /// own variants ([`FileError::NoTranslation`] for `{no_translation,
-    /// Filename}`). This variant is the catch-all for anything genuinely
-    /// outside the documented surface.
+    /// Atom reasons route as follows: `badarg` -> [`FileError::BadArg`];
+    /// `terminated` -> [`FileError::Terminated`]; `system_limit` ->
+    /// [`FileError::SystemLimit`]; posix atoms (the full `posix()` set from
+    /// `file.erl:315-333`) -> [`FileError::Posix`] (typed variants for the
+    /// documented set, `PosixError::Other` for unknown atoms). Documented
+    /// tuple reasons route through their own variants
+    /// ([`FileError::NoTranslation`] for `{no_translation, Filename}`).
+    /// This variant is the catch-all for anything genuinely outside the
+    /// documented surface.
     #[error("unexpected error reason in {call} reply: {got}")]
     UnexpectedErrorReason {
         /// The remote call in context.
