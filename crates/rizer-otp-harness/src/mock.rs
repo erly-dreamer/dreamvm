@@ -341,18 +341,42 @@ impl Adapter for MockAdapter {
         }
     }
 
-    /// Diverges from real `Adapter` impls: never blocks. When the reply
-    /// queue is empty (or no `RegSend` has been seen yet), returns
-    /// `Ok(vec![])` immediately rather than waiting for `timeout` to
-    /// elapse. Consumers' `drive_pending`-style loops are expected to
-    /// enforce their own deadlines via `Instant::now()` checks; this
-    /// matches how the consumers already use the trait against a real
-    /// `DistConnection` (where `poll` *does* block).
+    /// Diverges from real `Adapter` impls in several intentional ways:
     ///
-    /// Tests that want to assert "no reply" behaviour should still pass
-    /// a small `timeout` and rely on the consumer's deadline accounting
-    /// to surface the timeout error; the adapter itself returning early
-    /// is a feature, not a contract violation.
+    /// **Never blocks.** In all modes, returns immediately rather than
+    /// waiting up to `timeout`. When a mode has no event ready (empty reply
+    /// queue, post-close, etc.) returns `Ok(vec![])` without sleeping.
+    /// Consumers' `drive_pending`-style loops enforce their own deadlines
+    /// via `Instant::now()` checks; this matches how consumers already use
+    /// the trait against a real `DistConnection` (where `poll` *does*
+    /// block). Tests asserting "no reply" should still pass a small
+    /// `timeout` and rely on the consumer's deadline accounting to surface
+    /// the timeout error; the adapter returning early is a feature.
+    ///
+    /// **Never returns `Err(PeerNotResponding)`.** Real
+    /// `DistConnection::poll` returns `Err(PeerNotResponding)` when no
+    /// inbound data arrives within `net_ticktime`. The mock has no clock
+    /// and no tick machinery; consumers that test the `PeerNotResponding`
+    /// path need a real connection or a purpose-built stub.
+    ///
+    /// **Never emits `BadFrame` or `UnsupportedOp`.** Real `poll` can
+    /// surface decode errors as `DistEvent::BadFrame { .. }` (fatal,
+    /// followed by `Closed`) and unknown opcodes as `UnsupportedOp { .. }`.
+    /// The mock only emits `Message`, `Tick`, and `Closed`. Tests for
+    /// these event variants require a real connection.
+    ///
+    /// **No backpressure.** Real `DistConnection::send` returns
+    /// `Err(WriteBufferFull)` when the internal write buffer would
+    /// exceed `TickConfig::max_pending_writes_bytes`. The mock has no
+    /// write buffer and no cap; every `send` in open modes succeeds.
+    /// Tests that verify backpressure-surfacing paths cannot exercise
+    /// them through the mock.
+    ///
+    /// **Tick events not combinable with reply traffic.** The `Ticking`
+    /// mode emits one `DistEvent::Tick` per `poll`, but is a separate
+    /// mode from `Replies`. A single `MockAdapter` instance cannot
+    /// interleave application replies and tick events. Tests that need
+    /// to assert tick-and-reply interleaving require a real connection.
     fn poll(&mut self, _timeout: Duration) -> Result<Vec<DistEvent>, MockError> {
         match &mut self.mode {
             Mode::Failing => Ok(vec![]),
