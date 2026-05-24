@@ -48,7 +48,7 @@ optimiser. It surfaces the typed shape; consumers reason about it.
 References (each treated as authority — no fabrication):
 
 - `~/github/erlang/otp/lib/compiler/src/core_parse.hrl` (record
-  definitions — 24 cerl trees + c_module).
+  definitions — 25 cerl trees + c_module).
 - `~/github/erlang/otp/lib/compiler/src/cerl.erl` (constructor /
   accessor / pattern-helper API; treat as the semantic dictionary
   for what each field means).

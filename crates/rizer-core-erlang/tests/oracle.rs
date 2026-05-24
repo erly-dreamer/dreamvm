@@ -28,6 +28,14 @@ static FIXTURE_NAMES: &[&str] = &[
     "map",
     "receive_block",
     "records",
+    "apply_refs",
+    "gen_server_tuple_state",
+    "sup_tuple_form",
+    "sup_supervisor_child",
+    "sup_simple_one_for_one",
+    "sup_partial",
+    "sup_mixed_literal_dynamic",
+    "sup_map_form",
 ];
 
 fn workspace_root() -> std::path::PathBuf {

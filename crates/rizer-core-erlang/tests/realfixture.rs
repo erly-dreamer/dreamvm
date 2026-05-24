@@ -60,6 +60,46 @@ static FIXTURES: &[FixtureMeta] = &[
         min_exports: 1,
         min_defs: 1,
     },
+    FixtureMeta {
+        name: "apply_refs",
+        min_exports: 1,
+        min_defs: 1,
+    },
+    FixtureMeta {
+        name: "gen_server_tuple_state",
+        min_exports: 1,
+        min_defs: 1,
+    },
+    FixtureMeta {
+        name: "sup_tuple_form",
+        min_exports: 1,
+        min_defs: 1,
+    },
+    FixtureMeta {
+        name: "sup_supervisor_child",
+        min_exports: 1,
+        min_defs: 1,
+    },
+    FixtureMeta {
+        name: "sup_simple_one_for_one",
+        min_exports: 1,
+        min_defs: 1,
+    },
+    FixtureMeta {
+        name: "sup_partial",
+        min_exports: 1,
+        min_defs: 1,
+    },
+    FixtureMeta {
+        name: "sup_mixed_literal_dynamic",
+        min_exports: 1,
+        min_defs: 1,
+    },
+    FixtureMeta {
+        name: "sup_map_form",
+        min_exports: 1,
+        min_defs: 1,
+    },
 ];
 
 fn workspace_root() -> std::path::PathBuf {

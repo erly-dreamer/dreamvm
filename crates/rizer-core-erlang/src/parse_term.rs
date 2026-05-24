@@ -475,18 +475,40 @@ fn decode_c_receive(tuple: &[Term]) -> Result<Cerl> {
 }
 
 /// `#c_record{anno, arg, id, es}` -> 5-tuple {c_record, Anno, Arg, Id, Es}
+///
+/// Per `core_parse.hrl:88-89`, `c_record.id :: cerl:c_literal()`. We
+/// validate that the decoded node is `Cerl::Literal`; any other variant
+/// surfaces a `BadShape` error rather than silently accepting the wrong type.
 fn decode_c_record(tuple: &[Term]) -> Result<Cerl> {
     let anno = check_and_anno(tuple, "c_record", 5)?;
     let arg = decode_cerl(&tuple[2]).map(Box::new)?;
     let id = decode_cerl(&tuple[3]).map(Box::new)?;
+    if !matches!(id.as_ref(), Cerl::Literal(_)) {
+        return Err(CoreErlangError::BadShape {
+            node: "c_record.id",
+            detail: "expected c_literal (per core_parse.hrl:88-89), got a different cerl variant"
+                .to_string(),
+        });
+    }
     let es = decode_cerl_list(&tuple[4], "c_record.es")?;
     Ok(Cerl::Record(CRecord { anno, arg, id, es }))
 }
 
 /// `#c_record_pair{anno, key, val}` -> 4-tuple {c_record_pair, Anno, Key, Val}
+///
+/// Per `core_parse.hrl:92-94`, `c_record_pair.key :: cerl:c_literal()`. We
+/// validate that the decoded node is `Cerl::Literal`; any other variant
+/// surfaces a `BadShape` error rather than silently accepting the wrong type.
 fn decode_c_record_pair(tuple: &[Term]) -> Result<Cerl> {
     let anno = check_and_anno(tuple, "c_record_pair", 4)?;
     let key = decode_cerl(&tuple[2]).map(Box::new)?;
+    if !matches!(key.as_ref(), Cerl::Literal(_)) {
+        return Err(CoreErlangError::BadShape {
+            node: "c_record_pair.key",
+            detail: "expected c_literal (per core_parse.hrl:92-94), got a different cerl variant"
+                .to_string(),
+        });
+    }
     let val = decode_cerl(&tuple[3]).map(Box::new)?;
     Ok(Cerl::RecordPair(CRecordPair { anno, key, val }))
 }

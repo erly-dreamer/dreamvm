@@ -589,3 +589,201 @@ fn error_bad_shape_arity_negative_integer() {
         "expected BadShape for negative arity; got: {err:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// F-0002: clean-mode annotation stripping
+// ---------------------------------------------------------------------------
+
+/// A node carrying only a line-number annotation renders WITHOUT the
+/// `(node -| Anno)` wrapper in clean mode (matching core_pp.erl strip_line/1).
+#[test]
+fn anno_line_only_no_wrapper() {
+    // Build a module whose single def body is a c_literal 'ok' with a line
+    // annotation: Anno = [42]  (integer = line number).
+    let lit_with_line_anno = Term::Tuple(vec![
+        atom_term("c_literal"),
+        Term::List {
+            elements: vec![Term::SmallInteger(42)],
+            tail: Box::new(nil()),
+        },
+        atom_term("ok"),
+    ]);
+    let term = module_with_body("m", "f", lit_with_line_anno);
+    let module = from_term(&term).expect("module with line-anno literal should decode");
+    let output = render(&module);
+    // The literal 'ok' should appear without a `(ok -| [...])` wrapper.
+    assert!(
+        output.contains("ok"),
+        "expected 'ok' in output; got: {output}"
+    );
+    assert!(
+        !output.contains("-|"),
+        "line-only anno should be stripped; no `-|` expected; got: {output}"
+    );
+}
+
+/// A node carrying a line annotation AND another (non-line) annotation renders
+/// WITH the wrapper, but with the line entry stripped from the displayed Anno.
+#[test]
+fn anno_line_plus_other_keeps_wrapper_strips_line() {
+    // Anno = [42, foo]  -- line 42 + atom foo (non-line entry).
+    let lit_with_mixed_anno = Term::Tuple(vec![
+        atom_term("c_literal"),
+        Term::List {
+            elements: vec![Term::SmallInteger(42), atom_term("foo")],
+            tail: Box::new(nil()),
+        },
+        atom_term("ok"),
+    ]);
+    let term = module_with_body("m", "f", lit_with_mixed_anno);
+    let module = from_term(&term).expect("module with mixed anno should decode");
+    let output = render(&module);
+    // The wrapper must appear because 'foo' survives stripping.
+    assert!(
+        output.contains("-|"),
+        "mixed anno should produce a wrapper; got: {output}"
+    );
+    // The atom 'foo' should appear in the rendered anno.
+    assert!(
+        output.contains("foo"),
+        "non-line anno entry 'foo' should appear; got: {output}"
+    );
+    // The integer 42 should NOT appear in the annotation section.
+    let anno_section = output.split("-|").nth(1).unwrap_or("");
+    assert!(
+        !anno_section.contains("42"),
+        "line number 42 should be stripped from displayed anno; got anno section: {anno_section}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// F-0003: binary flag tail rendering
+// ---------------------------------------------------------------------------
+
+/// Binary literals render binary-segment flags as ['unsigned'|['big']] (no
+/// extra |[] tail), matching OTP's core_pp.erl cons-chain rendering.
+#[test]
+fn binary_flag_tail_no_extra_nil() {
+    // Build a module with a c_literal carrying a two-byte binary.
+    let lit = Term::Tuple(vec![
+        atom_term("c_literal"),
+        nil(),
+        Term::Binary(vec![0x41, 0x42]),
+    ]);
+    let term = module_with_body("m", "f", lit);
+    let module = from_term(&term).expect("binary literal module should decode");
+    let output = render(&module);
+    // Must contain the correct flag tail.
+    assert!(
+        output.contains("['unsigned'|['big']]"),
+        "expected ['unsigned'|['big']] in output; got: {output}"
+    );
+    // Must NOT contain the old form with the spurious |[].
+    assert!(
+        !output.contains("['unsigned'|['big'|[]]]"),
+        "unexpected old form ['unsigned'|['big'|[]]] in output; got: {output}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// F-0005: atom-quoting escape sequences
+// ---------------------------------------------------------------------------
+
+/// Atoms containing \b (0x08 backspace) render as 'foo\\bbar'.
+#[test]
+fn atom_quoting_backspace_escape() {
+    let a = rizer_symbols::Atom::from_latin1(b"foo\x08bar").expect("valid latin1");
+    let lit = Term::Tuple(vec![atom_term("c_literal"), nil(), Term::Atom(a)]);
+    let term = module_with_body("m", "f", lit);
+    let module = from_term(&term).expect("module with backspace atom should decode");
+    let output = render(&module);
+    // The atom should be rendered with \\b escape sequence.
+    assert!(
+        output.contains(r"'foo\bbar'"),
+        r"expected 'foo\bbar' in output; got: {output}"
+    );
+}
+
+/// Atoms containing 0x01 (SOH, unnamed control) render with octal escape.
+#[test]
+fn atom_quoting_unnamed_control_octal() {
+    let a = rizer_symbols::Atom::from_latin1(b"\x01").expect("valid latin1");
+    let lit = Term::Tuple(vec![atom_term("c_literal"), nil(), Term::Atom(a)]);
+    let term = module_with_body("m", "f", lit);
+    let module = from_term(&term).expect("module with control atom should decode");
+    let output = render(&module);
+    // 0x01 octal is \001.
+    assert!(
+        output.contains(r"'\001'"),
+        r"expected '\001' octal escape in output; got: {output}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// F-0008: c_record.id and c_record_pair.key must be c_literal
+// ---------------------------------------------------------------------------
+
+/// Decoding a c_record whose id slot is a c_var (not c_literal) must fail
+/// with BadShape for "c_record.id".
+#[test]
+fn c_record_non_literal_id_rejected() {
+    // id = c_var('X') -- wrong; core_parse.hrl:88-89 requires c_literal.
+    let bad_id = c_var_atom("X");
+    let arg = c_literal_atom("ok");
+    let c_record = Term::Tuple(vec![
+        atom_term("c_record"),
+        nil(),
+        arg,
+        bad_id,
+        nil(), // es = []
+    ]);
+    let term = module_with_body("m", "f", c_record);
+    let err = from_term(&term);
+    assert!(
+        matches!(
+            err,
+            Err(CoreErlangError::BadShape {
+                node: "c_record.id",
+                ..
+            })
+        ),
+        "expected BadShape for non-literal c_record.id; got: {err:?}"
+    );
+}
+
+/// Decoding a c_record_pair whose key slot is a c_var (not c_literal) must
+/// fail with BadShape for "c_record_pair.key".
+#[test]
+fn c_record_pair_non_literal_key_rejected() {
+    // key = c_var('X') -- wrong; core_parse.hrl:92-94 requires c_literal.
+    let bad_key = c_var_atom("X");
+    let rp = Term::Tuple(vec![
+        atom_term("c_record_pair"),
+        nil(),
+        bad_key,
+        c_literal_atom("value"),
+    ]);
+    // Wrap inside a c_record with a valid id so decoding reaches the pair.
+    let c_record = Term::Tuple(vec![
+        atom_term("c_record"),
+        nil(),
+        c_literal_atom("ok"),
+        c_literal_atom("my_rec"),
+        Term::List {
+            elements: vec![rp],
+            tail: Box::new(nil()),
+        },
+    ]);
+    let term = module_with_body("m", "f", c_record);
+    let err = from_term(&term);
+    assert!(
+        matches!(
+            err,
+            Err(CoreErlangError::BadShape {
+                node: "c_record_pair.key",
+                ..
+            })
+        ),
+        "expected BadShape for non-literal c_record_pair.key; got: {err:?}"
+    );
+}

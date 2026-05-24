@@ -166,11 +166,49 @@ fn format_defs(defs: &[(FunctionName, Cerl)], out: &mut String, ctxt: Ctxt) {
 // Node formatter (dispatches on Cerl variant)
 // ---------------------------------------------------------------------------
 
-/// Format a cerl node, wrapping in annotation if anno is non-empty.
-/// Matches core_pp.erl's `maybe_anno/3` (clean mode).
+/// Strip line-only entries from an annotation list, matching
+/// `core_pp.erl:strip_line/1` (used in clean mode before deciding whether
+/// to wrap a node in the `(node -| Anno)` form).
+///
+/// Per `core_pp.erl:116-125`, the entries stripped are:
+/// - Integer scalars (line numbers): `Term::SmallInteger` / `Term::Integer`.
+/// - `{Line, Col}` two-element tuples where both elements are integers.
+/// - `{file, _}` two-element tuples whose first element is the atom `file`.
+///
+/// Everything else is kept and causes a wrap.
+fn strip_line_annos(anno: &[Term]) -> Vec<&Term> {
+    anno.iter().filter(|t| !is_line_anno_entry(t)).collect()
+}
+
+fn is_line_anno_entry(t: &Term) -> bool {
+    match t {
+        // Integer line number.
+        Term::SmallInteger(_) | Term::Integer(_) => true,
+        Term::Tuple(elems) if elems.len() == 2 => {
+            let a = &elems[0];
+            let b = &elems[1];
+            // {Line, Col} -- both integers.
+            let is_int = |x: &Term| matches!(x, Term::SmallInteger(_) | Term::Integer(_));
+            if is_int(a) && is_int(b) {
+                return true;
+            }
+            // {file, _}.
+            if matches!(a, Term::Atom(atom) if atom.as_str() == "file") {
+                return true;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Format a cerl node, wrapping in annotation if any non-line anno remains
+/// after `strip_line/1` filtering. Matches `core_pp.erl`'s `maybe_anno/3`
+/// in clean mode.
 fn format_cerl(node: &Cerl, out: &mut String, ctxt: Ctxt) {
     let anno = node.anno();
-    if anno.is_empty() {
+    let stripped = strip_line_annos(anno);
+    if stripped.is_empty() {
         format_cerl_1(node, out, ctxt);
     } else {
         let inner_ctxt = ctxt.add(2);
@@ -178,7 +216,7 @@ fn format_cerl(node: &Cerl, out: &mut String, ctxt: Ctxt) {
         format_cerl_1(node, out, inner_ctxt);
         nl_indent(out, inner_ctxt);
         out.push_str("-| ");
-        format_anno_list(anno, out, inner_ctxt.add(3));
+        format_anno_list_refs(&stripped, out, inner_ctxt.add(3));
         out.push_str(" )");
     }
 }
@@ -250,7 +288,8 @@ fn format_bitstr(n: &CBitstr, out: &mut String, ctxt: Ctxt) {
     // #<Val>(Size,Unit,Type,Flags)
     // core_pp format_bitstr uses maybe_anno then do_format_bitstr
     let anno = &n.anno;
-    if anno.is_empty() {
+    let stripped = strip_line_annos(anno);
+    if stripped.is_empty() {
         do_format_bitstr(n, out, ctxt);
     } else {
         let inner = ctxt.add(2);
@@ -258,7 +297,7 @@ fn format_bitstr(n: &CBitstr, out: &mut String, ctxt: Ctxt) {
         do_format_bitstr(n, out, inner);
         nl_indent(out, inner);
         out.push_str("-| ");
-        format_anno_list(anno, out, inner.add(3));
+        format_anno_list_refs(&stripped, out, inner.add(3));
         out.push_str(" )");
     }
 }
@@ -485,7 +524,7 @@ fn format_term_as_literal(val: &Term, out: &mut String, ctxt: Ctxt) {
                 first = false;
                 out.push_str("#<");
                 out.push_str(&byte.to_string());
-                out.push_str(">(8,1,'integer',['unsigned'|['big'|[]]])");
+                out.push_str(">(8,1,'integer',['unsigned'|['big']])");
             }
             out.push_str("}#");
         }
@@ -495,8 +534,8 @@ fn format_term_as_literal(val: &Term, out: &mut String, ctxt: Ctxt) {
             // size equals `bits_in_last_byte`. Mirrors OTP's
             // `core_pp:segs_from_bitstring/1`
             // (`lib/compiler/src/core_pp.erl` lines 580-595): each leading
-            // byte is `#<H>(8,1,'integer',['unsigned'|['big'|[]]])`; the
-            // tail byte is `#<I>(N,1,'integer',['unsigned'|['big'|[]]])`
+            // byte is `#<H>(8,1,'integer',['unsigned'|['big']])`; the
+            // tail byte is `#<I>(N,1,'integer',['unsigned'|['big']])`
             // with `I = byte >> (8 - N)`.
             let bytes = bb.bytes();
             let bits = bb.bits_in_last_byte();
@@ -520,7 +559,7 @@ fn format_term_as_literal(val: &Term, out: &mut String, ctxt: Ctxt) {
                 first = false;
                 out.push_str("#<");
                 out.push_str(&byte.to_string());
-                out.push_str(">(8,1,'integer',['unsigned'|['big'|[]]])");
+                out.push_str(">(8,1,'integer',['unsigned'|['big']])");
             }
             if let Some((byte, n)) = partial {
                 if !first {
@@ -531,7 +570,7 @@ fn format_term_as_literal(val: &Term, out: &mut String, ctxt: Ctxt) {
                 out.push_str(&value.to_string());
                 out.push_str(">(");
                 out.push_str(&n.to_string());
-                out.push_str(",1,'integer',['unsigned'|['big'|[]]])");
+                out.push_str(",1,'integer',['unsigned'|['big']])");
             }
             out.push_str("}#");
         }
@@ -912,7 +951,8 @@ fn format_clauses(clauses: &[Cerl], out: &mut String, ctxt: Ctxt) {
 /// Format a clause node, handling annotation wrapping.
 fn format_clause_node(node: &Cerl, out: &mut String, ctxt: Ctxt) {
     let anno = node.anno();
-    if anno.is_empty() {
+    let stripped = strip_line_annos(anno);
+    if stripped.is_empty() {
         if let Cerl::Clause(n) = node {
             format_clause_inner(n, out, ctxt);
         } else {
@@ -928,7 +968,7 @@ fn format_clause_node(node: &Cerl, out: &mut String, ctxt: Ctxt) {
         }
         nl_indent(out, inner);
         out.push_str("-| ");
-        format_anno_list(anno, out, inner.add(3));
+        format_anno_list_refs(&stripped, out, inner.add(3));
         out.push_str(" )");
     }
 }
@@ -957,8 +997,23 @@ fn is_simple_term(node: &Cerl) -> bool {
 // Annotation formatter
 // ---------------------------------------------------------------------------
 
-/// Format an annotation list.
+/// Format an annotation list (owned/borrowed slice).
 fn format_anno_list(anno: &Anno, out: &mut String, ctxt: Ctxt) {
+    out.push('[');
+    let mut first = true;
+    for item in anno {
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        format_anno_item(item, out, ctxt);
+    }
+    out.push(']');
+}
+
+/// Format an annotation list from a `Vec<&Term>` (the stripped form returned
+/// by `strip_line_annos`).
+fn format_anno_list_refs(anno: &[&Term], out: &mut String, ctxt: Ctxt) {
     out.push('[');
     let mut first = true;
     for item in anno {
@@ -1047,6 +1102,24 @@ pub(crate) fn push_atom_name(out: &mut String, name: &str) {
                 '\n' => out.push_str("\\n"),
                 '\r' => out.push_str("\\r"),
                 '\t' => out.push_str("\\t"),
+                '\x0B' => out.push_str("\\v"),
+                '\x08' => out.push_str("\\b"),
+                '\x0C' => out.push_str("\\f"),
+                '\x1B' => out.push_str("\\e"),
+                '\x7F' => out.push_str("\\d"),
+                // Octal escape for chars below 0xA0 that are not printable
+                // ASCII (0x20-0x7E) and not covered by a named escape above.
+                // Matches io_lib.erl string_char/4 `when C < $\240` fallthrough.
+                // Covers: 0x00-0x07, 0x0E-0x1A, 0x1C-0x1F (unnamed controls)
+                // and 0x80-0x9F (high-latin1 controls). Printable 0x20-0x7E
+                // and chars >= 0xA0 pass through raw.
+                other
+                    if (other as u32) < 0x20
+                        || ((other as u32) > 0x7E && (other as u32) < 0xA0) =>
+                {
+                    let n = other as u32;
+                    out.push_str(&format!("\\{n:03o}"));
+                }
                 other => out.push(other),
             }
         }
@@ -1125,8 +1198,8 @@ mod tests {
         // Two complete 8-bit segments, no partial.
         assert_eq!(
             s,
-            "#{#<171>(8,1,'integer',['unsigned'|['big'|[]]]),\
-             #<205>(8,1,'integer',['unsigned'|['big'|[]]])}#"
+            "#{#<171>(8,1,'integer',['unsigned'|['big']]),\
+             #<205>(8,1,'integer',['unsigned'|['big']])}#"
         );
     }
 
@@ -1147,8 +1220,8 @@ mod tests {
         // 1 leading 8-bit segment (171) + 1 trailing 3-bit segment (7).
         assert_eq!(
             s,
-            "#{#<171>(8,1,'integer',['unsigned'|['big'|[]]]),\
-             #<7>(3,1,'integer',['unsigned'|['big'|[]]])}#"
+            "#{#<171>(8,1,'integer',['unsigned'|['big']]),\
+             #<7>(3,1,'integer',['unsigned'|['big']])}#"
         );
     }
 
@@ -1157,7 +1230,7 @@ mod tests {
         // Single byte with 5 significant bits: 0xF8 = 0b11111000; top 5 bits = 31.
         let bb = BitBinary::new(vec![0xF8], 5).expect("valid bitbinary");
         let s = render_literal(&Term::BitBinary(bb));
-        assert_eq!(s, "#{#<31>(5,1,'integer',['unsigned'|['big'|[]]])}#");
+        assert_eq!(s, "#{#<31>(5,1,'integer',['unsigned'|['big']])}#");
     }
 
     #[test]
@@ -1171,8 +1244,8 @@ mod tests {
         let s = render_literal(&Term::Binary(vec![0x41, 0x42]));
         assert_eq!(
             s,
-            "#{#<65>(8,1,'integer',['unsigned'|['big'|[]]]),\
-             #<66>(8,1,'integer',['unsigned'|['big'|[]]])}#"
+            "#{#<65>(8,1,'integer',['unsigned'|['big']]),\
+             #<66>(8,1,'integer',['unsigned'|['big']])}#"
         );
     }
 
