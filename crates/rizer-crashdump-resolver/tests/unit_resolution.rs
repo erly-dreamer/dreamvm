@@ -28,7 +28,7 @@
 //!   F<hex_len>:<text>  -- float
 
 use rizer_crashdump::from_bytes;
-use rizer_crashdump_resolver::{HeapResolver, ResolveOptions, ResolvedTerm};
+use rizer_crashdump_resolver::{HeapResolver, OwnerOf, ResolveOptions, ResolvedTerm};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -99,16 +99,19 @@ fn unresolved_when_pointer_not_in_map() {
 }
 
 #[test]
-fn resolve_at_returns_none_for_unregistered_address() {
+fn resolve_at_unregistered_address_returns_unresolved() {
+    // resolve_at now always returns ResolvedTerm; for unregistered addresses
+    // it returns Unresolved { addr } rather than Option::None.
     let body = "=proc_heap:<0.1.0>\n";
     let bytes = build_dump(body);
     let mut cd = from_bytes(&bytes).expect("dump should parse");
     cd.load_all_terms();
     let resolver = HeapResolver::new(&cd);
 
-    assert!(
-        resolver.resolve_at(0xABCD_1234).is_none(),
-        "resolve_at on unregistered address should return None"
+    assert_eq!(
+        resolver.resolve_at(0xABCD_1234),
+        ResolvedTerm::Unresolved { addr: 0xABCD_1234 },
+        "resolve_at on unregistered address should return Unresolved"
     );
 }
 
@@ -138,9 +141,7 @@ fn cycle_on_second_occurrence_with_follow_shared_false() {
     };
     let resolver = HeapResolver::with_options(&cd, opts);
 
-    let result = resolver
-        .resolve_at(0x100)
-        .expect("0x100 should be registered");
+    let result = resolver.resolve_at(0x100);
     // Under follow_shared = false, second H200 hit produces Cycle.
     match &result {
         ResolvedTerm::Tuple(elems) if elems.len() == 2 => {
@@ -178,9 +179,7 @@ fn no_cycle_on_second_occurrence_with_follow_shared_true() {
     };
     let resolver = HeapResolver::with_options(&cd, opts);
 
-    let result = resolver
-        .resolve_at(0x100)
-        .expect("0x100 should be registered");
+    let result = resolver.resolve_at(0x100);
     match &result {
         ResolvedTerm::Tuple(elems) if elems.len() == 2 => {
             assert_eq!(
@@ -230,9 +229,7 @@ fn depth_cut_at_max_depth() {
     // resolve_at enters at 0x100 (depth 0 -> 1 for the entry). The Cons entry
     // resolve_term on H200 hits depth 1 -> resolve_addr with depth=2 which is
     // >= max_depth -> DepthCut.
-    let result = resolver
-        .resolve_at(0x100)
-        .expect("0x100 should be registered");
+    let result = resolver.resolve_at(0x100);
     // We expect the chain to be cut somewhere within max_depth=2.
     fn has_depth_cut(t: &ResolvedTerm) -> bool {
         match t {
@@ -267,9 +264,7 @@ fn pointer_chase_to_tuple() {
     cd.load_all_terms();
     let resolver = HeapResolver::new(&cd);
 
-    let result = resolver
-        .resolve_at(0x100)
-        .expect("0x100 should be registered");
+    let result = resolver.resolve_at(0x100);
     assert_eq!(
         result,
         ResolvedTerm::Tuple(vec![ResolvedTerm::SmallInt(1), ResolvedTerm::SmallInt(2)]),
@@ -291,9 +286,7 @@ fn cons_list_traversal() {
     cd.load_all_terms();
     let resolver = HeapResolver::new(&cd);
 
-    let result = resolver
-        .resolve_at(0x100)
-        .expect("0x100 should be registered");
+    let result = resolver.resolve_at(0x100);
     assert_eq!(
         result,
         ResolvedTerm::Cons(
@@ -320,9 +313,7 @@ fn atom_in_tuple() {
     cd.load_all_terms();
     let resolver = HeapResolver::new(&cd);
 
-    let result = resolver
-        .resolve_at(0x100)
-        .expect("0x100 should be registered");
+    let result = resolver.resolve_at(0x100);
     assert_eq!(
         result,
         ResolvedTerm::Tuple(vec![
@@ -346,9 +337,7 @@ fn float_heap_entry() {
     cd.load_all_terms();
     let resolver = HeapResolver::new(&cd);
 
-    let result = resolver
-        .resolve_at(0x100)
-        .expect("0x100 should be registered");
+    let result = resolver.resolve_at(0x100);
     assert!(
         matches!(result, ResolvedTerm::Float(_)),
         "expected Float, got: {:?}",
@@ -372,9 +361,7 @@ fn bigint_heap_entry() {
     cd.load_all_terms();
     let resolver = HeapResolver::new(&cd);
 
-    let result = resolver
-        .resolve_at(0x100)
-        .expect("0x100 should be registered");
+    let result = resolver.resolve_at(0x100);
     assert!(
         matches!(&result, ResolvedTerm::BigInt(s) if s.contains("123456789012345678901234567890")),
         "expected BigInt with the large value, got: {:?}",
@@ -395,9 +382,7 @@ fn heap_binary_entry() {
     cd.load_all_terms();
     let resolver = HeapResolver::new(&cd);
 
-    let result = resolver
-        .resolve_at(0x100)
-        .expect("0x100 should be registered");
+    let result = resolver.resolve_at(0x100);
     assert_eq!(
         result,
         ResolvedTerm::Binary(vec![0x01, 0x02, 0x03]),
@@ -425,9 +410,7 @@ fn refc_binary_resolves_via_binary_section() {
     cd.load_all_terms();
     let resolver = HeapResolver::new(&cd);
 
-    let result = resolver
-        .resolve_at(0x100)
-        .expect("0x100 should be registered");
+    let result = resolver.resolve_at(0x100);
     assert_eq!(
         result,
         ResolvedTerm::Binary(vec![0x01, 0x02, 0x03]),
@@ -462,9 +445,7 @@ fn sub_binary_chain_to_heap_binary() {
     // HeapBinary at 0x300: [10, 20, 30, 40, 50]
     // Chain: combined offset = 0+1 = 1, size from outermost = 2
     // -> bytes[1..3] = [20, 30]
-    let result = resolver
-        .resolve_at(0x100)
-        .expect("0x100 should be registered");
+    let result = resolver.resolve_at(0x100);
     assert_eq!(
         result,
         ResolvedTerm::Binary(vec![20, 30]),
@@ -494,9 +475,7 @@ fn sub_binary_chain_exceeds_depth_produces_depth_cut() {
     };
     let resolver = HeapResolver::with_options(&cd, opts);
 
-    let result = resolver
-        .resolve_at(0x10)
-        .expect("0x10 should be registered");
+    let result = resolver.resolve_at(0x10);
     assert!(
         matches!(result, ResolvedTerm::DepthCut { .. }),
         "deep sub-binary chain should produce DepthCut, got: {:?}",
@@ -514,9 +493,7 @@ fn sub_binary_unregistered_intermediate_produces_unresolved() {
     cd.load_all_terms();
     let resolver = HeapResolver::new(&cd);
 
-    let result = resolver
-        .resolve_at(0x100)
-        .expect("0x100 should be registered");
+    let result = resolver.resolve_at(0x100);
     assert!(
         matches!(result, ResolvedTerm::Unresolved { addr: 0xDEAD }),
         "sub-binary with unregistered intermediate should produce Unresolved(0xDEAD), got: {:?}",
@@ -552,9 +529,7 @@ fn flat_map_resolves_key_value_pairs() {
     // with the values using zip. But the keys inline term in the
     // parsed HeapEntry::Map is TermValue::HeapPointer(0x200), and the
     // resolver's resolve_map handles Flat by resolving keys then values.
-    let result = resolver
-        .resolve_at(0x100)
-        .expect("0x100 should be registered");
+    let result = resolver.resolve_at(0x100);
     match &result {
         ResolvedTerm::Map(pairs) => {
             assert_eq!(pairs.len(), 2, "expected 2 map pairs, got: {:?}", pairs);
@@ -590,9 +565,7 @@ fn flat_map_with_unresolved_keys_surfaces_incomplete_map() {
     cd.load_all_terms();
     let resolver = HeapResolver::new(&cd);
 
-    let result = resolver
-        .resolve_at(0x100)
-        .expect("0x100 should be registered");
+    let result = resolver.resolve_at(0x100);
     match &result {
         ResolvedTerm::IncompleteMap { keys, values } => {
             assert!(
@@ -621,9 +594,7 @@ fn external_pid_heap_entry() {
     cd.load_all_terms();
     let resolver = HeapResolver::new(&cd);
 
-    let result = resolver
-        .resolve_at(0x100)
-        .expect("0x100 should be registered");
+    let result = resolver.resolve_at(0x100);
     assert_eq!(
         result,
         ResolvedTerm::Pid {
@@ -651,9 +622,7 @@ fn external_format_heap_entry() {
     cd.load_all_terms();
     let resolver = HeapResolver::new(&cd);
 
-    let result = resolver
-        .resolve_at(0x100)
-        .expect("0x100 should be registered");
+    let result = resolver.resolve_at(0x100);
     assert_eq!(
         result,
         ResolvedTerm::ExternalFormat(vec![0x83, 0x77, 0x00, 0x00]),
@@ -683,9 +652,7 @@ fn info_string_inline_term_passthrough() {
     cd.load_all_terms();
     let resolver = HeapResolver::new(&cd);
 
-    let result = resolver
-        .resolve_at(0x100)
-        .expect("0x100 should be registered");
+    let result = resolver.resolve_at(0x100);
     assert_eq!(
         result,
         ResolvedTerm::Tuple(vec![ResolvedTerm::InfoString(
@@ -720,9 +687,7 @@ fn refc_binary_truncated_produces_truncated_variant() {
     cd.load_all_terms();
     let resolver = HeapResolver::new(&cd);
 
-    let result = resolver
-        .resolve_at(0x100)
-        .expect("0x100 should be registered");
+    let result = resolver.resolve_at(0x100);
     assert!(
         matches!(
             result,
@@ -749,9 +714,7 @@ fn refc_binary_unregistered_ptr_produces_unresolved() {
     cd.load_all_terms();
     let resolver = HeapResolver::new(&cd);
 
-    let result = resolver
-        .resolve_at(0x100)
-        .expect("0x100 should be registered");
+    let result = resolver.resolve_at(0x100);
     assert!(
         matches!(result, ResolvedTerm::Unresolved { addr: 0x200 }),
         "unregistered binary ptr should produce Unresolved{{addr:0x200}}, got: {result:?}"
@@ -771,9 +734,7 @@ fn external_port_heap_entry() {
     cd.load_all_terms();
     let resolver = HeapResolver::new(&cd);
 
-    let result = resolver
-        .resolve_at(0x100)
-        .expect("0x100 should be registered");
+    let result = resolver.resolve_at(0x100);
     assert_eq!(
         result,
         ResolvedTerm::Port { node: 0, id: 1 },
@@ -800,12 +761,8 @@ fn same_atom_referenced_from_two_processes() {
     cd.load_all_terms();
     let resolver = HeapResolver::new(&cd);
 
-    let r1 = resolver
-        .resolve_at(0x100)
-        .expect("0x100 should be registered");
-    let r2 = resolver
-        .resolve_at(0x200)
-        .expect("0x200 should be registered");
+    let r1 = resolver.resolve_at(0x100);
+    let r2 = resolver.resolve_at(0x200);
 
     assert_eq!(
         r1,
@@ -829,15 +786,17 @@ fn owner_of_returns_correct_pid() {
     cd.load_all_terms();
     let resolver = HeapResolver::new(&cd);
 
-    let owner = resolver.owner_of(0x100);
-    assert!(owner.is_some(), "address 0x100 should have an owner");
     // id=1, serial=0 -- check that the pid id field matches the section tag.
-    let pid = owner.unwrap();
-    assert_eq!(pid.id(), 1, "owner pid id should be 1 (from <0.1.0>)");
+    match resolver.owner_of(0x100) {
+        OwnerOf::Process(pid) => {
+            assert_eq!(pid.id(), 1, "owner pid id should be 1 (from <0.1.0>)");
+        }
+        other => panic!("expected OwnerOf::Process, got {:?}", other),
+    }
 }
 
 #[test]
-fn owner_of_literal_is_none() {
+fn owner_of_literal_returns_literal() {
     // Put an entry in the =literals section.
     let body = concat!("=literals\n", "100:t1:I7\n",);
     let bytes = build_dump(body);
@@ -845,10 +804,25 @@ fn owner_of_literal_is_none() {
     cd.load_all_terms();
     let resolver = HeapResolver::new(&cd);
 
-    let owner = resolver.owner_of(0x100);
-    assert!(
-        owner.is_none(),
-        "literal-area address should have None owner"
+    assert_eq!(
+        resolver.owner_of(0x100),
+        OwnerOf::Literal,
+        "literal-area address should return OwnerOf::Literal"
+    );
+}
+
+#[test]
+fn owner_of_unregistered_returns_not_registered() {
+    let body = "=proc_heap:<0.1.0>\n";
+    let bytes = build_dump(body);
+    let mut cd = from_bytes(&bytes).expect("dump should parse");
+    cd.load_all_terms();
+    let resolver = HeapResolver::new(&cd);
+
+    assert_eq!(
+        resolver.owner_of(0xDEAD_BEEF),
+        OwnerOf::NotRegistered,
+        "unregistered address should return OwnerOf::NotRegistered"
     );
 }
 
@@ -931,9 +905,7 @@ fn flat_map_keys_shorter_than_values_surfaces_incomplete_map() {
     cd.load_all_terms();
     let resolver = HeapResolver::new(&cd);
 
-    let result = resolver
-        .resolve_at(0x100)
-        .expect("0x100 should be registered");
+    let result = resolver.resolve_at(0x100);
     match &result {
         ResolvedTerm::IncompleteMap { keys, values } => {
             // The keys resolved to a tuple -- carry it so the consumer
@@ -974,7 +946,7 @@ fn resolve_hashmap_head_surfaces_as_hash_map_node() {
     cd.load_all_terms();
     let resolver = HeapResolver::new(&cd);
 
-    let result = resolver.resolve_at(0x100).expect("entry at 0x100");
+    let result = resolver.resolve_at(0x100);
     match result {
         ResolvedTerm::HashMapNode { elements } => {
             assert_eq!(elements.len(), 2, "two elements in this fixture");
@@ -997,7 +969,7 @@ fn resolve_hashmap_node_surfaces_as_hash_map_node() {
     cd.load_all_terms();
     let resolver = HeapResolver::new(&cd);
 
-    let result = resolver.resolve_at(0x200).expect("entry at 0x200");
+    let result = resolver.resolve_at(0x200);
     match result {
         ResolvedTerm::HashMapNode { elements } => {
             assert_eq!(elements.len(), 2);

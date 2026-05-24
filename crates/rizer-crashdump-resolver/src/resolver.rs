@@ -11,6 +11,24 @@ use rizer_symbols::Pid;
 
 use crate::{ResolveOptions, ResolvedTerm};
 
+/// Which entity owns a heap address.
+///
+/// Returned by [`HeapResolver::owner_of`]. The three variants distinguish
+/// the three distinct cases: a specific process owns the entry, the entry
+/// lives in the shared literal area, or the address is not registered in the
+/// resolver at all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwnerOf<'a> {
+    /// A specific process owns this heap entry.
+    Process(&'a Pid),
+    /// The entry lives in the literal area (shared across the whole node,
+    /// no single owning process).
+    Literal,
+    /// The address is not registered in this resolver (no heap entry was
+    /// indexed at this address during construction).
+    NotRegistered,
+}
+
 /// One entry in the global address map: the heap entry at that address and,
 /// optionally, the pid of the process that owns it.
 ///
@@ -110,23 +128,27 @@ impl<'cd, 'a> HeapResolver<'cd, 'a> {
 
     /// Resolve a pointer at a given address.
     ///
-    /// Returns `None` only if no entry is registered at that address;
-    /// cycles, depth cuts, and dangling sub-addresses surface as typed
-    /// `ResolvedTerm` variants, not as `None`.
-    pub fn resolve_at(&self, addr: u64) -> Option<ResolvedTerm> {
-        if !self.addr_map.contains_key(&addr) {
-            return None;
-        }
+    /// Returns `ResolvedTerm::Unresolved { addr }` when no entry is registered
+    /// at that address; cycles, depth cuts, and dangling sub-addresses surface
+    /// as other typed `ResolvedTerm` variants. Never returns `None`.
+    pub fn resolve_at(&self, addr: u64) -> ResolvedTerm {
         let mut visited = HashSet::new();
-        Some(self.resolve_addr(addr, &mut visited, 0))
+        self.resolve_addr(addr, &mut visited, 0)
     }
 
-    /// Look up which process owns the heap entry at this address.
+    /// Look up which entity owns the heap entry at this address.
     ///
-    /// Returns `None` for the literal area (shared, no owner) or when the
-    /// address is not registered.
-    pub fn owner_of(&self, addr: u64) -> Option<&rizer_symbols::Pid> {
-        self.addr_map.get(&addr).and_then(|e| e.owner)
+    /// Returns [`OwnerOf::Process`] when a specific process owns the entry,
+    /// [`OwnerOf::Literal`] when the entry lives in the shared literal area,
+    /// and [`OwnerOf::NotRegistered`] when the address is not registered.
+    pub fn owner_of(&self, addr: u64) -> OwnerOf<'_> {
+        match self.addr_map.get(&addr) {
+            Some(entry) => match entry.owner {
+                Some(pid) => OwnerOf::Process(pid),
+                None => OwnerOf::Literal,
+            },
+            None => OwnerOf::NotRegistered,
+        }
     }
 
     /// Iterate every (address, owner) the resolver knows about.

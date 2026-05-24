@@ -63,6 +63,16 @@ depth bounding.
 ### Entry point
 
 ```text
+/// Which entity owns a heap address. Returned by `HeapResolver::owner_of`.
+pub enum OwnerOf<'a> {
+    /// A specific process owns this heap entry.
+    Process(&'a Pid),
+    /// The entry lives in the literal area (shared, no single owner).
+    Literal,
+    /// The address is not registered in this resolver.
+    NotRegistered,
+}
+
 pub struct HeapResolver<'cd, 'a> { /* private */ }
 
 impl<'cd, 'a> HeapResolver<'cd, 'a> {
@@ -79,20 +89,22 @@ impl<'cd, 'a> HeapResolver<'cd, 'a> {
         options: ResolveOptions,
     ) -> Self;
 
-    /// Resolve a pointer at a given address. Returns `None` only
-    /// if no entry is registered at that address; cycles, depth
-    /// cuts, and dangling sub-addresses surface as typed
-    /// `ResolvedTerm` variants, not as `None`.
-    pub fn resolve_at(&self, addr: u64) -> Option<ResolvedTerm>;
+    /// Resolve a pointer at a given address. Returns
+    /// `ResolvedTerm::Unresolved { addr }` when no entry is
+    /// registered at that address; cycles, depth cuts, and
+    /// dangling sub-addresses surface as other typed
+    /// `ResolvedTerm` variants. Never returns `None`.
+    pub fn resolve_at(&self, addr: u64) -> ResolvedTerm;
 
     /// Resolve a `TermValue` produced by `rizer-crashdump`,
     /// recursively chasing every embedded `HeapPointer`.
     pub fn resolve(&self, term: &TermValue) -> ResolvedTerm;
 
-    /// Look up which process owns the heap entry at this address.
-    /// Returns `None` for the literal area (shared, no owner) or
-    /// when the address is not registered.
-    pub fn owner_of(&self, addr: u64) -> Option<&rizer_symbols::Pid>;
+    /// Look up which entity owns the heap entry at this address.
+    /// Returns `OwnerOf::Process` for a process-owned entry,
+    /// `OwnerOf::Literal` for the shared literal area, and
+    /// `OwnerOf::NotRegistered` when the address is not indexed.
+    pub fn owner_of(&self, addr: u64) -> OwnerOf<'_>;
 
     /// Iterate every (address, owner) the resolver knows about.
     /// Useful for index-building consumers (e.g. "for every heap

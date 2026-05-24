@@ -102,12 +102,8 @@ fn sharing_false_cycle_count_geq_sharing_true_hand_constructed() {
     let r_not_shared = HeapResolver::with_options(&cd, opts_not_shared);
 
     // Resolve address 0x100 with both options.
-    let res_shared = r_shared
-        .resolve_at(0x100)
-        .expect("0x100 should be registered");
-    let res_not_shared = r_not_shared
-        .resolve_at(0x100)
-        .expect("0x100 should be registered");
+    let res_shared = r_shared.resolve_at(0x100);
+    let res_not_shared = r_not_shared.resolve_at(0x100);
 
     let cycles_shared = count_cycles(&res_shared);
     let cycles_not_shared = count_cycles(&res_not_shared);
@@ -154,12 +150,10 @@ fn sharing_invariant_holds_on_minimal_fixture() {
     // iter_addresses to enumerate).
     let addrs: Vec<u64> = r_shared.iter_addresses().map(|(a, _)| a).collect();
     for addr in &addrs {
-        if let Some(r) = r_shared.resolve_at(*addr) {
-            total_cycles_shared += count_cycles(&r);
-        }
-        if let Some(r) = r_not_shared.resolve_at(*addr) {
-            total_cycles_not_shared += count_cycles(&r);
-        }
+        let r_s = r_shared.resolve_at(*addr);
+        total_cycles_shared += count_cycles(&r_s);
+        let r_ns = r_not_shared.resolve_at(*addr);
+        total_cycles_not_shared += count_cycles(&r_ns);
     }
 
     assert!(
@@ -190,8 +184,8 @@ fn re_resolve_is_idempotent_hand_constructed() {
     cd.load_all_terms();
     let resolver = HeapResolver::new(&cd);
 
-    let r1 = resolver.resolve_at(0x100).expect("0x100 registered");
-    let r2 = resolver.resolve_at(0x100).expect("0x100 registered");
+    let r1 = resolver.resolve_at(0x100);
+    let r2 = resolver.resolve_at(0x100);
     assert_eq!(
         r1, r2,
         "two resolve_at calls on the same address should be equal"
@@ -206,8 +200,8 @@ fn re_resolve_is_idempotent_simple_tuple() {
     cd.load_all_terms();
     let resolver = HeapResolver::new(&cd);
 
-    let r1 = resolver.resolve_at(0x100).expect("0x100 registered");
-    let r2 = resolver.resolve_at(0x100).expect("0x100 registered");
+    let r1 = resolver.resolve_at(0x100);
+    let r2 = resolver.resolve_at(0x100);
     assert_eq!(r1, r2, "idempotent on simple tuple");
 }
 
@@ -222,12 +216,8 @@ fn re_resolve_is_idempotent_on_minimal_fixture() {
     let addrs: Vec<u64> = resolver.iter_addresses().map(|(a, _)| a).take(50).collect();
 
     for addr in addrs {
-        let r1 = resolver
-            .resolve_at(addr)
-            .expect("addr should be registered");
-        let r2 = resolver
-            .resolve_at(addr)
-            .expect("addr should be registered");
+        let r1 = resolver.resolve_at(addr);
+        let r2 = resolver.resolve_at(addr);
         assert_eq!(
             r1, r2,
             "resolve_at({addr:#x}) was not idempotent between two calls"

@@ -52,9 +52,8 @@ fn compute_counts(bytes: &[u8]) -> ResolveCounts {
     let resolver = HeapResolver::new(&cd);
     let mut counts = ResolveCounts::default();
     for (addr, _owner) in resolver.iter_addresses() {
-        if let Some(result) = resolver.resolve_at(addr) {
-            count_result(&result, &mut counts);
-        }
+        let result = resolver.resolve_at(addr);
+        count_result(&result, &mut counts);
     }
     // Inline TermValue sources -- proc_dictionaries, proc_messages,
     // persistent_terms -- the scope doc lists these alongside the

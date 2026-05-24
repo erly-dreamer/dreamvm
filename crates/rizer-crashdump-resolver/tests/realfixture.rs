@@ -77,9 +77,8 @@ fn walk_all_pointers(bytes: &[u8]) -> ResolveCounts {
     // Walk every registered address (proc_heap + literal area).
     // Use resolve_at so each call gets a fresh visited set.
     for (addr, _owner) in resolver.iter_addresses() {
-        if let Some(result) = resolver.resolve_at(addr) {
-            count_result(&result, &mut counts);
-        }
+        let result = resolver.resolve_at(addr);
+        count_result(&result, &mut counts);
     }
 
     // Walk the inline TermValue sources the scope-doc walker is documented

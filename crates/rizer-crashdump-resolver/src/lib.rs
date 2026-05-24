@@ -34,4 +34,4 @@ mod resolver;
 
 pub use options::ResolveOptions;
 pub use resolved::ResolvedTerm;
-pub use resolver::HeapResolver;
+pub use resolver::{HeapResolver, OwnerOf};
