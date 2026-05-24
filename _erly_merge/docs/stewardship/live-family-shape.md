@@ -264,6 +264,61 @@ for the Node-bound split) is the natural place this resolves:
 the shared-base extraction is the forcing function that earns
 that trait, with the `NodePeerHandle` experience as input.
 
+## BadRpc lifting: family-uniform top-level variant
+
+Every `-live` crate whose codec emits a `BadRpc` variant exposes a
+top-level `BadRpc { call: &'static str, reason: Box<Term> }` variant
+on its own live error enum. The codec's `BadRpc` is NOT passed through
+as `Codec(_::BadRpc { ... })`.
+
+**Canonical shape** (`rizer-supervisor-live` is the reference):
+
+```rust
+#[error("remote RPC error in {call}: {{badrpc, {reason:?}}}")]
+BadRpc {
+    call: &'static str,
+    reason: Box<rizer_etf::Term>,
+}
+```
+
+**Explicit `From<CodecError>` impl** (do NOT use `#[from]` when the
+codec has `BadRpc` -- `#[from]` cannot lift a variant, it can only
+tunnel the whole type):
+
+```rust
+impl From<CodecError> for XLiveError {
+    fn from(e: CodecError) -> Self {
+        match e {
+            CodecError::BadRpc { call, reason } => Self::BadRpc { call, reason },
+            other => Self::Codec(other),
+        }
+    }
+}
+```
+
+**Consumer reason.** OTP's `rpc:call/4` wraps any remote crash or
+nodedown failure in a `{badrpc, Reason}` envelope at the RPC tier,
+independent of the BIF family. Consumers that want to implement
+uniform retry logic across multiple `-live` families (e.g. "on
+any `BadRpc { reason: nodedown }`, wait and retry") need a single
+match arm, not one per-family nested path. Two levels of nesting
+(`XLiveError::Codec(CodecError::BadRpc { ... })`) makes portable
+retry logic across the family require three separate arms instead
+of one.
+
+**Which crates apply.** Only `-live` crates whose paired codec
+already emits `BadRpc` need this treatment. Codecs that do not yet
+have `BadRpc` detection are out of scope here; their `-live` wrapper
+gets the lifted variant when the codec sweep adds `BadRpc` to the
+codec. Codecs with no `BadRpc` (runtime-only queries that bypass
+`rpc:call/4`, or crates where all calls go via a different channel)
+have no `BadRpc` to lift.
+
+**Crates that have lifted `BadRpc` top-level.** As of the sweep
+that established this rule: `rizer-supervisor-live` (canonical
+reference), `rizer-sys-live`, `rizer-app-runtime-live`,
+`rizer-system-info-live`, `rizer-code-live`.
+
 ## What this doc is not
 
 Not a template. A scope doc that boilerplates these
