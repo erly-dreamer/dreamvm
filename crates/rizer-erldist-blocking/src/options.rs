@@ -170,4 +170,17 @@ pub enum AcceptDecision {
     AllowSimultaneous,
     /// Send status `not_allowed`.
     NotAllowed,
+    /// Enter the up_pending simultaneous-connect path.
+    ///
+    /// Used when an existing connection from the peer is still alive and a
+    /// new inbound connection arrives simultaneously. The acceptor sends
+    /// `send_status("alive")` to ask the initiator whether to proceed, then
+    /// waits for `"true"` (continue) or `"false"` (abort).
+    ///
+    /// On `"true"`: the handshake continues with `send_challenge`.
+    /// On `"false"`: returns [`crate::DistBlockingError::PeerAbortedAlive`].
+    ///
+    /// Reference: `dist_util.erl` `mark_pending/1` ~line 326-368,
+    /// `up_pending` branch, and `do_alive/1` ~line 385-388.
+    UpPending,
 }

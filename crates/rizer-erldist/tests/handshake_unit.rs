@@ -10,8 +10,8 @@
 //!   - `erts/emulator/beam/dist.h` -- DFLAG_* values
 
 use rizer_erldist::{
-    AuthStage, CloseReason, DFlag, DFlags, DistError, Handshake, HandshakeEvent, HandshakeIdentity,
-    HandshakeRole, HandshakeState, expand_mandatory_25_flag,
+    AuthStage, CloseReason, DFlag, DFlags, DistError, Framing, Handshake, HandshakeEvent,
+    HandshakeIdentity, HandshakeRole, HandshakeState, expand_mandatory_25_flag,
 };
 use rizer_symbols::NodeName;
 
@@ -2398,4 +2398,409 @@ fn expand_mandatory_25_applied_before_intersection_state_machine() {
          in the negotiated flags when peer sends only MANDATORY_25_DIGEST; \
          negotiated = {negotiated:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Acceptor up_pending simultaneous-connect path
+// Reference: dist_util.erl mark_pending/1 ~326-368 (up_pending branch),
+//            do_alive/1 ~385-388, recv_status_reply/1 ~1092-1110.
+// ---------------------------------------------------------------------------
+
+/// `mark_up_pending` before feeding bytes causes `handle_recv_name` to emit
+/// `WriteBytes("salive")` and `AcceptorUpPending` instead of the normal
+/// `WriteBytes("ok") + WriteBytes(challenge)`.
+///
+/// Fail-when-reverted: without `mark_up_pending`, the state machine takes the
+/// normal path and emits "ok" + challenge instead of "alive".
+#[test]
+fn acceptor_mark_up_pending_sends_alive_on_recv_name() {
+    let local = local_identity("acceptor@host", 3, HandshakeRole::Acceptor);
+    let cookie = "testcookie";
+    let acceptor_challenge: u32 = 77;
+
+    let mut hs = Handshake::with_accept_challenge(local, cookie, acceptor_challenge);
+    hs.mark_up_pending(); // signal up_pending before feeding any bytes
+
+    let send_name = build_send_name(DFlags::default().bits(), 9, "initiator@host");
+    let events = hs.feed_bytes(&send_name);
+
+    // Must emit WriteBytes carrying "alive", not "ok".
+    let write_bytes: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            HandshakeEvent::WriteBytes(b) => Some(b.clone()),
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(
+        write_bytes.len(),
+        1,
+        "up_pending recv_name must emit exactly one WriteBytes (alive); got {write_bytes:?}"
+    );
+    // Frame: [len:u16][s][alive]
+    assert_eq!(write_bytes[0][2], b's', "tag must be 's'");
+    assert_eq!(
+        &write_bytes[0][3..],
+        b"alive",
+        "status body must be 'alive'"
+    );
+
+    // Must also emit AcceptorUpPending with the peer info.
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            HandshakeEvent::AcceptorUpPending { peer }
+            if peer.name.to_string().contains("initiator")
+        )),
+        "expected AcceptorUpPending with initiator peer; got {events:?}"
+    );
+
+    // State must be AwaitingAliveReply.
+    assert!(
+        matches!(hs.state(), HandshakeState::AwaitingAliveReply),
+        "state must be AwaitingAliveReply after up_pending recv_name; got {:?}",
+        hs.state()
+    );
+}
+
+/// In `AwaitingAliveReply`, a `"strue"` reply causes the state machine to
+/// emit `WriteBytes(challenge)` and transition to `AwaitingChallengeReply`.
+///
+/// Fail-when-reverted: without the `AwaitingAliveReply` handler, the state
+/// machine would not process the reply frame and would stall.
+#[test]
+fn acceptor_up_pending_true_reply_emits_challenge_and_continues() {
+    let cookie = "testcookie";
+    let acceptor_challenge: u32 = 77;
+    let local = local_identity("acceptor@host", 3, HandshakeRole::Acceptor);
+
+    let mut hs = Handshake::with_accept_challenge(local, cookie, acceptor_challenge);
+    hs.mark_up_pending();
+
+    // Drive recv_name -> AwaitingAliveReply.
+    hs.feed_bytes(&build_send_name(
+        DFlags::default().bits(),
+        9,
+        "initiator@host",
+    ));
+    assert!(matches!(hs.state(), HandshakeState::AwaitingAliveReply));
+
+    // Feed "strue" reply.
+    let true_frame = build_status(b"true");
+    let events = hs.feed_bytes(&true_frame);
+
+    // Must emit WriteBytes containing the challenge.
+    let challenge_write = events
+        .iter()
+        .find_map(|e| match e {
+            HandshakeEvent::WriteBytes(b) => Some(b.clone()),
+            _ => None,
+        })
+        .expect("'strue' reply must emit WriteBytes(challenge)");
+
+    // Challenge frame: [len:u16][N][Flags:u64][Challenge:u32][Creation:u32][NameLen:u16][Name]
+    assert_eq!(challenge_write[2], b'N', "challenge frame tag must be 'N'");
+    let ch = u32::from_be_bytes(challenge_write[11..15].try_into().expect("4 bytes"));
+    assert_eq!(ch, acceptor_challenge, "challenge value must match");
+
+    // State must be AwaitingChallengeReply.
+    assert!(
+        matches!(hs.state(), HandshakeState::AwaitingChallengeReply),
+        "state must be AwaitingChallengeReply after 'strue'; got {:?}",
+        hs.state()
+    );
+}
+
+/// In `AwaitingAliveReply`, a `"sfalse"` reply causes the state machine to
+/// fail with `PeerAbortedAlive`.
+///
+/// Fail-when-reverted: without `PeerAbortedAlive`, the error would be
+/// untyped or missing.
+#[test]
+fn acceptor_up_pending_false_reply_fails_with_peer_aborted_alive() {
+    let cookie = "testcookie";
+    let local = local_identity("acceptor@host", 3, HandshakeRole::Acceptor);
+
+    let mut hs = Handshake::with_accept_challenge(local, cookie, 77);
+    hs.mark_up_pending();
+
+    hs.feed_bytes(&build_send_name(
+        DFlags::default().bits(),
+        9,
+        "initiator@host",
+    ));
+    assert!(matches!(hs.state(), HandshakeState::AwaitingAliveReply));
+
+    let false_frame = build_status(b"false");
+    let events = hs.feed_bytes(&false_frame);
+
+    // Must emit Closed with ProtocolError(PeerAbortedAlive).
+    let closed = events
+        .iter()
+        .find_map(|e| match e {
+            HandshakeEvent::Closed { reason } => Some(reason),
+            _ => None,
+        })
+        .expect("'sfalse' reply must emit Closed; got {events:?}");
+    match closed {
+        CloseReason::ProtocolError(err) => match err.as_ref() {
+            DistError::PeerAbortedAlive => {}
+            other => panic!("expected PeerAbortedAlive, got {other:?}"),
+        },
+        other => panic!("expected ProtocolError, got {other:?}"),
+    }
+    assert!(
+        matches!(
+            hs.state(),
+            HandshakeState::Failed(DistError::PeerAbortedAlive)
+        ),
+        "state must be Failed(PeerAbortedAlive); got {:?}",
+        hs.state()
+    );
+}
+
+/// In `AwaitingAliveReply`, a malformed reply (not "true" or "false") causes
+/// the state machine to fail with `BadAliveReply`.
+#[test]
+fn acceptor_up_pending_malformed_reply_fails_with_bad_alive_reply() {
+    let cookie = "testcookie";
+    let local = local_identity("acceptor@host", 3, HandshakeRole::Acceptor);
+
+    let mut hs = Handshake::with_accept_challenge(local, cookie, 77);
+    hs.mark_up_pending();
+
+    hs.feed_bytes(&build_send_name(
+        DFlags::default().bits(),
+        9,
+        "initiator@host",
+    ));
+    assert!(matches!(hs.state(), HandshakeState::AwaitingAliveReply));
+
+    // Feed a malformed reply (not "true" or "false").
+    let bad_frame = build_status(b"maybe");
+    let events = hs.feed_bytes(&bad_frame);
+
+    let closed = events
+        .iter()
+        .find_map(|e| match e {
+            HandshakeEvent::Closed { reason } => Some(reason),
+            _ => None,
+        })
+        .expect("malformed reply must emit Closed");
+    match closed {
+        CloseReason::ProtocolError(err) => match err.as_ref() {
+            DistError::BadAliveReply { got } => {
+                assert_eq!(got, b"maybe", "BadAliveReply.got must be the raw body");
+            }
+            other => panic!("expected BadAliveReply, got {other:?}"),
+        },
+        other => panic!("expected ProtocolError, got {other:?}"),
+    }
+    assert!(matches!(hs.state(), HandshakeState::Failed(_)));
+}
+
+/// Full up_pending round-trip: initiator side replies "true" and both sides
+/// complete the handshake successfully.
+///
+/// This drives the full acceptor up_pending path end-to-end using the
+/// sans-io state machine on both sides.
+#[test]
+fn up_pending_full_handshake_round_trip_true_reply() {
+    let cookie = "upcookie";
+    let acc_challenge: u32 = 0xBEEF_CAFE;
+    let init_challenge: u32 = 0xDEAD_C0DE;
+
+    let acc_local = local_identity("acceptor@host", 3, HandshakeRole::Acceptor);
+    let init_local = local_identity("initiator@host", 7, HandshakeRole::Initiator);
+
+    // Build the acceptor state machine in up_pending mode.
+    let mut acc_hs = Handshake::with_accept_challenge(acc_local, cookie, acc_challenge);
+    acc_hs.mark_up_pending();
+
+    // Build the initiator state machine.
+    let (mut init_hs, send_name_bytes) = Handshake::with_initiate_challenge(
+        init_local,
+        NodeName::parse("acceptor@host").expect("parse"),
+        cookie,
+        3,
+        init_challenge,
+    );
+
+    // Acceptor receives send_name -> emits WriteBytes("salive") + AcceptorUpPending.
+    let acc_events1 = acc_hs.feed_bytes(&send_name_bytes);
+    assert!(matches!(acc_hs.state(), HandshakeState::AwaitingAliveReply));
+    let alive_bytes = acc_events1
+        .iter()
+        .find_map(|e| match e {
+            HandshakeEvent::WriteBytes(b) => Some(b.clone()),
+            _ => None,
+        })
+        .expect("acceptor must emit WriteBytes('alive')");
+    assert_eq!(&alive_bytes[3..], b"alive");
+
+    // Initiator receives "alive" -> emits StatusAlive, transitions to AwaitingAliveDecision.
+    let init_events1 = init_hs.feed_bytes(&alive_bytes);
+    assert!(matches!(
+        init_hs.state(),
+        HandshakeState::AwaitingAliveDecision
+    ));
+    assert!(
+        init_events1
+            .iter()
+            .any(|e| matches!(e, HandshakeEvent::StatusAlive { .. }))
+    );
+
+    // Initiator resolves alive with true -> emits WriteBytes("strue").
+    let resolve_events = init_hs.resolve_alive(true);
+    assert!(matches!(init_hs.state(), HandshakeState::AwaitingChallenge));
+    let true_bytes = resolve_events
+        .iter()
+        .find_map(|e| match e {
+            HandshakeEvent::WriteBytes(b) => Some(b.clone()),
+            _ => None,
+        })
+        .expect("resolve_alive(true) must emit WriteBytes");
+    assert_eq!(&true_bytes[3..], b"true");
+
+    // Acceptor receives "strue" -> emits WriteBytes(challenge), transitions to AwaitingChallengeReply.
+    let acc_events2 = acc_hs.feed_bytes(&true_bytes);
+    assert!(matches!(
+        acc_hs.state(),
+        HandshakeState::AwaitingChallengeReply
+    ));
+    let challenge_bytes = acc_events2
+        .iter()
+        .find_map(|e| match e {
+            HandshakeEvent::WriteBytes(b) => Some(b.clone()),
+            _ => None,
+        })
+        .expect("acceptor must emit WriteBytes(challenge) after 'strue'");
+    assert_eq!(challenge_bytes[2], b'N', "challenge tag");
+
+    // Initiator receives challenge -> emits WriteBytes(challenge_reply).
+    let init_events2 = init_hs.feed_bytes(&challenge_bytes);
+    assert!(matches!(
+        init_hs.state(),
+        HandshakeState::AwaitingChallengeAck
+    ));
+    let reply_bytes = init_events2
+        .iter()
+        .find_map(|e| match e {
+            HandshakeEvent::WriteBytes(b) => Some(b.clone()),
+            _ => None,
+        })
+        .expect("initiator must emit WriteBytes(challenge_reply)");
+    assert_eq!(reply_bytes[2], b'r', "reply tag");
+
+    // Acceptor receives challenge_reply -> emits WriteBytes(ack) + HandshakeComplete.
+    let acc_events3 = acc_hs.feed_bytes(&reply_bytes);
+    assert!(matches!(acc_hs.state(), HandshakeState::Complete));
+    let ack_bytes = acc_events3
+        .iter()
+        .find_map(|e| match e {
+            HandshakeEvent::WriteBytes(b) => Some(b.clone()),
+            _ => None,
+        })
+        .expect("acceptor must emit WriteBytes(ack)");
+    assert_eq!(ack_bytes[2], b'a', "ack tag");
+    assert!(
+        acc_events3
+            .iter()
+            .any(|e| matches!(e, HandshakeEvent::HandshakeComplete { .. }))
+    );
+
+    // Initiator receives ack -> HandshakeComplete.
+    let init_events3 = init_hs.feed_bytes(&ack_bytes);
+    assert!(matches!(init_hs.state(), HandshakeState::Complete));
+    assert!(
+        init_events3
+            .iter()
+            .any(|e| matches!(e, HandshakeEvent::HandshakeComplete { .. }))
+    );
+}
+
+/// `mark_up_pending` after bytes have been fed is a no-op.
+#[test]
+fn mark_up_pending_after_feed_bytes_is_no_op() {
+    let local = local_identity("acceptor@host", 3, HandshakeRole::Acceptor);
+    let cookie = "c";
+    let mut hs = Handshake::with_accept_challenge(local, cookie, 1);
+
+    // Feed the send_name first (state advances to AwaitingChallengeReply).
+    let send_name = build_send_name(DFlags::default().bits(), 1, "init@host");
+    hs.feed_bytes(&send_name);
+    assert!(matches!(hs.state(), HandshakeState::AwaitingChallengeReply));
+
+    // Now call mark_up_pending -- must be no-op since state is no longer AwaitingName.
+    hs.mark_up_pending();
+    // State unchanged.
+    assert!(
+        matches!(hs.state(), HandshakeState::AwaitingChallengeReply),
+        "mark_up_pending after feed_bytes must not change state; got {:?}",
+        hs.state()
+    );
+}
+
+/// `mark_up_pending` has no effect on an initiator handshake.
+#[test]
+fn mark_up_pending_on_initiator_is_no_op() {
+    let local = local_identity("local@host", 1, HandshakeRole::Initiator);
+    let (mut hs, _) = Handshake::with_initiate_challenge(local, node("peer@host"), "c", 1, 42);
+
+    // Calling mark_up_pending on an initiator (state AwaitingStatus) must be no-op.
+    hs.mark_up_pending();
+
+    // Feed status "ok" -> normal AwaitingChallenge transition.
+    let events = hs.feed_bytes(&build_status(b"ok"));
+    assert!(events.is_empty());
+    assert!(matches!(hs.state(), HandshakeState::AwaitingChallenge));
+}
+
+/// The up_pending path works with Packet4 framing (TLS dist).
+#[test]
+fn up_pending_packet4_framing_sends_alive() {
+    let local = local_identity("acceptor@host", 3, HandshakeRole::Acceptor);
+    let cookie = "c";
+    let acceptor_challenge: u32 = 1;
+
+    let mut hs = Handshake::accept_with_challenge_and_framing(
+        local,
+        cookie,
+        acceptor_challenge,
+        Framing::Packet4,
+    );
+    hs.mark_up_pending();
+
+    // Build a Packet4-framed send_name.
+    let name_bytes = b"init@host";
+    let name_len = name_bytes.len() as u16;
+    let mut body = Vec::new();
+    body.push(b'N');
+    body.extend_from_slice(&DFlags::default().bits().to_be_bytes());
+    body.extend_from_slice(&1u32.to_be_bytes()); // creation
+    body.extend_from_slice(&name_len.to_be_bytes());
+    body.extend_from_slice(name_bytes);
+    let body_len = body.len() as u32;
+    let mut frame = body_len.to_be_bytes().to_vec();
+    frame.extend_from_slice(&body);
+
+    let events = hs.feed_bytes(&frame);
+
+    // Must emit "alive" with a 4-byte prefix.
+    let write = events
+        .iter()
+        .find_map(|e| match e {
+            HandshakeEvent::WriteBytes(b) => Some(b.clone()),
+            _ => None,
+        })
+        .expect("must emit WriteBytes");
+
+    // Packet4: [len:u32][s][alive]
+    let frame_len = u32::from_be_bytes(write[..4].try_into().expect("4 bytes")) as usize;
+    assert_eq!(frame_len + 4, write.len(), "Packet4 length prefix correct");
+    assert_eq!(write[4], b's', "tag");
+    assert_eq!(&write[5..], b"alive", "status body");
+
+    assert!(matches!(hs.state(), HandshakeState::AwaitingAliveReply));
 }

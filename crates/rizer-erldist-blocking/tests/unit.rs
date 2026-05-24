@@ -2843,3 +2843,201 @@ fn peer_clean_close_surfaces_peer_closed_lifecycle_event() {
         closed_pos.unwrap()
     );
 }
+
+// ---------------------------------------------------------------------------
+// up_pending simultaneous-connect acceptor path
+// ---------------------------------------------------------------------------
+
+/// Helper to build a send_name frame for a raw peer.
+fn build_send_name_raw(flags: u64, creation: u32, name: &str) -> Vec<u8> {
+    let name_bytes = name.as_bytes();
+    let name_len = name_bytes.len() as u16;
+    let mut body = Vec::new();
+    body.push(b'N');
+    body.extend_from_slice(&flags.to_be_bytes());
+    body.extend_from_slice(&creation.to_be_bytes());
+    body.extend_from_slice(&name_len.to_be_bytes());
+    body.extend_from_slice(name_bytes);
+    let mut framed = Vec::new();
+    framed.extend_from_slice(&(body.len() as u16).to_be_bytes());
+    framed.extend_from_slice(&body);
+    framed
+}
+
+/// `AcceptDecision::UpPending` with the initiator replying `"true"` completes
+/// the full acceptor handshake through `run_up_pending_acceptor_handshake_inner`.
+///
+/// The raw peer thread:
+///   1. Sends `send_name`.
+///   2. Receives `"alive"` status.
+///   3. Replies `"strue"`.
+///   4. Receives `send_challenge`.
+///   5. Replies with the correct `challenge_reply`.
+///   6. Receives `challenge_ack`.
+///
+/// The acceptor side must produce a `DistConnection` with the peer's identity.
+///
+/// Fail-when-reverted: without the `UpPending` arm, the test panics on
+/// `connect_at` or the harness errors on an unexpected status byte.
+#[test]
+fn up_pending_true_reply_acceptor_completes_handshake() {
+    use std::net::TcpStream;
+
+    let local = HandshakeIdentity::new(
+        NodeName::parse("acceptor@127.0.0.1").expect("valid"),
+        HARNESS_CREATION,
+        HandshakeRole::Acceptor,
+        DFlags::default(),
+    );
+    let bind_addr: SocketAddr = "127.0.0.1:0".parse().expect("valid addr");
+    let opts = AcceptOptions {
+        handshake_timeout: Duration::from_secs(5),
+        tick: TickConfig {
+            net_ticktime: Duration::from_millis(200),
+            tick_intensity: 4,
+            poll_interval: Duration::from_millis(10),
+            max_pending_writes_bytes: 16 * 1024 * 1024,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let mut listener = bind_without_epmd(bind_addr, local, COOKIE.to_owned(), opts).expect("bind");
+    let listen_addr = listener.local_addr();
+    listener.set_accept_predicate(Box::new(|_| AcceptDecision::UpPending));
+
+    // Spawn a raw peer thread that drives the up_pending exchange.
+    let raw_peer = thread::spawn(move || {
+        let mut stream = TcpStream::connect(listen_addr).expect("connect");
+        stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
+
+        // 1. Send send_name.
+        let send_name = build_send_name_raw(DFlags::default().bits(), 1, "init@127.0.0.1");
+        stream.write_all(&send_name).expect("write send_name");
+
+        // 2. Read status -- must be "alive".
+        let mut len_buf = [0u8; 2];
+        stream.read_exact(&mut len_buf).expect("read status len");
+        let status_len = u16::from_be_bytes(len_buf) as usize;
+        let mut status_body = vec![0u8; status_len];
+        stream.read_exact(&mut status_body).expect("read status");
+        assert_eq!(status_body[0], b's', "status tag");
+        assert_eq!(
+            &status_body[1..],
+            b"alive",
+            "expected 'alive' in up_pending path"
+        );
+
+        // 3. Reply "strue".
+        stream
+            .write_all(&build_status(b"true"))
+            .expect("write true");
+
+        // 4. Read send_challenge.
+        let mut len_buf2 = [0u8; 2];
+        stream
+            .read_exact(&mut len_buf2)
+            .expect("read challenge len");
+        let ch_len = u16::from_be_bytes(len_buf2) as usize;
+        let mut ch_body = vec![0u8; ch_len];
+        stream.read_exact(&mut ch_body).expect("read challenge");
+        assert_eq!(ch_body[0], b'N', "challenge tag");
+        let acc_challenge = u32::from_be_bytes(ch_body[9..13].try_into().expect("4 bytes"));
+
+        // 5. Reply with challenge_reply: [r][our_challenge:4][digest:16]
+        let our_challenge: u32 = 0x1234_ABCD;
+        let digest = test_digest(COOKIE, acc_challenge);
+        let mut reply = vec![b'r'];
+        reply.extend_from_slice(&our_challenge.to_be_bytes());
+        reply.extend_from_slice(&digest);
+        let mut reply_frame = (reply.len() as u16).to_be_bytes().to_vec();
+        reply_frame.extend_from_slice(&reply);
+        stream
+            .write_all(&reply_frame)
+            .expect("write challenge_reply");
+
+        // 6. Read challenge_ack.
+        let mut len_buf3 = [0u8; 2];
+        stream.read_exact(&mut len_buf3).expect("read ack len");
+        let ack_len = u16::from_be_bytes(len_buf3) as usize;
+        let mut ack_body = vec![0u8; ack_len];
+        stream
+            .read_exact(&mut ack_body)
+            .expect("read challenge_ack");
+        assert_eq!(ack_body[0], b'a', "ack tag");
+
+        // Handshake complete from peer side.
+        ack_body
+    });
+
+    // Acceptor should successfully accept.
+    let accepted = listener
+        .accept_with_timeout(Duration::from_secs(5))
+        .expect("accept should succeed on up_pending 'true' path");
+
+    let _ = raw_peer.join().expect("peer thread");
+
+    // The acceptor should see the peer's name.
+    assert_eq!(
+        accepted.peer().name,
+        NodeName::parse("init@127.0.0.1").expect("valid"),
+        "acceptor must see initiator's node name"
+    );
+}
+
+/// `AcceptDecision::UpPending` with the initiator replying `"false"` returns
+/// `DistBlockingError::PeerAbortedAlive`.
+///
+/// Fail-when-reverted: without the `PeerAbortedAlive` error variant, the
+/// error would be untyped or the match below would panic.
+#[test]
+fn up_pending_false_reply_returns_peer_aborted_alive() {
+    use std::net::TcpStream;
+
+    let local = HandshakeIdentity::new(
+        NodeName::parse("acceptor@127.0.0.1").expect("valid"),
+        HARNESS_CREATION,
+        HandshakeRole::Acceptor,
+        DFlags::default(),
+    );
+    let bind_addr: SocketAddr = "127.0.0.1:0".parse().expect("valid addr");
+    let opts = AcceptOptions {
+        handshake_timeout: Duration::from_secs(5),
+        ..Default::default()
+    };
+
+    let mut listener = bind_without_epmd(bind_addr, local, COOKIE.to_owned(), opts).expect("bind");
+    let listen_addr = listener.local_addr();
+    listener.set_accept_predicate(Box::new(|_| AcceptDecision::UpPending));
+
+    // Spawn a raw peer that sends "false".
+    let _raw_peer = thread::spawn(move || {
+        let mut stream = TcpStream::connect(listen_addr).expect("connect");
+        stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
+
+        let send_name = build_send_name_raw(DFlags::default().bits(), 1, "init@127.0.0.1");
+        stream.write_all(&send_name).expect("write send_name");
+
+        // Read "alive" status.
+        let mut len_buf = [0u8; 2];
+        stream.read_exact(&mut len_buf).ok();
+        let status_len = u16::from_be_bytes(len_buf) as usize;
+        let mut status_body = vec![0u8; status_len];
+        stream.read_exact(&mut status_body).ok();
+
+        // Reply "false".
+        let _ = stream.write_all(&build_status(b"false"));
+        thread::sleep(Duration::from_millis(200));
+    });
+
+    let err = listener
+        .accept_with_timeout(Duration::from_secs(5))
+        .expect_err("up_pending 'false' reply must error");
+
+    assert!(
+        matches!(err, DistBlockingError::PeerAbortedAlive),
+        "expected PeerAbortedAlive, got: {err}"
+    );
+}

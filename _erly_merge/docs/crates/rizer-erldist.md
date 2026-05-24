@@ -107,6 +107,23 @@ today.
   `NewFunTags`) surface as `MissingMandatoryFlag` events; the
   terminal error is `DistError::MandatoryFlagsMissing { missing:
   DFlags }` (replaced the old single-flag `RequiredFlagMissing`).
+- **Acceptor-side up_pending simultaneous-connect path.** When two
+  visible cluster members connect simultaneously, OTP's
+  `dist_util.erl` resolves the tiebreak by putting the acceptor
+  in `up_pending`: it sends `send_status("alive")` to ask the
+  initiator whether to proceed, then waits for the initiator's
+  reply before continuing with `send_challenge`.
+  `Handshake::mark_up_pending` signals this intent; `handle_recv_name`
+  then emits `WriteBytes("salive")` and transitions to
+  `HandshakeState::AwaitingAliveReply`. The state machine handles
+  the reply frame automatically: `"strue"` emits `WriteBytes(challenge)`
+  and continues; `"sfalse"` surfaces `DistError::PeerAbortedAlive`;
+  unexpected bytes surface `DistError::BadAliveReply`. The new
+  `HandshakeEvent::AcceptorUpPending` notifies the adapter that the
+  up_pending branch was taken. The blocking `AcceptDecision::UpPending`
+  variant routes through this path in `rizer-erldist-blocking`.
+  Reference: `dist_util.erl` `mark_pending/1` ~326-368 (`up_pending`
+  branch), `do_alive/1` ~385-388, `recv_status_reply/1` ~1092-1110.
 
 **Deferred (with engineering reason):**
 
@@ -271,10 +288,12 @@ Handshake {
 enum HandshakeState {
     // Initiator path
     AwaitingStatus,                       // sent send_name, awaiting recv_status
+    AwaitingAliveDecision,                // recv_status "alive"; paused for resolve_alive
     AwaitingChallenge,                    // status ok, awaiting recv_challenge
     AwaitingChallengeAck,                 // sent send_challenge_reply
     // Acceptor path
     AwaitingName,                         // start; awaiting recv_name
+    AwaitingAliveReply,                   // sent "alive" (up_pending); awaiting reply
     AwaitingChallengeReply,               // sent send_challenge, awaiting reply
     // Terminal
     Complete,
@@ -330,12 +349,22 @@ enum HandshakeState {
   the peer also sets it; if a peer clears the flag, the
   protocol falls back to pass-through. `DFLAG_FRAGMENTS` is
   still cleared from our outgoing set (deferred).
-- `StatusAlive { peer: NodeName }` -- the acceptor reports
-  that an existing connection from this node is already
-  active. v0.1 surfaces this and the adapter decides whether
-  to retry; we emit `WriteBytes(b"sfalse")` automatically
-  (decline the takeover) unless a future Open-question API
-  lets the consumer override.
+- `StatusAlive { peer: NodeName }` -- the initiator received
+  `send_status("alive")` from the acceptor, meaning an existing
+  connection from this node is already active on the acceptor
+  side. The state machine pauses at
+  `HandshakeState::AwaitingAliveDecision`; the adapter calls
+  `Handshake::resolve_alive(true)` to claim/replace the existing
+  connection (emits `WriteBytes("strue")`) or `resolve_alive(false)`
+  to decline (emits `WriteBytes("sfalse")`).
+- `AcceptorUpPending { peer: PeerInfo }` -- the acceptor entered
+  the up_pending simultaneous-connect path: it has sent
+  `send_status("alive")` to the initiator and is waiting for a
+  reply. Emitted after `Handshake::mark_up_pending` was set and
+  `recv_name` was processed. State transitions to
+  `HandshakeState::AwaitingAliveReply`; the state machine handles
+  the reply automatically. The adapter uses this event for
+  observability. Reference: `dist_util.erl` `do_alive/1` ~385-388.
 - `Closed { reason: CloseReason }` -- the peer closed the
   connection mid-handshake. `CloseReason` is `Eof`,
   `Truncated`, or `ProtocolError(DistError)`.
@@ -962,6 +991,16 @@ bytes; no `unwrap` outside tests.
   `recv_status` body was not one of the recognised status
   strings. The bytes are raw ASCII (not ETF), carried verbatim;
   the close pathway pairs this with `EarlyStatus` for forensics.
+- `PeerAbortedAlive` -- the initiator replied `"false"` to the
+  acceptor's `"alive"` status in the up_pending simultaneous-
+  connect path. The initiator explicitly declined to continue;
+  the connection aborts cleanly. Reference: `dist_util.erl`
+  `do_alive/1` ~388 (`false -> ?shutdown(Node)`).
+- `BadAliveReply { got: Vec<u8> }` -- the acceptor received an
+  unexpected body in the `recv_status_reply` frame during the
+  up_pending exchange. Only `"true"` and `"false"` are valid per
+  OTP's `recv_status_reply` (`dist_util.erl` ~1092-1110). `got`
+  carries the raw bytes (after the `'s'` tag) for diagnostics.
 
 (There is no `RejectedCapability` variant in v0.1: rejectable
 flags per `dist.h`'s `DFLAG_DIST_REJECTABLE` are masked out via

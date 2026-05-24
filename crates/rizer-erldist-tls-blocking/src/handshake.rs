@@ -305,7 +305,10 @@ fn run_initiator_dist_handshake(
                 | HandshakeEvent::DynamicNameAssigned { .. }
                 | HandshakeEvent::EarlyStatus { .. }
                 | HandshakeEvent::ChallengeReplyMismatch { .. }
-                | HandshakeEvent::FlagNegotiationFailed { .. } => {}
+                | HandshakeEvent::FlagNegotiationFailed { .. }
+                // AcceptorUpPending: only emitted on the acceptor path; not
+                // expected in the initiator loop.
+                | HandshakeEvent::AcceptorUpPending { .. } => {}
             }
         }
     };
@@ -581,7 +584,10 @@ fn run_acceptor_dist_handshake(
                 | HandshakeEvent::DynamicNameAssigned { .. }
                 | HandshakeEvent::EarlyStatus { .. }
                 | HandshakeEvent::ChallengeReplyMismatch { .. }
-                | HandshakeEvent::FlagNegotiationFailed { .. } => {}
+                | HandshakeEvent::FlagNegotiationFailed { .. }
+                // AcceptorUpPending: only emitted on the acceptor path; not
+                // expected in the initiator loop.
+                | HandshakeEvent::AcceptorUpPending { .. } => {}
             }
         }
     };

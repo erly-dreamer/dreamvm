@@ -169,6 +169,25 @@ pub enum DistBlockingError {
         /// The maximum the state machine accepts.
         max: usize,
     },
+
+    /// The initiator replied `"false"` to the acceptor's `"alive"` status
+    /// in the up_pending simultaneous-connect path.
+    ///
+    /// The initiator explicitly declined to continue with the new connection
+    /// while the old one is still alive. This is a clean rejection, not a
+    /// protocol error.
+    ///
+    /// Surface of `DistError::PeerAbortedAlive` at the blocking adapter boundary.
+    PeerAbortedAlive,
+
+    /// The acceptor received an unexpected body in the up_pending
+    /// `recv_status_reply` frame.
+    ///
+    /// Surface of `DistError::BadAliveReply` at the blocking adapter boundary.
+    BadAliveReply {
+        /// The raw bytes received (after the `'s'` tag was stripped).
+        got: Vec<u8>,
+    },
 }
 
 impl fmt::Display for DistBlockingError {
@@ -271,6 +290,21 @@ impl fmt::Display for DistBlockingError {
                     f,
                     "handshake frame declared length {len} bytes; \
                      exceeds correctness-bound cap of {max} bytes"
+                )
+            }
+            Self::PeerAbortedAlive => {
+                write!(
+                    f,
+                    "initiator replied 'false' to acceptor's 'alive' status \
+                     (up_pending path aborted by initiator)"
+                )
+            }
+            Self::BadAliveReply { got } => {
+                write!(
+                    f,
+                    "unexpected reply to 'alive' status in up_pending path: \
+                     expected 'true' or 'false', got {:?}",
+                    got
                 )
             }
         }

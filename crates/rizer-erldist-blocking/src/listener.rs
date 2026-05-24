@@ -193,6 +193,20 @@ impl DistListener {
             AcceptDecision::AllowSimultaneous => {
                 self.run_manual_acceptor_handshake(stream, &frame_body, b"ok_simultaneous")
             }
+            AcceptDecision::UpPending => {
+                // Simultaneous-connect up_pending path: reconstitute the full
+                // frame and route through run_up_pending_acceptor_handshake_inner.
+                let mut full_frame = Vec::with_capacity(2 + frame_len);
+                full_frame.extend_from_slice(&len_buf);
+                full_frame.extend_from_slice(&frame_body);
+                crate::handshake::run_up_pending_acceptor_handshake_inner(
+                    stream,
+                    &self.local,
+                    &self.cookie,
+                    &self.options,
+                    &full_frame,
+                )
+            }
             AcceptDecision::Refuse => {
                 let status_frame = encode_status_frame(b"nok");
                 stream.write_all(&status_frame).ok();
@@ -282,6 +296,7 @@ impl DistListener {
                     HandshakeEvent::EarlyStatus { .. } => {}
                     HandshakeEvent::ChallengeReplyMismatch { .. } => {}
                     HandshakeEvent::FlagNegotiationFailed { .. } => {}
+                    HandshakeEvent::AcceptorUpPending { .. } => {}
                 }
             }
         };

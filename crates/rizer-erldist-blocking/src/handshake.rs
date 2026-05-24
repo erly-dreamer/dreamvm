@@ -5,7 +5,7 @@ use std::time::Instant;
 use rizer_epmd_blocking::{AddressFamily, PortResponse};
 use rizer_erldist::{
     CloseReason, Connection, DFlags, DistError, Framing, Handshake, HandshakeEvent,
-    HandshakeIdentity, PeerInfo, expand_mandatory_25_flag, gen_challenge,
+    HandshakeIdentity, HandshakeState, PeerInfo, expand_mandatory_25_flag, gen_challenge,
 };
 use rizer_symbols::NodeName;
 
@@ -118,9 +118,9 @@ pub fn connect_at(
 /// Map a `CloseReason` from a handshake `Closed` event to a `DistBlockingError`.
 ///
 /// The typed `DistError` variants for handshake-status rejections (`PeerStatusNok`,
-/// `PeerStatusNotAllowed`, `ConnectionAliveDeclined`) surface explicit blocking
-/// variants so callers can match them without digging through `CloseReason`.
-/// All other close reasons forward as `ClosedDuringHandshake`.
+/// `PeerStatusNotAllowed`, `ConnectionAliveDeclined`, `PeerAbortedAlive`) surface
+/// explicit blocking variants so callers can match them without digging through
+/// `CloseReason`. All other close reasons forward as `ClosedDuringHandshake`.
 fn map_close_reason(reason: CloseReason) -> DistBlockingError {
     if let CloseReason::ProtocolError(err) = &reason {
         match err.as_ref() {
@@ -134,6 +134,10 @@ fn map_close_reason(reason: CloseReason) -> DistBlockingError {
                     len: *len,
                     max: *max,
                 };
+            }
+            DistError::PeerAbortedAlive => return DistBlockingError::PeerAbortedAlive,
+            DistError::BadAliveReply { got } => {
+                return DistBlockingError::BadAliveReply { got: got.clone() };
             }
             _ => {}
         }
@@ -266,6 +270,9 @@ fn run_handshake(
                 HandshakeEvent::ChallengeReplyMismatch { .. } => {}
                 // FlagNegotiationFailed: extra diagnostics; MissingMandatoryFlag follows.
                 HandshakeEvent::FlagNegotiationFailed { .. } => {}
+                // AcceptorUpPending: only emitted on the acceptor path; not
+                // expected in the initiator loop.
+                HandshakeEvent::AcceptorUpPending { .. } => {}
             }
         }
     };
@@ -403,6 +410,15 @@ pub(crate) fn run_acceptor_handshake_inner(
             &frame_body,
             b"ok_simultaneous",
         ),
+        AcceptDecision::UpPending => {
+            // Reconstruct the full framed send_name so the state machine can
+            // parse the peer's flags and name, then route through the
+            // up_pending path via mark_up_pending().
+            let mut full_frame = Vec::with_capacity(2 + frame_len);
+            full_frame.extend_from_slice(&len_buf);
+            full_frame.extend_from_slice(&frame_body);
+            run_up_pending_acceptor_handshake_inner(stream, local, cookie, options, &full_frame)
+        }
         AcceptDecision::Refuse => {
             let status_frame = encode_status_frame(b"nok");
             stream.write_all(&status_frame).ok();
@@ -520,6 +536,8 @@ pub(crate) fn run_acceptor_state_machine_inner(
                 HandshakeEvent::EarlyStatus { .. } => {}
                 HandshakeEvent::ChallengeReplyMismatch { .. } => {}
                 HandshakeEvent::FlagNegotiationFailed { .. } => {}
+                // AcceptorUpPending: not expected on the normal acceptor path.
+                HandshakeEvent::AcceptorUpPending { .. } => {}
             }
         }
     };
@@ -551,6 +569,205 @@ pub(crate) fn run_acceptor_state_machine_inner(
     // BadFrame events from remainder bytes are routed through the same close path
     // as the steady-state poll loop (driver.rs) so closed_signaled is set and
     // DistEvent::Closed is emitted rather than the connection lingering.
+    if !remainder.is_empty()
+        && let Some(conn) = dist_conn.state.connection.as_mut()
+    {
+        for event in conn.feed_bytes(&remainder) {
+            if let rizer_erldist::DistEvent::BadFrame { source } = event {
+                dist_conn.state.closed_signaled = true;
+                dist_conn
+                    .state
+                    .push_lifecycle(crate::events::DistConnectionEvent::Closed);
+                dist_conn
+                    .state
+                    .event_queue
+                    .push_back(rizer_erldist::DistEvent::Closed {
+                        reason: rizer_erldist::NodeDownReason::ConnectionClosed,
+                    });
+                return Err(DistBlockingError::DecodeAfterHandshake { source });
+            }
+            dist_conn.state.event_queue.push_back(event);
+        }
+    }
+
+    Ok(dist_conn)
+}
+
+/// Acceptor handshake for the up_pending simultaneous-connect path.
+///
+/// Called when the consumer's accept predicate returns
+/// [`AcceptDecision::UpPending`]. Feeds the already-read `send_name` bytes
+/// into an acceptor state machine that has been pre-configured to take the
+/// `up_pending` branch via [`Handshake::mark_up_pending`]:
+///
+/// 1. The state machine parses `recv_name` and emits
+///    `WriteBytes("salive")` instead of the normal `WriteBytes("ok") +
+///    WriteBytes(challenge)`.
+/// 2. The adapter writes `"alive"` and then reads the initiator's reply.
+/// 3. On `"strue"` the state machine emits `WriteBytes(challenge)` and the
+///    handshake continues normally.
+/// 4. On `"sfalse"` the state machine transitions to
+///    `Failed(PeerAbortedAlive)`; the adapter maps this to
+///    [`crate::DistBlockingError::PeerAbortedAlive`].
+///
+/// Reference: `dist_util.erl` `do_alive/1` ~385-388 and
+/// `recv_status_reply/1` ~1092-1110.
+pub(crate) fn run_up_pending_acceptor_handshake_inner(
+    stream: TcpStream,
+    local: &HandshakeIdentity,
+    cookie: &str,
+    options: &AcceptOptions,
+    initial_bytes: &[u8],
+) -> Result<DistConnection, DistBlockingError> {
+    // Reuse the normal acceptor state machine path, but mark the handshake
+    // as up_pending so handle_recv_name takes the alive branch.
+    let mut handshake = Handshake::accept(local.clone(), cookie, Framing::Packet2);
+    handshake.mark_up_pending();
+    run_up_pending_state_machine_inner(stream, local, options, initial_bytes, handshake)
+}
+
+/// Drive the up_pending-marked acceptor state machine over the given stream.
+///
+/// Feeds `initial_bytes` (the pre-read `send_name` frame) first, then enters
+/// the read loop. The `AwaitingAliveReply` state is handled transparently by
+/// the sans-io state machine; the adapter loop only needs to write bytes and
+/// handle `HandshakeComplete` / error events as usual.
+fn run_up_pending_state_machine_inner(
+    mut stream: TcpStream,
+    local: &HandshakeIdentity,
+    options: &AcceptOptions,
+    initial_bytes: &[u8],
+    mut handshake: Handshake,
+) -> Result<DistConnection, DistBlockingError> {
+    // Write timeout already set by the caller (run_acceptor_handshake_inner).
+    // Write any output from the initial send_name frame (i.e. "salive").
+    let events = handshake.feed_bytes(initial_bytes);
+    for event in events {
+        match event {
+            HandshakeEvent::WriteBytes(bytes) => {
+                stream.write_all(&bytes).map_err(|e| {
+                    if is_timeout_error(&e) {
+                        DistBlockingError::Timeout {
+                            stage: TimeoutStage::AcceptHandshakeWrite,
+                        }
+                    } else {
+                        DistBlockingError::Write { source: e }
+                    }
+                })?;
+            }
+            HandshakeEvent::Closed { reason } => {
+                return Err(map_close_reason(reason));
+            }
+            HandshakeEvent::AuthFailed { stage } => {
+                return Err(DistBlockingError::AuthFailed { stage });
+            }
+            HandshakeEvent::MissingMandatoryFlag { flag } => {
+                return Err(DistBlockingError::MissingMandatoryFlag { flag });
+            }
+            HandshakeEvent::UnsupportedVersion { peer_supports } => {
+                return Err(DistBlockingError::PeerVersionTooOld { peer_supports });
+            }
+            // AcceptorUpPending: informational; bytes are already being written above.
+            HandshakeEvent::AcceptorUpPending { .. } => {}
+            _ => {}
+        }
+    }
+
+    // Check whether the state machine transitioned to AwaitingAliveReply
+    // (expected after send_name in up_pending mode) or failed early.
+    if matches!(handshake.state(), HandshakeState::Failed(_)) {
+        // Already failed (e.g. missing mandatory flags); map_close_reason will
+        // have been called via the Closed event above.
+        return Err(DistBlockingError::ClosedDuringHandshake {
+            reason: CloseReason::ProtocolError(Box::new(DistError::PeerStatusNotAllowed)),
+        });
+    }
+
+    // Continue the read loop. The state machine handles the alive reply
+    // automatically in AwaitingAliveReply and then transitions to
+    // AwaitingChallengeReply after emitting WriteBytes(challenge).
+    let mut read_buf = vec![0u8; 4096];
+    let (peer_info, negotiated_flags) = 'hs: loop {
+        let n = match stream.read(&mut read_buf) {
+            Ok(0) => {
+                return Err(DistBlockingError::ClosedDuringHandshake {
+                    reason: rizer_erldist::CloseReason::Eof,
+                });
+            }
+            Ok(n) => n,
+            Err(e) if is_timeout_error(&e) => {
+                return Err(DistBlockingError::Timeout {
+                    stage: TimeoutStage::AcceptHandshakeRead,
+                });
+            }
+            Err(source) => return Err(DistBlockingError::Read { source }),
+        };
+
+        let events = handshake.feed_bytes(&read_buf[..n]);
+        for event in events {
+            match event {
+                HandshakeEvent::WriteBytes(bytes) => {
+                    stream.write_all(&bytes).map_err(|e| {
+                        if is_timeout_error(&e) {
+                            DistBlockingError::Timeout {
+                                stage: TimeoutStage::AcceptHandshakeWrite,
+                            }
+                        } else {
+                            DistBlockingError::Write { source: e }
+                        }
+                    })?;
+                }
+                HandshakeEvent::HandshakeComplete {
+                    peer,
+                    negotiated_flags,
+                } => {
+                    break 'hs (peer, negotiated_flags);
+                }
+                HandshakeEvent::AuthFailed { stage } => {
+                    return Err(DistBlockingError::AuthFailed { stage });
+                }
+                HandshakeEvent::UnsupportedVersion { peer_supports } => {
+                    return Err(DistBlockingError::PeerVersionTooOld { peer_supports });
+                }
+                HandshakeEvent::MissingMandatoryFlag { flag } => {
+                    return Err(DistBlockingError::MissingMandatoryFlag { flag });
+                }
+                HandshakeEvent::Closed { reason } => {
+                    return Err(map_close_reason(reason));
+                }
+                HandshakeEvent::AcceptorUpPending { .. } => {}
+                HandshakeEvent::StatusAlive { .. } => {}
+                HandshakeEvent::DynamicNameAssigned { .. } => {}
+                HandshakeEvent::EarlyStatus { .. } => {}
+                HandshakeEvent::ChallengeReplyMismatch { .. } => {}
+                HandshakeEvent::FlagNegotiationFailed { .. } => {}
+            }
+        }
+    };
+
+    let (connection, remainder) = handshake.into_connection_with_remainder().expect(
+        "Handshake::into_connection_with_remainder invariant: HandshakeComplete was observed",
+    );
+
+    stream
+        .set_read_timeout(Some(options.tick.poll_interval))
+        .map_err(|source| DistBlockingError::Read { source })?;
+    stream
+        .set_write_timeout(Some(options.tick.poll_interval))
+        .map_err(|source| DistBlockingError::Write { source })?;
+
+    let now = options.tick.clock_now();
+    let mut dist_conn = build_dist_connection(
+        stream,
+        connection,
+        peer_info,
+        negotiated_flags,
+        options.tick.clone(),
+        now,
+        local.node_name.clone(),
+        local.creation(),
+    );
+
     if !remainder.is_empty()
         && let Some(conn) = dist_conn.state.connection.as_mut()
     {

@@ -227,6 +227,29 @@ pub enum DistError {
         /// The maximum the state machine accepts.
         max: usize,
     },
+
+    /// The initiator replied `"false"` to the acceptor's `"alive"` status
+    /// in the simultaneous-connect / up_pending path.
+    ///
+    /// During a simultaneous-connect where the acceptor side enters the
+    /// `up_pending` state, the acceptor sends `send_status("alive")` to
+    /// ask whether the initiator wants to continue. When the initiator
+    /// replies `"false"`, the connection is aborted by the initiator's
+    /// choice.
+    ///
+    /// Reference: `dist_util.erl` `do_alive/1` and `recv_status_reply/1`
+    /// ~line 385-388.
+    PeerAbortedAlive,
+
+    /// The acceptor received an unexpected body in the `recv_status_reply`
+    /// frame during the up_pending exchange.
+    ///
+    /// The only valid replies are `"true"` and `"false"` per OTP's
+    /// `recv_status_reply` (`dist_util.erl` ~1092-1110).
+    BadAliveReply {
+        /// The raw status bytes received (after the `'s'` tag was stripped).
+        got: Vec<u8>,
+    },
 }
 
 /// Which Erlang identity type was expected at a control-tuple position.
@@ -368,6 +391,21 @@ impl fmt::Display for DistError {
                     f,
                     "handshake frame declared length {len} bytes; \
                      exceeds correctness-bound cap of {max} bytes"
+                )
+            }
+            Self::PeerAbortedAlive => {
+                write!(
+                    f,
+                    "initiator replied 'false' to acceptor's 'alive' status \
+                     (up_pending simultaneous-connect path aborted by initiator)"
+                )
+            }
+            Self::BadAliveReply { got } => {
+                write!(
+                    f,
+                    "unexpected reply to 'alive' status in up_pending path: \
+                     expected 'true' or 'false', got {:?}",
+                    got
                 )
             }
         }

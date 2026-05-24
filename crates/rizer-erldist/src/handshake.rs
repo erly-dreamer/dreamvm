@@ -208,6 +208,17 @@ pub enum HandshakeState {
     /// Sent `send_status` + `send_challenge`; awaiting
     /// `recv_challenge_reply` from the initiator.
     AwaitingChallengeReply,
+    /// Sent `send_status("alive")` to the initiator in the up_pending
+    /// simultaneous-connect path; awaiting `recv_status_reply`.
+    ///
+    /// Entered after the acceptor's consumer calls
+    /// [`Handshake::resolve_up_pending`]. The acceptor has sent `"alive"` on
+    /// the wire and is waiting for the initiator to reply `"true"` (proceed
+    /// with `send_challenge`) or `"false"` (abort with `PeerAbortedAlive`).
+    ///
+    /// Reference: `dist_util.erl` `do_alive/1` ~line 385-388 and
+    /// `recv_status_reply/1` ~line 1092.
+    AwaitingAliveReply,
 
     // ---- Terminal states ----
     /// The handshake completed successfully.
@@ -222,9 +233,16 @@ impl HandshakeState {
     }
 
     /// Returns `true` if the state machine is paused awaiting a consumer
-    /// decision via [`Handshake::resolve_alive`].
+    /// decision via [`Handshake::resolve_alive`] or
+    /// [`Handshake::resolve_up_pending`].
     fn is_paused(&self) -> bool {
         matches!(self, Self::AwaitingAliveDecision)
+    }
+
+    /// Returns `true` if the state machine is in [`HandshakeState::AwaitingAliveReply`]
+    /// and must process the initiator's `recv_status_reply` frame.
+    fn is_awaiting_alive_reply(&self) -> bool {
+        matches!(self, Self::AwaitingAliveReply)
     }
 }
 
@@ -311,6 +329,28 @@ pub enum HandshakeEvent {
         peer: NodeName,
     },
 
+    /// The acceptor determined a simultaneous-connect up_pending condition
+    /// and is waiting for the consumer to decide whether to enter the
+    /// up_pending path via [`Handshake::resolve_up_pending`].
+    ///
+    /// The state machine transitions to a paused state
+    /// ([`HandshakeState::AwaitingAliveDecision`] on the acceptor side).
+    /// The adapter must call [`Handshake::resolve_up_pending`]:
+    ///
+    /// - `resolve_up_pending(true)` -- enter the up_pending path; emits
+    ///   `WriteBytes("salive")` and transitions to
+    ///   [`HandshakeState::AwaitingAliveReply`].
+    /// - `resolve_up_pending(false)` -- send `"nok"` and fail with
+    ///   `PeerStatusNok`.
+    ///
+    /// Reference: `dist_util.erl` `mark_pending/1` ~line 326-368,
+    /// `up_pending` branch, and `do_alive/1` ~line 385-388.
+    AcceptorUpPending {
+        /// The connecting node's identity (peer name, creation, flags) as
+        /// parsed from `send_name`.
+        peer: PeerInfo,
+    },
+
     /// The peer closed the connection mid-handshake.
     Closed {
         /// The reason the connection closed.
@@ -370,6 +410,28 @@ pub enum HandshakeEvent {
 /// [`Framing::Packet2`]; TLS dist uses [`Framing::Packet4`]. The
 /// framing is consumed inside `feed_bytes` and applied to every
 /// outgoing `WriteBytes` event.
+///
+/// ## Simultaneous-connect (up_pending) acceptor path
+///
+/// When an existing connection from the peer is still alive and a new
+/// connection arrives simultaneously, OTP's `dist_util` enters the
+/// `up_pending` branch: the acceptor sends `send_status("alive")` to ask
+/// the initiator whether to proceed, then waits for a `"true"`/`"false"`
+/// reply before continuing with `send_challenge`.
+///
+/// To enable this path, call [`Handshake::mark_up_pending`] **before** any
+/// bytes are fed via [`Handshake::feed_bytes`]. When the acceptor processes
+/// `recv_name` in this mode it emits `WriteBytes("salive")` instead of
+/// `WriteBytes("ok") + WriteBytes(challenge)` and transitions to
+/// [`HandshakeState::AwaitingAliveReply`]. The state machine then processes
+/// the initiator's reply frame automatically:
+///
+/// - `"strue"` -> emit `WriteBytes(challenge)` and continue normally.
+/// - `"sfalse"` -> fail with [`DistError::PeerAbortedAlive`].
+/// - Anything else -> fail with [`DistError::BadAliveReply`].
+///
+/// Reference: `dist_util.erl` `mark_pending/1` ~326-368, `do_alive/1`
+/// ~385-388, and `recv_status_reply/1` ~1092-1110.
 #[derive(Debug)]
 pub struct Handshake {
     /// Initiator or acceptor. Stored for inspection / debugging; the state
@@ -398,6 +460,12 @@ pub struct Handshake {
     framing: Framing,
     /// Partial-frame accumulator. `feed_bytes` buffers incomplete frames here.
     buffer: Vec<u8>,
+    /// When `true`, the acceptor's `handle_recv_name` sends `"alive"` instead
+    /// of `"ok"` + challenge and transitions to `AwaitingAliveReply`.
+    ///
+    /// Set via [`Handshake::mark_up_pending`] before feeding any bytes.
+    /// Has no effect on the initiator path.
+    up_pending: bool,
 }
 
 impl Handshake {
@@ -467,6 +535,31 @@ impl Handshake {
         loop {
             if self.state.is_terminal() || self.state.is_paused() {
                 break;
+            }
+            // AwaitingAliveReply: the acceptor has sent "alive" and is waiting
+            // for the initiator's reply frame. Process it inline (not paused;
+            // the reply arrives as a normal framed packet).
+            if self.state.is_awaiting_alive_reply() {
+                let prefix = self.framing.prefix_len();
+                let frame_len = match self.framing.decode_len(&self.buffer) {
+                    Some(n) => n,
+                    None => break,
+                };
+                if frame_len > MAX_HANDSHAKE_FRAME_LEN {
+                    events.extend(self.fail_closed(|| DistError::HandshakeFrameTooLarge {
+                        len: frame_len,
+                        max: MAX_HANDSHAKE_FRAME_LEN,
+                    }));
+                    break;
+                }
+                if self.buffer.len() < prefix + frame_len {
+                    break;
+                }
+                let body: Vec<u8> = self.buffer[prefix..prefix + frame_len].to_vec();
+                self.buffer.drain(..prefix + frame_len);
+                let new_events = self.handle_alive_reply(&body);
+                events.extend(new_events);
+                continue;
             }
             let prefix = self.framing.prefix_len();
             // Need at least `prefix` bytes for the length header.
@@ -600,6 +693,32 @@ impl Handshake {
         }
     }
 
+    /// Signal that this acceptor handshake should enter the up_pending
+    /// simultaneous-connect path.
+    ///
+    /// Must be called **before** any bytes are fed via [`Handshake::feed_bytes`].
+    /// Calling it after bytes have been fed (i.e. the state is no longer
+    /// [`HandshakeState::AwaitingName`]) is a no-op.
+    ///
+    /// When `mark_up_pending` has been called, the next `recv_name` frame will
+    /// cause the state machine to:
+    ///
+    /// 1. Emit `WriteBytes("salive")` (the `"alive"` status telling the
+    ///    initiator it must reply before the handshake continues).
+    /// 2. Transition to [`HandshakeState::AwaitingAliveReply`].
+    /// 3. Parse the initiator's reply frame automatically:
+    ///    - `"strue"` -> emit `WriteBytes(challenge)` and continue normally.
+    ///    - `"sfalse"` -> fail with [`DistError::PeerAbortedAlive`].
+    ///    - Anything else -> fail with [`DistError::BadAliveReply`].
+    ///
+    /// Reference: `dist_util.erl` `mark_pending/1` `up_pending` branch ~326
+    /// and `do_alive/1` ~385-388.
+    pub fn mark_up_pending(&mut self) {
+        if matches!(self.state, HandshakeState::AwaitingName) {
+            self.up_pending = true;
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Internal helpers
     // -------------------------------------------------------------------------
@@ -645,6 +764,7 @@ impl Handshake {
             challenge_sent: Some(challenge),
             framing,
             buffer: Vec::new(),
+            up_pending: false,
         };
         (hs, send_name_bytes)
     }
@@ -667,6 +787,7 @@ impl Handshake {
             challenge_sent: Some(challenge),
             framing,
             buffer: Vec::new(),
+            up_pending: false,
         }
     }
 
@@ -738,10 +859,12 @@ impl Handshake {
             HandshakeState::AwaitingName => self.handle_recv_name(tag, body),
             HandshakeState::AwaitingChallengeReply => self.handle_challenge_reply(tag, body),
             HandshakeState::AwaitingAliveDecision
+            | HandshakeState::AwaitingAliveReply
             | HandshakeState::Complete
             | HandshakeState::Failed(_) => {
-                // Paused or terminal; feed_bytes breaks before reaching here.
-                unreachable!("process_frame called on paused or terminal state")
+                // Paused, awaiting-alive-reply (handled inline), or terminal;
+                // feed_bytes breaks before reaching here.
+                unreachable!("process_frame called on paused, alive-reply, or terminal state")
             }
         }
     }
@@ -1110,22 +1233,36 @@ impl Handshake {
         self.peer_flags = Some(peer_flags);
         self.peer_creation = Some(creation);
 
-        // Emit send_status("ok") + send_challenge.
-        let status_bytes = self.framed(&encode_send_status_body(b"ok"));
-        let our_challenge = self
-            .challenge_sent
-            .expect("challenge_sent set in accept_with_challenge");
-        let local_name = self.local.node_name.to_string();
-        let challenge_bytes = self.framed(&encode_send_challenge_body(
-            self.local.dflags.bits(),
-            our_challenge,
-            self.local.creation(),
-            &local_name,
-        ));
-
-        self.state = HandshakeState::AwaitingChallengeReply;
-        events.push(HandshakeEvent::WriteBytes(status_bytes));
-        events.push(HandshakeEvent::WriteBytes(challenge_bytes));
+        if self.up_pending {
+            // Simultaneous-connect / up_pending path (dist_util.erl do_alive/1
+            // ~line 385-388): send "alive" to ask the initiator whether to
+            // proceed, then wait for its reply in AwaitingAliveReply.
+            let alive_bytes = self.framed(&encode_send_status_body(b"alive"));
+            self.state = HandshakeState::AwaitingAliveReply;
+            events.push(HandshakeEvent::WriteBytes(alive_bytes));
+            events.push(HandshakeEvent::AcceptorUpPending {
+                peer: PeerInfo {
+                    name: peer_node,
+                    creation,
+                },
+            });
+        } else {
+            // Normal path: send "ok" + challenge, await challenge_reply.
+            let status_bytes = self.framed(&encode_send_status_body(b"ok"));
+            let our_challenge = self
+                .challenge_sent
+                .expect("challenge_sent set in accept_with_challenge");
+            let local_name = self.local.node_name.to_string();
+            let challenge_bytes = self.framed(&encode_send_challenge_body(
+                self.local.dflags.bits(),
+                our_challenge,
+                self.local.creation(),
+                &local_name,
+            ));
+            self.state = HandshakeState::AwaitingChallengeReply;
+            events.push(HandshakeEvent::WriteBytes(status_bytes));
+            events.push(HandshakeEvent::WriteBytes(challenge_bytes));
+        }
         events
     }
 
@@ -1201,6 +1338,54 @@ impl Handshake {
                 negotiated_flags,
             },
         ]
+    }
+
+    /// Handle the initiator's reply to the acceptor's `"alive"` status in the
+    /// up_pending simultaneous-connect path.
+    ///
+    /// Called from `feed_bytes` when in [`HandshakeState::AwaitingAliveReply`].
+    /// The entire framed body (length prefix already stripped by the caller) is
+    /// `body`.
+    ///
+    /// Wire shape: `[s][ReplyBytes]` where `ReplyBytes` is `"true"` or `"false"`.
+    ///
+    /// Reference: `dist_util.erl` `recv_status_reply/1` ~line 1092-1110.
+    fn handle_alive_reply(&mut self, body: &[u8]) -> Vec<HandshakeEvent> {
+        // The frame body still has the tag byte at index 0.
+        if body.is_empty() || body[0] != TAG_STATUS {
+            let got = body.to_vec();
+            return self.fail_closed(|| DistError::BadAliveReply { got: got.clone() });
+        }
+        let reply = &body[1..]; // strip 's' tag
+
+        match reply {
+            b"true" => {
+                // Initiator accepted: continue with send_challenge.
+                // Reference: dist_util.erl do_alive/1 ~388: `true -> true`
+                // -> handshake resumes from send_challenge.
+                let our_challenge = self
+                    .challenge_sent
+                    .expect("challenge_sent set in accept_with_challenge");
+                let local_name = self.local.node_name.to_string();
+                let challenge_bytes = self.framed(&encode_send_challenge_body(
+                    self.local.dflags.bits(),
+                    our_challenge,
+                    self.local.creation(),
+                    &local_name,
+                ));
+                self.state = HandshakeState::AwaitingChallengeReply;
+                vec![HandshakeEvent::WriteBytes(challenge_bytes)]
+            }
+            b"false" => {
+                // Initiator declined: abort.
+                // Reference: dist_util.erl do_alive/1 ~388: `false -> ?shutdown(Node)`.
+                self.fail_closed(|| DistError::PeerAbortedAlive)
+            }
+            other => {
+                let got = other.to_vec();
+                self.fail_closed(|| DistError::BadAliveReply { got: got.clone() })
+            }
+        }
     }
 }
 
@@ -1471,6 +1656,24 @@ impl Handshake {
         challenge: u32,
     ) -> Handshake {
         Self::accept_with_challenge(local, cookie, challenge, Framing::Packet2)
+    }
+
+    /// Acceptor constructor with an explicit challenge value and explicit framing.
+    ///
+    /// Bypasses the random `gen_challenge()` call, making tests deterministic.
+    /// Not intended for production use; marked `#[doc(hidden)]` to signal
+    /// test-only intent.
+    ///
+    /// Use this variant when testing with non-default framing (e.g.
+    /// [`Framing::Packet4`] for TLS dist).
+    #[doc(hidden)]
+    pub fn accept_with_challenge_and_framing(
+        local: HandshakeIdentity,
+        cookie: &str,
+        challenge: u32,
+        framing: Framing,
+    ) -> Handshake {
+        Self::accept_with_challenge(local, cookie, challenge, framing)
     }
 
     /// Returns the current state.
