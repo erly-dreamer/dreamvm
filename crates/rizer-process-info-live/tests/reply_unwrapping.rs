@@ -87,3 +87,42 @@ fn node_down_error_displays_call_name() {
         "NodeDown should display the call name: {msg}"
     );
 }
+
+/// A `{badrpc, Reason}` reply surfaces as `ProcessInfoLiveError::BadRpc`.
+#[test]
+fn from_process_info_error_lifts_bad_rpc() {
+    use rizer_otp_harness::mock::atom_term;
+    use rizer_process_info::ProcessInfoError;
+    let reason = Box::new(atom_term("nodedown"));
+    let codec_err = ProcessInfoError::BadRpc {
+        call: "erlang:process_info",
+        reason: reason.clone(),
+    };
+    let live_err: ProcessInfoLiveError = codec_err.into();
+    assert!(
+        matches!(
+            live_err,
+            ProcessInfoLiveError::BadRpc {
+                call: "erlang:process_info",
+                ..
+            }
+        ),
+        "expected BadRpc, got {live_err:?}"
+    );
+}
+
+/// A non-badrpc codec error does not surface as `BadRpc`.
+#[test]
+fn from_process_info_error_non_badrpc_goes_to_unexpected_reply() {
+    use rizer_otp_harness::mock::atom_term;
+    use rizer_process_info::ProcessInfoError;
+    let codec_err = ProcessInfoError::UnexpectedReply {
+        call: "erlang:process_info",
+        term: Box::new(atom_term("weird")),
+    };
+    let live_err: ProcessInfoLiveError = codec_err.into();
+    assert!(
+        matches!(live_err, ProcessInfoLiveError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {live_err:?}"
+    );
+}

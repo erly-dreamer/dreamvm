@@ -32,9 +32,21 @@ pub enum ProcessInfoLiveError {
     #[error("control-plane adapter failed: {0}")]
     Adapter(#[source] Box<dyn StdError + Send + Sync>),
 
-    /// RPC reply was an unexpected shape (e.g. `{badrpc, {EXIT, _}}` from a
-    /// `badarg` on an unknown item, or a top-level shape that is neither
-    /// `undefined` nor a list).
+    /// The remote node wrapped the reply in a `{badrpc, Reason}` envelope.
+    ///
+    /// Lifted from `rizer_process_info::ProcessInfoError::BadRpc`; see that
+    /// type for the full OTP source reference.
+    #[error("remote RPC error in {call}: {{badrpc, {reason:?}}}")]
+    BadRpc {
+        /// The remote call that returned the badrpc envelope.
+        call: &'static str,
+        /// The reason term from `{badrpc, Reason}`. Boxed so this variant
+        /// stays the same size as the others.
+        reason: Box<Term>,
+    },
+
+    /// RPC reply was an unexpected shape (a top-level shape that is neither
+    /// `undefined` nor a list, or a non-pid in the `processes/0` reply).
     #[error("unexpected reply to {call}: {term:?}")]
     UnexpectedReply {
         /// The remote call whose reply was malformed.
@@ -79,6 +91,7 @@ pub enum ProcessInfoLiveError {
 impl From<ProcessInfoError> for ProcessInfoLiveError {
     fn from(e: ProcessInfoError) -> Self {
         match e {
+            ProcessInfoError::BadRpc { call, reason } => Self::BadRpc { call, reason },
             ProcessInfoError::UnexpectedReply { call, term } => {
                 Self::UnexpectedReply { call, term }
             }

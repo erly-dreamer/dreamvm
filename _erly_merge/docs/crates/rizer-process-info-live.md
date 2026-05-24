@@ -32,10 +32,11 @@ owns the connection-driving wrapper:
 - Three typed methods (`info`, `info_items`, `list_processes`)
   each calling the sans-io sibling's encoder, driving the RPC
   round trip, and decoding via the sibling's decoder.
-- `ProcessInfoLiveError` -- the live error type, with seven
+- `ProcessInfoLiveError` -- the live error type, with eight
   variants covering both codec-side failures (re-surfaced via
   `From<ProcessInfoError>`) and live-only failures
-  (`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`).
+  (`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`). Includes
+  `BadRpc` lifted from the codec for top-level visibility.
 
 Tool builders that want only the encoders / decoders without
 the I/O stack compose against `rizer-process-info` directly;
@@ -93,7 +94,9 @@ What this crate adds on top of the codec:
 - The `ProcessInfoLive` type and its `connect` constructor.
 - The three live methods (`info`, `info_items`,
   `list_processes`).
-- The four live-only `ProcessInfoLiveError` variants.
+- The four live-only `ProcessInfoLiveError` variants (`Connect`,
+  `Adapter`, `RpcTimeout`, `NodeDown`) plus `BadRpc` lifted from
+  the codec for top-level visibility.
 - `From<ProcessInfoError> for ProcessInfoLiveError` so codec
   errors flatten naturally into the live error.
 
