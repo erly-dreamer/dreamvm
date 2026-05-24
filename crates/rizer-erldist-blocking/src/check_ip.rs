@@ -33,8 +33,18 @@ use std::net::IpAddr;
 /// `PeerIp band Netmask =:= ListenIp band Netmask`.
 ///
 /// If no interface matching `local` is found (e.g. the listener is bound to
-/// `0.0.0.0`), returns `true` to avoid spurious rejections -- the same
-/// permissive behaviour OTP uses when `check_ip` cannot resolve the interface.
+/// `0.0.0.0` / `::` and `local.ip().is_unspecified()` so no iface owns it
+/// verbatim), returns `true` to avoid spurious rejections.
+///
+/// **Divergence from OTP for wildcard binds.** OTP's `get_ifs/1` calls
+/// `inet:getif/1` which returns every interface on the system, and `check_ip/3`
+/// scans the full list, rejecting (`{false, PeerIP}`) when no interface
+/// matches (`inet_tcp_dist.erl:588-589`). This helper instead does a single
+/// `find()` against the configured `local` IP and falls back to permit. For
+/// a listener bound to a concrete IP the two algorithms agree; for a
+/// wildcard bind rizer is strictly more permissive than OTP. Tightening the
+/// wildcard path to scan all interfaces requires reworking the helper
+/// signature and is deferred until a consumer surfaces the gap.
 ///
 /// The `ifaces` parameter enables dependency injection for unit tests.
 /// Production callers use [`check_ip_for_peer`], which queries the real
