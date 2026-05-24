@@ -32,10 +32,12 @@ connection-driving wrapper:
   `whereis_name`), each of which encodes its arguments via the
   sans-io sibling's encoder, drives the RPC round trip, and
   decodes the reply via the sibling's decoder.
-- `GlobalLiveError` -- the live error type, with six variants
+- `GlobalLiveError` -- the live error type, with seven variants
   covering both codec-side failures (re-surfaced via
   `From<GlobalError>`) and live-only failures (`Connect`,
-  `Adapter`, `RpcTimeout`, `NodeDown`).
+  `Adapter`, `RpcTimeout`, `NodeDown`). Includes `BadRpc` lifted
+  from the codec so remote crash envelopes are visible at the top
+  level.
 
 Per ADR 0017, the sans-io codec is `rizer-global`. Tool builders
 that want only the encoders / decoders without the I/O stack
@@ -93,7 +95,9 @@ What this crate adds on top of the codec:
 - The `GlobalLive` type and its `connect` constructor.
 - The two live methods that drive each BIF round trip through
   an `Adapter`.
-- The four live-only `GlobalLiveError` variants.
+- The four live-only `GlobalLiveError` variants (`Connect`,
+  `Adapter`, `RpcTimeout`, `NodeDown`) plus `BadRpc` lifted from
+  the codec for top-level visibility.
 - `From<GlobalError> for GlobalLiveError` so codec errors
   flatten naturally into the live error during `?`
   propagation.

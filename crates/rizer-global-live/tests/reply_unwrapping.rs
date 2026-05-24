@@ -104,10 +104,11 @@ fn whereis_name_with_tuple_name_argument() {
 // Malformed reply paths
 // ---------------------------------------------------------------------------
 
-/// `registered_names` with a non-list reply surfaces as `UnexpectedReply`.
+/// `registered_names` with a non-list, non-badrpc reply surfaces as `UnexpectedReply`.
 #[test]
 fn registered_names_non_list_reply_is_unexpected_reply() {
-    let reply = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
+    // A bare integer is not a list and not a {badrpc, _} envelope.
+    let reply = Term::SmallInteger(42);
     let mut live = build_live(vec![reply]);
     let err = live.registered_names().unwrap_err();
     assert!(
@@ -120,7 +121,8 @@ fn registered_names_non_list_reply_is_unexpected_reply() {
 /// `UnexpectedReply`.
 #[test]
 fn whereis_name_bad_reply_is_unexpected_reply() {
-    let reply = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
+    // A bare integer is not undefined, not a pid, and not a {badrpc, _} envelope.
+    let reply = Term::SmallInteger(99);
     let mut live = build_live(vec![reply]);
     let err = live.whereis_name(atom_term("x")).unwrap_err();
     assert!(

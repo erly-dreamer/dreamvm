@@ -116,7 +116,9 @@ fn drop_does_not_send_any_envelope() {
 /// The next call sends a fresh envelope.
 #[test]
 fn decode_error_connection_remains_usable() {
-    // First reply: a tuple -- triggers UnexpectedReply for registered_names.
+    // First reply: a badrpc envelope -- triggers BadRpc for registered_names.
+    // The test purpose is to confirm the connection stays usable; BadRpc
+    // counts as a decode-path error for that purpose.
     let bad = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
     // Second reply: valid empty name list.
     let good = registered_names_reply();
@@ -124,8 +126,8 @@ fn decode_error_connection_remains_usable() {
 
     let first = live.registered_names();
     assert!(
-        matches!(first, Err(GlobalLiveError::UnexpectedReply { .. })),
-        "first call should fail with UnexpectedReply, got {first:?}"
+        matches!(first, Err(GlobalLiveError::BadRpc { .. })),
+        "first call should fail with BadRpc, got {first:?}"
     );
 
     let second = live.registered_names();
