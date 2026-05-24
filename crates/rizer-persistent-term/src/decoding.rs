@@ -181,12 +181,26 @@ fn is_badarg_exit(term: &Term) -> bool {
 /// `badarg`. From the codec's perspective there is no wire-level distinction
 /// between "present" and "absent" -- the returned term is the caller's chosen
 /// default in the absent case and the stored value in the present case. The
-/// decoder returns the term unconditionally.
+/// decoder returns the term unconditionally, EXCEPT when the remote `rex`
+/// envelope surfaces a `{badrpc, Reason}` (e.g. the remote node went down
+/// mid-call, or some other RPC-layer failure occurred). Without the
+/// badrpc check the envelope would be returned to the consumer AS IF it
+/// were the stored value or default, silently fabricating a typed reply
+/// from an error tuple.
 ///
 /// Reference: `erts/preloaded/src/persistent_term.erl::get/2` spec,
 /// lines 211-216.
-pub fn parse_get_default_reply(term: Term) -> Term {
-    term
+pub fn parse_get_default_reply(
+    term: Term,
+    call: &'static str,
+) -> Result<Term, PersistentTermError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(PersistentTermError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    Ok(term)
 }
 
 // ---------------------------------------------------------------------------

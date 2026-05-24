@@ -244,7 +244,7 @@ fn get_badrpc_exit_undef_surfaces_bad_rpc() {
 #[test]
 fn get_default_returns_term_unconditionally() {
     let value = atom_term("stored_value");
-    let result = parse_get_default_reply(value.clone());
+    let result = parse_get_default_reply(value.clone(), "persistent_term:get/2").unwrap();
     assert_eq!(result, value);
 }
 
@@ -254,15 +254,31 @@ fn get_default_returns_default_term_as_is() {
     // distinguish this from "key present with value == default"; it returns
     // whatever term the BIF returned.
     let default = atom_term("my_default");
-    let result = parse_get_default_reply(default.clone());
+    let result = parse_get_default_reply(default.clone(), "persistent_term:get/2").unwrap();
     assert_eq!(result, default);
 }
 
 #[test]
 fn get_default_returns_map_term() {
     let value = Term::Map(vec![(atom_term("k"), atom_term("v"))]);
-    let result = parse_get_default_reply(value.clone());
+    let result = parse_get_default_reply(value.clone(), "persistent_term:get/2").unwrap();
     assert_eq!(result, value);
+}
+
+#[test]
+fn get_default_badrpc_surfaces_typed_error() {
+    // A {badrpc, Reason} envelope (e.g. remote node down mid-call) must
+    // surface as BadRpc rather than being returned as if it were the
+    // stored value or default. Before the badrpc guard was added, the
+    // envelope leaked through verbatim.
+    let badrpc = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
+    match parse_get_default_reply(badrpc, "persistent_term:get/2") {
+        Err(PersistentTermError::BadRpc { call, reason }) => {
+            assert_eq!(call, "persistent_term:get/2");
+            assert!(matches!(&*reason, Term::Atom(a) if a.as_str() == "nodedown"));
+        }
+        other => panic!("expected BadRpc, got {other:?}"),
+    }
 }
 
 // ===========================================================================

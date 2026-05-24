@@ -148,10 +148,13 @@ proptest! {
     }
 
     /// `get/2` (get_default) round-trip: any leaf Term is returned as-is.
+    /// (Generated terms never include the `{badrpc, _}` envelope, so the
+    /// decoder's typed-error path doesn't fire here; the unit test
+    /// `get_default_badrpc_surfaces_typed_error` covers that branch.)
     #[test]
     fn roundtrip_get_default(value in arb_leaf_term()) {
         let term = value.clone();
-        let decoded = parse_get_default_reply(term);
+        let decoded = parse_get_default_reply(term, "persistent_term:get/2").unwrap();
         prop_assert_eq!(decoded, value);
     }
 

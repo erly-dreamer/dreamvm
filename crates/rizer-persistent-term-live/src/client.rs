@@ -133,7 +133,7 @@ impl<A: Adapter> PersistentTermLive<A> {
         default: Term,
     ) -> Result<Term, PersistentTermLiveError> {
         let reply = self.0.run_rpc(encode_get_default_call(key, default))?;
-        Ok(parse_get_default_reply(reply))
+        Ok(parse_get_default_reply(reply, "persistent_term:get/2")?)
     }
 
     // ----- info/0 -----
