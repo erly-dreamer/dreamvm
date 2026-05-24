@@ -147,8 +147,11 @@ pub enum DFlag {
 
     /// Peer supports the `ALTACT_SIG_SEND` signal family (op 37, OTP 28+).
     ///
-    /// Set in [`DFlags::default`] (it is part of OTP's `DFLAG_DIST_HOPEFULLY`
-    /// / `DFLAG_DIST_DEFAULT`). When negotiated, op 37 decodes to
+    /// Set in [`DFlags::default`]. OTP 28+ includes this in
+    /// `DFLAG_DIST_HOPEFULLY` / `DFLAG_DIST_DEFAULT`; OTP 26-27 defines the
+    /// flag but does not advertise it by default. Setting it in our outgoing
+    /// set is harmless against earlier peers (rejectable flag). When negotiated,
+    /// op 37 decodes to
     /// [`crate::DistMessage::AltactSigSend`] and a modern peer delivers
     /// alias-targeted and priority signals (e.g. `gen_server:call` replies)
     /// via this op rather than `ALIAS_SEND`.
@@ -159,7 +162,10 @@ pub enum DFlag {
     /// Peer supports native records (`DFLAG_NATIVE_RECORDS`, OTP 29+).
     ///
     /// A forward-compat flag; we do not set it in our outgoing flag set
-    /// and do not decode the `RECORD_EXT` tag (`'C'`).
+    /// and do not decode the `RECORD_EXT` tag (`'C'`). OTP 29+ adds this
+    /// to `DFLAG_DIST_HOPEFULLY`; we still leave it cleared in our outgoing
+    /// set so the AND negotiation masks it out (`RECORD_EXT` is out of domain
+    /// per the Cleared/out-of-domain section of the scope doc).
     ///
     /// `dist.h`: `DFLAG_NATIVE_RECORDS = 0x40 << 32` (bit 38)
     NativeRecords,
