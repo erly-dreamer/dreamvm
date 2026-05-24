@@ -660,7 +660,7 @@ fn decode_bool(term: &Term, field: &'static str) -> Result<bool> {
 fn term_to_u32(term: &Term) -> Option<u32> {
     match term {
         Term::SmallInteger(n) => Some(u32::from(*n)),
-        Term::Integer(n) if *n >= 0 => Some(*n as u32),
+        Term::Integer(n) => u32::try_from(*n).ok(),
         _ => None,
     }
 }

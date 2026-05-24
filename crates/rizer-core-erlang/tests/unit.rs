@@ -560,3 +560,35 @@ fn from_term_module_with_attrs() {
     assert_eq!(module.attrs.len(), 1);
     assert_eq!(module.attrs[0].0.as_str(), "vsn");
 }
+
+// ---------------------------------------------------------------------------
+// term_to_u32 out-of-range rejection
+// ---------------------------------------------------------------------------
+
+#[test]
+fn error_bad_shape_arity_negative_integer() {
+    // A c_var carrying {Name, Arity} where Arity is a negative Term::Integer.
+    // Before the fix, `*n as u32` on a negative i32 would silently wrap to a
+    // large nonsense arity.  After the fix, `u32::try_from(*n).ok()` returns
+    // None for any negative value and the parser surfaces BadShape.
+    let c_var = Term::Tuple(vec![
+        atom_term("c_var"),
+        nil(),
+        Term::Tuple(vec![
+            atom_term("bad_fn"),
+            Term::Integer(-1),
+        ]),
+    ]);
+    let term = module_with_body("m", "f", c_var);
+    let err = from_term(&term);
+    assert!(
+        matches!(
+            err,
+            Err(CoreErlangError::BadShape {
+                node: "c_fname",
+                ..
+            })
+        ),
+        "expected BadShape for negative arity; got: {err:?}"
+    );
+}

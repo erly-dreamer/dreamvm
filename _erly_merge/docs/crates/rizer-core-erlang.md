@@ -236,6 +236,10 @@ pub enum VarName {
     /// Numeric variable id (cerl can use small integers as
     /// generated names).
     Integer(i64),
+    /// Compiler-generated numeric variable id outside the i64 range.
+    /// Carries the raw ETF `BigInt` so the value is preserved without
+    /// lossy coercion.
+    BigInt(rizer_etf::BigInt),
 }
 ```
 
