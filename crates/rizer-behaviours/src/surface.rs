@@ -58,9 +58,9 @@ pub(crate) fn extract(behaviour_module: &Module) -> CallbackSurface {
 /// `~/github/erlang/otp/lib/stdlib/src/erl_lint.erl:4278-4285` and `:4301-4303`.
 fn decode_optional_callbacks(value: &Term, out: &mut Vec<FunRef>) {
     let elements = match value {
-        Term::List { elements, .. } => elements,
+        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => elements,
         Term::Nil => return,
-        _ => return, // malformed: not a list; drop wholesale
+        _ => return, // malformed: not a proper list (includes improper lists); drop wholesale
     };
 
     // Atomic decode: short-circuits to None on first bad element; only
@@ -118,6 +118,27 @@ mod tests {
     /// produces an empty optional set, not `[valid, valid]`.
     /// See `~/github/erlang/otp/lib/stdlib/src/erl_lint.erl:4278-4285` and
     /// `:4301-4303`.
+    /// OTP-faithful: `erl_lint:is_fa_list/1` returns `false` for any improper
+    /// tail (i.e., when the list tail is not `[]`). The caller
+    /// `optional_callbacks/3` then discards the whole attribute (`% ignore
+    /// others`) rather than extracting the proper prefix. See
+    /// `~/github/erlang/otp/lib/stdlib/src/erl_lint.erl:4278-4285` and
+    /// `:4301-4303`.
+    #[test]
+    fn decode_optional_callbacks_drops_improper_list_wholesale() {
+        let value = Term::List {
+            elements: vec![valid_funref_tuple("init", 1)],
+            tail: Box::new(Term::Atom(a("end_of_list"))), // improper tail
+        };
+        let mut out: Vec<FunRef> = Vec::new();
+        decode_optional_callbacks(&value, &mut out);
+        assert!(
+            out.is_empty(),
+            "improper list must drop the whole attribute (got {} entries)",
+            out.len()
+        );
+    }
+
     #[test]
     fn decode_optional_callbacks_drops_entire_list_on_malformed_element() {
         let value = Term::List {
