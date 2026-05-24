@@ -614,19 +614,17 @@ fn find_mfa_arity_slash(s: &str) -> Option<usize> {
 ///
 /// Reference: OTP `io_lib.erl` `string_char/4` and `needs_escape/2`.
 fn atom_from_str(lineno: usize, raw: &str) -> Result<Atom, EprofError> {
-    let name = if raw.starts_with('\'') && raw.ends_with('\'') && raw.len() >= 2 {
-        let inner = &raw[1..raw.len() - 1];
-        unescape_atom(inner).map_err(|_| EprofError::InvalidMfa {
-            line: lineno,
-            value: raw.to_string(),
-        })?
-    } else {
-        raw.to_string()
-    };
-    Atom::from_utf8(name.as_bytes()).map_err(|_| EprofError::InvalidMfa {
+    let invalid = || EprofError::InvalidMfa {
         line: lineno,
         value: raw.to_string(),
-    })
+    };
+    if raw.starts_with('\'') && raw.ends_with('\'') && raw.len() >= 2 {
+        let inner = &raw[1..raw.len() - 1];
+        let unescaped = unescape_atom(inner).map_err(|_| invalid())?;
+        Atom::from_utf8(unescaped.as_bytes()).map_err(|_| invalid())
+    } else {
+        Atom::from_utf8(raw.as_bytes()).map_err(|_| invalid())
+    }
 }
 
 /// Decode Erlang backslash escape sequences inside a single-quoted atom body

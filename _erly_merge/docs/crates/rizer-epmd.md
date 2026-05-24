@@ -388,7 +388,7 @@ registration; `accepted()` must be checked.
 
 ## Test strategy
 
-- **Unit tests.** `tests/epmd_unit.rs` (50 tests). Per-message
+- **Unit tests.** `tests/epmd_unit.rs` (57 tests). Per-message
   encode-success and decode-success with hand-constructed
   canonical bytes for every variant in scope: `ALIVE2_REQ` with
   default and custom version fields, `ALIVE2_X_RESP` (modern)
