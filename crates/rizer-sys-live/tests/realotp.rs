@@ -13,12 +13,13 @@
 //!   and `sys_state = Running`. `pdict` / `debug` / `misc` are preserved as
 //!   opaque `Term` and shape-checked only structurally -- their contents are
 //!   not pinned because code_server's pdict may legitimately be empty.
-//! - `get_state(code_server)` returns `UnexpectedReply`: code_server is a
-//!   hand-rolled sys process that does not implement `system_get_state`; OTP
-//!   wraps the exception as `{badrpc, {'EXIT', {unknown_system_msg, get_state}}}`,
-//!   which rizer correctly surfaces as `UnexpectedReply` (mapped from `BadRpc`).
-//!   This is a correctness fix: the pre-sweep decoder silently passed the badrpc
-//!   envelope through as `Ok(state)`, fabricating a state from an error reply.
+//! - `get_state(code_server)` returns `BadRpc`: code_server is a hand-rolled
+//!   sys process that does not implement `system_get_state`; OTP wraps the
+//!   exception as `{badrpc, {'EXIT', {unknown_system_msg, get_state}}}`, which
+//!   rizer correctly surfaces as `SysLiveError::BadRpc` (propagated from
+//!   `SysError::BadRpc`). This is a correctness fix: the pre-sweep decoder
+//!   silently passed the badrpc envelope through as `Ok(state)`, fabricating a
+//!   state from an error reply.
 //! - `log(code_server, Get)` returns `Events(_)` or `Ok`. For a well-behaved
 //!   gen_server `debug_cmd({log, get}, Debug)` returns `{ok, [Events]}` per
 //!   sys.erl line 1042. However, `code_server` is a hand-rolled sys-protocol
@@ -68,8 +69,8 @@ fn connect_to_fixture(fixture: &OtpFixture) -> SysLive {
                 // hand-rolled sys-protocol process that does not implement
                 // system_get_state, so get_state reliably returns
                 // {badrpc, {'EXIT', {unknown_system_msg, get_state}}}. That is
-                // a real error (BadRpc -> UnexpectedReply), not a transient boot
-                // condition -- probing with it would spin for the full budget.
+                // a real error (BadRpc), not a transient boot condition --
+                // probing with it would spin for the full budget.
                 // get_status IS supported by code_server (it is part of the
                 // core sys protocol) and returns a recognisable SysStatus
                 // once the node is ready.
@@ -137,9 +138,10 @@ fn sys_live_against_real_otp() {
     // code_server is a hand-rolled sys-protocol process that does NOT implement
     // system_get_state (added in OTP for gen_server/gen_statem). Calling
     // sys:get_state(code_server) elicits {badrpc, {'EXIT', {unknown_system_msg,
-    // get_state}}} from the remote node, which rizer correctly surfaces as
-    // UnexpectedReply (mapped from BadRpc). This is the right error: the call
-    // was dispatched and the remote process rejected it.
+    // get_state}}} from the remote node. The codec's is_badrpc check fires and
+    // surfaces this as SysLiveError::BadRpc (propagated from SysError::BadRpc).
+    // This is the right error: the remote process rejected the call with a
+    // documented OTP badrpc envelope; it is not a protocol violation.
     //
     // Before the BadRpc detection sweep, parse_get_state_reply silently returned
     // Ok({badrpc, {'EXIT', ...}}) for this reply, fabricating a "state" from an
@@ -150,12 +152,12 @@ fn sys_live_against_real_otp() {
     assert!(
         matches!(
             get_state_result,
-            Err(SysLiveError::UnexpectedReply {
+            Err(SysLiveError::BadRpc {
                 call: "sys:get_state",
                 ..
             })
         ),
-        "code_server does not implement system_get_state; expected UnexpectedReply, \
+        "code_server does not implement system_get_state; expected BadRpc, \
          got {get_state_result:?}"
     );
 

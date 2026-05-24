@@ -30,6 +30,19 @@ pub enum SysLiveError {
     #[error("control-plane adapter failed: {0}")]
     Adapter(#[source] Box<dyn StdError + Send + Sync>),
 
+    /// The remote node wrapped the reply in a `{badrpc, Reason}` envelope.
+    ///
+    /// OTP's `rpc:call/4` wraps remote crashes and nodedown failures in this
+    /// shape (`rpc.erl::execute_call/3` lines 306-323). Propagated from
+    /// `rizer_sys::SysError::BadRpc`.
+    #[error("remote RPC error in {call}: {{badrpc, {reason:?}}}")]
+    BadRpc {
+        /// The remote call that returned the badrpc envelope.
+        call: &'static str,
+        /// The reason term from `{badrpc, Reason}`. Boxed to keep size even.
+        reason: Box<Term>,
+    },
+
     /// RPC reply was an unexpected shape (e.g. not a `{status, ...}` tuple,
     /// or a non-`ok` atom from `log` / `statistics`).
     #[error("unexpected reply to {call}: {term:?}")]
@@ -112,7 +125,7 @@ impl rizer_rpc_live::LiveError for SysLiveError {
 impl From<SysError> for SysLiveError {
     fn from(e: SysError) -> Self {
         match e {
-            SysError::BadRpc { call, reason } => Self::UnexpectedReply { call, term: reason },
+            SysError::BadRpc { call, reason } => Self::BadRpc { call, reason },
             SysError::UnexpectedReply { call, term } => Self::UnexpectedReply { call, term },
             SysError::DecodeStatus { call, got } => Self::DecodeStatus { call, got },
             SysError::DecodeStatistics { call, got } => Self::DecodeStatistics { call, got },
@@ -176,6 +189,21 @@ mod tests {
                 assert_eq!(call, "sys:get_status");
             }
             other => panic!("expected UnexpectedReply, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn from_sys_error_flattens_bad_rpc() {
+        let codec_err = SysError::BadRpc {
+            call: "sys:get_state",
+            reason: Box::new(atom_term("nodedown")),
+        };
+        let live_err: SysLiveError = codec_err.into();
+        match live_err {
+            SysLiveError::BadRpc { call, .. } => {
+                assert_eq!(call, "sys:get_state");
+            }
+            other => panic!("expected BadRpc, got {other:?}"),
         }
     }
 

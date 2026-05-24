@@ -32,10 +32,12 @@ layer 4); this crate owns the connection-driving wrapper:
   `log`, `statistics`), each of which encodes its arguments via
   the sans-io sibling's encoder, drives the RPC round trip, and
   decodes the reply via the sibling's decoder.
-- `SysLiveError` -- the live error type, with nine variants
+- `SysLiveError` -- the live error type, with ten variants
   covering both codec-side failures (re-surfaced via
-  `From<SysError>`) and live-only failures (`Connect`,
-  `Adapter`, `RpcTimeout`, `NodeDown`, `ZeroCreation`).
+  `From<SysError>`: `BadRpc`, `UnexpectedReply`, `DecodeStatus`,
+  `DecodeStatistics`, `MissingStatisticsKey`) and live-only
+  failures (`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`,
+  `ZeroCreation`).
 
 Per ADR 0017, the sans-io codec is `rizer-sys`. Tool builders
 that want only the encoders / decoders without the I/O stack
@@ -239,11 +241,13 @@ the phase-9.5 live family.
   of the phase-9.5 live family. v0.1 keeps the
   connection-owning shape for symmetry.
 - **Error wrapping over flattening.** `SysLiveError` has its
-  own variants (`UnexpectedReply`, `DecodeStatus`,
-  `DecodeStatistics`, `MissingStatisticsKey`, `RpcEncode`)
-  that mirror the codec's `SysError` rather than carrying a
-  `Codec(SysError)` wrapper. `From<SysError>` flattens at the
-  boundary so call sites use `?` naturally.
+  own variants (`BadRpc`, `UnexpectedReply`, `DecodeStatus`,
+  `DecodeStatistics`, `MissingStatisticsKey`) that mirror the
+  codec's `SysError` rather than carrying a `Codec(SysError)`
+  wrapper. `From<SysError>` flattens at the boundary so call
+  sites use `?` naturally. `BadRpc` and `UnexpectedReply` map
+  1:1 from the codec, preserving the signal distinction
+  (transient remote failure vs. protocol violation).
 - **realotp test uses `code_server`, not a custom gen_server.**
   Starting a custom gen_server would require either a callback
   module file or a complex inline eval expression.

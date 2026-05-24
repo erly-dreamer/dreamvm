@@ -161,7 +161,9 @@ fn drop_does_not_send_any_envelope() {
 /// A decode error leaves the connection usable.
 #[test]
 fn decode_error_connection_remains_usable() {
-    // First reply: a tuple -- triggers UnexpectedReply for get_status.
+    // First reply: a badrpc envelope -- triggers BadRpc for get_status.
+    // (A real badrpc arrives when the remote side crashes or the node is
+    // going down; `{badrpc, nodedown}` is the canonical OTP shape.)
     let bad = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
     // Second reply: a valid bare state term for get_state.
     let good = atom_term("idle_state");
@@ -170,8 +172,8 @@ fn decode_error_connection_remains_usable() {
 
     let first = live.get_status(name.clone());
     assert!(
-        matches!(first, Err(SysLiveError::UnexpectedReply { .. })),
-        "first call should fail with UnexpectedReply, got {first:?}"
+        matches!(first, Err(SysLiveError::BadRpc { .. })),
+        "first call should fail with BadRpc, got {first:?}"
     );
 
     let second = live.get_state(name.clone());
