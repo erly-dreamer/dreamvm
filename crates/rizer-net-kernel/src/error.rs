@@ -16,14 +16,30 @@ pub use rizer_etf::TermDescription;
 
 /// Errors returned by the sans-io codec for the `net_kernel` BIF family.
 ///
-/// Covers the failure modes that surface without I/O: decoder-shape
-/// mismatches (`UnexpectedReply`), missing required map keys
-/// (`MissingStateKey`), and unknown enum discriminants (`DecodeState`).
-/// The live-drive-loop failures (Connect, Adapter, RpcTimeout, NodeDown)
-/// live in `rizer_net_kernel_live::NetKernelLiveError`, which wraps this
-/// type.
+/// Covers the failure modes that surface without I/O: the `{badrpc, Reason}`
+/// remote-crash envelope (`BadRpc`), decoder-shape mismatches
+/// (`UnexpectedReply`), missing required map keys (`MissingStateKey`), and
+/// unknown enum discriminants (`DecodeState`). The live-drive-loop failures
+/// (Connect, Adapter, RpcTimeout, NodeDown) live in
+/// `rizer_net_kernel_live::NetKernelLiveError`, which wraps this type.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum NetKernelError {
+    /// The remote node wrapped the reply in a `{badrpc, Reason}` envelope.
+    ///
+    /// OTP's `rpc:call/4` wraps remote crashes and nodedown failures in this
+    /// shape (`rpc.erl::execute_call/3` lines 306-323 and
+    /// `rpcify_exception/1` lines 550-563). The `reason` field preserves the
+    /// full reason term so consumers can distinguish `nodedown` from
+    /// `{'EXIT', system_limit}` and other crash shapes.
+    #[error("remote RPC error in {call}: {{badrpc, {reason:?}}}")]
+    BadRpc {
+        /// The remote call that returned the badrpc envelope.
+        call: &'static str,
+        /// The reason term from `{badrpc, Reason}`. Boxed so this variant
+        /// stays the same size as the others.
+        reason: Box<Term>,
+    },
+
     /// RPC reply was an unexpected shape.
     #[error("unexpected reply to {call}: {term:?}")]
     UnexpectedReply {

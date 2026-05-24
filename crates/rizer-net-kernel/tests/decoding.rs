@@ -97,7 +97,8 @@ fn nodename_integer_reply_is_unexpected_reply() {
 
 #[test]
 fn nodename_tuple_reply_is_unexpected_reply() {
-    let reply = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
+    // A non-badrpc tuple is not a valid reply shape.
+    let reply = Term::Tuple(vec![atom_term("some_tag"), atom_term("value")]);
     let err = parse_nodename_reply(reply, NODENAME).expect_err("should fail");
     assert!(matches!(err, NetKernelError::UnexpectedReply { .. }));
 }
@@ -629,4 +630,123 @@ fn get_state_started_no_with_extra_keys_is_short_circuited() {
         },
         "started=no should short-circuit; extra keys must not affect the result"
     );
+}
+
+// ===========================================================================
+// BadRpc detection -- every parse_*_reply must surface NetKernelError::BadRpc
+// before attempting shape-level decoding.
+//
+// OTP's rpc:call/4 wraps remote crashes and nodedown in {badrpc, Reason}
+// (rpc.erl::execute_call/3 lines 306-323). Without first-check detection,
+// a {badrpc, nodedown} tuple would surface as UnexpectedReply -- typed
+// source discarded.
+// ===========================================================================
+
+/// Build a `{badrpc, Reason}` envelope.
+fn badrpc(reason: Term) -> Term {
+    Term::Tuple(vec![atom_term("badrpc"), reason])
+}
+
+#[test]
+fn nodename_badrpc_nodedown_surfaces_bad_rpc() {
+    let reply = badrpc(atom_term("nodedown"));
+    let err = parse_nodename_reply(reply, NODENAME).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            NetKernelError::BadRpc {
+                call: "net_kernel:nodename",
+                ..
+            }
+        ),
+        "expected BadRpc, got {err:?}"
+    );
+}
+
+#[test]
+fn nodename_badrpc_exit_preserves_reason() {
+    let reason = Term::Tuple(vec![atom_term("EXIT"), atom_term("system_limit")]);
+    let err = parse_nodename_reply(badrpc(reason.clone()), NODENAME).unwrap_err();
+    let NetKernelError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
+}
+
+#[test]
+fn get_state_badrpc_nodedown_surfaces_bad_rpc() {
+    let reply = badrpc(atom_term("nodedown"));
+    let err = parse_get_state_reply(reply, GET_STATE).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            NetKernelError::BadRpc {
+                call: "net_kernel:get_state",
+                ..
+            }
+        ),
+        "expected BadRpc, got {err:?}"
+    );
+}
+
+#[test]
+fn get_state_badrpc_exit_preserves_reason() {
+    let reason = Term::Tuple(vec![atom_term("EXIT"), atom_term("system_limit")]);
+    let err = parse_get_state_reply(badrpc(reason.clone()), GET_STATE).unwrap_err();
+    let NetKernelError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
+}
+
+#[test]
+fn get_net_ticktime_badrpc_nodedown_surfaces_bad_rpc() {
+    let reply = badrpc(atom_term("nodedown"));
+    let err = parse_get_net_ticktime_reply(reply, GET_NET_TICKTIME).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            NetKernelError::BadRpc {
+                call: "net_kernel:get_net_ticktime",
+                ..
+            }
+        ),
+        "expected BadRpc, got {err:?}"
+    );
+}
+
+#[test]
+fn get_net_ticktime_badrpc_exit_preserves_reason() {
+    let reason = Term::Tuple(vec![atom_term("EXIT"), atom_term("system_limit")]);
+    let err = parse_get_net_ticktime_reply(badrpc(reason.clone()), GET_NET_TICKTIME).unwrap_err();
+    let NetKernelError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
+}
+
+#[test]
+fn allowed_badrpc_nodedown_surfaces_bad_rpc() {
+    let reply = badrpc(atom_term("nodedown"));
+    let err = parse_allowed_reply(reply, ALLOWED).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            NetKernelError::BadRpc {
+                call: "net_kernel:allowed",
+                ..
+            }
+        ),
+        "expected BadRpc, got {err:?}"
+    );
+}
+
+#[test]
+fn allowed_badrpc_exit_preserves_reason() {
+    let reason = Term::Tuple(vec![atom_term("EXIT"), atom_term("system_limit")]);
+    let err = parse_allowed_reply(badrpc(reason.clone()), ALLOWED).unwrap_err();
+    let NetKernelError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
 }

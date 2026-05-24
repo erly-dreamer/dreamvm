@@ -10,6 +10,7 @@
 //! All four BIFs have distinct wire shapes; no decoder aliasing.
 
 use rizer_etf::{Term, etf_map_get_atom_strict, term_to_u64};
+use rizer_rpc::is_badrpc;
 
 use crate::error::NetKernelError;
 use crate::types::{
@@ -40,6 +41,12 @@ use crate::types::{
 /// - `request/1` lines 745-758
 /// - `retry_request_maybe/1` lines 760-771
 pub fn parse_nodename_reply(term: Term, call: &'static str) -> Result<NodeName, NetKernelError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(NetKernelError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
     match term {
         Term::Atom(a) if a.as_str() == "ignored" => Ok(NodeName::Ignored),
         Term::Atom(a) => Ok(NodeName::Named(a)),
@@ -86,6 +93,12 @@ pub fn parse_nodename_reply(term: Term, call: &'static str) -> Result<NodeName, 
 /// `handle_call(get_state, ...)` lines 1322-1343;
 /// `request/1` lines 745-758; `retry_request_maybe/1` lines 760-771.
 pub fn parse_get_state_reply(term: Term, call: &'static str) -> Result<DistState, NetKernelError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(NetKernelError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
     // Race path: the gen_server can crash between whereis() returning a pid
     // and gen_server:call completing; request/1 then falls through to
     // retry_request_maybe/1, which returns the bare atom `ignored` for
@@ -239,6 +252,12 @@ pub fn parse_get_net_ticktime_reply(
     term: Term,
     call: &'static str,
 ) -> Result<NetTicktime, NetKernelError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(NetKernelError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
     // Try bare integer first: SmallInteger, Integer, or BigInt -- all handled
     // by term_to_u64. OTP spec is pos_integer() so 0 is rejected.
     if let Some(n) = term_to_u64(&term) {
@@ -305,6 +324,12 @@ pub fn parse_get_net_ticktime_reply(
 /// - `request/1` lines 745-758
 /// - `retry_request_maybe/1` lines 760-771
 pub fn parse_allowed_reply(term: Term, call: &'static str) -> Result<AllowedNodes, NetKernelError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(NetKernelError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
     // Sentinel: gen_server unavailable on static-name node.
     if matches!(&term, Term::Atom(a) if a.as_str() == "ignored") {
         return Ok(AllowedNodes::Ignored);
