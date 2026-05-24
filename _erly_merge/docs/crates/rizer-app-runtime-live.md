@@ -33,10 +33,13 @@ connection-driving wrapper:
   each of which encodes its arguments via the sans-io
   sibling's encoder, drives the RPC round trip, and decodes
   the reply via the sibling's decoder.
-- `AppRuntimeLiveError` -- the live error type, with seven
+- `AppRuntimeLiveError` -- the live error type, with eight
   variants covering both codec-side failures (re-surfaced via
   `From<AppRuntimeError>`) and live-only failures (`Connect`,
-  `Adapter`, `RpcTimeout`, `NodeDown`).
+  `Adapter`, `SpawnNotNegotiated`, `RpcTimeout`, `NodeDown`,
+  `ZeroCreation`). `SpawnNotNegotiated` originates from
+  `rizer-rpc`; the others come from the `rizer-rpc-live::LiveError`
+  trait surface shared with the other phase-9.5 `-live` wrappers.
 
 Per ADR 0017, the sans-io codec is `rizer-app-runtime`. Tool
 builders that want only the encoders / decoders without the I/O
@@ -96,7 +99,9 @@ What this crate adds on top of the codec:
 - The `AppRuntimeLive` type and its `connect` constructor.
 - The five live methods that drive each BIF round trip through
   an `Adapter`.
-- The four live-only `AppRuntimeLiveError` variants.
+- The six live-only `AppRuntimeLiveError` variants (`Connect`,
+  `Adapter`, `SpawnNotNegotiated`, `RpcTimeout`, `NodeDown`,
+  `ZeroCreation`).
 - `From<AppRuntimeError> for AppRuntimeLiveError` so codec
   errors flatten naturally into the live error during `?`
   propagation.
@@ -198,15 +203,16 @@ the rest of the phase-9.5 live family.
   consumer profile; the two shapes are first-class and
   coexist.
 - **Error wrapping over flattening.** `AppRuntimeLiveError`
-  has its own `UnexpectedReply` and `DecodeKey` variants that
-  mirror the sans-io `AppRuntimeError` rather than carrying a
-  `Codec(AppRuntimeError)` wrapper; `From<AppRuntimeError>`
-  flattens at the boundary so call sites use `?` naturally
-  and the codec's diagnostic types (`TermDescription`,
-  `ErrorKey`) are preserved through the wrapper.
+  has its own `UnexpectedReply` and `DecodeKey` variants
+  (preserving the codec's diagnostic types `TermDescription`
+  and `ErrorKey`) rather than carrying a `Codec(AppRuntimeError)`
+  wrapper. `From<AppRuntimeError>` flattens at the boundary:
+  `BadRpc` and `UnexpectedReply` from the codec both land in
+  the live `UnexpectedReply`; `DecodeKey` maps 1:1. Call sites
+  use `?` naturally without explicit conversion.
   `SpawnNotNegotiated` originates from
   `rizer-rpc::SpawnNotNegotiated`. `Connect`, `Adapter`,
-  `RpcTimeout`, and `NodeDown` come from the
+  `RpcTimeout`, `NodeDown`, and `ZeroCreation` come from the
   `rizer-rpc-live::LiveError` trait surface shared with the
   other phase-9.5 `-live` wrappers. Per ADR 0017's API-
   stability commitment, the variant set matches the pre-split
