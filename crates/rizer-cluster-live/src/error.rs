@@ -27,6 +27,7 @@
 //! name is threaded from each `ClusterLive` method.
 
 use rizer_cluster::SessionError;
+use rizer_erldist::NodeDownReason;
 use rizer_erldist_blocking::DistBlockingError;
 
 /// Errors returned by [`crate::ClusterLive`] methods.
@@ -74,10 +75,16 @@ pub enum ClusterLiveError {
     /// The underlying connection was lost while waiting for a reply.
     ///
     /// `call` names the `ClusterLive` method that saw node-down.
+    /// `reason` mirrors `SessionError::NodeDown`'s payload: the OTP-
+    /// `nodedown_reason`-faithful coarse cause captured from the
+    /// `DistEvent::Closed` event that purged the pending entry, or
+    /// `None` if no `Closed` was observed in the same poll batch.
     #[error("node down during {call}")]
     NodeDown {
         /// Name of the ClusterLive method that saw the node-down event.
         call: &'static str,
+        /// Captured dist-layer close reason, if any.
+        reason: Option<NodeDownReason>,
     },
 }
 
@@ -103,7 +110,7 @@ where
 {
     match err {
         SessionError::Timeout => ClusterLiveError::RpcTimeout { call },
-        SessionError::NodeDown => ClusterLiveError::NodeDown { call },
+        SessionError::NodeDown { reason } => ClusterLiveError::NodeDown { call, reason },
         SessionError::Adapter(e) => ClusterLiveError::Adapter(Box::new(e)),
         SessionError::Cluster(e) => ClusterLiveError::Cluster(SessionError::Cluster(e)),
         SessionError::BadReply { reason } => {

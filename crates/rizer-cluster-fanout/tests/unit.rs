@@ -162,7 +162,7 @@ fn fleet_error_timeout_display() {
 
 #[test]
 fn fleet_error_node_down_display() {
-    let e = FleetError::NodeDown;
+    let e = FleetError::NodeDown { reason: None };
     let s = e.to_string();
     assert!(s.contains("node down"), "got: {s}");
 }
@@ -194,7 +194,8 @@ fn fleet_error_typed_discrimination_timeout_vs_bad_rpc() {
         Atom::from_utf8(b"noconnection").expect("valid atom"),
     ));
 
-    let is_retryable = |e: &FleetError| matches!(e, FleetError::Timeout | FleetError::NodeDown);
+    let is_retryable =
+        |e: &FleetError| matches!(e, FleetError::Timeout | FleetError::NodeDown { .. });
     let is_fatal = |e: &FleetError| {
         matches!(
             e,
@@ -220,14 +221,14 @@ fn fleet_error_typed_discrimination_cluster_vs_node_down() {
     let cluster_err = FleetError::Cluster(ClusterError::InvalidArgument {
         reason: "spawn not negotiated",
     });
-    let node_down_err = FleetError::NodeDown;
+    let node_down_err = FleetError::NodeDown { reason: None };
 
     assert!(
         matches!(cluster_err, FleetError::Cluster(_)),
         "encode error should be Cluster"
     );
     assert!(
-        matches!(node_down_err, FleetError::NodeDown),
+        matches!(node_down_err, FleetError::NodeDown { .. }),
         "disconnect mid-call should be NodeDown, not Cluster"
     );
 }

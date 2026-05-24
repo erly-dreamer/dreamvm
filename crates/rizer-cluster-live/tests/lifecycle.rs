@@ -199,7 +199,10 @@ fn channel_close_after_send_surfaces_as_nodedown() {
     let mut live = ClusterLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
     let result = live.probe();
     assert!(
-        matches!(result, Err(ClusterLiveError::NodeDown { call: "probe" })),
+        matches!(
+            result,
+            Err(ClusterLiveError::NodeDown { call: "probe", .. })
+        ),
         "expected NodeDown {{ call: \"probe\" }}, got {result:?}"
     );
 }
@@ -263,10 +266,11 @@ fn session_node_down_maps_to_node_down() {
     use rizer_cluster::SessionError;
     use rizer_cluster_live::error::map_session_error;
 
-    let err: SessionError<rizer_erldist_blocking::DistBlockingError> = SessionError::NodeDown;
+    let err: SessionError<rizer_erldist_blocking::DistBlockingError> =
+        SessionError::NodeDown { reason: None };
     let live_err = map_session_error(err, "probe");
     assert!(
-        matches!(live_err, ClusterLiveError::NodeDown { call: "probe" }),
+        matches!(live_err, ClusterLiveError::NodeDown { call: "probe", .. }),
         "expected NodeDown, got {live_err:?}"
     );
 }

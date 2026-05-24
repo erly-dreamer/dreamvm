@@ -137,7 +137,7 @@ fn channel_close_surfaces_as_node_down() {
 
     let result = session.process_list(Duration::from_secs(1));
     assert!(
-        matches!(result, Err(SessionError::NodeDown)),
+        matches!(result, Err(SessionError::NodeDown { .. })),
         "expected SessionError::NodeDown, got {result:?}"
     );
 }

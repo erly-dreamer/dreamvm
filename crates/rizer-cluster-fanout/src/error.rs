@@ -1,6 +1,7 @@
 use std::fmt;
 
 use rizer_cluster::{ClusterError, ReplyParseError, SessionError};
+use rizer_erldist::NodeDownReason;
 use rizer_etf::Term;
 
 /// An error that occurred while querying a single peer during a fleet
@@ -40,7 +41,15 @@ pub enum FleetError {
     Timeout,
     /// The RPC state machine detected a disconnect mid-call (`Status::Unknown`
     /// on a pending id that should still be in flight).
-    NodeDown,
+    ///
+    /// `reason` mirrors `SessionError::NodeDown`'s payload: the OTP-
+    /// `nodedown_reason`-faithful coarse cause captured from the
+    /// `DistEvent::Closed` event that purged the pending entry, or
+    /// `None` if no `Closed` was observed in the same poll batch.
+    NodeDown {
+        /// Captured dist-layer close reason, if any.
+        reason: Option<NodeDownReason>,
+    },
     /// The pool had zero peers in `Up` state at survey start. Distinguishes
     /// "no survey was possible" from "the survey ran and everything failed."
     NoPeers,
@@ -54,7 +63,12 @@ impl fmt::Display for FleetError {
             Self::BadRpc(term) => write!(f, "remote RPC error: {{badrpc, {term:?}}}"),
             Self::Adapter(e) => write!(f, "adapter error: {e}"),
             Self::Timeout => write!(f, "timeout waiting for RPC reply"),
-            Self::NodeDown => write!(f, "node down: pending RPC id became unknown"),
+            Self::NodeDown { reason: Some(r) } => {
+                write!(f, "node down: pending RPC id became unknown ({r:?})")
+            }
+            Self::NodeDown { reason: None } => {
+                write!(f, "node down: pending RPC id became unknown")
+            }
             Self::NoPeers => write!(f, "no peers in Up state at survey start"),
         }
     }
@@ -66,7 +80,7 @@ impl std::error::Error for FleetError {
             Self::Cluster(e) => Some(e),
             Self::BadReply { reason } => Some(reason),
             Self::Adapter(e) => Some(e.as_ref()),
-            Self::BadRpc(_) | Self::Timeout | Self::NodeDown | Self::NoPeers => None,
+            Self::BadRpc(_) | Self::Timeout | Self::NodeDown { .. } | Self::NoPeers => None,
         }
     }
 }
@@ -91,6 +105,6 @@ where
         SessionError::BadRpc(term) => FleetError::BadRpc(term),
         SessionError::Adapter(e) => FleetError::Adapter(Box::new(e)),
         SessionError::Timeout => FleetError::Timeout,
-        SessionError::NodeDown => FleetError::NodeDown,
+        SessionError::NodeDown { reason } => FleetError::NodeDown { reason },
     }
 }

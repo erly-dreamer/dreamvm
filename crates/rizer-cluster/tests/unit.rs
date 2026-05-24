@@ -1339,7 +1339,7 @@ mod drive_loop_routing {
 
         let result = session.process_list(Duration::from_secs(1));
         assert!(
-            matches!(result, Err(SessionError::NodeDown)),
+            matches!(result, Err(SessionError::NodeDown { .. })),
             "expected SessionError::NodeDown after channel closure, got {result:?}"
         );
     }

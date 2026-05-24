@@ -8,6 +8,7 @@
 
 use std::fmt;
 
+use rizer_erldist::NodeDownReason;
 use rizer_global::GlobalError;
 use rizer_net_kernel::NetKernelError;
 use rizer_rpc::SpawnNotNegotiated;
@@ -62,6 +63,18 @@ pub enum TermDescription {
     Fun,
     /// A bit binary.
     BitBinary,
+    /// An unresolved `ATOM_CACHE_REF` index.
+    ///
+    /// The dist layer is supposed to resolve atom cache references against
+    /// the per-message attab before any term reaches this layer; arrival
+    /// here means an upstream invariant was violated. Surfaced as a
+    /// diagnostic value (rather than panicking) so the error-reporting
+    /// path stays alive and the original `ReplyParseError` reaches the
+    /// caller intact.
+    AtomCacheRef {
+        /// The unresolved cache index.
+        index: u8,
+    },
     /// Something else not listed above.
     Other,
 }
@@ -83,6 +96,7 @@ impl fmt::Display for TermDescription {
             Self::BigInt => write!(f, "bigint"),
             Self::Fun => write!(f, "fun"),
             Self::BitBinary => write!(f, "bitbinary"),
+            Self::AtomCacheRef { index } => write!(f, "atom_cache_ref({index})"),
             Self::Other => write!(f, "other"),
         }
     }
@@ -113,10 +127,11 @@ pub(crate) fn describe_term(t: &rizer_etf::Term) -> TermDescription {
         // Distribution-layer artifact: cluster RPC calls go through the
         // erldist Connection, which resolves ATOM_CACHE_REF in the body
         // against the per-message attab before any term reaches this layer.
-        // If this variant arrives here, a framework invariant is broken.
-        Term::AtomCacheRef(_) => {
-            unreachable!("Term::AtomCacheRef should be resolved by the dist layer")
-        }
+        // Arrival here means an upstream invariant was violated -- surface
+        // a typed diagnostic value rather than panicking on the error-
+        // reporting path so the underlying ReplyParseError still reaches
+        // the caller.
+        Term::AtomCacheRef(index) => TermDescription::AtomCacheRef { index: *index },
     }
 }
 
@@ -335,8 +350,30 @@ mod tests {
         let b = a.clone();
         assert_eq!(a, b);
 
-        let c: SessionError<ClusterError> = SessionError::NodeDown;
+        let c: SessionError<ClusterError> = SessionError::NodeDown { reason: None };
         assert_ne!(a, c);
+    }
+
+    #[test]
+    fn describe_term_atom_cache_ref_does_not_panic() {
+        // Distribution-layer invariant: atom cache refs are resolved before
+        // any term reaches the cluster layer. If the invariant ever breaks,
+        // the error-reporting path must surface a diagnostic value rather
+        // than panicking and destroying the original ReplyParseError.
+        let t = rizer_etf::Term::AtomCacheRef(7);
+        assert_eq!(
+            describe_term(&t),
+            TermDescription::AtomCacheRef { index: 7 }
+        );
+    }
+
+    #[test]
+    fn session_error_nodedown_carries_reason() {
+        let nd: SessionError<ClusterError> = SessionError::NodeDown {
+            reason: Some(NodeDownReason::NetTickTimeout),
+        };
+        let s = format!("{nd}");
+        assert!(s.contains("NetTickTimeout"), "got: {s}");
     }
 }
 
@@ -371,7 +408,18 @@ pub enum SessionError<E> {
     /// The RPC state machine returned `Status::Unknown` for a pending id
     /// that should still be in flight; this indicates the underlying
     /// connection was lost.
-    NodeDown,
+    ///
+    /// `reason` carries the OTP-`nodedown_reason`-faithful coarse cause
+    /// observed from the [`rizer_erldist::DistEvent::Closed`] event that
+    /// purged the pending entry. `None` if the drive loop hit
+    /// `Status::Unknown` without seeing a `Closed` event in the current
+    /// poll's event batch -- defensive, should not occur under the
+    /// current state-machine invariants.
+    NodeDown {
+        /// The dist-layer close reason captured from the observed `Closed`
+        /// event; `None` if no `Closed` was seen in the same poll batch.
+        reason: Option<NodeDownReason>,
+    },
 }
 
 impl<E: fmt::Display> fmt::Display for SessionError<E> {
@@ -382,7 +430,12 @@ impl<E: fmt::Display> fmt::Display for SessionError<E> {
             Self::Timeout => write!(f, "timeout waiting for RPC reply"),
             Self::BadReply { reason } => write!(f, "reply parse error: {reason}"),
             Self::BadRpc(term) => write!(f, "remote RPC error: {{badrpc, {term:?}}}"),
-            Self::NodeDown => write!(f, "node down: pending RPC id became unknown"),
+            Self::NodeDown { reason: Some(r) } => {
+                write!(f, "node down: pending RPC id became unknown ({r:?})")
+            }
+            Self::NodeDown { reason: None } => {
+                write!(f, "node down: pending RPC id became unknown")
+            }
         }
     }
 }

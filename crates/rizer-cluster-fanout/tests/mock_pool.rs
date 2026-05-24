@@ -198,7 +198,7 @@ fn fan_out_node_down_maps_to_node_down() {
         if call_count == 1 {
             Ok(11)
         } else {
-            Err(SessionError::NodeDown)
+            Err(SessionError::NodeDown { reason: None })
         }
     });
 
@@ -207,7 +207,7 @@ fn fan_out_node_down_maps_to_node_down() {
 
     let (_, err) = &result.failures[0];
     assert!(
-        matches!(err, FleetError::NodeDown),
+        matches!(err, FleetError::NodeDown { .. }),
         "NodeDown should map to FleetError::NodeDown, got: {err:?}"
     );
 }

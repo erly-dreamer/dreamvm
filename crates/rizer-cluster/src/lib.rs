@@ -181,6 +181,7 @@ impl<'a, A: Adapter> Session<'a, A> {
                 .poll(remaining.min(Duration::from_millis(200)))
                 .map_err(SessionError::Adapter)?;
 
+            let close_reason = observe_close_reason(&events);
             for event in &events {
                 self.rpc.on_event(event);
             }
@@ -204,7 +205,9 @@ impl<'a, A: Adapter> Session<'a, A> {
                     }
                 }
                 Status::Unknown => {
-                    return Err(SessionError::NodeDown);
+                    return Err(SessionError::NodeDown {
+                        reason: close_reason,
+                    });
                 }
             }
         }
@@ -608,6 +611,7 @@ impl<'a, A: Adapter> Session<'a, A> {
                 .adapter
                 .poll(remaining.min(Duration::from_millis(200)))
                 .map_err(SessionError::Adapter)?;
+            let close_reason = observe_close_reason(&events);
             for event in &events {
                 self.rpc.on_event(event);
             }
@@ -661,7 +665,11 @@ impl<'a, A: Adapter> Session<'a, A> {
                         return Err(SessionError::Timeout);
                     }
                 }
-                Status::Unknown => return Err(SessionError::NodeDown),
+                Status::Unknown => {
+                    return Err(SessionError::NodeDown {
+                        reason: close_reason,
+                    });
+                }
             }
         }
     }
@@ -699,6 +707,7 @@ impl<'a, A: Adapter> Session<'a, A> {
                 .adapter
                 .poll(remaining.min(Duration::from_millis(200)))
                 .map_err(SessionError::Adapter)?;
+            let close_reason = observe_close_reason(&events);
             for event in &events {
                 self.rpc.on_event(event);
             }
@@ -717,10 +726,32 @@ impl<'a, A: Adapter> Session<'a, A> {
                         return Err(SessionError::Timeout);
                     }
                 }
-                Status::Unknown => return Err(SessionError::NodeDown),
+                Status::Unknown => {
+                    return Err(SessionError::NodeDown {
+                        reason: close_reason,
+                    });
+                }
             }
         }
     }
+}
+
+/// Scan a poll's event batch for a `DistEvent::Closed` and return its
+/// `NodeDownReason`.
+///
+/// The drive loops use this immediately before calling `rpc.on_event`
+/// so the reason can be captured before `on_disconnect` purges the
+/// pending entry (which is what turns the next `rpc.poll` into
+/// [`Status::Unknown`]). A poll typically yields at most one `Closed`
+/// per batch (the dist connection emits it exactly once); if multiple
+/// were ever observed, the last one wins -- which is fine because the
+/// upstream invariant is that subsequent batches carry no further
+/// events on a closed connection.
+fn observe_close_reason(events: &[DistEvent]) -> Option<rizer_erldist::NodeDownReason> {
+    events.iter().rev().find_map(|e| match e {
+        DistEvent::Closed { reason } => Some(*reason),
+        _ => None,
+    })
 }
 
 fn known_atom(s: &str) -> rizer_symbols::Atom {

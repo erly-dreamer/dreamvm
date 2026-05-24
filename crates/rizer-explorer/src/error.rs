@@ -79,11 +79,10 @@ pub fn session_error_to_cli(
         SessionError::Timeout => {
             CliError::io("timed out waiting for reply. Try a larger --rpc-timeout.".to_owned())
         }
-        SessionError::NodeDown => CliError::io(
-            "remote node disconnected during the call. The node may have crashed \
-             or net_kernel may have dropped the connection."
-                .to_owned(),
-        ),
+        SessionError::NodeDown { reason } => CliError::io(format!(
+            "remote node disconnected during the call ({reason:?}). \
+             The node may have crashed or net_kernel may have dropped the connection."
+        )),
         SessionError::BadRpc(term) => {
             CliError::io(format!("remote rex returned a badrpc error: {term:?}"))
         }

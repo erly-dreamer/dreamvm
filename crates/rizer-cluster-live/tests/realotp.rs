@@ -48,7 +48,7 @@ fn connect_to_fixture(fixture: &OtpFixture, local_short: &str) -> ClusterLive {
                 Ok(_) => SentinelStep::Ready,
                 Err(ClusterLiveError::NodeDown { .. })
                 | Err(ClusterLiveError::RpcTimeout { .. })
-                | Err(ClusterLiveError::Cluster(SessionError::NodeDown))
+                | Err(ClusterLiveError::Cluster(SessionError::NodeDown { .. }))
                 | Err(ClusterLiveError::Cluster(SessionError::Timeout)) => SentinelStep::Transient,
                 Err(e) => SentinelStep::Fatal(format!("probe sentinel: {e:?}")),
             },

@@ -65,7 +65,7 @@ fn warmed_dist_session(
                 let mut session = Session::new(rpc, conn);
                 match session.probe(Duration::from_secs(5)) {
                     Ok(_) => SentinelStep::Ready,
-                    Err(rizer_cluster::SessionError::NodeDown) => SentinelStep::Transient,
+                    Err(rizer_cluster::SessionError::NodeDown { .. }) => SentinelStep::Transient,
                     Err(rizer_cluster::SessionError::Timeout) => SentinelStep::Transient,
                     Err(e) => SentinelStep::Fatal(format!("probe sentinel: {e:?}")),
                 }
