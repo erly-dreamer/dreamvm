@@ -80,7 +80,7 @@ impl<'cd, 'a> HeapResolver<'cd, 'a> {
     /// had its term sections materialised (`load_all_terms` or
     /// per-section `parse_*` calls). Heaps still empty at
     /// construction time are simply not in the map; addresses
-    /// referencing them resolve to `Unresolved`.
+    /// referencing them resolve to `IncompleteHeap`.
     pub fn new(cd: &'cd CrashDump<'a>) -> Self;
 
     /// Build with explicit depth / sharing options.
@@ -90,7 +90,7 @@ impl<'cd, 'a> HeapResolver<'cd, 'a> {
     ) -> Self;
 
     /// Resolve a pointer at a given address. Returns
-    /// `ResolvedTerm::Unresolved { addr }` when no entry is
+    /// `ResolvedTerm::IncompleteHeap { addr }` when no entry is
     /// registered at that address; cycles, depth cuts, and
     /// dangling sub-addresses surface as other typed
     /// `ResolvedTerm` variants. Never returns `None`.
@@ -123,10 +123,10 @@ impl<'cd, 'a> HeapResolver<'cd, 'a> {
 /// Distinct from `TermValue` so consumers cannot conflate "this
 /// is what the parser saw" with "this is what the resolver
 /// produced." The variants mirror `TermValue` for
-/// already-materialised data; the trailing five variants
-/// (`Cycle`, `Unresolved`, `Truncated`, `DepthCut`,
-/// `IncompleteMap`) are typed markers for the ways a pointer
-/// chase can terminate without producing a complete value.
+/// already-materialised data; the trailing six variants
+/// (`Cycle`, `NonexistingBinary`, `IncompleteHeap`, `Truncated`,
+/// `DepthCut`, `IncompleteMap`) are typed markers for the ways a
+/// pointer chase can terminate without producing a complete value.
 pub enum ResolvedTerm {
     Atom(String),
     SmallInt(i64),
@@ -143,7 +143,13 @@ pub enum ResolvedTerm {
     Pid { node: u32, id: u32, serial: u32 },
     Port { node: u64, id: u64 },
     Binary(Vec<u8>),
-    ExternalFormat(Vec<u8>),
+    /// External-term-format payload decoded via `rizer-etf`,
+    /// matching OTP's `binary_to_term/1` call at
+    /// `crashdump_viewer.erl` lines 2900-2904.
+    ExternalFormat { decoded: rizer_etf::Term },
+    /// External-term-format payload that failed to decode
+    /// (corrupted dump). Raw bytes preserved for diagnostics.
+    MalformedExternalFormat { raw_bytes: Vec<u8>, error: String },
     /// Diagnostic string the dump emitted in place of a term it
     /// could not encode. Carried through verbatim from
     /// `TermValue::InfoString`.
@@ -153,17 +159,22 @@ pub enum ResolvedTerm {
     /// looped infinitely. The address is preserved so consumers
     /// can correlate cycles with the heap region they live in.
     Cycle { addr: u64 },
-    /// No heap entry is registered at `addr`. Distinct from
-    /// `Cycle`: this address was never seen, not visited again.
-    /// Common cause: a dump that did not capture the literal
-    /// area, or a refc binary whose `=binary` section was
-    /// truncated. Distinct from `Truncated`: `Unresolved` means
-    /// the address itself was never registered.
-    Unresolved { addr: u64 },
+    /// RefcBinary (`Yc` tag) whose backing `=binary:` section was
+    /// never registered. OTP renders this as `#CDVNonexistingBinary`
+    /// (`parse_heap_term/4` Yc clause, lines 2909-2926). Distinct
+    /// from `IncompleteHeap` (Ys deref failure or heap-pointer miss)
+    /// and `Truncated` (section registered but slice overruns).
+    NonexistingBinary { addr: u64 },
+    /// SubBinary (`Ys` tag) deref failure, or any heap-pointer
+    /// address not registered in the addr map. OTP renders the Ys
+    /// case as `#CDVIncompleteHeap` (`do_deref_ptr/4`, lines
+    /// 3105-3115). Distinct from `NonexistingBinary` (Yc-specific).
+    IncompleteHeap { addr: u64 },
     /// A binary-bearing entry at `addr` was found, but the cited
     /// slice (`offset..offset+size`) extends past the section's
-    /// byte span. Distinct from `Unresolved`: the pointer chase
-    /// succeeded, only the bytes promised were not all captured.
+    /// byte span. Distinct from `NonexistingBinary` /
+    /// `IncompleteHeap`: the pointer chase succeeded, only the
+    /// bytes promised were not all captured.
     Truncated { addr: u64, offset: u64, size: u64 },
     /// Resolution stopped at the configured maximum depth. The
     /// pointer remains pointed-to but unfollowed; consumers can
@@ -232,7 +243,7 @@ in `binary_map` (the `=binary:` section index, equivalent to OTP's
 `lookup_binary_index`). If found, the indicated slice is returned
 as `Binary`; if the slice extends past the section's byte span,
 `Truncated` is returned. If `ptr` is not in `binary_map`, the
-resolver returns `Unresolved { addr: ptr }`.
+resolver returns `IncompleteHeap { addr: ptr }`.
 
 This matches OTP's `crashdump_viewer.erl::deref_bin` semantics
 (lines 3061-3083). In real OTP crash dumps, the `Ys` ptr value is
@@ -241,7 +252,7 @@ a tagged BEAM Eterm (`(Eterm)br | br_flags` in `dump_sub_bitstring`,
 `=binary:` section addresses (`Binary*`, untagged) and heap-entry
 addresses (also untagged). OTP's two lookup paths -- `lookup_binary_index`
 and `gb_trees:lookup` -- therefore both fail for any real `Ys` entry,
-producing `#CDVIncompleteHeap`. The resolver returns `Unresolved`
+producing `#CDVIncompleteHeap`. The resolver returns `IncompleteHeap`
 for the same reason.
 
 No chain-following through `addr_map` (heap entries): doing so
@@ -349,14 +360,24 @@ revisit triggers.
 - `HeapResolver`, `ResolvedTerm`, `ResolveOptions` implemented;
   `new`, `with_options`, `resolve`, `resolve_at`, `owner_of`,
   `iter_addresses` total over their documented inputs.
-- `ResolvedTerm::Cycle`, `Unresolved`, `DepthCut`, `Truncated`,
-  and `IncompleteMap` each reachable via at least one unit test.
+- `ResolvedTerm::Cycle`, `NonexistingBinary`, `IncompleteHeap`,
+  `Truncated`, and `IncompleteMap` each reachable via at least
+  one unit test.
 - Sub-binary resolution (OTP `deref_bin` semantics): a
   `SubBinary` whose `ptr` matches a `=binary:` section address
   resolves to the sliced bytes (or `Truncated` when the slice
   overruns); a `ptr` not in the `=binary:` index returns
-  `Unresolved { addr: ptr }`. No chain-following through
+  `IncompleteHeap { addr: ptr }`. No chain-following through
   heap entries -- matches OTP `deref_bin` behaviour.
+- RefcBinary resolution: a `RefcBinary` whose `ptr` matches a
+  `=binary:` section address resolves to the sliced bytes (or
+  `Truncated`); a `ptr` not in the binary index returns
+  `NonexistingBinary { addr: ptr }` (OTP's
+  `#CDVNonexistingBinary`).
+- `ExternalFormat` heap entries decoded via
+  `rizer_etf::decode_with_prefix`, matching OTP's
+  `binary_to_term/1`. Corrupt bytes surface as
+  `MalformedExternalFormat` with raw bytes and error string.
 - Real fixtures: tests load the existing `rizer-crashdump`
   fixture corpus (`minimal.dump`, `with-distribution.dump`,
   `with-many-processes.dump`) via
@@ -365,10 +386,11 @@ revisit triggers.
   from at least one process's dictionary, message queue, or
   initial-call args. The test asserts:
   - For every reachable pointer, the resolver returns either a
-    materialised value or one of the three typed markers.
-  - The cardinality of `Unresolved` markers matches a
-    committed expected-count file (so a regression that loses
-    track of a pointer source surfaces immediately).
+    materialised value or one of the typed markers.
+  - The cardinality of `NonexistingBinary` and `IncompleteHeap`
+    markers each match a committed expected-count file (so a
+    regression that loses track of a pointer source surfaces
+    immediately).
 - Per-shape unit tests covering the four scenarios named in the
   brief: simple pointer chase to a tuple, cons-list traversal,
   self-referential cycle, unresolved literal-area pointer in a
@@ -393,10 +415,13 @@ Inputs are validated by `rizer-crashdump` upstream. The
 resolver inherits that trust posture: malformed dumps cannot
 reach this crate (those paths return `CrashDumpError` at
 construction time). Resolver-level failure modes are typed and
-recoverable: dangling pointers surface as
-`ResolvedTerm::Unresolved`; cycles as `ResolvedTerm::Cycle`;
-exhausted depth as `ResolvedTerm::DepthCut`. The resolver
-never panics on user input.
+recoverable: missing Yc binary sections surface as
+`ResolvedTerm::NonexistingBinary`; Ys deref failures and
+general heap-pointer misses as `ResolvedTerm::IncompleteHeap`;
+cycles as `ResolvedTerm::Cycle`; exhausted depth as
+`ResolvedTerm::DepthCut`. Corrupt ETF payloads surface as
+`ResolvedTerm::MalformedExternalFormat` with the raw bytes
+preserved. The resolver never panics on user input.
 
 Same-access caveat applies: a user resolving terms from their
 own node's dump.
@@ -445,7 +470,8 @@ resolver only walks. Concretely:
 - **Unit tests.** Per-`ResolvedTerm`-marker tests with
   hand-constructed `OwnedCrashDump`-equivalent fixtures
   (built directly against `rizer-crashdump`'s public types).
-  Each of `Cycle`, `Unresolved`, `DepthCut` reachable.
+  Each of `Cycle`, `NonexistingBinary`, `IncompleteHeap`,
+  `DepthCut` reachable.
   Per-shape happy-path tests for each `HeapEntry` variant
   (`Cons`, `Tuple`, `Float`, `BigInt`, `HeapBinary`,
   `RefcBinary`, `SubBinary`, `Map::Flat`, `Map::HashHead`,
@@ -457,8 +483,9 @@ resolver only walks. Concretely:
   builds a `HeapResolver`, walks every reachable pointer
   source, and asserts on a committed
   `resolver_expected.toml` digest (per-fixture: count of
-  resolved pointers, count of `Unresolved`, count of
-  `Cycle`, count of `DepthCut`). The digest is regenerated
+  resolved pointers, count of `NonexistingBinary`, count of
+  `IncompleteHeap`, count of `Cycle`, count of `DepthCut`).
+  The digest is regenerated
   via a small helper in `cargo xtask gen-resolver-fixtures`
   that runs the resolver against each `rizer-crashdump`
   fixture and writes the counts.
@@ -522,7 +549,8 @@ choice via `rizer-crashdump`'s own serde feature).
    carry the source heap address for each materialised
    subtree, so consumers can highlight regions in a TUI?
    The current shape does not; addresses appear only on the
-   marker variants (`Cycle`, `Unresolved`, `DepthCut`).
+   marker variants (`Cycle`, `NonexistingBinary`,
+   `IncompleteHeap`, `DepthCut`).
    Adding a `WithAddr(u64, Box<ResolvedTerm>)` wrapper or a
    parallel `Vec<u64>` index has a cost (every term doubles
    in size); v0.1 ships without it. Revisit when a TUI

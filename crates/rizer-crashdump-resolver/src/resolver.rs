@@ -7,6 +7,7 @@
 use std::collections::{HashMap, HashSet};
 
 use rizer_crashdump::{CrashDump, HeapEntry, MapData, TermValue};
+use rizer_etf::decode_with_prefix;
 use rizer_symbols::Pid;
 
 use crate::{ResolveOptions, ResolvedTerm};
@@ -72,7 +73,7 @@ impl<'cd, 'a> HeapResolver<'cd, 'a> {
     /// calls).
     ///
     /// Heaps still empty at construction time are simply not in the map;
-    /// addresses referencing them resolve to `Unresolved`.
+    /// addresses referencing them resolve to `IncompleteHeap`.
     pub fn new(cd: &'cd CrashDump<'a>) -> Self {
         Self::with_options(cd, ResolveOptions::default())
     }
@@ -128,9 +129,10 @@ impl<'cd, 'a> HeapResolver<'cd, 'a> {
 
     /// Resolve a pointer at a given address.
     ///
-    /// Returns `ResolvedTerm::Unresolved { addr }` when no entry is registered
-    /// at that address; cycles, depth cuts, and dangling sub-addresses surface
-    /// as other typed `ResolvedTerm` variants. Never returns `None`.
+    /// Returns `ResolvedTerm::IncompleteHeap { addr }` when no entry is
+    /// registered at that address; cycles, depth cuts, and dangling
+    /// sub-addresses surface as other typed `ResolvedTerm` variants. Never
+    /// returns `None`.
     pub fn resolve_at(&self, addr: u64) -> ResolvedTerm {
         let mut visited = HashSet::new();
         self.resolve_addr(addr, &mut visited, 0)
@@ -188,7 +190,13 @@ impl<'cd, 'a> HeapResolver<'cd, 'a> {
                 id: *id,
             },
             TermValue::Binary(b) => ResolvedTerm::Binary(b.clone()),
-            TermValue::ExternalFormat(b) => ResolvedTerm::ExternalFormat(b.clone()),
+            TermValue::ExternalFormat(b) => match decode_with_prefix(b) {
+                Ok(term) => ResolvedTerm::ExternalFormat { decoded: term },
+                Err(e) => ResolvedTerm::MalformedExternalFormat {
+                    raw_bytes: b.clone(),
+                    error: e.to_string(),
+                },
+            },
             TermValue::InfoString(s) => ResolvedTerm::InfoString(s.clone()),
             TermValue::Cons(head, tail) => {
                 let rh = self.resolve_term(head, visited, depth);
@@ -230,7 +238,7 @@ impl<'cd, 'a> HeapResolver<'cd, 'a> {
 
         let entry = match self.addr_map.get(&addr) {
             Some(e) => e.entry,
-            None => return ResolvedTerm::Unresolved { addr },
+            None => return ResolvedTerm::IncompleteHeap { addr },
         };
 
         // Mark as visited before recursing to detect cycles.
@@ -287,7 +295,13 @@ impl<'cd, 'a> HeapResolver<'cd, 'a> {
                 node: *node,
                 id: *id,
             },
-            HeapEntry::ExternalFormat(bytes) => ResolvedTerm::ExternalFormat(bytes.clone()),
+            HeapEntry::ExternalFormat(bytes) => match decode_with_prefix(bytes) {
+                Ok(term) => ResolvedTerm::ExternalFormat { decoded: term },
+                Err(e) => ResolvedTerm::MalformedExternalFormat {
+                    raw_bytes: bytes.clone(),
+                    error: e.to_string(),
+                },
+            },
         }
     }
 
@@ -303,8 +317,8 @@ impl<'cd, 'a> HeapResolver<'cd, 'a> {
                     // The binary section is present but the cited slice
                     // extends past its byte span. Surface this as
                     // `Truncated` so consumers can distinguish "bytes were
-                    // truncated" from "the address was never registered"
-                    // (which would surface as `Unresolved`).
+                    // truncated" from "the =binary: section was never
+                    // registered" (which surfaces as `NonexistingBinary`).
                     ResolvedTerm::Truncated {
                         addr: ptr,
                         offset,
@@ -312,7 +326,7 @@ impl<'cd, 'a> HeapResolver<'cd, 'a> {
                     }
                 }
             }
-            None => ResolvedTerm::Unresolved { addr: ptr },
+            None => ResolvedTerm::NonexistingBinary { addr: ptr },
         }
     }
 
@@ -327,7 +341,7 @@ impl<'cd, 'a> HeapResolver<'cd, 'a> {
     /// matches for real `Ys` entries; OTP produces `#CDVIncompleteHeap`.
     ///
     /// The resolver mirrors this: check `binary_map` (the `=binary:` index
-    /// equivalent) and return `Unresolved { addr: ptr }` if not found. No
+    /// equivalent) and return `IncompleteHeap { addr: ptr }` if not found. No
     /// chain-following through `addr_map`; `addr_map` is keyed by untagged heap
     /// addresses and cannot match a tagged `Ys` ptr from a real OTP dump.
     ///
@@ -349,7 +363,7 @@ impl<'cd, 'a> HeapResolver<'cd, 'a> {
                     }
                 }
             }
-            None => ResolvedTerm::Unresolved { addr: ptr },
+            None => ResolvedTerm::IncompleteHeap { addr: ptr },
         }
     }
 
@@ -369,7 +383,7 @@ impl<'cd, 'a> HeapResolver<'cd, 'a> {
                 // pair with values.
                 //
                 // If the key term resolved to something other than a tuple
-                // (Unresolved, DepthCut, or any other shape), OTP's
+                // (NonexistingBinary, IncompleteHeap, DepthCut, or any other shape), OTP's
                 // `crashdump_viewer.erl::parse_heap_term/4` guards on
                 // `is_tuple(Keys)` (lines 2934-2946) and surfaces the
                 // non-tuple value verbatim instead of constructing a map.

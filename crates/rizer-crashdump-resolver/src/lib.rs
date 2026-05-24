@@ -7,11 +7,15 @@
 //! dump's global address space, producing fully-materialised [`ResolvedTerm`]
 //! values.
 //!
-//! Four outcome markers distinguish resolution failures from each other:
+//! Five outcome markers distinguish resolution failures from each other:
 //! - [`ResolvedTerm::Cycle`]: the pointer was reached again during this
 //!   traversal (genuine structural cycle).
-//! - [`ResolvedTerm::Unresolved`]: no entry is registered at that address
-//!   (missing literal area, pointer into a section the dump did not emit).
+//! - [`ResolvedTerm::NonexistingBinary`]: RefcBinary (`Yc` tag) whose
+//!   backing `=binary:` section was never registered in the dump. OTP
+//!   renders this as `#CDVNonexistingBinary`.
+//! - [`ResolvedTerm::IncompleteHeap`]: SubBinary (`Ys` tag) deref failure
+//!   or general heap-pointer miss (address not in addr map). OTP renders
+//!   the Ys case as `#CDVIncompleteHeap`.
 //! - [`ResolvedTerm::Truncated`]: a binary-bearing entry was found, but
 //!   the cited `offset + size` slices past the available byte span (the
 //!   `=binary` section was truncated).

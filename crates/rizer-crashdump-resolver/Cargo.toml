@@ -16,14 +16,16 @@ description = "Heap-pointer resolver over a parsed OTP crash dump: follows HeapP
 # Optional serde derives on ResolvedTerm and ResolveOptions per ADR 0014.
 # Enables matching features on rizer-symbols and rizer-crashdump so identity
 # types in resolved output round-trip correctly.
-serde = ["dep:serde", "rizer-symbols/serde", "rizer-crashdump/serde"]
+serde = ["dep:serde", "rizer-symbols/serde", "rizer-crashdump/serde", "rizer-etf/serde"]
 
 [dependencies]
 rizer-symbols = { path = "../rizer-symbols" }
 rizer-crashdump = { path = "../rizer-crashdump" }
+rizer-etf = { path = "../rizer-etf" }
 # Optional, gated by the `serde` feature per ADR 0014.
 serde = { workspace = true, optional = true }
 
 [dev-dependencies]
 toml = "0.8"
 serde = { workspace = true }
+rizer-etf = { path = "../rizer-etf" }

@@ -30,7 +30,8 @@ fn write_expected_toml(contents: &str) {
 #[derive(Debug, Default)]
 struct ResolveCounts {
     resolved: u64,
-    unresolved: u64,
+    nonexisting_binary: u64,
+    incomplete_heap: u64,
     cycle: u64,
     depth_cut: u64,
     truncated: u64,
@@ -38,7 +39,8 @@ struct ResolveCounts {
 
 fn count_result(result: &ResolvedTerm, counts: &mut ResolveCounts) {
     match result {
-        ResolvedTerm::Unresolved { .. } => counts.unresolved += 1,
+        ResolvedTerm::NonexistingBinary { .. } => counts.nonexisting_binary += 1,
+        ResolvedTerm::IncompleteHeap { .. } => counts.incomplete_heap += 1,
         ResolvedTerm::Cycle { .. } => counts.cycle += 1,
         ResolvedTerm::DepthCut { .. } => counts.depth_cut += 1,
         ResolvedTerm::Truncated { .. } => counts.truncated += 1,
@@ -93,11 +95,12 @@ fn render_toml() -> String {
         out.push_str(&format!(
             "[{key}]\n\
              resolved = {}\n\
-             unresolved = {}\n\
+             nonexisting_binary = {}\n\
+             incomplete_heap = {}\n\
              cycle = {}\n\
              depth_cut = {}\n\
              truncated = {}\n\n",
-            c.resolved, c.unresolved, c.cycle, c.depth_cut, c.truncated
+            c.resolved, c.nonexisting_binary, c.incomplete_heap, c.cycle, c.depth_cut, c.truncated
         ));
     }
     out

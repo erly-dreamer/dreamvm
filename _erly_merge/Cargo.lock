@@ -1602,6 +1602,7 @@ name = "rizer-crashdump-resolver"
 version = "0.0.0"
 dependencies = [
  "rizer-crashdump",
+ "rizer-etf",
  "rizer-symbols",
  "serde",
  "toml 0.8.23",

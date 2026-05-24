@@ -66,13 +66,15 @@ fn build_dump(body: &str) -> Vec<u8> {
 }
 
 // ---------------------------------------------------------------------------
-// Marker: Unresolved
+// Marker: IncompleteHeap (heap-pointer address not in addr map)
 // ---------------------------------------------------------------------------
 
 #[test]
-fn unresolved_when_pointer_not_in_map() {
+fn incomplete_heap_when_pointer_not_in_map() {
     // A process dictionary entry that is a heap pointer to an address that
     // is not registered in the proc_heap section.
+    // OTP's crashdump_viewer surfaces a missing addr-map lookup as
+    // #CDVIncompleteHeap; the resolver uses IncompleteHeap.
     let body = concat!(
         "=proc_dictionary:<0.1.0>\n",
         "HDEADBEEF\n",
@@ -93,15 +95,16 @@ fn unresolved_when_pointer_not_in_map() {
     let result = resolver.resolve(&term);
     assert_eq!(
         result,
-        ResolvedTerm::Unresolved { addr: 0xDEAD_BEEF },
-        "pointer to unregistered address should produce Unresolved"
+        ResolvedTerm::IncompleteHeap { addr: 0xDEAD_BEEF },
+        "pointer to unregistered address should produce IncompleteHeap"
     );
 }
 
 #[test]
-fn resolve_at_unregistered_address_returns_unresolved() {
-    // resolve_at now always returns ResolvedTerm; for unregistered addresses
-    // it returns Unresolved { addr } rather than Option::None.
+fn resolve_at_unregistered_address_returns_incomplete_heap() {
+    // resolve_at always returns ResolvedTerm; for unregistered addresses
+    // it returns IncompleteHeap { addr } (OTP's #CDVIncompleteHeap
+    // equivalent for general heap-pointer misses).
     let body = "=proc_heap:<0.1.0>\n";
     let bytes = build_dump(body);
     let mut cd = from_bytes(&bytes).expect("dump should parse");
@@ -110,8 +113,8 @@ fn resolve_at_unregistered_address_returns_unresolved() {
 
     assert_eq!(
         resolver.resolve_at(0xABCD_1234),
-        ResolvedTerm::Unresolved { addr: 0xABCD_1234 },
-        "resolve_at on unregistered address should return Unresolved"
+        ResolvedTerm::IncompleteHeap { addr: 0xABCD_1234 },
+        "resolve_at on unregistered address should return IncompleteHeap"
     );
 }
 
@@ -445,17 +448,17 @@ fn refc_binary_resolves_via_binary_section() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn sub_binary_ptr_in_heap_map_returns_unresolved() {
+fn sub_binary_ptr_in_heap_map_returns_incomplete_heap() {
     // Regression: the pre-fix resolver followed Ys ptr into addr_map and
     // resolved chains (SubBinary -> HeapBinary etc). OTP's deref_bin does NOT
     // do this: it checks only the =binary: index and the heap traversal dict
     // (where entries are keyed by untagged heap addresses, not tagged Eterm
     // values). A Ys ptr is a tagged BinRef Eterm; it never matches either
-    // table. The resolver must return Unresolved { addr: ptr }, not Binary.
+    // table. The resolver must return IncompleteHeap { addr: ptr }, not Binary.
     //
     // Construct: SubBinary at 0x100 with ptr=0x300. The HeapBinary at 0x300
     // is registered in addr_map (as if it were a heap entry). The fix removes
-    // the addr_map lookup so resolve returns Unresolved(0x300).
+    // the addr_map lookup so resolve returns IncompleteHeap(0x300).
     let body = concat!(
         "=proc_heap:<0.1.0>\n",
         "100:Ys300:0:3\n",
@@ -467,12 +470,12 @@ fn sub_binary_ptr_in_heap_map_returns_unresolved() {
     let resolver = HeapResolver::new(&cd);
 
     // OTP deref_bin outcome: Binp (=0x300) not in binary_index (=binary: table)
-    // and not in gb_trees as a tagged ptr -> #CDVIncompleteHeap -> Unresolved.
+    // and not in gb_trees as a tagged ptr -> #CDVIncompleteHeap -> IncompleteHeap.
     let result = resolver.resolve_at(0x100);
     assert!(
-        matches!(result, ResolvedTerm::Unresolved { addr: 0x300 }),
-        "Ys ptr into addr_map must produce Unresolved(0x300) per OTP deref_bin \
-         semantics, got: {:?}",
+        matches!(result, ResolvedTerm::IncompleteHeap { addr: 0x300 }),
+        "Ys ptr into addr_map must produce IncompleteHeap(0x300) per OTP deref_bin \
+         semantics (#CDVIncompleteHeap), got: {:?}",
         result
     );
 }
@@ -506,8 +509,8 @@ fn sub_binary_resolves_via_binary_section() {
 }
 
 #[test]
-fn sub_binary_unresolved_when_no_binary_section() {
-    // Ys ptr not in binary_map and not in addr_map -> Unresolved.
+fn sub_binary_incomplete_heap_when_no_binary_section() {
+    // Ys ptr not in binary_map and not in addr_map -> IncompleteHeap.
     // This is the common real-dump outcome for all Ys entries: deref_bin
     // finds nothing in binary_index or gb_trees -> #CDVIncompleteHeap.
     let body = concat!("=proc_heap:<0.1.0>\n", "100:YsDEAD:0:1\n",);
@@ -518,8 +521,9 @@ fn sub_binary_unresolved_when_no_binary_section() {
 
     let result = resolver.resolve_at(0x100);
     assert!(
-        matches!(result, ResolvedTerm::Unresolved { addr: 0xDEAD }),
-        "Ys with ptr not in binary_map should produce Unresolved(0xDEAD), got: {:?}",
+        matches!(result, ResolvedTerm::IncompleteHeap { addr: 0xDEAD }),
+        "Ys with ptr not in binary_map should produce IncompleteHeap(0xDEAD) \
+         (OTP's #CDVIncompleteHeap), got: {:?}",
         result
     );
 }
@@ -605,13 +609,14 @@ fn flat_map_resolves_key_value_pairs() {
 fn flat_map_with_unresolved_keys_surfaces_incomplete_map() {
     // Mf<size>:H<addr>:values -- but the keys pointer (H300) points at
     // an address with no registered entry. The previous behaviour
-    // coerced this into a one-element map keyed on `Unresolved`; we
-    // now surface `IncompleteMap` so consumers can distinguish a
-    // dump-truncation marker from a real `(key, value)` layout.
+    // coerced this into a one-element map keyed on the failure marker; we
+    // surface `IncompleteMap` so consumers can distinguish a dump-truncation
+    // marker from a real `(key, value)` layout.
     //
     // Mirrors OTP's `crashdump_viewer.erl::parse_heap_term/4` for the
     // `"Mf"` tag (lines 2934-2946), which guards on `is_tuple(Keys)`
-    // and propagates the non-tuple value verbatim.
+    // and propagates the non-tuple value verbatim. The unregistered addr
+    // resolves to IncompleteHeap (general heap-pointer miss).
     let body = concat!("=proc_heap:<0.1.0>\n", "100:Mf2:H300:I1,I2\n");
     let bytes = build_dump(body);
     let mut cd = from_bytes(&bytes).expect("dump should parse");
@@ -622,8 +627,8 @@ fn flat_map_with_unresolved_keys_surfaces_incomplete_map() {
     match &result {
         ResolvedTerm::IncompleteMap { keys, values } => {
             assert!(
-                matches!(**keys, ResolvedTerm::Unresolved { addr: 0x300 }),
-                "expected Unresolved(0x300) keys, got: {:?}",
+                matches!(**keys, ResolvedTerm::IncompleteHeap { addr: 0x300 }),
+                "expected IncompleteHeap(0x300) keys, got: {:?}",
                 keys
             );
             assert_eq!(values.len(), 2, "expected 2 partial values");
@@ -787,15 +792,52 @@ fn external_pid_heap_entry() {
 }
 
 // ---------------------------------------------------------------------------
-// Happy-path: ExternalFormat
+// ExternalFormat: ETF-decode happy-path and malformed path
 // ---------------------------------------------------------------------------
 
 #[test]
-fn external_format_heap_entry() {
-    // E<hex_size>:<b64> -- bytes captured in external-term-format.
-    // Use 4 arbitrary bytes (0x83 ETF magic + a small atom = "AGE=" base64
-    // is enough; the resolver just clones the bytes without decoding).
-    // 4 bytes 0x83,0x77,0x00,0x00 = b64 "g3cAAA=="
+fn external_format_heap_entry_decodes_via_etf() {
+    // E<hex_size>:<b64> -- bytes captured in external-term-format. OTP's
+    // crashdump_viewer calls binary_to_term/1 on these bytes (lines 2900-2904);
+    // the resolver now mirrors that by calling rizer_etf::decode_with_prefix.
+    //
+    // 3 bytes [0x83, 0x61, 0x2A] = ETF SmallInteger(42).
+    //   0x83 = version magic (131)
+    //   0x61 = SMALL_INTEGER_EXT (97)
+    //   0x2A = 42
+    // base64("g2Eq") -- no padding, 3 bytes fit exactly in 4 chars.
+    let body = concat!("=proc_heap:<0.1.0>\n", "100:E3:g2Eq\n");
+    let bytes = build_dump(body);
+    let mut cd = from_bytes(&bytes).expect("dump should parse");
+    cd.load_all_terms();
+    let resolver = HeapResolver::new(&cd);
+
+    let result = resolver.resolve_at(0x100);
+    match result {
+        ResolvedTerm::ExternalFormat { decoded } => {
+            assert_eq!(
+                decoded,
+                rizer_etf::Term::SmallInteger(42),
+                "ExternalFormat should ETF-decode [0x83, 0x61, 0x2A] to SmallInteger(42)"
+            );
+        }
+        other => panic!("expected ExternalFormat {{ decoded }}, got: {:?}", other),
+    }
+}
+
+#[test]
+fn external_format_heap_entry_malformed_bytes_produce_malformed_variant() {
+    // E<hex_size>:<b64> -- bytes that are syntactically valid ETF magic
+    // (0x83) followed by SMALL_ATOM_UTF8_EXT with a trailing spurious byte.
+    // decode_with_prefix returns Err(TrailingBytes(1)) for this shape.
+    // The resolver surfaces MalformedExternalFormat with the raw bytes and
+    // the decode error string, rather than panicking.
+    //
+    // 4 bytes [0x83, 0x77, 0x00, 0x00] = b64 "g3cAAA=="
+    //   0x83 = version magic
+    //   0x77 = SMALL_ATOM_UTF8_EXT (119)
+    //   0x00 = 0-byte atom name (empty atom "")
+    //   0x00 = trailing byte that decode_with_prefix rejects
     let body = concat!("=proc_heap:<0.1.0>\n", "100:E4:g3cAAA==\n");
     let bytes = build_dump(body);
     let mut cd = from_bytes(&bytes).expect("dump should parse");
@@ -803,11 +845,23 @@ fn external_format_heap_entry() {
     let resolver = HeapResolver::new(&cd);
 
     let result = resolver.resolve_at(0x100);
-    assert_eq!(
-        result,
-        ResolvedTerm::ExternalFormat(vec![0x83, 0x77, 0x00, 0x00]),
-        "expected ExternalFormat with the 4 decoded bytes"
-    );
+    match result {
+        ResolvedTerm::MalformedExternalFormat { raw_bytes, error } => {
+            assert_eq!(
+                raw_bytes,
+                vec![0x83, 0x77, 0x00, 0x00],
+                "raw_bytes should carry the original decoded bytes"
+            );
+            assert!(
+                !error.is_empty(),
+                "error string should be non-empty for the TrailingBytes failure"
+            );
+        }
+        other => panic!(
+            "expected MalformedExternalFormat for trailing-bytes shape, got: {:?}",
+            other
+        ),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -882,12 +936,14 @@ fn refc_binary_truncated_produces_truncated_variant() {
 }
 
 #[test]
-fn refc_binary_unregistered_ptr_produces_unresolved() {
+fn refc_binary_unregistered_ptr_produces_nonexisting_binary() {
     // 100: Yc200:0:10  (ptr=0x200, offset=0, size=0x10)
-    // No =binary:200 section is emitted at all. The pointer chase fails
-    // at the lookup step itself; this is the "address never registered"
-    // shape and must remain `Unresolved`, distinct from the truncation
-    // shape above.
+    // No =binary:200 section is emitted at all. The Yc pointer chase fails
+    // at the binary_map lookup; this is the "=binary: section was never
+    // registered" shape. OTP renders this as #CDVNonexistingBinary
+    // (parse_heap_term Yc clause lines 2909-2926); the resolver surfaces
+    // it as NonexistingBinary, distinct from Truncated (registered but short)
+    // and IncompleteHeap (Ys deref failure or general addr-map miss).
     let body = concat!("=proc_heap:<0.1.0>\n", "100:Yc200:0:10\n");
     let bytes = build_dump(body);
     let mut cd = from_bytes(&bytes).expect("dump should parse");
@@ -896,8 +952,8 @@ fn refc_binary_unregistered_ptr_produces_unresolved() {
 
     let result = resolver.resolve_at(0x100);
     assert!(
-        matches!(result, ResolvedTerm::Unresolved { addr: 0x200 }),
-        "unregistered binary ptr should produce Unresolved{{addr:0x200}}, got: {result:?}"
+        matches!(result, ResolvedTerm::NonexistingBinary { addr: 0x200 }),
+        "unregistered Yc binary ptr should produce NonexistingBinary{{addr:0x200}}, got: {result:?}"
     );
 }
 

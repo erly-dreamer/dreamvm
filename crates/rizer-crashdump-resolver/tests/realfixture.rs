@@ -32,19 +32,23 @@ fn read_expected_toml() -> HashMap<String, FixtureDigest> {
 #[derive(Debug, Deserialize)]
 struct FixtureDigest {
     resolved: u64,
-    unresolved: u64,
+    #[serde(default)]
+    nonexisting_binary: u64,
+    #[serde(default)]
+    incomplete_heap: u64,
     cycle: u64,
     depth_cut: u64,
     #[serde(default)]
     truncated: u64,
 }
 
-/// Counts of resolved / unresolved / cycle / depth_cut / truncated markers
+/// Counts of resolved / marker / cycle / depth_cut / truncated variants
 /// encountered when walking all reachable pointers in a dump.
 #[derive(Debug, Default)]
 struct ResolveCounts {
     resolved: u64,
-    unresolved: u64,
+    nonexisting_binary: u64,
+    incomplete_heap: u64,
     cycle: u64,
     depth_cut: u64,
     truncated: u64,
@@ -52,7 +56,8 @@ struct ResolveCounts {
 
 fn count_result(result: &ResolvedTerm, counts: &mut ResolveCounts) {
     match result {
-        ResolvedTerm::Unresolved { .. } => counts.unresolved += 1,
+        ResolvedTerm::NonexistingBinary { .. } => counts.nonexisting_binary += 1,
+        ResolvedTerm::IncompleteHeap { .. } => counts.incomplete_heap += 1,
         ResolvedTerm::Cycle { .. } => counts.cycle += 1,
         ResolvedTerm::DepthCut { .. } => counts.depth_cut += 1,
         ResolvedTerm::Truncated { .. } => counts.truncated += 1,
@@ -113,9 +118,14 @@ fn run_fixture_test(name: &str, expected: &FixtureDigest) {
         counts.resolved, expected.resolved
     );
     assert_eq!(
-        counts.unresolved, expected.unresolved,
-        "{name}: unresolved count mismatch (got {}, expected {})",
-        counts.unresolved, expected.unresolved
+        counts.nonexisting_binary, expected.nonexisting_binary,
+        "{name}: nonexisting_binary count mismatch (got {}, expected {})",
+        counts.nonexisting_binary, expected.nonexisting_binary
+    );
+    assert_eq!(
+        counts.incomplete_heap, expected.incomplete_heap,
+        "{name}: incomplete_heap count mismatch (got {}, expected {})",
+        counts.incomplete_heap, expected.incomplete_heap
     );
     assert_eq!(
         counts.cycle, expected.cycle,

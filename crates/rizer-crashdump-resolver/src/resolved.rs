@@ -8,9 +8,9 @@
 /// A term whose `HeapPointer` references have been chased.
 ///
 /// The variants mirror `rizer_crashdump::TermValue` for already-materialised
-/// data. The trailing three variants (`Cycle`, `Unresolved`, `DepthCut`) are
-/// typed markers for the three ways a pointer chase can terminate without
-/// producing a value.
+/// data. The trailing variants (`Cycle`, `NonexistingBinary`, `IncompleteHeap`,
+/// `Truncated`, `DepthCut`, `IncompleteMap`) are typed markers for the ways a
+/// pointer chase can terminate without producing a complete value.
 ///
 /// See `docs/crates/rizer-crashdump-resolver.md` for the full rationale
 /// behind the distinct-enum design choice.
@@ -62,14 +62,30 @@ pub enum ResolvedTerm {
     },
     /// Resolved binary bytes.
     Binary(Vec<u8>),
-    /// External-format payload not further decoded. Contents are the raw
-    /// bytes after base64 decode.
-    ExternalFormat(Vec<u8>),
+    /// External-term-format payload decoded via `rizer-etf`, matching OTP's
+    /// `crashdump_viewer.erl::parse_heap_term/4` E-tag clause which calls
+    /// `binary_to_term/1` to produce a structured term
+    /// (`~/github/erlang/otp/lib/observer/src/crashdump_viewer.erl` lines
+    /// 2900-2904). `decoded` is the fully-parsed ETF term.
+    ExternalFormat {
+        /// The decoded ETF term.
+        decoded: rizer_etf::Term,
+    },
+    /// External-term-format payload that could not be decoded (corrupted dump).
+    /// OTP's `binary_to_term/1` raises `badarg` on malformed bytes; we surface
+    /// the failure as this typed variant rather than panicking, preserving the
+    /// raw bytes for diagnostic inspection.
+    MalformedExternalFormat {
+        /// Raw bytes (after base64 decode) that failed ETF decoding.
+        raw_bytes: Vec<u8>,
+        /// Human-readable decode error.
+        error: String,
+    },
     /// Diagnostic string the dump emitted in place of a term it could not
     /// encode. Carried through verbatim from `TermValue::InfoString`.
     ///
-    /// Distinct from `DepthCut` and `Unresolved`: this is a dump-level
-    /// diagnostic, not a resolver-level marker.
+    /// Distinct from `DepthCut` and `NonexistingBinary`/`IncompleteHeap`:
+    /// this is a dump-level diagnostic, not a resolver-level marker.
     InfoString(String),
     /// The pointer at `addr` was reached again during this resolve call.
     /// The second occurrence is rendered as `Cycle` rather than looped
@@ -84,17 +100,32 @@ pub enum ResolvedTerm {
         /// The address that forms the cycle.
         addr: u64,
     },
-    /// No heap entry is registered at `addr`. Distinct from `Cycle`: this
-    /// address was never seen, not visited again. Common causes: a dump
-    /// that did not capture the literal area or a binary section that the
-    /// dump did not emit at all.
+    /// RefcBinary (`Yc` tag) whose backing `=binary:` section was never
+    /// registered in the dump. OTP's `crashdump_viewer.erl` renders this
+    /// as the `#CDVNonexistingBinary` sentinel (per `parse_heap_term/4`
+    /// Yc clause lines 2909-2926).
     ///
-    /// Distinct from `Truncated`: `Unresolved` means the address itself
-    /// was never registered; `Truncated` means the address resolved to a
-    /// binary section but the cited `offset + size` slices past the
-    /// section's byte span.
-    Unresolved {
-        /// The address that had no registered entry.
+    /// Distinct from `IncompleteHeap`: `NonexistingBinary` is a Yc-specific
+    /// failure (the `=binary:` backing store was simply not emitted).
+    /// Distinct from `Truncated`: `Truncated` means the binary section
+    /// *was* registered but the cited `offset + size` slices past its span.
+    NonexistingBinary {
+        /// The `=binary:` address that had no registered section.
+        addr: u64,
+    },
+    /// SubBinary (`Ys` tag) whose deref pointer could not be resolved
+    /// against the binary index or the heap traversal dict, or any
+    /// heap-pointer address that is not registered in the addr map.
+    /// OTP's `crashdump_viewer.erl` renders the Ys case as the
+    /// `#CDVIncompleteHeap` sentinel and sets the per-process
+    /// incomplete_heap flag (per `do_deref_ptr/4` lines 3105-3115).
+    ///
+    /// Distinct from `NonexistingBinary`: `IncompleteHeap` is used for
+    /// Ys deref failures and for general heap-pointer misses (addresses
+    /// not registered in the addr map). Distinct from `Truncated`: the
+    /// address was never registered, not truncated-but-registered.
+    IncompleteHeap {
+        /// The address that had no registered entry (binary or heap).
         addr: u64,
     },
     /// A binary-bearing entry at `addr` was found, but the cited slice
@@ -102,11 +133,10 @@ pub enum ResolvedTerm {
     /// This is the truncation shape: the address registered, but the bytes
     /// the dump promised were not all captured.
     ///
-    /// Distinct from `Unresolved`: the pointer chase succeeded, only the
-    /// slice it points into is incomplete. Consumers that need to
-    /// distinguish "missing pointer registration" from "truncated bytes"
-    /// can match on the two variants directly rather than guess from
-    /// context.
+    /// Distinct from `NonexistingBinary` and `IncompleteHeap`: the pointer
+    /// chase succeeded, only the slice it points into is incomplete.
+    /// Consumers that need to distinguish "missing pointer registration"
+    /// from "truncated bytes" can match on the variants directly.
     Truncated {
         /// The address whose binary section was truncated.
         addr: u64,
@@ -135,9 +165,9 @@ pub enum ResolvedTerm {
     /// otherwise incomplete.
     IncompleteMap {
         /// The resolved-but-non-tuple key term. Carried so the consumer
-        /// can distinguish an `Unresolved` keys pointer (most common
-        /// truncation shape) from a `DepthCut` or other resolved-but-
-        /// degenerate shape.
+        /// can distinguish a `NonexistingBinary` / `IncompleteHeap` keys
+        /// pointer (most common truncation shape) from a `DepthCut` or
+        /// other resolved-but-degenerate shape.
         keys: Box<ResolvedTerm>,
         /// The (unresolved-side) values, each resolved independently.
         /// Preserved so consumers retain the partial information.
