@@ -327,8 +327,18 @@ request_reply_cleanup(AnchorPid, Msg, Timeout) ->
     end.
 
 anchor_init(LocalNodeName, Actions) ->
-    erlang:monitor_node(LocalNodeName, true),
-    anchor_loop(LocalNodeName, Actions).
+    %% `monitor_node/2` raises `error:notalive` if the local node is
+    %% not alive (e.g. `net_kernel:stop()` raced with the install RPC
+    %% between `spawn` and this call). Honour the cleanup contract
+    %% immediately rather than silently failing to register the monitor
+    %% -- without this guard the spawned process would crash with an
+    %% untrapped exception and the registered actions would never run.
+    try erlang:monitor_node(LocalNodeName, true) of
+        true -> anchor_loop(LocalNodeName, Actions)
+    catch
+        error:notalive ->
+            run_actions(Actions)
+    end.
 
 %% The mailbox shape mirrors the loop documented in the anchor
 %% scope doc. `{nodedown, LocalNodeName}` fires for any
@@ -336,9 +346,30 @@ anchor_init(LocalNodeName, Actions) ->
 anchor_loop(LocalNodeName, Actions) ->
     receive
         {nodedown, LocalNodeName} ->
-            %% Fire-and-forget path: run all actions, swallow failures.
-            %% There is no reply recipient -- the anchor exits silently.
-            run_actions(Actions);
+            %% Race window: the consumer may have sent `{dismiss, _}` or
+            %% `{cleanup, _}` via the local RPC handler concurrently with
+            %% the kernel's nodedown signal. Both originate on this peer
+            %% but from different senders, so Erlang gives no ordering
+            %% guarantee. Drain the mailbox with `after 0` so an already-
+            %% landed explicit decision wins over the implicit caller-death
+            %% path. Narrows the race to the genuinely-unfixable case
+            %% where the explicit message is in flight but not yet
+            %% enqueued.
+            receive
+                {dismiss, From} ->
+                    From ! {anchor_reply, ok};
+                {cleanup, From} ->
+                    Failures = run_actions_collecting(Actions),
+                    Reply = case Failures of
+                        [] -> {anchor_reply, ok};
+                        _  -> {anchor_reply, {error, {action_failures, Failures}}}
+                    end,
+                    From ! Reply
+            after 0 ->
+                %% Fire-and-forget path: run all actions, swallow failures.
+                %% There is no reply recipient -- the anchor exits silently.
+                run_actions(Actions)
+            end;
         {update, NewActions, From} ->
             From ! {anchor_reply, ok},
             anchor_loop(LocalNodeName, NewActions);
