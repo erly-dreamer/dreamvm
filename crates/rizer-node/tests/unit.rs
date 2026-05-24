@@ -2029,3 +2029,76 @@ fn dispatch_failed_preserves_typed_peer_conn_error_source_chain() {
         "DispatchFailed display must include the inner error message; got: {display}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// DistEvent::Closed routed through route_dist_event (not silently dropped)
+// ---------------------------------------------------------------------------
+
+/// When a peer sends `DistEvent::Closed`, `route_dist_event` must trigger
+/// `peer_down_cleanup` with `NodeDownReason::Closed` so a `PeerDisconnected`
+/// event fires and monitors are cleaned.
+///
+/// Before the fix: `route_dist_event` only matched `DistEvent::Message`;
+/// all other variants (including `Closed`) hit the early-return `let
+/// DistEvent::Message(msg) = event else { return; }` guard and were silently
+/// dropped.
+#[test]
+fn dist_event_closed_via_route_produces_peer_disconnected() {
+    let cookie = "closed_route_cookie";
+    let node_name_str = "closednode@127.0.0.1";
+    let peer_name_str = "closedpeer@127.0.0.1";
+
+    let mut node = Node::start_no_epmd(make_config_named(node_name_str, 1, cookie)).expect("start");
+    let mut peer_conn = connect_peer_to_node(&mut node, peer_name_str, node_name_str, cookie);
+
+    let _ = drain_until_or_timeout(
+        &mut node,
+        &mut peer_conn,
+        |e| matches!(e, NodeEvent::PeerConnected { .. }),
+        500,
+    );
+    assert_eq!(node.peer_count(), 1, "peer should be registered");
+
+    // Drop the peer connection from the peer side; this causes EOF on the
+    // node's socket, which poll() will surface as a DistEvent::Closed.
+    drop(peer_conn);
+
+    // Poll until we see PeerDisconnected or time out.
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let mut all_events = Vec::new();
+    while std::time::Instant::now() < deadline {
+        let mut evs = node.poll(Duration::from_millis(20));
+        let done = evs
+            .iter()
+            .any(|e| matches!(e, NodeEvent::PeerDisconnected { .. }));
+        all_events.append(&mut evs);
+        if done {
+            break;
+        }
+    }
+
+    let disconnected: Vec<_> = all_events
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                NodeEvent::PeerDisconnected {
+                    reason: rizer_node::NodeDownReason::Closed,
+                    ..
+                }
+            )
+        })
+        .collect();
+    assert!(
+        !disconnected.is_empty(),
+        "expected PeerDisconnected {{ reason: Closed }} after peer EOF; got {} total events",
+        all_events.len()
+    );
+    assert_eq!(
+        node.peer_count(),
+        0,
+        "peer registry should be empty after Closed event"
+    );
+
+    node.shutdown().unwrap();
+}

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use rizer_symbols::{NodeName, Pid, Ref};
 
 use crate::global::GlobalPhase;
@@ -22,8 +24,10 @@ pub enum NodeDownReason {
     PeerNotResponding,
     /// Tick timeout expired.
     TickTimeout,
-    /// I/O or protocol error.
-    Error(String),
+    /// I/O or protocol error. The typed source is preserved so callers can
+    /// downcast via [`std::error::Error::source`] rather than reading a
+    /// stringified summary. `Arc` is used for `Clone` compatibility.
+    Error(Arc<dyn std::error::Error + Send + Sync + 'static>),
 }
 
 impl From<rizer_erldist::NodeDownReason> for NodeDownReason {
@@ -36,9 +40,20 @@ impl From<rizer_erldist::NodeDownReason> for NodeDownReason {
         match reason {
             Wire::ConnectionClosed => NodeDownReason::Closed,
             Wire::NetTickTimeout => NodeDownReason::TickTimeout,
-            // No dedicated event variant; keep the OTP reason name as the
-            // typed-error string (it is a transport write failure).
-            Wire::SendNetTickFailed => NodeDownReason::Error("send_net_tick_failed".to_string()),
+            // SendNetTickFailed is a transport-write failure. Wrap the OTP
+            // reason name as a static string error so the Arc<dyn Error>
+            // source chain carries the cause without losing the typed shape.
+            Wire::SendNetTickFailed => {
+                #[derive(Debug)]
+                struct SendNetTickFailed;
+                impl std::fmt::Display for SendNetTickFailed {
+                    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("send_net_tick_failed")
+                    }
+                }
+                impl std::error::Error for SendNetTickFailed {}
+                NodeDownReason::Error(Arc::new(SendNetTickFailed))
+            }
         }
     }
 }
@@ -203,9 +218,11 @@ mod node_down_reason_tests {
             NodeDownReason::from(Wire::NetTickTimeout),
             NodeDownReason::TickTimeout
         ));
-        assert!(matches!(
-            NodeDownReason::from(Wire::SendNetTickFailed),
-            NodeDownReason::Error(ref s) if s == "send_net_tick_failed"
-        ));
+        let r = NodeDownReason::from(Wire::SendNetTickFailed);
+        if let NodeDownReason::Error(arc) = r {
+            assert_eq!(arc.to_string(), "send_net_tick_failed");
+        } else {
+            panic!("expected NodeDownReason::Error for SendNetTickFailed");
+        }
     }
 }

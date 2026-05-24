@@ -1018,10 +1018,11 @@ impl NodeCore {
     /// borrow (the read and routing both touch only `NodeCore` state, so they
     /// share one scope here -- the borrow never spans the listener accept).
     fn poll_peer(&mut self, name: &NodeName) {
+        use std::sync::Arc;
         enum PollResult {
             Events(Vec<DistEvent>),
             PeerNotResponding,
-            Error(String),
+            Error(Arc<dyn std::error::Error + Send + Sync + 'static>),
             NoPeer,
         }
         let poll_result = if let Some(entry) = self.peer_registry.get_mut(name) {
@@ -1033,7 +1034,9 @@ impl NodeCore {
             match entry.connection.poll(Duration::from_millis(1)) {
                 Ok(events) => PollResult::Events(events),
                 Err(e) if e.is_peer_not_responding() => PollResult::PeerNotResponding,
-                Err(e) => PollResult::Error(e.to_string()),
+                // Preserve the typed PeerConnError rather than stringifying it
+                // so callers can downcast the Arc via NodeDownReason::Error.
+                Err(e) => PollResult::Error(Arc::new(e)),
             }
         } else {
             PollResult::NoPeer
@@ -1053,10 +1056,10 @@ impl NodeCore {
                 self.peer_registry.remove(name);
                 self.on_peer_disconnect(name);
             }
-            PollResult::Error(reason_str) => {
+            PollResult::Error(source) => {
                 self.pending_events.push_back(NodeEvent::PeerDisconnected {
                     node: name.clone(),
-                    reason: NodeDownReason::Error(reason_str),
+                    reason: NodeDownReason::Error(source),
                 });
                 self.peer_registry.remove(name);
                 self.on_peer_disconnect(name);
@@ -1115,7 +1118,8 @@ impl NodeCore {
                     return vec![client_closed()];
                 }
                 Err(e) => {
-                    self.peer_down_cleanup(peer, NodeDownReason::Error(e.to_string()));
+                    // Preserve the typed PeerConnError rather than stringifying.
+                    self.peer_down_cleanup(peer, NodeDownReason::Error(std::sync::Arc::new(e)));
                     return vec![client_closed()];
                 }
             },
@@ -1495,6 +1499,21 @@ impl NodeCore {
     // -----------------------------------------------------------------------
 
     pub(crate) fn route_dist_event(&mut self, from_peer: &NodeName, event: DistEvent) {
+        // Route DistEvent::Closed (peer EOF / dead-peer timeout / decode
+        // failure) into peer_down_cleanup so links and monitors fire and the
+        // peer is removed from the registry. Previously this arm fell through
+        // the `let DistEvent::Message(msg) = event else { return; }` guard and
+        // was silently dropped, meaning a clean peer-side close never produced
+        // a PeerDisconnected event from the poll_peer -> route_dist_event path.
+        //
+        // Reference: rizer-erldist Connection emits Closed inside the Ok(events)
+        // list at most once per connection lifetime (connection.rs comment on
+        // DistEvent::Closed).
+        if let DistEvent::Closed { reason } = event {
+            self.peer_down_cleanup(from_peer, reason.into());
+            return;
+        }
+
         let DistEvent::Message(msg) = event else {
             return;
         };
@@ -1981,7 +2000,7 @@ impl NodeCore {
                 self.on_peer_disconnect(from_peer);
                 self.pending_events.push_back(NodeEvent::PeerDisconnected {
                     node: from_peer.clone(),
-                    reason: NodeDownReason::Error("global handler panic".to_string()),
+                    reason: NodeDownReason::Closed,
                 });
             }
         }
