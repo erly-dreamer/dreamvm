@@ -312,9 +312,18 @@ fn named_scope_sends_correct_call_target() {
 /// Uses `MockAdapter::replies_then_drop`: replies normally for the
 /// first three RPCs (start, log, start_profiling), then on the
 /// fourth send (sleep) records the envelope and drops the channel
-/// on the next poll. The subsequent `stop_profiling` send is
-/// recorded on the closed channel; the final `sample` return is
-/// `NodeDown` from the sleep step.
+/// on the next poll. The cleanup `stop_profiling` send fires after
+/// the close has been signalled; the adapter (matching real
+/// `DistConnection`) rejects sends on a closed channel, so the
+/// cleanup send returns an adapter error that the lifecycle swallows
+/// per the `let _ = stop_profiling()` cleanup discipline. The final
+/// `sample` return is `NodeDown` from the sleep step.
+///
+/// Pinned regression: this test used to take ~30 seconds because the
+/// Mock previously accepted post-close sends, so the cleanup
+/// `stop_profiling` waited the full `ANALYZE_RPC_TIMEOUT` for a reply
+/// that would never come. Aligning the Mock with `DistConnection`'s
+/// real send-after-close behaviour collapses the wait to ~0ms.
 #[test]
 fn sample_mid_sleep_channel_close_surfaces_nodedown() {
     let replies = vec![
@@ -326,17 +335,27 @@ fn sample_mid_sleep_channel_close_surfaces_nodedown() {
     ];
     let (adapter, sent) = MockAdapter::replies_then_drop(replies);
     let mut live = EprofLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let start = std::time::Instant::now();
     let result = live.sample(
         &EprofScope::Empty,
         &EprofPattern::ANY,
         Duration::from_millis(50),
     );
+    let elapsed = start.elapsed();
     assert!(
         matches!(result, Err(EprofLiveError::NodeDown { .. })),
         "expected NodeDown after mid-sleep channel closure, got {result:?}"
     );
-    // start, log, start_profiling, sleep, stop_profiling -- the
-    // cleanup send is attempted on the closed channel and recorded.
+    // Channel close fires fast; the cleanup attempts must NOT wait the
+    // 30s ANALYZE_RPC_TIMEOUT. A generous 5s ceiling catches the
+    // regression even on slow CI.
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "sample with mid-sleep channel close should fail fast (<5s); took {elapsed:?}"
+    );
+    // start, log, start_profiling, sleep all recorded; cleanup
+    // stop_profiling attempts a 5th send but the adapter (now
+    // matching `DistConnection`) rejects it as post-close.
     assert!(
         sent.borrow().len() >= 4,
         "expected at least 4 RPCs (start, log, start_profiling, sleep), got {}",

@@ -294,17 +294,39 @@ impl Adapter for MockAdapter {
                 self.sent.borrow_mut().push(msg);
                 Ok(())
             }
-            Mode::DroppingAfterSend { .. } | Mode::Closing { .. } | Mode::Ticking => {
-                // These modes never synthesise a reply from a send (they close,
-                // or only ever emit ticks); just record the outgoing message.
+            Mode::DroppingAfterSend { closed_emitted } => {
+                // Match real `DistConnection::send`: once the close has been
+                // signalled to the consumer (via the prior poll's `Closed`
+                // event), subsequent sends fail immediately rather than
+                // hanging in a drive loop waiting for a reply that will
+                // never come. See `rizer-erldist-blocking::connection`'s
+                // `send`, which returns `DistBlockingError::Closed` when
+                // the socket has been taken.
+                if *closed_emitted {
+                    return Err(MockError("send after channel close"));
+                }
+                self.sent.borrow_mut().push(msg);
+                Ok(())
+            }
+            Mode::Closing { closed_emitted, .. } => {
+                if *closed_emitted {
+                    return Err(MockError("send after channel close"));
+                }
+                self.sent.borrow_mut().push(msg);
+                Ok(())
+            }
+            Mode::Ticking => {
                 self.sent.borrow_mut().push(msg);
                 Ok(())
             }
             Mode::RepliesThenDrop {
                 pending_alias,
                 replies,
-                ..
+                closed_emitted,
             } => {
+                if *closed_emitted {
+                    return Err(MockError("send after channel close"));
+                }
                 if replies.is_empty() {
                     // Trailing (N+1)th send: do NOT capture the alias,
                     // so poll cannot synthesise a reply; the next poll
