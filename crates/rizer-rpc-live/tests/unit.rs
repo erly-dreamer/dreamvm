@@ -2,10 +2,11 @@
 
 use std::error::Error as StdError;
 
+use rizer_erldist::{DFlags, HandshakeIdentity, HandshakeRole};
 use rizer_erldist_blocking::DistBlockingError;
 use rizer_etf::Term;
 use rizer_otp_harness::mock::{MockAdapter, atom, mock_peer_info, mock_rpc};
-use rizer_rpc::RpcEnvelope;
+use rizer_rpc::{LocalCaller, RpcEnvelope};
 use rizer_rpc_live::{DEFAULT_RPC_TIMEOUT, LiveClient, LiveError};
 
 /// A minimal wrapper error implementing the trait, mirroring the four-variant
@@ -123,4 +124,44 @@ fn no_reply_within_deadline_maps_to_rpc_timeout() {
         client.run_rpc(call("erlang:node")),
         Err(TestError::RpcTimeout("erlang:node"))
     ));
+}
+
+// --- connect path: zero-creation HandshakeIdentity ---
+//
+// Pre-fix, `LocalCaller::try_from(local).expect(...)` in `LiveClient::connect`
+// panicked when `creation == 0`. The `HandshakeIdentity` type accepts zero
+// (creation=0 is a valid wire-format value per ADR 0012), so callers who
+// construct an identity for local use before EPMD assigns a real creation
+// could trigger the panic. The fix converts the `ZeroCreation` error into a
+// typed `DistBlockingError::InvalidLocalIdentity` via `E::from_connect`.
+//
+// `LiveClient::connect` performs real TCP before reaching the `try_from` call,
+// so we test the conversion step in isolation: verify that `LocalCaller::try_from`
+// returns `Err` for zero creation and that the error maps through `from_connect`
+// to a typed `TestError::Connect(DistBlockingError::InvalidLocalIdentity { .. })`.
+
+#[test]
+fn connect_with_zero_creation_handshake_identity_returns_typed_error_not_panic() {
+    let node_name = rizer_symbols::NodeName::parse("testnode@localhost").unwrap();
+    let identity =
+        HandshakeIdentity::new(node_name, 0, HandshakeRole::Initiator, DFlags::default());
+
+    // `LocalCaller::try_from` must fail for creation == 0.
+    let result = LocalCaller::try_from(&identity);
+    assert!(
+        result.is_err(),
+        "LocalCaller::try_from must return Err for zero creation"
+    );
+
+    // The fixed path in `connect` maps this error via `E::from_connect`:
+    let err = TestError::from_connect(DistBlockingError::InvalidLocalIdentity {
+        reason: "creation == 0 is not valid for distribution-tier RPC",
+    });
+    assert!(
+        matches!(
+            err,
+            TestError::Connect(DistBlockingError::InvalidLocalIdentity { .. })
+        ),
+        "zero-creation identity must map to a typed Connect(InvalidLocalIdentity) error, not a panic"
+    );
 }

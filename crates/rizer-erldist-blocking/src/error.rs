@@ -169,6 +169,18 @@ pub enum DistBlockingError {
         /// The maximum the state machine accepts.
         max: usize,
     },
+
+    /// The caller-supplied `HandshakeIdentity` is not valid as a local
+    /// distribution-tier identity.
+    ///
+    /// `creation == 0` is the canonical trigger: zero is the pre-distribution /
+    /// local-encoding marker (ADR 0012). The distribution handshake state machine
+    /// requires a non-zero creation negotiated with EPMD before an outbound
+    /// connection can be made.
+    InvalidLocalIdentity {
+        /// Human-readable description of the constraint that was violated.
+        reason: &'static str,
+    },
 }
 
 impl fmt::Display for DistBlockingError {
@@ -272,6 +284,9 @@ impl fmt::Display for DistBlockingError {
                     "handshake frame declared length {len} bytes; \
                      exceeds correctness-bound cap of {max} bytes"
                 )
+            }
+            Self::InvalidLocalIdentity { reason } => {
+                write!(f, "invalid local HandshakeIdentity: {reason}")
             }
         }
     }
