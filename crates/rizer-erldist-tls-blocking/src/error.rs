@@ -193,13 +193,21 @@ pub enum TlsDistBlockingError {
         /// Underlying rustls error.
         source: rustls::Error,
     },
-    /// The underlying socket failed during the TLS handshake. Carried
-    /// separately from [`TlsDistBlockingError::TlsHandshake`] so the
-    /// typed `io::Error` source (broken pipe, connection reset, EOF)
+    /// A socket I/O error or TLS protocol error surfaced by rustls's
+    /// `complete_io` during the TLS handshake. Carried separately from
+    /// [`TlsDistBlockingError::TlsHandshake`] so the typed `io::Error`
     /// remains pattern-matchable rather than collapsed into a string.
+    ///
+    /// rustls wraps protocol-level errors (bad certificate, alert, record
+    /// framing violations) as `io::Error::new(InvalidData, rustls_error)`.
+    /// The inner `rustls::Error` is reachable via
+    /// `source().downcast_ref::<rustls::Error>()` on the `io::Error`'s
+    /// `get_ref()` result. Socket-level errors (broken pipe, connection
+    /// reset, unexpected EOF) surface identically through this variant.
     TlsHandshakeIo {
-        /// Underlying I/O error from the TCP socket during the
-        /// TLS handshake.
+        /// Underlying I/O error from `complete_io` during the TLS
+        /// handshake. May carry a `rustls::Error` wrapped as
+        /// `io::Error::new(InvalidData, ...)`.
         source: io::Error,
     },
     /// A cert verifier callback returned an error (or panicked).

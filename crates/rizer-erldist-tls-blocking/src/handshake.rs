@@ -80,7 +80,7 @@ pub fn connect(
     })?;
     tcp.set_nodelay(true).ok();
 
-    connect_over_tcp(tcp, peer_addr, local, peer, cookie, options)
+    connect_over_tcp(tcp, local, peer, cookie, options)
 }
 
 /// Test helper: bypass EPMD and connect directly to a known address.
@@ -105,12 +105,11 @@ pub fn connect_at(
     })?;
     tcp.set_nodelay(true).ok();
 
-    connect_over_tcp(tcp, addr, local, peer, cookie, options)
+    connect_over_tcp(tcp, local, peer, cookie, options)
 }
 
 fn connect_over_tcp(
     tcp: TcpStream,
-    _peer_addr: SocketAddr,
     local: &rizer_erldist::HandshakeIdentity,
     peer: &NodeName,
     cookie: &str,
