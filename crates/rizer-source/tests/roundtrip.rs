@@ -70,3 +70,39 @@ fn gleam_option_roundtrip() {
 fn gleam_result_roundtrip() {
     roundtrip(Language::Gleam, include_str!("fixtures/gleam/result.gleam"));
 }
+
+// ---------------------------------------------------------------------------
+// Broken-input round-trips
+//
+// Even when tree-sitter emits ERROR or MISSING nodes, the rowan green tree
+// must still be lossless: `root.text().to_string() == source`.
+// ---------------------------------------------------------------------------
+
+/// Syntactically broken Erlang round-trips without loss.
+///
+/// The input is deliberately invalid: a module declaration with a
+/// malformed attribute and a stray dot. Tree-sitter inserts ERROR / MISSING
+/// nodes; the rowan tree must still reproduce the original source verbatim.
+#[test]
+fn erlang_broken_input_roundtrip() {
+    let source = "-module(foo).\n-bad_attribute.\n.\n";
+    roundtrip(Language::Erlang, source);
+}
+
+/// Syntactically broken Elixir round-trips without loss.
+///
+/// Unbalanced `do`/`end` with a stray operator forces ERROR nodes.
+#[test]
+fn elixir_broken_input_roundtrip() {
+    let source = "defmodule Broken do\n  def foo do\n  end\n  @@invalid_attribute\nend\n";
+    roundtrip(Language::Elixir, source);
+}
+
+/// Syntactically broken Gleam round-trips without loss.
+///
+/// Missing function body forces MISSING / ERROR nodes.
+#[test]
+fn gleam_broken_input_roundtrip() {
+    let source = "pub fn broken(\n";
+    roundtrip(Language::Gleam, source);
+}

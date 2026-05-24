@@ -149,3 +149,26 @@ fn offset_past_last_line_returns_none() {
     assert_eq!(lm.offset(LineColumn { line: 1, column: 4 }), None); // past the 3-byte content
     assert_eq!(lm.offset(LineColumn { line: 1, column: 3 }), Some(2));
 }
+
+// ---------------------------------------------------------------------------
+// Saturating column arithmetic (overflow guard)
+// ---------------------------------------------------------------------------
+
+/// `line_column` with offset == `u32::MAX` on a non-empty single-line source
+/// must not panic in debug mode or wrap in release mode.
+///
+/// The column is `offset - line_starts[0] + 1`. When `line_starts[0] == 0`
+/// and `offset == u32::MAX`, the subtraction is `u32::MAX` and adding 1
+/// overflows without `saturating_add`. The expected result is
+/// `column = u32::MAX` (clamped at saturation).
+#[test]
+fn line_column_at_u32_max_does_not_panic() {
+    // A single-line source of arbitrary content; the map only cares about
+    // where newlines appear, not whether `offset` is within `total_bytes`.
+    let map = LineMap::new("hello");
+    let lc = map.line_column(u32::MAX);
+    // line must be 1 (only one line).
+    assert_eq!(lc.line, 1);
+    // column must be u32::MAX (saturating_add(1) on u32::MAX yields u32::MAX).
+    assert_eq!(lc.column, u32::MAX);
+}

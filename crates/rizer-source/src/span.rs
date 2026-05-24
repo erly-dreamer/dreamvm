@@ -96,7 +96,7 @@ impl LineMap {
             .partition_point(|&start| start <= offset)
             .saturating_sub(1);
         let line = (idx + 1) as u32;
-        let column = offset - self.line_starts[idx] + 1;
+        let column = (offset - self.line_starts[idx]).saturating_add(1);
         LineColumn { line, column }
     }
 
