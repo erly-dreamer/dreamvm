@@ -419,74 +419,97 @@ fn refc_binary_resolves_via_binary_section() {
 }
 
 // ---------------------------------------------------------------------------
-// Happy-path: SubBinary -> SubBinary -> HeapBinary chain
+// SubBinary resolution: OTP deref_bin semantics
+//
+// OTP's crashdump_viewer.erl deref_bin (lines 3061-3083) resolves a SubBinary
+// (Ys) ptr by:
+//   1. Applying bin_addr_adj (0 for OTP >= 0.3) to get Binp.
+//   2. Looking up Binp in the binary_index ETS table (keyed by =binary: section
+//      addresses, which are raw Binary* pointers).
+//   3. If not found: falling back to gb_trees:lookup(Binp, D) -- the heap
+//      traversal dictionary keyed by raw heap-entry addresses.
+//   4. If neither matches: returning {none} -> #CDVIncompleteHeap.
+//
+// In practice, the Ys ptr value is br_term = (Eterm)br | br_flags -- a tagged
+// BEAM pointer to a BinRef struct on the heap. The binary_index is keyed by
+// Binary* (the underlying backing store, from =binary: sections). The heap
+// dict is keyed by untagged heap addresses. Neither table can match a tagged
+// BinRef* for real OTP dumps. OTP therefore always produces #CDVIncompleteHeap
+// for Ys entries, which the rizer resolver surfaces as Unresolved { addr: ptr }.
+//
+// Source: erl_process_dump.c dump_sub_bitstring (lines 460-490) for the
+// encoder, and crashdump_viewer.erl parse_heap_term("Ys"...) + deref_bin +
+// lookup_binary (lines 2927-2933, 3061-3083) for OTP's own interpretation.
+// No real fixture contains a Ys entry; confirmed across all three committed
+// fixtures (minimal.dump, with-distribution.dump, with-many-processes.dump).
 // ---------------------------------------------------------------------------
 
 #[test]
-fn sub_binary_chain_to_heap_binary() {
-    // 300: Yh5:AQIDBA==  (5 bytes: 1,2,3,4,5 but we only need the first 3)
-    // -- wait, we'll use a simpler setup:
-    // 300: heap binary, 5 bytes [10,20,30,40,50] -> base64: ChQeKDI=
-    // 200: SubBinary ptr=300, offset=1, size=3  -> bytes [20,30,40]
-    // 100: SubBinary ptr=200, offset=0, size=2  -> bytes [20,30] (offset accumulates to 1+0=1, size=2)
+fn sub_binary_ptr_in_heap_map_returns_unresolved() {
+    // Regression: the pre-fix resolver followed Ys ptr into addr_map and
+    // resolved chains (SubBinary -> HeapBinary etc). OTP's deref_bin does NOT
+    // do this: it checks only the =binary: index and the heap traversal dict
+    // (where entries are keyed by untagged heap addresses, not tagged Eterm
+    // values). A Ys ptr is a tagged BinRef Eterm; it never matches either
+    // table. The resolver must return Unresolved { addr: ptr }, not Binary.
+    //
+    // Construct: SubBinary at 0x100 with ptr=0x300. The HeapBinary at 0x300
+    // is registered in addr_map (as if it were a heap entry). The fix removes
+    // the addr_map lookup so resolve returns Unresolved(0x300).
     let body = concat!(
         "=proc_heap:<0.1.0>\n",
-        "100:Ys200:0:2\n",
-        "200:Ys300:1:3\n",
-        "300:Yh5:ChQeKDI=\n",
+        "100:Ys300:0:3\n",
+        "300:Yh3:AQID\n", // HeapBinary [1,2,3] at address 0x300
     );
     let bytes = build_dump(body);
     let mut cd = from_bytes(&bytes).expect("dump should parse");
     cd.load_all_terms();
     let resolver = HeapResolver::new(&cd);
 
-    // SubBinary at 0x100: ptr=0x200, offset=0, size=2
-    // SubBinary at 0x200: ptr=0x300, offset=1, size=3
-    // HeapBinary at 0x300: [10, 20, 30, 40, 50]
-    // Chain: combined offset = 0+1 = 1, size from outermost = 2
-    // -> bytes[1..3] = [20, 30]
+    // OTP deref_bin outcome: Binp (=0x300) not in binary_index (=binary: table)
+    // and not in gb_trees as a tagged ptr -> #CDVIncompleteHeap -> Unresolved.
     let result = resolver.resolve_at(0x100);
-    assert_eq!(
-        result,
-        ResolvedTerm::Binary(vec![20, 30]),
-        "sub-binary chain should produce the correct byte slice"
-    );
-}
-
-#[test]
-fn sub_binary_chain_exceeds_depth_produces_depth_cut() {
-    // 5-deep SubBinary chain with max_depth=2
-    // Each entry chains to the next.
-    let body = concat!(
-        "=proc_heap:<0.1.0>\n",
-        "10:Ys20:0:1\n",
-        "20:Ys30:0:1\n",
-        "30:Ys40:0:1\n",
-        "40:Ys50:0:1\n",
-        "50:Yh3:AQID\n",
-    );
-    let bytes = build_dump(body);
-    let mut cd = from_bytes(&bytes).expect("dump should parse");
-    cd.load_all_terms();
-
-    let opts = ResolveOptions {
-        max_depth: 2,
-        follow_shared: true,
-    };
-    let resolver = HeapResolver::with_options(&cd, opts);
-
-    let result = resolver.resolve_at(0x10);
     assert!(
-        matches!(result, ResolvedTerm::DepthCut { .. }),
-        "deep sub-binary chain should produce DepthCut, got: {:?}",
+        matches!(result, ResolvedTerm::Unresolved { addr: 0x300 }),
+        "Ys ptr into addr_map must produce Unresolved(0x300) per OTP deref_bin \
+         semantics, got: {:?}",
         result
     );
 }
 
 #[test]
-fn sub_binary_unregistered_intermediate_produces_unresolved() {
-    // 100: SubBinary ptr=0xDEAD, offset=0, size=1
-    // 0xDEAD is not in the heap.
+fn sub_binary_resolves_via_binary_section() {
+    // The one case that can succeed: Ys ptr matches a =binary: section address
+    // (binary_map lookup). This exercises OTP's lookup_binary_index success
+    // path (deref_bin -> lookup_binary -> [{_,Start}] branch).
+    //
+    // 100: SubBinary ptr=0x200, offset=1, size=2
+    // =binary:200 carries 4 bytes [10,20,30,40] (base64: ChQeKA==)
+    // -> bytes[1..3] = [20,30]
+    let body = concat!(
+        "=proc_heap:<0.1.0>\n",
+        "100:Ys200:1:2\n",
+        "=binary:200\n",
+        "4:ChQeKA==\n",
+    );
+    let bytes = build_dump(body);
+    let mut cd = from_bytes(&bytes).expect("dump should parse");
+    cd.load_all_terms();
+    let resolver = HeapResolver::new(&cd);
+
+    let result = resolver.resolve_at(0x100);
+    assert_eq!(
+        result,
+        ResolvedTerm::Binary(vec![20, 30]),
+        "Ys ptr matching a =binary: section should resolve to the sliced bytes"
+    );
+}
+
+#[test]
+fn sub_binary_unresolved_when_no_binary_section() {
+    // Ys ptr not in binary_map and not in addr_map -> Unresolved.
+    // This is the common real-dump outcome for all Ys entries: deref_bin
+    // finds nothing in binary_index or gb_trees -> #CDVIncompleteHeap.
     let body = concat!("=proc_heap:<0.1.0>\n", "100:YsDEAD:0:1\n",);
     let bytes = build_dump(body);
     let mut cd = from_bytes(&bytes).expect("dump should parse");
@@ -496,24 +519,20 @@ fn sub_binary_unregistered_intermediate_produces_unresolved() {
     let result = resolver.resolve_at(0x100);
     assert!(
         matches!(result, ResolvedTerm::Unresolved { addr: 0xDEAD }),
-        "sub-binary with unregistered intermediate should produce Unresolved(0xDEAD), got: {:?}",
+        "Ys with ptr not in binary_map should produce Unresolved(0xDEAD), got: {:?}",
         result
     );
 }
 
 #[test]
-fn sub_binary_non_binary_intermediate_produces_unresolved() {
-    // The `_ => Unresolved` fallback in resolve_sub_binary fires when the
-    // address pointed to by a SubBinary is registered in the heap map, but
-    // contains something other than a HeapBinary, RefcBinary, or SubBinary
-    // (e.g. a Float). This is a degenerate dump shape but must not panic.
-    //
-    // 100: SubBinary ptr=0x200, offset=0, size=1
-    // 200: Float "3.14e+00"  -- a non-binary intermediate
+fn sub_binary_truncated_when_binary_section_short() {
+    // Ys ptr matches =binary: section but the cited slice exceeds the data.
+    // 100: Ys200:0:10 (size=0x10=16 bytes, but =binary:200 has only 3 bytes)
     let body = concat!(
         "=proc_heap:<0.1.0>\n",
-        "100:Ys200:0:1\n",
-        "200:F8:3.14e+00\n",
+        "100:Ys200:0:10\n",
+        "=binary:200\n",
+        "3:AQID\n",
     );
     let bytes = build_dump(body);
     let mut cd = from_bytes(&bytes).expect("dump should parse");
@@ -522,8 +541,15 @@ fn sub_binary_non_binary_intermediate_produces_unresolved() {
 
     let result = resolver.resolve_at(0x100);
     assert!(
-        matches!(result, ResolvedTerm::Unresolved { addr: 0x200 }),
-        "sub-binary with non-binary intermediate should produce Unresolved(0x200), got: {:?}",
+        matches!(
+            result,
+            ResolvedTerm::Truncated {
+                addr: 0x200,
+                offset: 0,
+                size: 0x10,
+            }
+        ),
+        "Ys with truncated binary section should produce Truncated, got: {:?}",
         result
     );
 }

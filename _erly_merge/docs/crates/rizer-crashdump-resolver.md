@@ -226,24 +226,33 @@ pointer chase, which the underlying data does not require.
 
 ### Sub-binary resolution
 
-`HeapEntry::SubBinary { ptr, offset, size }` may chain through
-another sub-binary or a refc binary before terminating in
-on-heap bytes or a `BinaryData` blob. The resolver follows the
-chain, accumulating offsets, and bounds the chain depth by
-`ResolveOptions::max_depth` to avoid pathological loops. A
-chain that exceeds the depth surfaces as
-`ResolvedTerm::DepthCut { addr }`; a chain that hits an
-unregistered intermediate address surfaces as
-`ResolvedTerm::Unresolved { addr }` with the unresolved
-intermediate address.
+`HeapEntry::SubBinary { ptr, offset, size }` arises from the `Ys`
+tag in a crash dump. The resolver handles it by looking up `ptr`
+in `binary_map` (the `=binary:` section index, equivalent to OTP's
+`lookup_binary_index`). If found, the indicated slice is returned
+as `Binary`; if the slice extends past the section's byte span,
+`Truncated` is returned. If `ptr` is not in `binary_map`, the
+resolver returns `Unresolved { addr: ptr }`.
 
-Note on refc-binary chains: a `HeapEntry::RefcBinary` resolves
-in a single `binary_map` lookup -- the wire shape does not chain
-through other refc binaries -- so it does not consume the
-chain-depth budget independently. The shared traversal depth
-budget on the calling `resolve` / `resolve_at` is the only
-cap; consumers chaining `RefcBinary` through containers that
-themselves recurse rely on that caller-side budget.
+This matches OTP's `crashdump_viewer.erl::deref_bin` semantics
+(lines 3061-3083). In real OTP crash dumps, the `Ys` ptr value is
+a tagged BEAM Eterm (`(Eterm)br | br_flags` in `dump_sub_bitstring`,
+`erl_process_dump.c` lines 484-488), structurally distinct from both
+`=binary:` section addresses (`Binary*`, untagged) and heap-entry
+addresses (also untagged). OTP's two lookup paths -- `lookup_binary_index`
+and `gb_trees:lookup` -- therefore both fail for any real `Ys` entry,
+producing `#CDVIncompleteHeap`. The resolver returns `Unresolved`
+for the same reason.
+
+No chain-following through `addr_map` (heap entries): doing so
+would diverge from OTP and exercise a shape that cannot appear
+in real OTP dumps. Verified: none of the three committed fixtures
+(`minimal.dump`, `with-distribution.dump`, `with-many-processes.dump`)
+contain a `Ys` entry.
+
+Note on refc-binary resolution: `HeapEntry::RefcBinary { ptr, ... }`
+resolves in a single `binary_map` lookup -- the `Yc` ptr is a raw
+`Binary*`, which matches the `=binary:` section address directly.
 
 ### Cycle and sharing semantics
 
@@ -342,11 +351,12 @@ revisit triggers.
   `iter_addresses` total over their documented inputs.
 - `ResolvedTerm::Cycle`, `Unresolved`, `DepthCut`, `Truncated`,
   and `IncompleteMap` each reachable via at least one unit test.
-- Sub-binary chain resolution: a hand-constructed `SubBinary
-  -> SubBinary -> HeapBinary` chain materialises the correct
-  byte slice; a chain that exceeds `max_depth` produces
-  `DepthCut`; a chain whose intermediate is not registered
-  produces `Unresolved`.
+- Sub-binary resolution (OTP `deref_bin` semantics): a
+  `SubBinary` whose `ptr` matches a `=binary:` section address
+  resolves to the sliced bytes (or `Truncated` when the slice
+  overruns); a `ptr` not in the `=binary:` index returns
+  `Unresolved { addr: ptr }`. No chain-following through
+  heap entries -- matches OTP `deref_bin` behaviour.
 - Real fixtures: tests load the existing `rizer-crashdump`
   fixture corpus (`minimal.dump`, `with-distribution.dump`,
   `with-many-processes.dump`) via

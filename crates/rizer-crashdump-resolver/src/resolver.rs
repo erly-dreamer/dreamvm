@@ -275,7 +275,7 @@ impl<'cd, 'a> HeapResolver<'cd, 'a> {
                 self.resolve_refc_binary(*ptr, *offset, *size)
             }
             HeapEntry::SubBinary { ptr, offset, size } => {
-                self.resolve_sub_binary(*ptr, *offset, *size, depth, 0)
+                self.resolve_sub_binary(*ptr, *offset, *size)
             }
             HeapEntry::Map(map_data) => self.resolve_map(map_data, visited, depth),
             HeapEntry::ExternalPid { node, id, serial } => ResolvedTerm::Pid {
@@ -316,86 +316,40 @@ impl<'cd, 'a> HeapResolver<'cd, 'a> {
         }
     }
 
-    /// Follow a sub-binary chain, accumulating offsets, bounded by max_depth.
+    /// Resolve a `SubBinary` heap entry.
     ///
-    /// `chain_depth` tracks how many sub-binary hops we have taken so we can
-    /// bound the chain independently from the structural depth counter.
-    fn resolve_sub_binary(
-        &self,
-        ptr: u64,
-        offset: u64,
-        size: u64,
-        depth: usize,
-        chain_depth: usize,
-    ) -> ResolvedTerm {
-        if depth >= self.options.max_depth || chain_depth >= self.options.max_depth {
-            return ResolvedTerm::DepthCut { addr: ptr };
-        }
-
-        // ptr may point to a HeapEntry (SubBinary or RefcBinary) or a binary
-        // data blob directly (HeapBinary in the heap entries).
-        match self.addr_map.get(&ptr) {
-            Some(entry) => match entry.entry {
-                HeapEntry::HeapBinary(bytes) => {
-                    let start = offset as usize;
-                    let end = start + size as usize;
-                    if end <= bytes.len() {
-                        ResolvedTerm::Binary(bytes[start..end].to_vec())
-                    } else {
-                        ResolvedTerm::Truncated {
-                            addr: ptr,
-                            offset,
-                            size,
-                        }
-                    }
-                }
-                HeapEntry::RefcBinary {
-                    ptr: inner_ptr,
-                    offset: inner_offset,
-                    size: _inner_size,
-                } => {
-                    // Accumulate offset: this sub-binary's offset is relative
-                    // to the refc binary's own offset.
-                    let combined_offset = inner_offset + offset;
-                    self.resolve_refc_binary(*inner_ptr, combined_offset, size)
-                }
-                HeapEntry::SubBinary {
-                    ptr: inner_ptr,
-                    offset: inner_offset,
-                    size: _inner_size,
-                } => {
-                    // Chain through another sub-binary, accumulating offset.
-                    let combined_offset = inner_offset + offset;
-                    self.resolve_sub_binary(
-                        *inner_ptr,
-                        combined_offset,
+    /// OTP's `crashdump_viewer.erl::deref_bin` (lines 3061-3083) handles the
+    /// `Ys` case by looking up `ptr` first in the `=binary:` index table, then
+    /// falling back to the heap-traversal dictionary. For real OTP dumps, the
+    /// `Ys` ptr is a tagged BEAM Eterm (`(Eterm)br | br_flags`), which is
+    /// structurally distinct from both `=binary:` section addresses (`Binary*`,
+    /// untagged) and heap-entry addresses (also untagged). Neither lookup ever
+    /// matches for real `Ys` entries; OTP produces `#CDVIncompleteHeap`.
+    ///
+    /// The resolver mirrors this: check `binary_map` (the `=binary:` index
+    /// equivalent) and return `Unresolved { addr: ptr }` if not found. No
+    /// chain-following through `addr_map`; `addr_map` is keyed by untagged heap
+    /// addresses and cannot match a tagged `Ys` ptr from a real OTP dump.
+    ///
+    /// Source: `erl_process_dump.c::dump_sub_bitstring` (lines 460-490) for the
+    /// encoder; `crashdump_viewer.erl::deref_bin` + `lookup_binary` (lines
+    /// 3061-3083) for OTP's interpretation.
+    fn resolve_sub_binary(&self, ptr: u64, offset: u64, size: u64) -> ResolvedTerm {
+        match self.binary_map.get(&ptr) {
+            Some(data) => {
+                let start = offset as usize;
+                let end = start + size as usize;
+                if end <= data.len() {
+                    ResolvedTerm::Binary(data[start..end].to_vec())
+                } else {
+                    ResolvedTerm::Truncated {
+                        addr: ptr,
+                        offset,
                         size,
-                        depth + 1,
-                        chain_depth + 1,
-                    )
-                }
-                // Anything else at this address is unexpected; treat as unresolved.
-                _ => ResolvedTerm::Unresolved { addr: ptr },
-            },
-            None => {
-                // No heap entry at ptr -- check if it is a raw binary data blob.
-                match self.binary_map.get(&ptr) {
-                    Some(data) => {
-                        let start = offset as usize;
-                        let end = start + size as usize;
-                        if end <= data.len() {
-                            ResolvedTerm::Binary(data[start..end].to_vec())
-                        } else {
-                            ResolvedTerm::Truncated {
-                                addr: ptr,
-                                offset,
-                                size,
-                            }
-                        }
                     }
-                    None => ResolvedTerm::Unresolved { addr: ptr },
                 }
             }
+            None => ResolvedTerm::Unresolved { addr: ptr },
         }
     }
 
