@@ -25,10 +25,10 @@ mod compute;
 mod types;
 
 pub use types::{
-    AllocatorDelta, AllocatorStatChange, AtomTableDelta, CrashDumpDiff, DirtyRunQueueDelta,
-    DirtyRunQueueKind, EtsChange, EtsTableDelta, HeaderDelta, HeapDelta, MemoryCategoryDelta,
-    ModuleChange, ModuleDelta, SchedulerDelta, SpawnedAsDelta, StackChange, StackTraceDelta,
-    StatChange,
+    AllocatorDelta, AllocatorOptionChange, AllocatorStatChange, AtomTableDelta, CrashDumpDiff,
+    DirtyRunQueueDelta, DirtyRunQueueKind, EtsChange, EtsTableDelta, HeaderDelta, HeapDelta,
+    MemoryCategoryDelta, ModuleChange, ModuleDelta, SchedulerDelta, SpawnedAsDelta, StackChange,
+    StackTraceDelta, StatChange,
 };
 
 use rizer_crashdump::CrashDump;

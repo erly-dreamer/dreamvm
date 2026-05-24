@@ -351,7 +351,10 @@ fn module_removed() {
     assert_eq!(d.modules.len(), 1);
     assert!(matches!(
         d.modules[0].change,
-        ModuleChange::Removed { code_size: 1000 }
+        ModuleChange::Removed {
+            code_size: 1000,
+            ..
+        }
     ));
 }
 

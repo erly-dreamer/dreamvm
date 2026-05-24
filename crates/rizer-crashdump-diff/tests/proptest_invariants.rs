@@ -206,6 +206,159 @@ fn run_swap_invariant(name_a: &str, name_b: &str) {
         ab_ets_removed, ba_ets_added,
         "({name_a}, {name_b}): ets_removed(a,b) != ets_added(b,a)"
     );
+
+    // Memory delta inversion: delta(a,b)[key] == -delta(b,a)[key] for each key.
+    {
+        let ab_mem: std::collections::HashMap<&str, i64> = d_ab
+            .memory
+            .iter()
+            .map(|m| (m.name.as_str(), m.delta))
+            .collect();
+        let ba_mem: std::collections::HashMap<&str, i64> = d_ba
+            .memory
+            .iter()
+            .map(|m| (m.name.as_str(), m.delta))
+            .collect();
+        // Every key in ab must invert in ba, and every key in ba must invert in ab.
+        let all_mem_keys: std::collections::HashSet<&str> =
+            ab_mem.keys().chain(ba_mem.keys()).copied().collect();
+        for key in all_mem_keys {
+            let ab_delta = ab_mem.get(key).copied().unwrap_or(0);
+            let ba_delta = ba_mem.get(key).copied().unwrap_or(0);
+            assert_eq!(
+                ab_delta, -ba_delta,
+                "({name_a}, {name_b}): memory[{key}].delta not inverted under swap \
+                 (ab={ab_delta}, ba={ba_delta})"
+            );
+        }
+    }
+
+    // Allocator set-difference inversion.
+    assert_eq!(
+        d_ab.allocators_added, d_ba.allocators_removed,
+        "({name_a}, {name_b}): allocators_added(a,b) != allocators_removed(b,a)"
+    );
+    assert_eq!(
+        d_ab.allocators_removed, d_ba.allocators_added,
+        "({name_a}, {name_b}): allocators_removed(a,b) != allocators_added(b,a)"
+    );
+
+    // Scheduler delta inversion: each numeric *_delta field flips sign.
+    // Build id -> delta maps for both directions.
+    {
+        let ab_sched: std::collections::HashMap<u32, _> = d_ab
+            .scheduler_deltas
+            .iter()
+            .map(|s| (s.scheduler_id, s))
+            .collect();
+        let ba_sched: std::collections::HashMap<u32, _> = d_ba
+            .scheduler_deltas
+            .iter()
+            .map(|s| (s.scheduler_id, s))
+            .collect();
+        let all_ids: std::collections::HashSet<u32> =
+            ab_sched.keys().chain(ba_sched.keys()).copied().collect();
+        for id in all_ids {
+            let zero = &rizer_crashdump_diff::SchedulerDelta {
+                scheduler_id: id,
+                max_delta: 0,
+                high_delta: 0,
+                normal_delta: 0,
+                low_delta: 0,
+                port_delta: 0,
+                sleep_info_flags_changed: None,
+                sleep_info_aux_work_changed: None,
+                current_port_changed: None,
+                run_queue_flags_changed: None,
+                current_process_changed: None,
+                current_process_state_changed: None,
+                current_process_program_counter_changed: None,
+            };
+            let ab = ab_sched.get(&id).copied().unwrap_or(zero);
+            let ba = ba_sched.get(&id).copied().unwrap_or(zero);
+            assert_eq!(
+                ab.max_delta, -ba.max_delta,
+                "({name_a}, {name_b}): scheduler {id} max_delta not inverted"
+            );
+            assert_eq!(
+                ab.high_delta, -ba.high_delta,
+                "({name_a}, {name_b}): scheduler {id} high_delta not inverted"
+            );
+            assert_eq!(
+                ab.normal_delta, -ba.normal_delta,
+                "({name_a}, {name_b}): scheduler {id} normal_delta not inverted"
+            );
+            assert_eq!(
+                ab.low_delta, -ba.low_delta,
+                "({name_a}, {name_b}): scheduler {id} low_delta not inverted"
+            );
+            assert_eq!(
+                ab.port_delta, -ba.port_delta,
+                "({name_a}, {name_b}): scheduler {id} port_delta not inverted"
+            );
+        }
+    }
+
+    // Dirty run-queue delta inversion.
+    {
+        use rizer_crashdump_diff::DirtyRunQueueKind;
+        let zero_cpu = rizer_crashdump_diff::DirtyRunQueueDelta {
+            queue_type: DirtyRunQueueKind::Cpu,
+            max_delta: 0,
+            high_delta: 0,
+            normal_delta: 0,
+            low_delta: 0,
+            port_delta: 0,
+        };
+        let zero_io = rizer_crashdump_diff::DirtyRunQueueDelta {
+            queue_type: DirtyRunQueueKind::Io,
+            max_delta: 0,
+            high_delta: 0,
+            normal_delta: 0,
+            low_delta: 0,
+            port_delta: 0,
+        };
+        for kind in [DirtyRunQueueKind::Cpu, DirtyRunQueueKind::Io] {
+            let zero = if kind == DirtyRunQueueKind::Cpu {
+                &zero_cpu
+            } else {
+                &zero_io
+            };
+            let ab = d_ab
+                .dirty_run_queue_deltas
+                .iter()
+                .find(|d| d.queue_type == kind)
+                .unwrap_or(zero);
+            let ba = d_ba
+                .dirty_run_queue_deltas
+                .iter()
+                .find(|d| d.queue_type == kind)
+                .unwrap_or(zero);
+            let kind_str = if kind == DirtyRunQueueKind::Cpu {
+                "cpu"
+            } else {
+                "io"
+            };
+            assert_eq!(
+                ab.max_delta, -ba.max_delta,
+                "({name_a}, {name_b}): dirty_{kind_str} max_delta not inverted"
+            );
+            assert_eq!(
+                ab.normal_delta, -ba.normal_delta,
+                "({name_a}, {name_b}): dirty_{kind_str} normal_delta not inverted"
+            );
+        }
+    }
+
+    // Atom-table inversion: added(a,b) == removed(b,a) as sorted vecs.
+    assert_eq!(
+        d_ab.atom_table_delta.added, d_ba.atom_table_delta.removed,
+        "({name_a}, {name_b}): atom_table added(a,b) != removed(b,a)"
+    );
+    assert_eq!(
+        d_ab.atom_table_delta.removed, d_ba.atom_table_delta.added,
+        "({name_a}, {name_b}): atom_table removed(a,b) != added(b,a)"
+    );
 }
 
 #[test]

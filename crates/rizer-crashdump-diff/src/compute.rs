@@ -7,10 +7,10 @@ use std::collections::{BTreeSet, HashMap};
 use rizer_crashdump::{CrashDump, EtsTableEntry, LoadedModuleEntry, MemoryInfo, MfaArgsKind};
 
 use crate::types::{
-    AllocatorDelta, AllocatorStatChange, AtomTableDelta, CrashDumpDiff, DirtyRunQueueDelta,
-    DirtyRunQueueKind, EtsChange, EtsTableDelta, HeaderDelta, HeapDelta, MemoryCategoryDelta,
-    ModuleChange, ModuleDelta, SchedulerDelta, SpawnedAsDelta, StackChange, StackTraceDelta,
-    StatChange,
+    AllocatorDelta, AllocatorOptionChange, AllocatorStatChange, AtomTableDelta, CrashDumpDiff,
+    DirtyRunQueueDelta, DirtyRunQueueKind, EtsChange, EtsTableDelta, HeaderDelta, HeapDelta,
+    MemoryCategoryDelta, ModuleChange, ModuleDelta, SchedulerDelta, SpawnedAsDelta, StackChange,
+    StackTraceDelta, StatChange,
 };
 
 /// Walk two crash dumps once and produce a [`CrashDumpDiff`].
@@ -55,6 +55,15 @@ fn compute_header_delta<'a>(a: &CrashDump<'a>, b: &CrashDump<'a>) -> HeaderDelta
         system_version_b: b.header.system_version.clone(),
         created_a: a.header.created.clone(),
         created_b: b.header.created.clone(),
+        atom_count_changed: a.header.atom_count != b.header.atom_count,
+        atom_count_a: a.header.atom_count,
+        atom_count_b: b.header.atom_count,
+        triggering_thread_changed: a.header.triggering_thread != b.header.triggering_thread,
+        triggering_thread_a: a.header.triggering_thread.clone(),
+        triggering_thread_b: b.header.triggering_thread.clone(),
+        taints_changed: a.header.taints != b.header.taints,
+        taints_a: a.header.taints.clone(),
+        taints_b: b.header.taints.clone(),
     }
 }
 
@@ -133,7 +142,7 @@ fn memory_to_map(mem: &MemoryInfo) -> HashMap<String, u64> {
 }
 
 // ---------------------------------------------------------------------------
-// Heap deltas
+// Heap deltas (Fix 1: old_heap, heap_unused, old_heap_unused)
 // ---------------------------------------------------------------------------
 
 fn compute_heap_deltas<'a>(a: &CrashDump<'a>, b: &CrashDump<'a>) -> Vec<HeapDelta> {
@@ -156,11 +165,32 @@ fn compute_heap_deltas<'a>(a: &CrashDump<'a>, b: &CrashDump<'a>) -> Vec<HeapDelt
         let heap_a = proc_a.heap_total_words;
         let heap_b = proc_b.heap_total_words;
         let delta = heap_b as i64 - heap_a as i64;
-        // Only surface processes whose heap actually changed. Zero-delta
-        // matched pairs are uninteresting and would break the identity property.
-        if delta == 0 {
+
+        // Compute the optional sub-deltas.
+        let old_heap_delta = match (proc_a.old_heap_words, proc_b.old_heap_words) {
+            (Some(a_old), Some(b_old)) => Some(b_old as i64 - a_old as i64),
+            _ => None,
+        };
+        let heap_unused_delta = match (proc_a.heap_unused, proc_b.heap_unused) {
+            (Some(a_u), Some(b_u)) => Some(b_u as i64 - a_u as i64),
+            _ => None,
+        };
+        let old_heap_unused_delta = match (proc_a.old_heap_unused, proc_b.old_heap_unused) {
+            (Some(a_u), Some(b_u)) => Some(b_u as i64 - a_u as i64),
+            _ => None,
+        };
+
+        // Emit when at least one delta is non-zero (young heap, old heap,
+        // or either unused field).
+        let any_change = delta != 0
+            || old_heap_delta.is_some_and(|d| d != 0)
+            || heap_unused_delta.is_some_and(|d| d != 0)
+            || old_heap_unused_delta.is_some_and(|d| d != 0);
+
+        if !any_change {
             continue;
         }
+
         let pct_change = if heap_a > 0 {
             Some((delta as f64 / heap_a as f64) * 100.0)
         } else {
@@ -175,6 +205,9 @@ fn compute_heap_deltas<'a>(a: &CrashDump<'a>, b: &CrashDump<'a>) -> Vec<HeapDelt
             heap_words_b: heap_b,
             delta,
             pct_change,
+            old_heap_delta,
+            heap_unused_delta,
+            old_heap_unused_delta,
         });
     }
 
@@ -190,7 +223,7 @@ fn compute_heap_deltas<'a>(a: &CrashDump<'a>, b: &CrashDump<'a>) -> Vec<HeapDelt
 }
 
 // ---------------------------------------------------------------------------
-// Module deltas
+// Module deltas (Fix 7: Removed carries old_code_size)
 // ---------------------------------------------------------------------------
 
 fn compute_module_deltas<'a>(a: &CrashDump<'a>, b: &CrashDump<'a>) -> Vec<ModuleDelta> {
@@ -245,6 +278,7 @@ fn compute_module_deltas<'a>(a: &CrashDump<'a>, b: &CrashDump<'a>) -> Vec<Module
                     module: a_mod.module.clone(),
                     change: ModuleChange::Removed {
                         code_size: a_mod.current_code_size,
+                        old_code_size: a_mod.old_code_size,
                     },
                 });
             }
@@ -337,8 +371,92 @@ fn format_mfa(mfa: &rizer_crashdump::MfaArgs<'_>) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// ETS deltas
+// ETS deltas (Fix 2: hash-distribution metrics; Fix 5: Fragmented variant)
 // ---------------------------------------------------------------------------
+
+/// Compute hash-distribution and table-state deltas from two ETS entries.
+/// Returns a tuple of all the extra fields used by Grew/Shrunk/Fragmented.
+#[allow(clippy::type_complexity)]
+fn ets_distribution_fields(
+    a_tbl: &EtsTableEntry<'_>,
+    b_tbl: &EtsTableEntry<'_>,
+) -> (
+    Option<i64>,              // buckets_delta
+    Option<f64>,              // chain_length_avg_delta
+    Option<i64>,              // chain_length_max_delta
+    Option<i64>,              // chain_length_min_delta
+    Option<f64>,              // chain_length_std_dev_delta
+    Option<f64>,              // chain_length_expected_std_dev_delta
+    Option<(bool, bool)>,     // fixed_changed
+    Option<(bool, bool)>,     // compressed_changed
+    Option<(String, String)>, // write_concurrency_changed
+    Option<(bool, bool)>,     // read_concurrency_changed
+    Option<(String, String)>, // protection_changed
+) {
+    let buckets_delta = match (a_tbl.buckets, b_tbl.buckets) {
+        (Some(a), Some(b)) => Some(b as i64 - a as i64),
+        _ => None,
+    };
+    let chain_length_avg_delta = match (a_tbl.chain_length_avg, b_tbl.chain_length_avg) {
+        (Some(a), Some(b)) => Some(b - a),
+        _ => None,
+    };
+    let chain_length_max_delta = match (a_tbl.chain_length_max, b_tbl.chain_length_max) {
+        (Some(a), Some(b)) => Some(b as i64 - a as i64),
+        _ => None,
+    };
+    let chain_length_min_delta = match (a_tbl.chain_length_min, b_tbl.chain_length_min) {
+        (Some(a), Some(b)) => Some(b as i64 - a as i64),
+        _ => None,
+    };
+    let chain_length_std_dev_delta = match (a_tbl.chain_length_std_dev, b_tbl.chain_length_std_dev)
+    {
+        (Some(a), Some(b)) => Some(b - a),
+        _ => None,
+    };
+    let chain_length_expected_std_dev_delta = match (
+        a_tbl.chain_length_expected_std_dev,
+        b_tbl.chain_length_expected_std_dev,
+    ) {
+        (Some(a), Some(b)) => Some(b - a),
+        _ => None,
+    };
+    let fixed_changed = match (a_tbl.fixed, b_tbl.fixed) {
+        (Some(a), Some(b)) if a != b => Some((a, b)),
+        _ => None,
+    };
+    let compressed_changed = match (a_tbl.compressed, b_tbl.compressed) {
+        (Some(a), Some(b)) if a != b => Some((a, b)),
+        _ => None,
+    };
+    let write_concurrency_changed = match (&a_tbl.write_concurrency, &b_tbl.write_concurrency) {
+        (Some(a), Some(b)) if a != b => Some((a.clone(), b.clone())),
+        _ => None,
+    };
+    let read_concurrency_changed = match (a_tbl.read_concurrency, b_tbl.read_concurrency) {
+        (Some(a), Some(b)) if a != b => Some((a, b)),
+        _ => None,
+    };
+    let protection_changed = if a_tbl.protection != b_tbl.protection {
+        Some((a_tbl.protection.to_string(), b_tbl.protection.to_string()))
+    } else {
+        None
+    };
+
+    (
+        buckets_delta,
+        chain_length_avg_delta,
+        chain_length_max_delta,
+        chain_length_min_delta,
+        chain_length_std_dev_delta,
+        chain_length_expected_std_dev_delta,
+        fixed_changed,
+        compressed_changed,
+        write_concurrency_changed,
+        read_concurrency_changed,
+        protection_changed,
+    )
+}
 
 fn compute_ets_deltas<'a>(a: &CrashDump<'a>, b: &CrashDump<'a>) -> Vec<EtsTableDelta> {
     // Key: registered-name string -> entry. Skip unnamed tables.
@@ -399,29 +517,138 @@ fn compute_ets_deltas<'a>(a: &CrashDump<'a>, b: &CrashDump<'a>) -> Vec<EtsTableD
             }
             (Some(a_tbl), Some(b_tbl)) => {
                 if a_tbl.size == b_tbl.size && a_tbl.memory_bytes == b_tbl.memory_bytes {
-                    // No change: skip.
+                    // Check whether any distribution/flag fields changed even
+                    // with identical size+memory.
+                    let (
+                        buckets_delta,
+                        chain_length_avg_delta,
+                        chain_length_max_delta,
+                        chain_length_min_delta,
+                        chain_length_std_dev_delta,
+                        chain_length_expected_std_dev_delta,
+                        fixed_changed,
+                        compressed_changed,
+                        write_concurrency_changed,
+                        read_concurrency_changed,
+                        protection_changed,
+                    ) = ets_distribution_fields(a_tbl, b_tbl);
+
+                    let dist_changed = buckets_delta.is_some_and(|d| d != 0)
+                        || chain_length_avg_delta.is_some_and(|d| d != 0.0)
+                        || chain_length_max_delta.is_some_and(|d| d != 0)
+                        || chain_length_min_delta.is_some_and(|d| d != 0)
+                        || chain_length_std_dev_delta.is_some_and(|d| d != 0.0)
+                        || chain_length_expected_std_dev_delta.is_some_and(|d| d != 0.0)
+                        || fixed_changed.is_some()
+                        || compressed_changed.is_some()
+                        || write_concurrency_changed.is_some()
+                        || read_concurrency_changed.is_some()
+                        || protection_changed.is_some();
+
+                    if !dist_changed {
+                        // Truly no change.
+                        continue;
+                    }
+
+                    // Size and memory identical but distribution fields differ.
+                    // Classify as Grew (neutral, zero size_delta=0 mem_delta=0).
+                    deltas.push(EtsTableDelta {
+                        name: b_tbl.registered_name.clone().unwrap(),
+                        change: EtsChange::Grew {
+                            old_size: a_tbl.size,
+                            new_size: b_tbl.size,
+                            old_memory: a_tbl.memory_bytes,
+                            new_memory: b_tbl.memory_bytes,
+                            buckets_delta,
+                            chain_length_avg_delta,
+                            chain_length_max_delta,
+                            chain_length_min_delta,
+                            chain_length_std_dev_delta,
+                            chain_length_expected_std_dev_delta,
+                            fixed_changed,
+                            compressed_changed,
+                            write_concurrency_changed,
+                            read_concurrency_changed,
+                            protection_changed,
+                        },
+                    });
                     continue;
                 }
-                // Grew vs Shrunk: size delta is primary; memory delta is
-                // tiebreaker when sizes are equal (same-size-but-different-
-                // memory case from scope doc).
+
                 let size_delta = b_tbl.size as i64 - a_tbl.size as i64;
                 let mem_delta = b_tbl.memory_bytes as i64 - a_tbl.memory_bytes as i64;
-                let change = if size_delta > 0 || (size_delta == 0 && mem_delta > 0) {
-                    EtsChange::Grew {
-                        old_size: a_tbl.size,
-                        new_size: b_tbl.size,
-                        old_memory: a_tbl.memory_bytes,
-                        new_memory: b_tbl.memory_bytes,
-                    }
-                } else {
-                    EtsChange::Shrunk {
-                        old_size: a_tbl.size,
-                        new_size: b_tbl.size,
-                        old_memory: a_tbl.memory_bytes,
-                        new_memory: b_tbl.memory_bytes,
-                    }
-                };
+
+                let (
+                    buckets_delta,
+                    chain_length_avg_delta,
+                    chain_length_max_delta,
+                    chain_length_min_delta,
+                    chain_length_std_dev_delta,
+                    chain_length_expected_std_dev_delta,
+                    fixed_changed,
+                    compressed_changed,
+                    write_concurrency_changed,
+                    read_concurrency_changed,
+                    protection_changed,
+                ) = ets_distribution_fields(a_tbl, b_tbl);
+
+                // Fragmented: size and memory moved in opposite directions.
+                let change =
+                    if size_delta != 0 && mem_delta != 0 && (size_delta > 0) != (mem_delta > 0) {
+                        EtsChange::Fragmented {
+                            old_size: a_tbl.size,
+                            new_size: b_tbl.size,
+                            old_memory: a_tbl.memory_bytes,
+                            new_memory: b_tbl.memory_bytes,
+                            buckets_delta,
+                            chain_length_avg_delta,
+                            chain_length_max_delta,
+                            chain_length_min_delta,
+                            chain_length_std_dev_delta,
+                            chain_length_expected_std_dev_delta,
+                            fixed_changed,
+                            compressed_changed,
+                            write_concurrency_changed,
+                            read_concurrency_changed,
+                            protection_changed,
+                        }
+                    } else if size_delta > 0 || (size_delta == 0 && mem_delta > 0) {
+                        EtsChange::Grew {
+                            old_size: a_tbl.size,
+                            new_size: b_tbl.size,
+                            old_memory: a_tbl.memory_bytes,
+                            new_memory: b_tbl.memory_bytes,
+                            buckets_delta,
+                            chain_length_avg_delta,
+                            chain_length_max_delta,
+                            chain_length_min_delta,
+                            chain_length_std_dev_delta,
+                            chain_length_expected_std_dev_delta,
+                            fixed_changed,
+                            compressed_changed,
+                            write_concurrency_changed,
+                            read_concurrency_changed,
+                            protection_changed,
+                        }
+                    } else {
+                        EtsChange::Shrunk {
+                            old_size: a_tbl.size,
+                            new_size: b_tbl.size,
+                            old_memory: a_tbl.memory_bytes,
+                            new_memory: b_tbl.memory_bytes,
+                            buckets_delta,
+                            chain_length_avg_delta,
+                            chain_length_max_delta,
+                            chain_length_min_delta,
+                            chain_length_std_dev_delta,
+                            chain_length_expected_std_dev_delta,
+                            fixed_changed,
+                            compressed_changed,
+                            write_concurrency_changed,
+                            read_concurrency_changed,
+                            protection_changed,
+                        }
+                    };
                 deltas.push(EtsTableDelta {
                     name: b_tbl.registered_name.clone().unwrap(),
                     change,
@@ -435,7 +662,7 @@ fn compute_ets_deltas<'a>(a: &CrashDump<'a>, b: &CrashDump<'a>) -> Vec<EtsTableD
 }
 
 // ---------------------------------------------------------------------------
-// Scheduler deltas (Axis 1)
+// Scheduler deltas (Fix 4: sleep flags, current process, run-queue flags)
 // ---------------------------------------------------------------------------
 
 fn compute_scheduler_deltas<'a>(a: &CrashDump<'a>, b: &CrashDump<'a>) -> Vec<SchedulerDelta> {
@@ -461,12 +688,76 @@ fn compute_scheduler_deltas<'a>(a: &CrashDump<'a>, b: &CrashDump<'a>) -> Vec<Sch
         let port_delta =
             i64::from(sched_b.run_queue_port_length) - i64::from(sched_a.run_queue_port_length);
 
-        // Only emit when at least one queue length changed.
+        let sleep_info_flags_changed = if sched_a.sleep_info_flags != sched_b.sleep_info_flags {
+            Some((
+                sched_a.sleep_info_flags.clone(),
+                sched_b.sleep_info_flags.clone(),
+            ))
+        } else {
+            None
+        };
+        let sleep_info_aux_work_changed =
+            if sched_a.sleep_info_aux_work != sched_b.sleep_info_aux_work {
+                Some((
+                    sched_a.sleep_info_aux_work.clone(),
+                    sched_b.sleep_info_aux_work.clone(),
+                ))
+            } else {
+                None
+            };
+        let current_port_changed = if sched_a.current_port != sched_b.current_port {
+            Some((sched_a.current_port.clone(), sched_b.current_port.clone()))
+        } else {
+            None
+        };
+        let run_queue_flags_changed = if sched_a.run_queue_flags != sched_b.run_queue_flags {
+            Some((
+                sched_a.run_queue_flags.clone(),
+                sched_b.run_queue_flags.clone(),
+            ))
+        } else {
+            None
+        };
+        let current_process_changed = if sched_a.current_process != sched_b.current_process {
+            Some((
+                sched_a.current_process.clone(),
+                sched_b.current_process.clone(),
+            ))
+        } else {
+            None
+        };
+        let current_process_state_changed =
+            if sched_a.current_process_state != sched_b.current_process_state {
+                Some((
+                    sched_a.current_process_state.clone(),
+                    sched_b.current_process_state.clone(),
+                ))
+            } else {
+                None
+            };
+        let current_process_program_counter_changed =
+            if sched_a.current_process_program_counter != sched_b.current_process_program_counter {
+                Some((
+                    sched_a.current_process_program_counter.clone(),
+                    sched_b.current_process_program_counter.clone(),
+                ))
+            } else {
+                None
+            };
+
+        // Only emit when at least one field changed.
         if max_delta == 0
             && high_delta == 0
             && normal_delta == 0
             && low_delta == 0
             && port_delta == 0
+            && sleep_info_flags_changed.is_none()
+            && sleep_info_aux_work_changed.is_none()
+            && current_port_changed.is_none()
+            && run_queue_flags_changed.is_none()
+            && current_process_changed.is_none()
+            && current_process_state_changed.is_none()
+            && current_process_program_counter_changed.is_none()
         {
             continue;
         }
@@ -478,6 +769,13 @@ fn compute_scheduler_deltas<'a>(a: &CrashDump<'a>, b: &CrashDump<'a>) -> Vec<Sch
             normal_delta,
             low_delta,
             port_delta,
+            sleep_info_flags_changed,
+            sleep_info_aux_work_changed,
+            current_port_changed,
+            run_queue_flags_changed,
+            current_process_changed,
+            current_process_state_changed,
+            current_process_program_counter_changed,
         });
     }
 
@@ -532,7 +830,7 @@ fn compute_dirty_run_queue_deltas<'a>(
 }
 
 // ---------------------------------------------------------------------------
-// Allocator deltas (Axis 2)
+// Allocator deltas (Fix 6: options and versions)
 // ---------------------------------------------------------------------------
 
 fn compute_allocator_deltas<'a>(
@@ -570,10 +868,22 @@ fn compute_allocator_deltas<'a>(
             (None, Some(_)) => allocators_added.push(name.clone()),
             (Some(a_alloc), Some(b_alloc)) => {
                 let stat_changes = diff_stats(&a_alloc.stats, &b_alloc.stats);
-                if !stat_changes.is_empty() {
+                let options_changes = diff_options(&a_alloc.options, &b_alloc.options);
+                let versions_changed = if a_alloc.versions != b_alloc.versions {
+                    Some((a_alloc.versions.clone(), b_alloc.versions.clone()))
+                } else {
+                    None
+                };
+
+                if !stat_changes.is_empty()
+                    || !options_changes.is_empty()
+                    || versions_changed.is_some()
+                {
                     allocator_deltas.push(AllocatorDelta {
                         name: name.clone(),
                         stat_changes,
+                        options_changes,
+                        versions_changed,
                     });
                 }
             }
@@ -640,6 +950,64 @@ fn diff_stats(
             (None, None) => continue,
         };
         changes.push(AllocatorStatChange {
+            key: key.to_string(),
+            change,
+        });
+    }
+
+    changes
+}
+
+/// Diff two option vecs (Vec<(key, value)>) and return per-key changes.
+///
+/// Same first-wins semantics as `diff_stats`.
+fn diff_options(
+    a_opts: &[(String, String)],
+    b_opts: &[(String, String)],
+) -> Vec<AllocatorOptionChange> {
+    let mut a_map: HashMap<&str, &str> = HashMap::new();
+    for (k, v) in a_opts {
+        a_map.entry(k.as_str()).or_insert(v.as_str());
+    }
+    let mut b_map: HashMap<&str, &str> = HashMap::new();
+    for (k, v) in b_opts {
+        b_map.entry(k.as_str()).or_insert(v.as_str());
+    }
+
+    let mut all_keys: Vec<&str> = a_map
+        .keys()
+        .chain(b_map.keys())
+        .copied()
+        .collect::<std::collections::HashSet<_>>()
+        .into_iter()
+        .collect();
+    all_keys.sort_unstable();
+
+    let mut changes = Vec::new();
+
+    for key in all_keys {
+        let a_val = a_map.get(key).copied();
+        let b_val = b_map.get(key).copied();
+
+        let change = match (a_val, b_val) {
+            (Some(av), Some(bv)) => {
+                if av == bv {
+                    continue;
+                }
+                if let (Ok(ai), Ok(bi)) = (av.trim().parse::<i64>(), bv.trim().parse::<i64>()) {
+                    StatChange::Numeric { from: ai, to: bi }
+                } else {
+                    StatChange::Text {
+                        from: av.to_string(),
+                        to: bv.to_string(),
+                    }
+                }
+            }
+            (None, Some(bv)) => StatChange::Added(bv.to_string()),
+            (Some(av), None) => StatChange::Removed(av.to_string()),
+            (None, None) => continue,
+        };
+        changes.push(AllocatorOptionChange {
             key: key.to_string(),
             change,
         });

@@ -100,6 +100,24 @@ pub struct HeaderDelta {
     pub created_a: String,
     /// Creation timestamp verbatim from dump b.
     pub created_b: String,
+    /// True when the atom count differs.
+    pub atom_count_changed: bool,
+    /// Atom count from dump a.
+    pub atom_count_a: u32,
+    /// Atom count from dump b.
+    pub atom_count_b: u32,
+    /// True when the triggering thread string differs.
+    pub triggering_thread_changed: bool,
+    /// Triggering thread verbatim from dump a.
+    pub triggering_thread_a: String,
+    /// Triggering thread verbatim from dump b.
+    pub triggering_thread_b: String,
+    /// True when the taints field differs (including None vs Some).
+    pub taints_changed: bool,
+    /// Taints from dump a. `None` when the field was absent.
+    pub taints_a: Option<String>,
+    /// Taints from dump b. `None` when the field was absent.
+    pub taints_b: Option<String>,
 }
 
 /// Memory delta for one named bucket across two dumps.
@@ -154,6 +172,14 @@ pub struct HeapDelta {
     pub delta: i64,
     /// Percentage change relative to a, or `None` when a was zero.
     pub pct_change: Option<f64>,
+    /// Old-heap word delta (b - a). `None` when either side lacks `old_heap_words`.
+    pub old_heap_delta: Option<i64>,
+    /// Young-heap unused-words delta (b - a). `None` when either side lacks
+    /// `heap_unused`.
+    pub heap_unused_delta: Option<i64>,
+    /// Old-heap unused-words delta (b - a). `None` when either side lacks
+    /// `old_heap_unused`.
+    pub old_heap_unused_delta: Option<i64>,
 }
 
 /// Module delta: one entry per module that changed, appeared, or disappeared.
@@ -181,6 +207,8 @@ pub enum ModuleChange {
     Removed {
         /// Bytes the code occupied in dump a.
         code_size: u64,
+        /// Bytes the old (retained) code occupied in dump a, if any.
+        old_code_size: Option<u64>,
     },
     /// Current-code size changed between dumps; no old-code retained on
     /// either side (hot-code-load path is classified under `HotCodeLoad`).
@@ -265,6 +293,23 @@ pub struct SchedulerDelta {
     pub low_delta: i64,
     /// Port run-queue length delta (b - a).
     pub port_delta: i64,
+    /// Sleep-info flags change. `Some((a_flags, b_flags))` when the verbatim
+    /// flag strings differ between dumps.
+    pub sleep_info_flags_changed: Option<(String, String)>,
+    /// Sleep-info aux-work flags change. `Some((a, b))` when they differ.
+    pub sleep_info_aux_work_changed: Option<(String, String)>,
+    /// Current-port change. `Some((a, b))` when they differ; both sides are
+    /// verbatim strings (`None` on a side becomes an empty string here, so
+    /// that the outer `Option` means "differs").
+    pub current_port_changed: Option<(Option<String>, Option<String>)>,
+    /// Run-queue flags change. `Some((a, b))` when they differ.
+    pub run_queue_flags_changed: Option<(String, String)>,
+    /// Current-process change. `Some((a_pid, b_pid))` when they differ.
+    pub current_process_changed: Option<(Option<rizer_symbols::Pid>, Option<rizer_symbols::Pid>)>,
+    /// Current-process state change. `Some((a, b))` when they differ.
+    pub current_process_state_changed: Option<(Option<String>, Option<String>)>,
+    /// Current-process program-counter change. `Some((a, b))` when they differ.
+    pub current_process_program_counter_changed: Option<(Option<String>, Option<String>)>,
 }
 
 /// Run-queue length delta for a dirty (CPU or IO) run queue.
@@ -312,7 +357,8 @@ pub enum DirtyRunQueueKind {
 /// Stat deltas for one allocator instance.
 ///
 /// One entry per allocator name present in both dumps with at least one
-/// changed, added, or removed stat. Sorted ascending by allocator name.
+/// changed, added, or removed stat or option, or when the versions string
+/// differs. Sorted ascending by allocator name.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone)]
 pub struct AllocatorDelta {
@@ -322,6 +368,12 @@ pub struct AllocatorDelta {
     /// Per-stat changes. Only stats that changed, appeared, or disappeared
     /// are included.
     pub stat_changes: Vec<AllocatorStatChange>,
+    /// Per-option changes. Only options that changed, appeared, or disappeared
+    /// are included.
+    pub options_changes: Vec<AllocatorOptionChange>,
+    /// Versions string change. `Some((a_versions, b_versions))` when the
+    /// versions strings differ (including `None` vs `Some`).
+    pub versions_changed: Option<(Option<String>, Option<String>)>,
 }
 
 /// Change for one stat key within an allocator instance.
@@ -329,6 +381,16 @@ pub struct AllocatorDelta {
 #[derive(Debug, Clone)]
 pub struct AllocatorStatChange {
     /// Stat key (e.g. `"mbcs blocks[temp_alloc] count"`).
+    pub key: String,
+    /// The nature of the change.
+    pub change: StatChange,
+}
+
+/// Change for one option key within an allocator instance.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone)]
+pub struct AllocatorOptionChange {
+    /// Option key (e.g. `"sbct"`).
     pub key: String,
     /// The nature of the change.
     pub change: StatChange,
@@ -424,8 +486,11 @@ pub enum StackChange {
 
 /// Classification of an ETS table change between two dumps.
 ///
-/// Grew vs Shrunk is decided by the size delta; same-size-but-different-
+/// `Grew` vs `Shrunk` is decided by the size delta; same-size-but-different-
 /// memory entries surface under whichever direction the memory delta points.
+/// `Fragmented` covers the opposite-direction case where object count and
+/// memory move in different directions (e.g. deletions left behind bucket
+/// slots, or large keys were replaced by small ones).
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone)]
 pub enum EtsChange {
@@ -443,7 +508,8 @@ pub enum EtsChange {
         /// Bytes the table consumed.
         memory_bytes: u64,
     },
-    /// Table grew in size or memory between dumps.
+    /// Table grew in size or memory between dumps (size_delta >= 0 and
+    /// mem_delta >= 0 with at least one > 0, or same-size-mem-grew case).
     Grew {
         /// Object count in dump a.
         old_size: u64,
@@ -453,8 +519,39 @@ pub enum EtsChange {
         old_memory: u64,
         /// Memory in dump b.
         new_memory: u64,
+        /// Hash-bucket count delta (b - a). `None` when either side lacks
+        /// `buckets`.
+        buckets_delta: Option<i64>,
+        /// Average chain length delta (b - a). `None` when either side lacks
+        /// `chain_length_avg`.
+        chain_length_avg_delta: Option<f64>,
+        /// Max chain length delta (b - a). `None` when either side lacks
+        /// `chain_length_max`.
+        chain_length_max_delta: Option<i64>,
+        /// Min chain length delta (b - a). `None` when either side lacks
+        /// `chain_length_min`.
+        chain_length_min_delta: Option<i64>,
+        /// Chain-length std-dev delta (b - a). `None` when either side lacks
+        /// `chain_length_std_dev`.
+        chain_length_std_dev_delta: Option<f64>,
+        /// Expected chain-length std-dev delta (b - a). `None` when either
+        /// side lacks `chain_length_expected_std_dev`.
+        chain_length_expected_std_dev_delta: Option<f64>,
+        /// Fixed-flag change. `Some((a_fixed, b_fixed))` when the flag differs.
+        fixed_changed: Option<(bool, bool)>,
+        /// Compressed-flag change. `Some((a, b))` when they differ.
+        compressed_changed: Option<(bool, bool)>,
+        /// Write-concurrency setting change. `Some((a, b))` when they differ;
+        /// values are verbatim strings (`"true"`, `"false"`, `"auto"`).
+        write_concurrency_changed: Option<(String, String)>,
+        /// Read-concurrency flag change. `Some((a, b))` when they differ.
+        read_concurrency_changed: Option<(bool, bool)>,
+        /// Protection level change. `Some((a, b))` when they differ; values
+        /// are verbatim strings (`"public"`, `"protected"`, `"private"`).
+        protection_changed: Option<(String, String)>,
     },
-    /// Table shrank in size or memory between dumps.
+    /// Table shrank in size or memory between dumps (size_delta <= 0 and
+    /// mem_delta <= 0 with at least one < 0, or same-size-mem-shrunk case).
     Shrunk {
         /// Object count in dump a.
         old_size: u64,
@@ -464,5 +561,75 @@ pub enum EtsChange {
         old_memory: u64,
         /// Memory in dump b.
         new_memory: u64,
+        /// Hash-bucket count delta (b - a). `None` when either side lacks
+        /// `buckets`.
+        buckets_delta: Option<i64>,
+        /// Average chain length delta (b - a). `None` when either side lacks
+        /// `chain_length_avg`.
+        chain_length_avg_delta: Option<f64>,
+        /// Max chain length delta (b - a). `None` when either side lacks
+        /// `chain_length_max`.
+        chain_length_max_delta: Option<i64>,
+        /// Min chain length delta (b - a). `None` when either side lacks
+        /// `chain_length_min`.
+        chain_length_min_delta: Option<i64>,
+        /// Chain-length std-dev delta (b - a). `None` when either side lacks
+        /// `chain_length_std_dev`.
+        chain_length_std_dev_delta: Option<f64>,
+        /// Expected chain-length std-dev delta (b - a). `None` when either
+        /// side lacks `chain_length_expected_std_dev`.
+        chain_length_expected_std_dev_delta: Option<f64>,
+        /// Fixed-flag change. `Some((a_fixed, b_fixed))` when the flag differs.
+        fixed_changed: Option<(bool, bool)>,
+        /// Compressed-flag change. `Some((a, b))` when they differ.
+        compressed_changed: Option<(bool, bool)>,
+        /// Write-concurrency setting change. `Some((a, b))` when they differ.
+        write_concurrency_changed: Option<(String, String)>,
+        /// Read-concurrency flag change. `Some((a, b))` when they differ.
+        read_concurrency_changed: Option<(bool, bool)>,
+        /// Protection level change. `Some((a, b))` when they differ.
+        protection_changed: Option<(String, String)>,
+    },
+    /// Object count and memory moved in opposite directions, signalling
+    /// hash-table fragmentation (deleted entries didn't free underlying
+    /// buckets) or key-size shift. Surfaces as a distinct outcome rather
+    /// than misclassifying as `Grew`/`Shrunk`.
+    Fragmented {
+        /// Object count in dump a.
+        old_size: u64,
+        /// Object count in dump b.
+        new_size: u64,
+        /// Memory in dump a.
+        old_memory: u64,
+        /// Memory in dump b.
+        new_memory: u64,
+        /// Hash-bucket count delta (b - a). `None` when either side lacks
+        /// `buckets`.
+        buckets_delta: Option<i64>,
+        /// Average chain length delta (b - a). `None` when either side lacks
+        /// `chain_length_avg`.
+        chain_length_avg_delta: Option<f64>,
+        /// Max chain length delta (b - a). `None` when either side lacks
+        /// `chain_length_max`.
+        chain_length_max_delta: Option<i64>,
+        /// Min chain length delta (b - a). `None` when either side lacks
+        /// `chain_length_min`.
+        chain_length_min_delta: Option<i64>,
+        /// Chain-length std-dev delta (b - a). `None` when either side lacks
+        /// `chain_length_std_dev`.
+        chain_length_std_dev_delta: Option<f64>,
+        /// Expected chain-length std-dev delta (b - a). `None` when either
+        /// side lacks `chain_length_expected_std_dev`.
+        chain_length_expected_std_dev_delta: Option<f64>,
+        /// Fixed-flag change. `Some((a_fixed, b_fixed))` when the flag differs.
+        fixed_changed: Option<(bool, bool)>,
+        /// Compressed-flag change. `Some((a, b))` when they differ.
+        compressed_changed: Option<(bool, bool)>,
+        /// Write-concurrency setting change. `Some((a, b))` when they differ.
+        write_concurrency_changed: Option<(String, String)>,
+        /// Read-concurrency flag change. `Some((a, b))` when they differ.
+        read_concurrency_changed: Option<(bool, bool)>,
+        /// Protection level change. `Some((a, b))` when they differ.
+        protection_changed: Option<(String, String)>,
     },
 }
