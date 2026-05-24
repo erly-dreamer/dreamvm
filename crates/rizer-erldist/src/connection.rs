@@ -561,9 +561,13 @@ fn parse_dist_header_body<'a>(
 /// This function also accepts:
 /// - `'D'` at position 0 directly (legacy "D0" shape used in tests and
 ///   some non-OTP implementations) for the zero-atom case.
-/// - Bare ETF `131` at position 0 with a non-`'D'` byte at position 1
-///   (defensive: implementations that emit the ETF version byte directly
-///   without any distribution header).
+///
+/// OTP's authoritative wire shapes are `'D'` (68, dist header) at byte 0 and
+/// `'p'` (112, pass-through) at byte 0; the native OTP path is `131 'D' ...`.
+/// Any other first byte (including 131 not followed by `'D'`) is a protocol
+/// error and surfaces as [`DistError::UnknownTag`].
+///
+/// Reference: `erts/emulator/beam/dist.c`, `erts/doc/guides/erl_dist_protocol.md`.
 fn parse_dist_frame(body: &[u8], cache: Option<&mut AtomCache>) -> Result<DistEvent, DistError> {
     if body.is_empty() {
         return Err(DistError::BadFraming {
@@ -616,10 +620,12 @@ fn parse_dist_frame(body: &[u8], cache: Option<&mut AtomCache>) -> Result<DistEv
                 return Err(DistError::UnknownTag { tag: body[0] });
             }
             ETF_VERSION => {
-                // Bare ETF without a distribution header (non-'D' byte follows).
-                // Some implementations omit the distribution header entirely.
-                // Accept defensively.
-                (&body[0..], Vec::new(), true)
+                // 131 at byte 0 without 'D' at byte 1 is not a valid OTP
+                // distribution frame.  The authoritative shapes are 'p' (PASS_THROUGH)
+                // and [131, 'D', ...] (OTP native atom-cache path); bare ETF without
+                // a distribution header has no OTP authority.
+                // Reference: erts/emulator/beam/dist.c, erl_dist_protocol.md.
+                return Err(DistError::UnknownTag { tag: body[0] });
             }
             other => {
                 return Err(DistError::UnknownTag { tag: other });

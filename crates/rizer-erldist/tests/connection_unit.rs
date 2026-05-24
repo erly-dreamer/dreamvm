@@ -1554,6 +1554,42 @@ fn unknown_tag_rejected() {
     }
 }
 
+/// A frame whose first byte is 131 (VERSION_MAGIC) but whose second byte is
+/// NOT 'D' (TAG_DIST_HEADER) is not a valid OTP distribution frame.  OTP's
+/// canonical shapes are:
+///   - `'D'` (68, `DOP_DIST_HEADER`) at byte 0: atom-cache header.
+///   - `'p'` (112, PASS_THROUGH) at byte 0: legacy pass-through.
+///   - `131 'D' ...` (131 followed by 68): native OTP atom-cache path.
+/// Bare ETF (131 followed by anything other than 'D') has no authority in
+/// the OTP dist protocol spec; accepting it defensively is the
+/// coerce-on-malformed antipattern.
+///
+/// Reference: `erts/emulator/beam/dist.c`, `erts/doc/guides/erl_dist_protocol.md`.
+#[test]
+fn bare_etf_frame_rejected_as_unknown_tag() {
+    // Build a frame whose first body byte is 131 (ETF version magic) but
+    // whose second byte is NOT 'D'.  OTP never emits this shape; a real peer
+    // that tried would be violating the dist protocol.
+    let body = vec![131u8, 0x42u8, 0, 0]; // 131 followed by non-'D'
+    let frame = dist_frame(&body);
+
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&frame);
+    assert_eq!(events.len(), 1, "expected exactly one event");
+    match &events[0] {
+        DistEvent::BadFrame {
+            source: rizer_erldist::DistError::UnknownTag { tag },
+        } => {
+            assert_eq!(
+                *tag, 131u8,
+                "tag byte in error should be 131 (VERSION_MAGIC)"
+            );
+        }
+        other => panic!("expected BadFrame(UnknownTag(131)) for bare-ETF frame, got {other:?}"),
+    }
+    assert!(conn.is_failed(), "connection must fail after a bad frame");
+}
+
 #[test]
 fn bad_etf_payload() {
     // Build a 'D'+0 frame with corrupt ETF (random bytes after the header).

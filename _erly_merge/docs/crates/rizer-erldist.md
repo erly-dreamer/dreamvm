@@ -621,6 +621,11 @@ The reject list is precise: an unsupported op decodes to
 connection (e.g. op 4, `DOP_UNLINK`, obsolete since OTP 26),
 so a peer emitting an unrecognised op gets the message ignored
 rather than a closed channel. We do not *emit* unsupported ops.
+Op 5 (`NodeLink`) is the exception: it is not in OTP's
+`enum dop` at dist.h (the comment reads "was here, can be
+reused"), so the implementation surfaces it as
+`DistError::BadOp { op: 5 }` (unknown opcode) rather than
+`UnsupportedOp` (known-but-out-of-scope).
 
 ### Atom cache support (`DFLAG_DIST_HDR_ATOM_CACHE`)
 
