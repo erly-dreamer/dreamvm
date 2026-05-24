@@ -10,6 +10,7 @@
 //! distinguishes the two at the wire level (different function atoms).
 
 use rizer_etf::Term;
+use rizer_rpc::is_badrpc;
 use rizer_symbols::Pid;
 
 use crate::error::{PgError, describe_term};
@@ -45,6 +46,12 @@ use crate::error::{PgError, describe_term};
 ///
 /// Reference: `lib/kernel/src/pg.erl::which_groups/1` spec, lines 403-413.
 pub fn parse_which_groups_reply(term: Term, call: &'static str) -> Result<Vec<Term>, PgError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(PgError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
     match term {
         Term::Nil => Ok(vec![]),
         Term::List { elements, .. } => Ok(elements),
@@ -75,6 +82,12 @@ pub fn parse_which_groups_reply(term: Term, call: &'static str) -> Result<Vec<Te
 ///
 /// Reference: `lib/kernel/src/pg.erl::get_members/2` spec, lines 357-375.
 pub fn parse_get_members_reply(term: Term, call: &'static str) -> Result<Vec<Pid>, PgError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(PgError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
     let elements: Vec<Term> = match term {
         Term::Nil => return Ok(vec![]),
         Term::List { elements, .. } => elements,

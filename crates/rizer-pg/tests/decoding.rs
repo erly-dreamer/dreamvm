@@ -74,8 +74,8 @@ fn which_groups_preserves_order() {
 
 #[test]
 fn which_groups_non_list_is_unexpected_reply() {
-    // {badrpc, nodedown} -- not a list at all.
-    let reply = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
+    // A non-list, non-badrpc tuple -> UnexpectedReply.
+    let reply = Term::Tuple(vec![atom_term("some_tag"), atom_term("value")]);
     let err = parse_which_groups_reply(reply, WHICH_GROUPS).expect_err("should fail");
     assert!(
         matches!(err, PgError::UnexpectedReply { .. }),
@@ -145,7 +145,8 @@ fn get_members_non_list_is_unexpected_reply() {
 
 #[test]
 fn get_members_tuple_is_unexpected_reply() {
-    let reply = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
+    // A non-list, non-badrpc tuple -> UnexpectedReply.
+    let reply = Term::Tuple(vec![atom_term("some_tag"), atom_term("value")]);
     let err = parse_get_members_reply(reply, GET_MEMBERS).expect_err("should fail");
     assert!(
         matches!(err, PgError::UnexpectedReply { .. }),
@@ -224,4 +225,90 @@ fn decode_member_description_for_tuple() {
     } else {
         panic!("expected DecodeMember");
     }
+}
+
+// ===========================================================================
+// BadRpc detection -- every parse_*_reply must surface PgError::BadRpc
+// before attempting shape-level decoding.
+//
+// OTP's rpc:call/4 wraps remote crashes and nodedown in {badrpc, Reason}
+// (rpc.erl::execute_call/3 lines 306-323). Without first-check detection,
+// a {badrpc, nodedown} tuple would surface as UnexpectedReply -- typed
+// source discarded.
+//
+// Note: which_groups against an unknown scope also surfaces as
+// {badrpc, {'EXIT', {badarg, _}}}; that shape now routes to BadRpc as well.
+// ===========================================================================
+
+/// Build a `{badrpc, Reason}` envelope.
+fn badrpc(reason: Term) -> Term {
+    Term::Tuple(vec![atom_term("badrpc"), reason])
+}
+
+#[test]
+fn which_groups_badrpc_nodedown_surfaces_bad_rpc() {
+    let reply = badrpc(atom_term("nodedown"));
+    let err = parse_which_groups_reply(reply, WHICH_GROUPS).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            PgError::BadRpc {
+                call: "pg:which_groups",
+                ..
+            }
+        ),
+        "expected BadRpc, got {err:?}"
+    );
+}
+
+#[test]
+fn which_groups_badrpc_exit_preserves_reason() {
+    let reason = Term::Tuple(vec![atom_term("EXIT"), atom_term("system_limit")]);
+    let err = parse_which_groups_reply(badrpc(reason.clone()), WHICH_GROUPS).unwrap_err();
+    let PgError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
+}
+
+#[test]
+fn get_members_badrpc_nodedown_surfaces_bad_rpc() {
+    let reply = badrpc(atom_term("nodedown"));
+    let err = parse_get_members_reply(reply, GET_MEMBERS).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            PgError::BadRpc {
+                call: "pg:get_members",
+                ..
+            }
+        ),
+        "expected BadRpc, got {err:?}"
+    );
+}
+
+#[test]
+fn get_members_badrpc_exit_preserves_reason() {
+    let reason = Term::Tuple(vec![atom_term("EXIT"), atom_term("system_limit")]);
+    let err = parse_get_members_reply(badrpc(reason.clone()), GET_MEMBERS).unwrap_err();
+    let PgError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
+}
+
+#[test]
+fn get_local_members_badrpc_nodedown_surfaces_bad_rpc() {
+    let reply = badrpc(atom_term("nodedown"));
+    let err = parse_get_local_members_reply(reply, GET_LOCAL_MEMBERS).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            PgError::BadRpc {
+                call: "pg:get_local_members",
+                ..
+            }
+        ),
+        "expected BadRpc, got {err:?}"
+    );
 }
