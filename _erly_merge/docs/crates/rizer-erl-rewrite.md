@@ -755,19 +755,6 @@ done rather than removed silently.
    `sys_core_fold` is the precedent (operates on core Erlang,
    not abstract forms -- a `ConstantFold` pass here would be
    the abstract-form analogue of the same dead-arm elimination).
-7. **Comprehension qualifier descent for `EveryLine`.** The
-   `EveryLine` site descends into nested body-bearing constructs
-   inside top-level expressions but does not walk into
-   comprehension qualifier sub-expressions (e.g. a `case`
-   inside a list-comprehension filter). Engineering reason:
-   qualifiers carry expressions, not body sequences; instrumenting
-   a filter guard risks breaking the guard predicate contract, and
-   the practical payoff is low because comprehension qualifiers
-   are rarely multi-statement. Triggers if a consumer surfaces a
-   case where a filter qualifier contains a body-bearing construct
-   they need to instrument and the current recursion depth is
-   provably wrong for their use case.
-
 ## Notes on design choices
 
 Three load-bearing decisions, surfaced briefly because the

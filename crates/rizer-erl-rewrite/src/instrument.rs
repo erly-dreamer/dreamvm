@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use rizer_erl_ast::{Anno, Clause, Expr, Form, Module, ReceiveAfter};
+use rizer_erl_ast::{Anno, Clause, Expr, Form, MapEntry, Module, Qualifier, ReceiveAfter};
 use rizer_symbols::{Atom, FunctionRef, ModuleRef};
 
 use crate::branch::BranchKind;
@@ -121,11 +121,11 @@ pub enum InstrumentSite {
     ///
     /// Comprehension result-expressions (`Lc` / `Bc` / `Mc`) are single
     /// expressions or map entries, not statement sequences; they are not
-    /// treated as body sequences. Nested body-bearing constructs inside
-    /// qualifiers (e.g. a `case` inside a generator body or filter) are
-    /// also not currently descended into -- a dedicated qualifier walk
-    /// would be needed; deferred because the common case is trivial
-    /// filter and generator expressions with no nested bodies.
+    /// treated as body sequences. The pass descends into the expression-position
+    /// children of each qualifier: generator source expressions (right-hand side
+    /// of `<-` / `<=` / map `<-`) and filter expressions. Generator patterns
+    /// (LHS) are pattern position and are not descended into. This matches
+    /// `sys_coverage.erl::munge_qualifiers` (lines 640-673).
     ///
     /// `ctx.line` in the `Custom` closure carries the source line of the
     /// bump being emitted; `ctx.index` is the global per-site counter
@@ -938,13 +938,119 @@ fn instrument_expr_every_line(
                 anno,
             })
         }
-        // All other expressions: pass through.  Comprehension result
-        // expressions (Lc / Bc / Mc) are not statement sequences; qualifiers
-        // that contain body-bearing sub-expressions (e.g. a `case` inside a
-        // filter) are not currently descended into -- a dedicated qualifier
-        // walk would be needed and the common case is trivial filter
-        // expressions.  This is documented in the EveryLine variant doc-
-        // comment as a deferred limitation.
+        // Comprehensions: descend into qualifier source expressions and
+        // filter expressions, and into the head element(s).
+        // OTP's sys_coverage.erl munge_qualifiers (lines 640-673) does the
+        // same: every generator source (`Expr` on the right of `<-` / `<=` /
+        // `<-` for map generators) is munged via munge_expr, and filter
+        // expressions are munged via munge_expr.  The generator pattern (LHS)
+        // is a pattern, not an expression, and is not descended into.
+        Expr::Lc {
+            elements,
+            qualifiers,
+            anno,
+        } => {
+            let elements = instrument_exprs_every_line(
+                elements,
+                bump,
+                module,
+                function,
+                arity,
+                clause_index,
+                site_counter,
+            )?;
+            let qualifiers = instrument_qualifiers_every_line(
+                qualifiers,
+                bump,
+                module,
+                function,
+                arity,
+                clause_index,
+                site_counter,
+            )?;
+            Ok(Expr::Lc {
+                elements,
+                qualifiers,
+                anno,
+            })
+        }
+        Expr::Bc {
+            element,
+            qualifiers,
+            anno,
+        } => {
+            let element = Box::new(instrument_expr_every_line(
+                *element,
+                bump,
+                module,
+                function,
+                arity,
+                clause_index,
+                site_counter,
+            )?);
+            let qualifiers = instrument_qualifiers_every_line(
+                qualifiers,
+                bump,
+                module,
+                function,
+                arity,
+                clause_index,
+                site_counter,
+            )?;
+            Ok(Expr::Bc {
+                element,
+                qualifiers,
+                anno,
+            })
+        }
+        Expr::Mc {
+            entries,
+            qualifiers,
+            anno,
+        } => {
+            let entries = entries
+                .into_iter()
+                .map(|e| {
+                    Ok(MapEntry {
+                        key: instrument_expr_every_line(
+                            e.key,
+                            bump,
+                            module,
+                            function,
+                            arity,
+                            clause_index,
+                            site_counter,
+                        )?,
+                        value: instrument_expr_every_line(
+                            e.value,
+                            bump,
+                            module,
+                            function,
+                            arity,
+                            clause_index,
+                            site_counter,
+                        )?,
+                        kind: e.kind,
+                        anno: e.anno,
+                    })
+                })
+                .collect::<Result<Vec<_>, RewriteError>>()?;
+            let qualifiers = instrument_qualifiers_every_line(
+                qualifiers,
+                bump,
+                module,
+                function,
+                arity,
+                clause_index,
+                site_counter,
+            )?;
+            Ok(Expr::Mc {
+                entries,
+                qualifiers,
+                anno,
+            })
+        }
+        // All other expressions: pass through.
         other => Ok(other),
     }
 }
@@ -979,6 +1085,140 @@ fn instrument_clauses_every_line(
                 body,
                 anno: clause.anno,
             })
+        })
+        .collect()
+}
+
+/// Instrument the expression-position children of each qualifier in `qualifiers`
+/// for `EveryLine`.
+///
+/// - Generator source (`expr` on the right of `<-` / `<=` / map `<-`):
+///   expression position -- descend with [`instrument_expr_every_line`].
+/// - Generator pattern (LHS): pattern position -- do NOT descend.
+/// - Filter `expr`: expression position -- descend.
+/// - Zip sub-qualifiers: recurse.
+///
+/// This mirrors `sys_coverage.erl::munge_qualifiers` (lines 640-673) which
+/// calls `munge_expr` on every generator source and filter expression.
+#[allow(clippy::too_many_arguments)]
+fn instrument_qualifiers_every_line(
+    qualifiers: Vec<Qualifier>,
+    bump: &BumpCall,
+    module: &Atom,
+    function: &Atom,
+    arity: u32,
+    clause_index: u32,
+    site_counter: &mut u32,
+) -> Result<Vec<Qualifier>, RewriteError> {
+    qualifiers
+        .into_iter()
+        .map(|q| match q {
+            Qualifier::Generate {
+                strict,
+                pattern,
+                expr,
+                anno,
+            } => Ok(Qualifier::Generate {
+                strict,
+                pattern,
+                expr: Box::new(instrument_expr_every_line(
+                    *expr,
+                    bump,
+                    module,
+                    function,
+                    arity,
+                    clause_index,
+                    site_counter,
+                )?),
+                anno,
+            }),
+            Qualifier::BinGenerate {
+                strict,
+                pattern,
+                expr,
+                anno,
+            } => Ok(Qualifier::BinGenerate {
+                strict,
+                pattern,
+                expr: Box::new(instrument_expr_every_line(
+                    *expr,
+                    bump,
+                    module,
+                    function,
+                    arity,
+                    clause_index,
+                    site_counter,
+                )?),
+                anno,
+            }),
+            Qualifier::MapGenerate {
+                strict,
+                key_pattern,
+                value_pattern,
+                expr,
+                anno,
+            } => Ok(Qualifier::MapGenerate {
+                strict,
+                key_pattern,
+                value_pattern,
+                expr: Box::new(instrument_expr_every_line(
+                    *expr,
+                    bump,
+                    module,
+                    function,
+                    arity,
+                    clause_index,
+                    site_counter,
+                )?),
+                anno,
+            }),
+            Qualifier::Zip { qualifiers, anno } => Ok(Qualifier::Zip {
+                qualifiers: instrument_qualifiers_every_line(
+                    qualifiers,
+                    bump,
+                    module,
+                    function,
+                    arity,
+                    clause_index,
+                    site_counter,
+                )?,
+                anno,
+            }),
+            Qualifier::Filter { expr, anno } => Ok(Qualifier::Filter {
+                expr: Box::new(instrument_expr_every_line(
+                    *expr,
+                    bump,
+                    module,
+                    function,
+                    arity,
+                    clause_index,
+                    site_counter,
+                )?),
+                anno,
+            }),
+        })
+        .collect()
+}
+
+/// Apply [`instrument_expr_every_line`] to each expression in `exprs`.
+///
+/// Unlike [`instrument_body_every_line`] this does NOT treat the slice as a
+/// statement sequence and does NOT emit per-line bumps at this level; it
+/// descends into the sub-expressions' body-bearing children only.
+#[allow(clippy::too_many_arguments)]
+fn instrument_exprs_every_line(
+    exprs: Vec<Expr>,
+    bump: &BumpCall,
+    module: &Atom,
+    function: &Atom,
+    arity: u32,
+    clause_index: u32,
+    site_counter: &mut u32,
+) -> Result<Vec<Expr>, RewriteError> {
+    exprs
+        .into_iter()
+        .map(|e| {
+            instrument_expr_every_line(e, bump, module, function, arity, clause_index, site_counter)
         })
         .collect()
 }

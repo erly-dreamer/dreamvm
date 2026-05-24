@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use rizer_erl_ast::{Anno, Clause, Expr, Form, Module};
+use rizer_erl_ast::{Anno, Clause, Expr, Form, MapEntry, MapEntryKind, Module, Qualifier};
 use rizer_erl_rewrite::{
     BumpArgsTemplate, BumpCall, Instrument, InstrumentContext, InstrumentSite, Pass,
 };
@@ -718,4 +718,453 @@ fn every_line_existing_sites_unaffected() {
         }
         _ => panic!("expected Function"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// F-0007: EveryLine descends into comprehension qualifier source expressions
+// ---------------------------------------------------------------------------
+
+/// Build a module whose single function body is `body`.
+fn module_with_body(body: Vec<Expr>) -> Module {
+    Module {
+        name: "test".parse::<Atom>().unwrap(),
+        forms: vec![Form::Function {
+            name: "f".parse::<Atom>().unwrap(),
+            arity: 0,
+            clauses: vec![Clause {
+                patterns: vec![],
+                guards: vec![],
+                body,
+                anno: Anno::new(1),
+            }],
+            anno: Anno::new(1),
+        }],
+    }
+}
+
+/// Count how many remote calls (module `m`, function `f`) appear anywhere
+/// in `exprs`, recursively.
+fn count_bumps(exprs: &[Expr], m: &str, f: &str) -> usize {
+    exprs.iter().map(|e| count_bumps_expr(e, m, f)).sum()
+}
+
+fn count_bumps_expr(expr: &Expr, m: &str, f: &str) -> usize {
+    let self_count = if is_remote_call(expr, m, f) { 1 } else { 0 };
+    let child_count: usize = match expr {
+        Expr::Call { callee, args, .. } => count_bumps_expr(callee, m, f) + count_bumps(args, m, f),
+        Expr::Remote {
+            module, function, ..
+        } => count_bumps_expr(module, m, f) + count_bumps_expr(function, m, f),
+        Expr::Case {
+            subject, clauses, ..
+        } => {
+            count_bumps_expr(subject, m, f)
+                + clauses
+                    .iter()
+                    .map(|c| count_bumps(&c.body, m, f))
+                    .sum::<usize>()
+        }
+        Expr::Lc {
+            elements,
+            qualifiers,
+            ..
+        } => count_bumps(elements, m, f) + count_bumps_in_qualifiers(qualifiers, m, f),
+        Expr::Bc {
+            element,
+            qualifiers,
+            ..
+        } => count_bumps_expr(element, m, f) + count_bumps_in_qualifiers(qualifiers, m, f),
+        Expr::Mc {
+            entries,
+            qualifiers,
+            ..
+        } => {
+            entries
+                .iter()
+                .map(|e| count_bumps_expr(&e.key, m, f) + count_bumps_expr(&e.value, m, f))
+                .sum::<usize>()
+                + count_bumps_in_qualifiers(qualifiers, m, f)
+        }
+        _ => 0,
+    };
+    self_count + child_count
+}
+
+fn count_bumps_in_qualifiers(qualifiers: &[Qualifier], m: &str, f: &str) -> usize {
+    qualifiers
+        .iter()
+        .map(|q| match q {
+            Qualifier::Generate { expr, .. } | Qualifier::BinGenerate { expr, .. } => {
+                count_bumps_expr(expr, m, f)
+            }
+            Qualifier::MapGenerate { expr, .. } => count_bumps_expr(expr, m, f),
+            Qualifier::Filter { expr, .. } => count_bumps_expr(expr, m, f),
+            Qualifier::Zip { qualifiers, .. } => count_bumps_in_qualifiers(qualifiers, m, f),
+        })
+        .sum()
+}
+
+/// f() -> [X || X <- (case y() of A -> A; _ -> [] end)].
+///
+/// The case inside the generator source must receive bumps on its arms when
+/// EveryLine is active.  Pre-fix: comprehension is a pass-through so the
+/// inner case gets no bumps.  Post-fix: each arm body gets a bump.
+#[test]
+fn every_line_lc_generator_source_case_is_instrumented() {
+    let inner_case = Expr::Case {
+        subject: Box::new(Expr::Call {
+            callee: Box::new(Expr::Atom {
+                value: "y".parse::<Atom>().unwrap(),
+                anno: Anno::new(2),
+            }),
+            args: vec![],
+            anno: Anno::new(2),
+        }),
+        clauses: vec![
+            Clause {
+                patterns: vec![Expr::Var {
+                    name: "A".parse::<Atom>().unwrap(),
+                    anno: Anno::new(3),
+                }],
+                guards: vec![],
+                body: vec![Expr::Var {
+                    name: "A".parse::<Atom>().unwrap(),
+                    anno: Anno::new(3),
+                }],
+                anno: Anno::new(3),
+            },
+            Clause {
+                patterns: vec![Expr::Atom {
+                    value: "_".parse::<Atom>().unwrap(),
+                    anno: Anno::new(4),
+                }],
+                guards: vec![],
+                body: vec![Expr::Nil { anno: Anno::new(4) }],
+                anno: Anno::new(4),
+            },
+        ],
+        anno: Anno::new(2),
+    };
+
+    let lc = Expr::Lc {
+        elements: vec![Expr::Var {
+            name: "X".parse::<Atom>().unwrap(),
+            anno: Anno::new(2),
+        }],
+        qualifiers: vec![Qualifier::Generate {
+            strict: false,
+            pattern: Box::new(Expr::Var {
+                name: "X".parse::<Atom>().unwrap(),
+                anno: Anno::new(2),
+            }),
+            expr: Box::new(inner_case),
+            anno: Anno::new(2),
+        }],
+        anno: Anno::new(2),
+    };
+
+    let module = module_with_body(vec![lc]);
+
+    let (bump, pairs) = custom_recording_bump();
+    let pass = Instrument {
+        bump_call: bump,
+        sites: vec![InstrumentSite::EveryLine],
+    };
+    let result = pass.run(module).unwrap();
+
+    let seen = pairs.lock().unwrap().clone();
+    // Minimum: 1 bump for the Lc expression itself + 2 for the case arms.
+    assert!(
+        seen.len() >= 3,
+        "expected at least 3 bumps (lc + 2 case arms in generator), got {}: {seen:?}",
+        seen.len()
+    );
+
+    let body = match &result.forms[0] {
+        Form::Function { clauses, .. } => &clauses[0].body,
+        _ => panic!("expected Function"),
+    };
+    let inside_lc_bumps = count_bumps(body, "t", "bump");
+    assert!(
+        inside_lc_bumps >= 2,
+        "expected bumps inside the Lc generator source case (>=2), got {inside_lc_bumps}"
+    );
+}
+
+/// f() -> << <<>> || X <= (case y() of A -> <<A>>; _ -> <<>> end) >>.
+///
+/// The case inside the bitstring generator source must receive bumps.
+#[test]
+fn every_line_bc_generator_source_case_is_instrumented() {
+    let inner_case = Expr::Case {
+        subject: Box::new(Expr::Call {
+            callee: Box::new(Expr::Atom {
+                value: "y".parse::<Atom>().unwrap(),
+                anno: Anno::new(2),
+            }),
+            args: vec![],
+            anno: Anno::new(2),
+        }),
+        clauses: vec![
+            Clause {
+                patterns: vec![Expr::Var {
+                    name: "A".parse::<Atom>().unwrap(),
+                    anno: Anno::new(3),
+                }],
+                guards: vec![],
+                body: vec![Expr::Bin {
+                    elements: vec![],
+                    anno: Anno::new(3),
+                }],
+                anno: Anno::new(3),
+            },
+            Clause {
+                patterns: vec![Expr::Atom {
+                    value: "_".parse::<Atom>().unwrap(),
+                    anno: Anno::new(4),
+                }],
+                guards: vec![],
+                body: vec![Expr::Bin {
+                    elements: vec![],
+                    anno: Anno::new(4),
+                }],
+                anno: Anno::new(4),
+            },
+        ],
+        anno: Anno::new(2),
+    };
+
+    let bc = Expr::Bc {
+        element: Box::new(Expr::Bin {
+            elements: vec![],
+            anno: Anno::new(2),
+        }),
+        qualifiers: vec![Qualifier::BinGenerate {
+            strict: false,
+            pattern: Box::new(Expr::Var {
+                name: "X".parse::<Atom>().unwrap(),
+                anno: Anno::new(2),
+            }),
+            expr: Box::new(inner_case),
+            anno: Anno::new(2),
+        }],
+        anno: Anno::new(2),
+    };
+
+    let module = module_with_body(vec![bc]);
+
+    let (bump, pairs) = custom_recording_bump();
+    let pass = Instrument {
+        bump_call: bump,
+        sites: vec![InstrumentSite::EveryLine],
+    };
+    let result = pass.run(module).unwrap();
+
+    let seen = pairs.lock().unwrap().clone();
+    assert!(
+        seen.len() >= 2,
+        "expected at least 2 bumps (2 case arms in bc generator), got {}: {seen:?}",
+        seen.len()
+    );
+
+    let body = match &result.forms[0] {
+        Form::Function { clauses, .. } => &clauses[0].body,
+        _ => panic!("expected Function"),
+    };
+    let inside_bc_bumps = count_bumps(body, "t", "bump");
+    assert!(
+        inside_bc_bumps >= 2,
+        "expected bumps inside the Bc generator source case (>=2), got {inside_bc_bumps}"
+    );
+}
+
+/// f() -> #{K => V || K := V <- (case y() of A -> A; _ -> #{} end)}.
+///
+/// The case inside the map generator source must receive bumps.
+#[test]
+fn every_line_mc_generator_source_case_is_instrumented() {
+    let inner_case = Expr::Case {
+        subject: Box::new(Expr::Call {
+            callee: Box::new(Expr::Atom {
+                value: "y".parse::<Atom>().unwrap(),
+                anno: Anno::new(2),
+            }),
+            args: vec![],
+            anno: Anno::new(2),
+        }),
+        clauses: vec![
+            Clause {
+                patterns: vec![Expr::Var {
+                    name: "A".parse::<Atom>().unwrap(),
+                    anno: Anno::new(3),
+                }],
+                guards: vec![],
+                body: vec![Expr::Var {
+                    name: "A".parse::<Atom>().unwrap(),
+                    anno: Anno::new(3),
+                }],
+                anno: Anno::new(3),
+            },
+            Clause {
+                patterns: vec![Expr::Atom {
+                    value: "_".parse::<Atom>().unwrap(),
+                    anno: Anno::new(4),
+                }],
+                guards: vec![],
+                body: vec![Expr::Map {
+                    entries: vec![],
+                    anno: Anno::new(4),
+                }],
+                anno: Anno::new(4),
+            },
+        ],
+        anno: Anno::new(2),
+    };
+
+    let mc = Expr::Mc {
+        entries: vec![MapEntry {
+            kind: MapEntryKind::Assoc,
+            key: Expr::Var {
+                name: "K".parse::<Atom>().unwrap(),
+                anno: Anno::new(2),
+            },
+            value: Expr::Var {
+                name: "V".parse::<Atom>().unwrap(),
+                anno: Anno::new(2),
+            },
+            anno: Anno::new(2),
+        }],
+        qualifiers: vec![Qualifier::MapGenerate {
+            strict: false,
+            key_pattern: Box::new(Expr::Var {
+                name: "K".parse::<Atom>().unwrap(),
+                anno: Anno::new(2),
+            }),
+            value_pattern: Box::new(Expr::Var {
+                name: "V".parse::<Atom>().unwrap(),
+                anno: Anno::new(2),
+            }),
+            expr: Box::new(inner_case),
+            anno: Anno::new(2),
+        }],
+        anno: Anno::new(2),
+    };
+
+    let module = module_with_body(vec![mc]);
+
+    let (bump, pairs) = custom_recording_bump();
+    let pass = Instrument {
+        bump_call: bump,
+        sites: vec![InstrumentSite::EveryLine],
+    };
+    let result = pass.run(module).unwrap();
+
+    let seen = pairs.lock().unwrap().clone();
+    assert!(
+        seen.len() >= 2,
+        "expected at least 2 bumps (2 case arms in mc generator), got {}: {seen:?}",
+        seen.len()
+    );
+
+    let body = match &result.forms[0] {
+        Form::Function { clauses, .. } => &clauses[0].body,
+        _ => panic!("expected Function"),
+    };
+    let inside_mc_bumps = count_bumps(body, "t", "bump");
+    assert!(
+        inside_mc_bumps >= 2,
+        "expected bumps inside the Mc generator source case (>=2), got {inside_mc_bumps}"
+    );
+}
+
+/// f() -> [X || X <- some_list, (case X of 0 -> false; _ -> true end)].
+///
+/// The case inside the filter expression must receive bumps.
+#[test]
+fn every_line_lc_filter_case_is_instrumented() {
+    let filter_case = Expr::Case {
+        subject: Box::new(Expr::Var {
+            name: "X".parse::<Atom>().unwrap(),
+            anno: Anno::new(3),
+        }),
+        clauses: vec![
+            Clause {
+                patterns: vec![Expr::Integer {
+                    value: 0,
+                    anno: Anno::new(4),
+                }],
+                guards: vec![],
+                body: vec![Expr::Atom {
+                    value: "false".parse::<Atom>().unwrap(),
+                    anno: Anno::new(4),
+                }],
+                anno: Anno::new(4),
+            },
+            Clause {
+                patterns: vec![Expr::Atom {
+                    value: "_".parse::<Atom>().unwrap(),
+                    anno: Anno::new(5),
+                }],
+                guards: vec![],
+                body: vec![Expr::Atom {
+                    value: "true".parse::<Atom>().unwrap(),
+                    anno: Anno::new(5),
+                }],
+                anno: Anno::new(5),
+            },
+        ],
+        anno: Anno::new(3),
+    };
+
+    let lc = Expr::Lc {
+        elements: vec![Expr::Var {
+            name: "X".parse::<Atom>().unwrap(),
+            anno: Anno::new(2),
+        }],
+        qualifiers: vec![
+            Qualifier::Generate {
+                strict: false,
+                pattern: Box::new(Expr::Var {
+                    name: "X".parse::<Atom>().unwrap(),
+                    anno: Anno::new(2),
+                }),
+                expr: Box::new(Expr::Atom {
+                    value: "some_list".parse::<Atom>().unwrap(),
+                    anno: Anno::new(2),
+                }),
+                anno: Anno::new(2),
+            },
+            Qualifier::Filter {
+                expr: Box::new(filter_case),
+                anno: Anno::new(3),
+            },
+        ],
+        anno: Anno::new(2),
+    };
+
+    let module = module_with_body(vec![lc]);
+
+    let (bump, pairs) = custom_recording_bump();
+    let pass = Instrument {
+        bump_call: bump,
+        sites: vec![InstrumentSite::EveryLine],
+    };
+    let result = pass.run(module).unwrap();
+
+    let seen = pairs.lock().unwrap().clone();
+    assert!(
+        seen.len() >= 2,
+        "expected at least 2 bumps (2 case arms inside filter), got {}: {seen:?}",
+        seen.len()
+    );
+
+    let body = match &result.forms[0] {
+        Form::Function { clauses, .. } => &clauses[0].body,
+        _ => panic!("expected Function"),
+    };
+    let inside_bumps = count_bumps(body, "t", "bump");
+    assert!(
+        inside_bumps >= 2,
+        "expected bumps inside the filter case arms (>=2), got {inside_bumps}"
+    );
 }
