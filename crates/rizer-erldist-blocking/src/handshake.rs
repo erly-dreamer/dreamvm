@@ -122,7 +122,7 @@ pub fn connect_at(
 /// `PeerStatusNotAllowed`, `ConnectionAliveDeclined`, `PeerAbortedAlive`) surface
 /// explicit blocking variants so callers can match them without digging through
 /// `CloseReason`. All other close reasons forward as `ClosedDuringHandshake`.
-fn map_close_reason(reason: CloseReason) -> DistBlockingError {
+pub(crate) fn map_close_reason(reason: CloseReason) -> DistBlockingError {
     if let CloseReason::ProtocolError(err) = &reason {
         match err.as_ref() {
             DistError::PeerStatusNok => return DistBlockingError::PeerStatusNok,

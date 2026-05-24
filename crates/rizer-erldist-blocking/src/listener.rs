@@ -12,7 +12,7 @@ use rizer_symbols::NodeName;
 use crate::connection::DistConnection;
 use crate::error::DistBlockingError;
 use crate::events::TimeoutStage;
-use crate::handshake::{build_dist_connection, run_acceptor_handshake_inner};
+use crate::handshake::{build_dist_connection, map_close_reason, run_acceptor_handshake_inner};
 use crate::internal::{
     build_challenge_ack_frame, build_send_challenge_frame, compute_digest, deadline_after,
     encode_status_frame, is_timeout_error,
@@ -293,7 +293,7 @@ impl DistListener {
                         });
                     }
                     HandshakeEvent::Closed { reason } => {
-                        return Err(DistBlockingError::ClosedDuringHandshake { reason });
+                        return Err(map_close_reason(reason));
                     }
                     HandshakeEvent::StatusAlive { .. } => {}
                     HandshakeEvent::DynamicNameAssigned { .. } => {}
@@ -380,7 +380,7 @@ impl DistListener {
                     })?;
                 }
                 HandshakeEvent::Closed { reason } => {
-                    return Err(DistBlockingError::ClosedDuringHandshake { reason });
+                    return Err(map_close_reason(reason));
                 }
                 HandshakeEvent::AuthFailed { stage } => {
                     return Err(DistBlockingError::AuthFailed { stage });
