@@ -263,8 +263,10 @@ fn map_cleanup_error<E: std::error::Error + 'static>(
         && elems.len() == 2
         && atom_eq(&elems[0], "action_failures")
     {
-        let failures = decode_action_failures(&elems[1]);
-        return AnchorError::Companion(CompanionError::CleanupFailed { failures });
+        return match decode_action_failures(&elems[1]) {
+            Ok(failures) => AnchorError::Companion(CompanionError::CleanupFailed { failures }),
+            Err(e) => e,
+        };
     }
 
     // Fall through to the generic mapper for noproc, bad_action, etc.
@@ -272,28 +274,41 @@ fn map_cleanup_error<E: std::error::Error + 'static>(
 }
 
 /// Decode a list of `{Action, Reason}` pairs from the peer into a
-/// `Vec<ActionFailure>`. Tolerates malformed entries by skipping them --
-/// preserving as much diagnostic information as possible is more important
-/// than a strict decode failure here.
-fn decode_action_failures(term: &Term) -> Vec<ActionFailure> {
+/// `Vec<ActionFailure>`.
+///
+/// Fails loud on malformed entries (an entry that is not a 2-tuple)
+/// rather than silently dropping them: the decoder discipline across
+/// this crate -- and the project pitfall "coerce-on-malformed-input
+/// antipattern" -- says we surface an `UnexpectedReply` carrying the
+/// offending term rather than fabricating an empty / truncated
+/// failure list.
+///
+/// Returns `Ok(vec![])` for `Nil` (the legitimate empty list) and
+/// `Err(UnexpectedReply)` for any other outer non-list term.
+fn decode_action_failures<E: std::error::Error + 'static>(
+    term: &Term,
+) -> Result<Vec<ActionFailure>, AnchorError<E>> {
     let elements = match term {
         Term::List { elements, tail } if matches!(**tail, Term::Nil) => elements,
-        Term::Nil => return vec![],
-        _ => return vec![],
+        Term::Nil => return Ok(vec![]),
+        other => {
+            return Err(AnchorError::UnexpectedReply {
+                context: "cleanup_anchor action-failure outer list",
+                term: describe_term(other),
+            });
+        }
     };
     elements
         .iter()
-        .filter_map(|entry| {
-            if let Term::Tuple(pair) = entry
-                && pair.len() == 2
-            {
-                Some(ActionFailure {
-                    action: pair[0].clone(),
-                    reason: pair[1].clone(),
-                })
-            } else {
-                None
-            }
+        .map(|entry| match entry {
+            Term::Tuple(pair) if pair.len() == 2 => Ok(ActionFailure {
+                action: pair[0].clone(),
+                reason: pair[1].clone(),
+            }),
+            other => Err(AnchorError::UnexpectedReply {
+                context: "cleanup_anchor action-failure entry",
+                term: describe_term(other),
+            }),
         })
         .collect()
 }
@@ -624,6 +639,32 @@ mod tests {
                 assert!(matches!(&failures[0].reason, Term::Atom(a) if a.as_str() == "notsup"));
             }
             other => panic!("expected CleanupFailed, got {other:?}"),
+        }
+    }
+
+    /// Malformed entries in `{error, {action_failures, [...]}}` surface
+    /// as `UnexpectedReply` carrying the offending term, NOT as
+    /// `CleanupFailed { failures: [] }`. This matches the decode
+    /// discipline across the rest of the crate (no silent fabrication
+    /// on malformed input).
+    #[test]
+    fn decode_cleanup_malformed_action_failure_entry_surfaces_unexpected_reply() {
+        // [bogus_atom] -- the entry is an atom, not a {Action, Reason} 2-tuple.
+        let bogus_list = Term::List {
+            elements: vec![atom_term("bogus_atom")],
+            tail: Box::new(Term::Nil),
+        };
+        let reason = Term::Tuple(vec![atom_term("action_failures"), bogus_list]);
+        let reply = error_tuple(reason);
+        let result: Result<(), AnchorError<std::io::Error>> =
+            decode_cleanup_anchor(reply, std::time::Duration::ZERO);
+        match result.unwrap_err() {
+            AnchorError::UnexpectedReply { context, .. } => {
+                assert_eq!(context, "cleanup_anchor action-failure entry");
+            }
+            other => {
+                panic!("expected UnexpectedReply for malformed action-failure entry, got {other:?}")
+            }
         }
     }
 
