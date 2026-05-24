@@ -609,6 +609,93 @@ fn every_line_and_every_branch_compose() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// F-0009: EveryBranch instruments Maybe else-clause arms
+// ---------------------------------------------------------------------------
+
+/// OTP's sys_coverage.erl:557-560 calls munge_clauses on the else-clauses of
+/// a maybe expression, treating each as a branch arm.  EveryBranch must
+/// prepend a bump to each else-clause body.
+///
+/// Pre-fix: Expr::Maybe falls through to `other => Ok(other)` in
+/// instrument_branch_node, so else-clause bodies receive no per-arm bump.
+/// Post-fix: a Maybe arm is added that calls instrument_branch_arms on
+/// else_clauses.
+#[test]
+fn every_branch_instruments_maybe_else_clauses() {
+    // f() ->
+    //   maybe
+    //     ok          % maybe body (NOT a branch arm)
+    //   else
+    //     a -> arm1;  % else arm 1
+    //     _ -> arm2   % else arm 2
+    //   end.
+    let module = Module {
+        name: "test".parse::<Atom>().unwrap(),
+        forms: vec![Form::Function {
+            name: "f".parse::<Atom>().unwrap(),
+            arity: 0,
+            clauses: vec![Clause {
+                patterns: vec![],
+                guards: vec![],
+                body: vec![Expr::Maybe {
+                    body: vec![atom_expr("ok")],
+                    else_clauses: vec![
+                        Clause {
+                            patterns: vec![atom_expr("a")],
+                            guards: vec![],
+                            body: vec![atom_expr("arm1")],
+                            anno: Anno::new(3),
+                        },
+                        Clause {
+                            patterns: vec![atom_expr("_")],
+                            guards: vec![],
+                            body: vec![atom_expr("arm2")],
+                            anno: Anno::new(4),
+                        },
+                    ],
+                    anno: Anno::new(1),
+                }],
+                anno: Anno::new(1),
+            }],
+            anno: Anno::new(1),
+        }],
+    };
+
+    let pass = Instrument {
+        bump_call: counter_bump_call(),
+        sites: vec![InstrumentSite::EveryBranch],
+    };
+    let result = pass.run(module).unwrap();
+
+    let maybe_expr = match &result.forms[0] {
+        Form::Function { clauses, .. } => &clauses[0].body[0],
+        _ => panic!("expected Function"),
+    };
+
+    let (maybe_body, else_clauses) = match maybe_expr {
+        Expr::Maybe {
+            body, else_clauses, ..
+        } => (body, else_clauses),
+        other => panic!("expected Maybe, got {other:?}"),
+    };
+
+    // The maybe body is NOT a branch arm -- it must NOT have a bump prepended.
+    assert!(
+        !is_remote_call(&maybe_body[0], "counters", "add"),
+        "maybe body must NOT have a branch bump (it is not a branch arm)"
+    );
+
+    // Each else-clause body IS a branch arm -- it must begin with a bump.
+    assert_eq!(else_clauses.len(), 2, "expected two else clauses");
+    for (i, arm) in else_clauses.iter().enumerate() {
+        assert!(
+            is_remote_call(&arm.body[0], "counters", "add"),
+            "else-clause arm {i} must begin with a branch bump"
+        );
+    }
+}
+
 /// `EveryClauseBody` still works correctly when used alone (no EveryLine /
 /// EveryBranch interaction needed here -- this is a regression guard for the
 /// basic single-site path).

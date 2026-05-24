@@ -597,6 +597,33 @@ fn instrument_branch_node(
                 anno,
             })
         }
+        // `maybe Body [else ElseClauses] end` (OTP 25+, default in OTP 27).
+        // Per sys_coverage.erl:557-560, else-clauses are instrumented as
+        // branch arms via munge_clauses. The main maybe body is NOT a branch
+        // arm (it is the linear success path); only the else arms each get a
+        // per-arm bump. The walker has already descended into children, so the
+        // maybe body's nested branch nodes are already handled.
+        Expr::Maybe {
+            body,
+            else_clauses,
+            anno,
+        } => {
+            let else_clauses = instrument_branch_arms(
+                else_clauses,
+                BranchKind::Maybe,
+                anno.line,
+                bump,
+                module,
+                function,
+                arity,
+                site_counter,
+            );
+            Ok(Expr::Maybe {
+                body,
+                else_clauses,
+                anno,
+            })
+        }
         // Non-branch node: the walker already descended into its children.
         other => Ok(other),
     }

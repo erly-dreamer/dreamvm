@@ -12,13 +12,14 @@
 
 /// What kind of branch node an instrumented arm belongs to.
 ///
-/// The expression variants (`Case`/`If`/`Receive`/`Try`/`Fun`/`NamedFun`)
-/// enumerate exactly the `Expr` node kinds the `EveryBranch` instrumentation
-/// walk treats as branch sites -- no more, no less. Adding a branch-bearing
-/// `Expr` variant means adding a kind here and teaching the walk to classify
-/// it. `Function` is the form-level companion: a function-clause-head bump
-/// (emitted by `EveryClauseBody` / `Functions` / `SpecificClauses`) reports
-/// the function's clause selection as its branch node.
+/// The expression variants (`Case`/`If`/`Receive`/`Try`/`Fun`/`NamedFun`/
+/// `Maybe`) enumerate exactly the `Expr` node kinds the `EveryBranch`
+/// instrumentation walk treats as branch sites -- no more, no less. Adding
+/// a branch-bearing `Expr` variant means adding a kind here and teaching the
+/// walk to classify it. `Function` is the form-level companion: a
+/// function-clause-head bump (emitted by `EveryClauseBody` / `Functions` /
+/// `SpecificClauses`) reports the function's clause selection as its branch
+/// node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BranchKind {
     /// A function form's clause selection (the function-clause head).
@@ -36,6 +37,13 @@ pub enum BranchKind {
     Fun,
     /// A named `fun Name(...) -> ... end`.
     NamedFun,
+    /// The `else` clauses of a `maybe ... else ... end` expression.
+    ///
+    /// OTP's sys_coverage.erl:557-560 calls munge_clauses on else-clauses,
+    /// treating each as an independently reachable branch arm. The main
+    /// `maybe` body is the linear execution path and does NOT produce a
+    /// branch site here; only the `else` arms do.
+    Maybe,
 }
 
 /// What kind of branch arm a coverage/tracing consumer is looking at.
