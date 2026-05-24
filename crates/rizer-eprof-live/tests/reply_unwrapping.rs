@@ -25,6 +25,13 @@
 //! - `stop` returns unexpected shape -> `UnexpectedReply`.
 //! - `sample` happy flow -> `EprofAnalysis`.
 //! - `sample` with zero duration -> `InvalidWindow` (no RPC sent).
+//! - `start` returns `{badrpc, _}` -> `BadRpc`.
+//! - `start_profiling` returns `{badrpc, _}` -> `BadRpc`.
+//! - `stop_profiling` returns `{badrpc, _}` -> `BadRpc`.
+//! - `analyze` returns `{badrpc, _}` -> `BadRpc`.
+//! - `stop` returns `{badrpc, _}` -> `BadRpc`.
+//! - `probe` returns `{badrpc, _}` -> `BadRpc`.
+//! - `sample` sleep returns `{badrpc, _}` -> `BadRpc`.
 //! - `UnexpectedReply` does not invalidate the connection.
 
 use std::cell::RefCell;
@@ -485,4 +492,177 @@ fn start_profiling_named_scope_sends_correctly() {
     let (mut live, _sent) = build_live(vec![atom_term("profiling")]);
     let result = live.start_profiling(&EprofScope::Named(names), &EprofPattern::ANY);
     assert!(result.is_ok(), "expected Ok, got {result:?}");
+}
+
+// ---------------------------------------------------------------------------
+// BadRpc detection -- OTP rpc:call/4 envelope (rpc.erl:306-323, 540-563)
+// ---------------------------------------------------------------------------
+
+/// Build a `{badrpc, Reason}` envelope -- the shape OTP's `rpc:call/4`
+/// wraps remote crashes, nodedown, and timeout failures in.
+fn badrpc(reason: Term) -> Term {
+    Term::Tuple(vec![atom_term("badrpc"), reason])
+}
+
+#[test]
+fn start_badrpc_surfaces_typed_error() {
+    // {badrpc, nodedown} injected as the reply to eprof:start/0.
+    // Before this fix it would fall through to the tuple-shape matcher and
+    // surface as UnexpectedReply; now it must be BadRpc.
+    let reply = badrpc(atom_term("nodedown"));
+    let (mut live, _) = build_live(vec![reply]);
+    let err = live.start().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EprofLiveError::BadRpc {
+                call: "eprof:start/0",
+                ..
+            }
+        ),
+        "expected BadRpc for eprof:start/0, got {err:?}"
+    );
+}
+
+#[test]
+fn start_profiling_badrpc_surfaces_typed_error() {
+    // {badrpc, {'EXIT', {undef, _}}} injected as the reply to
+    // eprof:start_profiling/2.  Before this fix the atom-guard fell through
+    // and surfaced UnexpectedReply; now it must be BadRpc.
+    let reason = Term::Tuple(vec![
+        atom_term("EXIT"),
+        Term::Tuple(vec![atom_term("undef"), Term::Nil]),
+    ]);
+    let reply = badrpc(reason);
+    let (mut live, _) = build_live(vec![reply]);
+    let err = live
+        .start_profiling(&EprofScope::Empty, &EprofPattern::ANY)
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EprofLiveError::BadRpc {
+                call: "eprof:start_profiling/2",
+                ..
+            }
+        ),
+        "expected BadRpc for eprof:start_profiling/2, got {err:?}"
+    );
+}
+
+#[test]
+fn stop_profiling_badrpc_surfaces_typed_error() {
+    // {badrpc, nodedown} injected as the reply to eprof:stop_profiling/0.
+    // Before this fix the atom-guard fell through and surfaced
+    // UnexpectedReply; now it must be BadRpc.
+    let reply = badrpc(atom_term("nodedown"));
+    let (mut live, _) = build_live(vec![reply]);
+    let err = live.stop_profiling().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EprofLiveError::BadRpc {
+                call: "eprof:stop_profiling/0",
+                ..
+            }
+        ),
+        "expected BadRpc for eprof:stop_profiling/0, got {err:?}"
+    );
+}
+
+#[test]
+fn analyze_badrpc_surfaces_typed_error() {
+    // {badrpc, {'EXIT', {system_limit, _}}} injected as the reply to
+    // eprof:analyze/2.  Before this fix the tuple would bypass the atom
+    // check and surface as UnexpectedReply; now it must be BadRpc.
+    let reason = Term::Tuple(vec![
+        atom_term("EXIT"),
+        Term::Tuple(vec![atom_term("system_limit"), Term::Nil]),
+    ]);
+    let reply = badrpc(reason);
+    let (mut live, _) = build_live(vec![reply]);
+    let err = live.analyze().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EprofLiveError::BadRpc {
+                call: "eprof:analyze/2",
+                ..
+            }
+        ),
+        "expected BadRpc for eprof:analyze/2, got {err:?}"
+    );
+}
+
+#[test]
+fn stop_badrpc_surfaces_typed_error() {
+    // {badrpc, nodedown} injected as the reply to eprof:stop/0.
+    // Before this fix the atom-guard fell through and surfaced
+    // UnexpectedReply; now it must be BadRpc.
+    let reply = badrpc(atom_term("nodedown"));
+    let (mut live, _) = build_live(vec![reply]);
+    let err = live.stop().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EprofLiveError::BadRpc {
+                call: "eprof:stop/0",
+                ..
+            }
+        ),
+        "expected BadRpc for eprof:stop/0, got {err:?}"
+    );
+}
+
+#[test]
+fn probe_badrpc_surfaces_typed_error() {
+    // {badrpc, nodedown} injected as the reply to erlang:node/0.
+    // Before this fix the Atom guard fell through and surfaced
+    // UnexpectedReply; now it must be BadRpc.
+    let reply = badrpc(atom_term("nodedown"));
+    let (mut live, _) = build_live(vec![reply]);
+    let err = live.probe().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EprofLiveError::BadRpc {
+                call: "erlang:node/0",
+                ..
+            }
+        ),
+        "expected BadRpc for erlang:node/0, got {err:?}"
+    );
+}
+
+#[test]
+fn sample_sleep_badrpc_surfaces_typed_error() {
+    // sample() sequence: start -> {ok, pid}, log -> ok,
+    // start_profiling -> profiling, timer:sleep -> {badrpc, nodedown}.
+    // Before this fix the sleep_result? arm silently dropped the badrpc
+    // reply; now it must short-circuit as BadRpc.
+    let replies = vec![
+        Term::Tuple(vec![atom_term("ok"), atom_term("fake_pid")]), // eprof:start
+        atom_term("ok"),                                           // eprof:log
+        atom_term("profiling"),                                    // start_profiling
+        badrpc(atom_term("nodedown")),                             // timer:sleep badrpc
+        atom_term("profiling_stopped"), // stop_profiling (cleanup attempted)
+    ];
+    let (mut live, _) = build_live(replies);
+    let err = live
+        .sample(
+            &EprofScope::Empty,
+            &EprofPattern::ANY,
+            Duration::from_millis(1),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EprofLiveError::BadRpc {
+                call: "timer:sleep/1",
+                ..
+            }
+        ),
+        "expected BadRpc for timer:sleep/1, got {err:?}"
+    );
 }

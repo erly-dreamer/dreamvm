@@ -205,6 +205,7 @@ which constructor was used.
 pub enum EprofLiveError {
     Connect(DistBlockingError),
     Adapter(Box<dyn StdError + Send + Sync>),
+    BadRpc { call: &'static str, reason: Box<Term> },
     UnexpectedReply { call: &'static str, term: Box<Term> },
     Decode { call: &'static str, source: EprofError },
     FileRead { path: String, reason: String },

@@ -26,6 +26,18 @@ pub enum EprofLiveError {
     #[error("control-plane adapter failed: {0}")]
     Adapter(#[source] Box<dyn StdError + Send + Sync>),
 
+    /// The remote node wrapped the reply in a `{badrpc, Reason}` envelope.
+    ///
+    /// OTP's `rpc:call/4` wraps remote crashes, nodedown, and timeouts in this
+    /// shape (`rpc.erl:306-323`, `rpc.erl:540-563`).
+    #[error("remote RPC error in {call}: {{badrpc, {reason:?}}}")]
+    BadRpc {
+        /// The remote call that returned the badrpc envelope.
+        call: &'static str,
+        /// The reason term from `{badrpc, Reason}`. Boxed to keep size even.
+        reason: Box<Term>,
+    },
+
     /// RPC reply was an unexpected shape.
     ///
     /// Fired when a call returns a shape that does not match the

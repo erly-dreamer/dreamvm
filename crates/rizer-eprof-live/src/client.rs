@@ -8,7 +8,7 @@ use rizer_erldist::PeerInfo;
 use rizer_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use rizer_etf::Term;
 use rizer_file::encode_read_file_call;
-use rizer_rpc::Rpc;
+use rizer_rpc::{Rpc, is_badrpc};
 use rizer_rpc_live::LiveClient;
 use rizer_symbols::{Atom, NodeName, Pid};
 
@@ -187,6 +187,12 @@ impl<A: Adapter> EprofLive<A> {
             label: "erlang:node/0",
         };
         let reply = self.0.run_rpc(env)?;
+        if let Some(reason) = is_badrpc(&reply) {
+            return Err(EprofLiveError::BadRpc {
+                call: "erlang:node/0",
+                reason: Box::new(reason.clone()),
+            });
+        }
         match reply {
             Term::Atom(a) => Ok(a),
             other => Err(EprofLiveError::UnexpectedReply {
@@ -427,11 +433,26 @@ impl<A: Adapter> EprofLive<A> {
             .run_rpc_with_timeout(encode_stop_profiling_call(), ANALYZE_RPC_TIMEOUT);
         // Ignore stop_profiling errors; the sleep failure is more informative.
 
-        // Propagate sleep error after stop_profiling attempt.
-        sleep_result?;
+        // Propagate sleep error (transport or badrpc) after stop_profiling attempt.
+        let sleep_ok = match sleep_result {
+            Ok(sleep_reply) => {
+                if let Some(reason) = is_badrpc(&sleep_reply) {
+                    Err(EprofLiveError::BadRpc {
+                        call: "timer:sleep/1",
+                        reason: Box::new(reason.clone()),
+                    })
+                } else {
+                    Ok(())
+                }
+            }
+            Err(e) => Err(e),
+        };
 
-        // Step 6+7+8: analyze, read file, parse.
-        let analysis_result = self.analyze_and_collect();
+        // Step 6+7+8: analyze, read file, parse -- only if sleep succeeded.
+        let analysis_result = match sleep_ok {
+            Ok(()) => self.analyze_and_collect(),
+            Err(e) => Err(e),
+        };
 
         // Step 9: stop gen_server -- always attempted.
         let _stop_reply = self.0.run_rpc(encode_eprof_stop_call());
@@ -508,6 +529,12 @@ fn bootstrap_default_gleader<A: Adapter>(
         },
         label: WHEREIS_LABEL,
     })?;
+    if let Some(reason) = is_badrpc(&reply) {
+        return Err(EprofLiveError::BadRpc {
+            call: WHEREIS_LABEL,
+            reason: Box::new(reason.clone()),
+        });
+    }
     match reply {
         Term::Pid(p) => inner.set_default_gleader(Some(p)),
         // Atom `undefined` is the legitimate "user is not registered" reply on
@@ -534,6 +561,12 @@ fn bootstrap_default_gleader<A: Adapter>(
 /// `{error, {already_started, Pid}}` (already running). Both are
 /// treated as success because the server is available in both cases.
 fn extract_start_reply(reply: Term) -> Result<(), EprofLiveError> {
+    if let Some(reason) = is_badrpc(&reply) {
+        return Err(EprofLiveError::BadRpc {
+            call: "eprof:start/0",
+            reason: Box::new(reason.clone()),
+        });
+    }
     match &reply {
         Term::Tuple(fields) if fields.len() == 2 => {
             match &fields[0] {
@@ -563,6 +596,12 @@ fn extract_start_reply(reply: Term) -> Result<(), EprofLiveError> {
 ///
 /// OTP returns the atom `stopped`.
 fn extract_stopped_reply(reply: Term) -> Result<(), EprofLiveError> {
+    if let Some(reason) = is_badrpc(&reply) {
+        return Err(EprofLiveError::BadRpc {
+            call: "eprof:stop/0",
+            reason: Box::new(reason.clone()),
+        });
+    }
     match &reply {
         Term::Atom(a) if a.as_str() == "stopped" => Ok(()),
         _ => Err(EprofLiveError::UnexpectedReply {
@@ -574,6 +613,12 @@ fn extract_stopped_reply(reply: Term) -> Result<(), EprofLiveError> {
 
 /// Decode a reply that must be the atom `ok`.
 fn extract_ok_reply(reply: Term, call: &'static str) -> Result<(), EprofLiveError> {
+    if let Some(reason) = is_badrpc(&reply) {
+        return Err(EprofLiveError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
     match &reply {
         Term::Atom(a) if a.as_str() == "ok" => Ok(()),
         _ => Err(EprofLiveError::UnexpectedReply {
@@ -588,6 +633,12 @@ fn extract_ok_reply(reply: Term, call: &'static str) -> Result<(), EprofLiveErro
 /// OTP returns a proper list of pids. An empty list is valid (unlikely
 /// on a live node but not an error).
 fn extract_processes_reply(reply: Term) -> Result<Vec<Pid>, EprofLiveError> {
+    if let Some(reason) = is_badrpc(&reply) {
+        return Err(EprofLiveError::BadRpc {
+            call: "erlang:processes/0",
+            reason: Box::new(reason.clone()),
+        });
+    }
     match reply {
         Term::Nil => Ok(vec![]),
         Term::List { elements, tail } => {
@@ -622,6 +673,12 @@ fn extract_processes_reply(reply: Term) -> Result<Vec<Pid>, EprofLiveError> {
 ///
 /// OTP returns `profiling` on success or `{error, Reason}` on failure.
 fn extract_profiling_reply(reply: Term) -> Result<(), EprofLiveError> {
+    if let Some(reason) = is_badrpc(&reply) {
+        return Err(EprofLiveError::BadRpc {
+            call: "eprof:start_profiling/2",
+            reason: Box::new(reason.clone()),
+        });
+    }
     match &reply {
         Term::Atom(a) if a.as_str() == "profiling" => Ok(()),
         _ => Err(EprofLiveError::UnexpectedReply {
@@ -636,6 +693,12 @@ fn extract_profiling_reply(reply: Term) -> Result<(), EprofLiveError> {
 /// Both `profiling_stopped` and `profiling_already_stopped` are
 /// treated as success: tracing is not active in either case.
 fn extract_stop_profiling_reply(reply: Term) -> Result<(), EprofLiveError> {
+    if let Some(reason) = is_badrpc(&reply) {
+        return Err(EprofLiveError::BadRpc {
+            call: "eprof:stop_profiling/0",
+            reason: Box::new(reason.clone()),
+        });
+    }
     match &reply {
         Term::Atom(a)
             if a.as_str() == "profiling_stopped" || a.as_str() == "profiling_already_stopped" =>
@@ -654,6 +717,12 @@ fn extract_stop_profiling_reply(reply: Term) -> Result<(), EprofLiveError> {
 /// Returns `true` when the reply was `ok` (data written to file),
 /// `false` when `nothing_to_analyze`.
 fn extract_analyze_reply(reply: Term) -> Result<bool, EprofLiveError> {
+    if let Some(reason) = is_badrpc(&reply) {
+        return Err(EprofLiveError::BadRpc {
+            call: "eprof:analyze/2",
+            reason: Box::new(reason.clone()),
+        });
+    }
     match &reply {
         Term::Atom(a) if a.as_str() == "ok" => Ok(true),
         Term::Atom(a) if a.as_str() == "nothing_to_analyze" => Ok(false),
