@@ -274,11 +274,13 @@ path cannot fail.
 3. **Unknown spec-keys are preserved.** `parse_get_all_key_reply`
    walks the reply's proplist; keys not in the typed enum flow
    into `AppKeys::other` so the source is faithfully preserved.
-4. **String decoding accepts any Unicode codepoint.** Erlang
-   `string() :: [char()]` is not restricted to Latin-1; the
-   decoder uses `char::from_u32` on charlist elements and
-   `String::from_utf8_lossy` on binaries. Malformed bytes do
-   not error; they round-trip as U+FFFD or are dropped.
+4. **String decoding accepts valid Unicode scalar values (no surrogates).**
+   Erlang `string() :: [char()]` is not restricted to Latin-1, but OTP's
+   `char()` type permits surrogates (0xD800-0xDFFF) while Rust's
+   `char::from_u32` rejects them. Charlist elements outside the valid
+   scalar-value range are dropped; the Rust pipeline does not round-trip
+   surrogate codepoints. Binary strings are decoded via
+   `String::from_utf8_lossy`; malformed UTF-8 bytes round-trip as U+FFFD.
 
 ## Out of scope
 
