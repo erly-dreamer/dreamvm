@@ -10,10 +10,13 @@
 //! The differential asserts `FprofAnalysis::compute` reproduces
 //! those numbers exactly, per ADR 0008.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
 use rizer_fprof::{FprofAnalysis, FprofEvent, FprofMfa, GcKind, StreamItem, iter_events};
+use rizer_symbols::Pid;
+use rizer_trace_events::ExceptionClass;
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
@@ -41,6 +44,12 @@ enum OracleEntry {
         parse_errors: u32,
         tag_counts: Vec<(String, u32)>,
         top_mfa_calls: Vec<(String, u32)>,
+        /// Per-event sequence oracle: first N events (up to 50) as
+        /// symbolized strings `"tag,PSYM[,key=val...]"`.  Pids are
+        /// symbolized in first-seen order (P1, P2, ...).  Timestamps
+        /// and raw pid values are not included.
+        #[serde(default)]
+        event_sequence: Vec<String>,
     },
     /// Analysis-layer oracle: per-MFA timings from `fprof:analyse/1`.
     ///
@@ -77,6 +86,7 @@ fn oracle_matches_every_fixture() {
                 parse_errors,
                 tag_counts,
                 top_mfa_calls,
+                event_sequence,
             } => {
                 assert_profile(
                     fixture,
@@ -84,6 +94,7 @@ fn oracle_matches_every_fixture() {
                     *parse_errors,
                     tag_counts,
                     top_mfa_calls,
+                    event_sequence,
                 );
             }
             OracleEntry::Analysis {
@@ -102,6 +113,7 @@ fn assert_profile(
     parse_errors: u32,
     tag_counts: &[(String, u32)],
     top_mfa_calls: &[(String, u32)],
+    event_sequence: &[String],
 ) {
     // Use streaming (iter_events) rather than open()/parse() so that fixtures
     // containing mixed content (e.g. plain call records without {cp, _}
@@ -153,6 +165,23 @@ fn assert_profile(
             our_count, *oracle_count,
             "{fixture}: MFA `{mfa_str}` call count mismatch (ours={our_count} oracle={oracle_count})"
         );
+    }
+
+    if !event_sequence.is_empty() {
+        let our_seq = build_event_sequence(&events, 50);
+        assert_eq!(
+            our_seq.len(),
+            event_sequence.len(),
+            "{fixture}: event_sequence length mismatch (ours={} oracle={})",
+            our_seq.len(),
+            event_sequence.len()
+        );
+        for (idx, (ours, oracle)) in our_seq.iter().zip(event_sequence.iter()).enumerate() {
+            assert_eq!(
+                ours, oracle,
+                "{fixture}: event_sequence[{idx}] mismatch\n  ours:   {ours}\n  oracle: {oracle}"
+            );
+        }
     }
 }
 
@@ -277,6 +306,145 @@ fn format_mfa(mfa: &FprofMfa) -> String {
         mfa.function.as_str(),
         mfa.arity
     )
+}
+
+// ---------------------------------------------------------------------------
+// Per-event sequence oracle (ADR 0008 per-event fidelity)
+// ---------------------------------------------------------------------------
+
+/// Build a symbolized event-sequence string list from decoded events,
+/// matching the probe's `render_event_sequence` output format exactly.
+///
+/// Rules:
+/// - Pids are symbolized in first-seen order: first distinct pid -> "P1", etc.
+/// - Drop events use "_" as the pid symbol (no real pid).
+/// - Unknown events use "_" as the pid symbol.
+/// - At most `limit` entries are returned.
+/// - Timestamps and raw pid values are excluded.
+///
+/// Entry format (matching the probe):
+///   call:       "call,PSYM,callee=M:F/A[,caller=M:F/A]"
+///   return_to:  "return_to,PSYM[,target=M:F/A]"
+///   in:         "in,PSYM[,mfa=M:F/A]"
+///   out:        "out,PSYM[,mfa=M:F/A]"
+///   gc_*:       "gc_minor_start,PSYM" etc.
+///   spawned:    "spawned,PSYM,parent=PSYM"
+///   exception:  "exception_from,PSYM,class=error|exit|throw|<atom>"
+///   exit:       "exit,PSYM"
+///   drop:       "drop,_,n=N"
+///   unknown:    "unknown,_"
+fn build_event_sequence(events: &[FprofEvent], limit: usize) -> Vec<String> {
+    let mut pid_map: HashMap<Pid, String> = HashMap::new();
+    let mut pid_counter: u32 = 0;
+    let mut out: Vec<String> = Vec::new();
+
+    for ev in events {
+        if out.len() >= limit {
+            break;
+        }
+        let entry = event_to_seq_entry(ev, &mut pid_map, &mut pid_counter);
+        out.push(entry);
+    }
+    out
+}
+
+/// Assign or look up a symbolized pid string.
+fn symbolize_pid(pid: &Pid, pid_map: &mut HashMap<Pid, String>, counter: &mut u32) -> String {
+    if let Some(sym) = pid_map.get(pid) {
+        return sym.clone();
+    }
+    *counter += 1;
+    let sym = format!("P{}", *counter);
+    pid_map.insert(pid.clone(), sym.clone());
+    sym
+}
+
+/// Convert one `FprofEvent` to the probe's sequence-entry string format.
+fn event_to_seq_entry(
+    ev: &FprofEvent,
+    pid_map: &mut HashMap<Pid, String>,
+    counter: &mut u32,
+) -> String {
+    match ev {
+        FprofEvent::Call {
+            pid,
+            callee,
+            caller,
+            ..
+        } => {
+            let psym = symbolize_pid(pid, pid_map, counter);
+            let callee_str = format_mfa(callee);
+            match caller {
+                Some(mfa) => {
+                    let caller_str = format_mfa(mfa);
+                    format!("call,{psym},callee={callee_str},caller={caller_str}")
+                }
+                None => format!("call,{psym},callee={callee_str}"),
+            }
+        }
+        FprofEvent::ReturnTo { pid, target, .. } => {
+            let psym = symbolize_pid(pid, pid_map, counter);
+            match target {
+                Some(mfa) => format!("return_to,{psym},target={}", format_mfa(mfa)),
+                None => format!("return_to,{psym}"),
+            }
+        }
+        FprofEvent::In { pid, mfa, .. } => {
+            let psym = symbolize_pid(pid, pid_map, counter);
+            match mfa {
+                Some(m) => format!("in,{psym},mfa={}", format_mfa(m)),
+                None => format!("in,{psym}"),
+            }
+        }
+        FprofEvent::Out { pid, mfa, .. } => {
+            let psym = symbolize_pid(pid, pid_map, counter);
+            match mfa {
+                Some(m) => format!("out,{psym},mfa={}", format_mfa(m)),
+                None => format!("out,{psym}"),
+            }
+        }
+        FprofEvent::GcStart { pid, kind, .. } => {
+            let psym = symbolize_pid(pid, pid_map, counter);
+            let tag = match kind {
+                GcKind::Minor => "gc_minor_start",
+                GcKind::Major => "gc_major_start",
+                GcKind::Unspecified => "gc_start",
+            };
+            format!("{tag},{psym}")
+        }
+        FprofEvent::GcEnd { pid, kind, .. } => {
+            let psym = symbolize_pid(pid, pid_map, counter);
+            let tag = match kind {
+                GcKind::Minor => "gc_minor_end",
+                GcKind::Major => "gc_major_end",
+                GcKind::Unspecified => "gc_end",
+            };
+            format!("{tag},{psym}")
+        }
+        FprofEvent::Spawned { pid, parent, .. } => {
+            let psym = symbolize_pid(pid, pid_map, counter);
+            let parent_sym = symbolize_pid(parent, pid_map, counter);
+            format!("spawned,{psym},parent={parent_sym}")
+        }
+        FprofEvent::ExceptionFrom { pid, class, .. } => {
+            let psym = symbolize_pid(pid, pid_map, counter);
+            let class_str = match class {
+                ExceptionClass::Error => "error".to_string(),
+                ExceptionClass::Exit => "exit".to_string(),
+                ExceptionClass::Throw => "throw".to_string(),
+                ExceptionClass::Other(a) => a.as_str().to_string(),
+            };
+            format!("exception_from,{psym},class={class_str}")
+        }
+        FprofEvent::Exit { pid, .. } => {
+            let psym = symbolize_pid(pid, pid_map, counter);
+            format!("exit,{psym}")
+        }
+        FprofEvent::Drop { dropped } => {
+            format!("drop,_,n={dropped}")
+        }
+        FprofEvent::Unknown { .. } => "unknown,_".to_string(),
+    }
 }
 
 /// Parse an MFA string of the form `"module:function/arity"` back to

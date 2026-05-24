@@ -92,10 +92,161 @@ probe_trace(Path, Basename) ->
     EventCount = length(Records),
     TagStr = render_counts(TagCounts),
     MfaStr = render_top_mfa(MfaCalls, 20),
-    io:format("~s\tprofile\t~b\t~s\t~s~n",
-              [Basename, EventCount, TagStr, MfaStr]),
+    SeqStr = render_event_sequence(Records, 50),
+    io:format("~s\tprofile\t~b\t~s\t~s\t~s~n",
+              [Basename, EventCount, TagStr, MfaStr, SeqStr]),
     %% Also emit the analysis oracle line.
     probe_analysis(Path, Basename).
+
+%% Render the first N decoded records as a per-event sequence string.
+%% Structural-error records (call_nocp) are excluded from the output
+%% sequence (they are already covered by the parse_errors count), but
+%% their pids ARE symbolized so the remaining entries have stable
+%% symbols consistent with the Rust-side symbolization (which also
+%% skips those records).  The sequence contains at most N entries.
+%%
+%% Each event entry is "|"-separated; fields within an entry are
+%% ","-separated in the form "tag,PSYM[,key=val...]".
+%% Pids are symbolized: first-seen pid -> "P1", second -> "P2", etc.
+%% Timestamps are not included (non-deterministic across runs).
+render_event_sequence(Records, N) ->
+    {Entries, _PidMap} = lists:foldl(
+        fun(R, {Acc, PM}) ->
+            {MaybeEntry, PM1} = event_seq_entry(R, PM),
+            case MaybeEntry of
+                skip ->
+                    {Acc, PM1};
+                _ ->
+                    case length(Acc) < N of
+                        true  -> {[MaybeEntry | Acc], PM1};
+                        false -> {Acc, PM1}
+                    end
+            end
+        end,
+        {[], #{}},
+        Records),
+    Parts = lists:reverse(Entries),
+    string:join([lists:flatten(P) || P <- Parts], "|").
+
+%% Symbolize a pid: return {"P<N>", UpdatedMap}.
+pid_sym(ErlPid, PidMap) ->
+    PidKey = pid_to_list(ErlPid),
+    case maps:get(PidKey, PidMap, undefined) of
+        undefined ->
+            N = map_size(PidMap) + 1,
+            Sym = "P" ++ integer_to_list(N),
+            {Sym, maps:put(PidKey, Sym, PidMap)};
+        Sym ->
+            {Sym, PidMap}
+    end.
+
+%% Produce a sequence entry string for one record.
+event_seq_entry({trace_ts, P, call, MFA, {cp, CP}, _Ts}, PM) ->
+    {PSym, PM1} = pid_sym(P, PM),
+    Callee = lists:flatten(mfa_key(MFA)),
+    CallerStr = case CP of
+        undefined -> "";
+        _ -> ",caller=" ++ lists:flatten(mfa_key(CP))
+    end,
+    Entry = io_lib:format("call,~s,callee=~s~s", [PSym, Callee, CallerStr]),
+    {Entry, PM1};
+event_seq_entry({trace_ts, P, call, MFA, _Cp, _Ts}, PM) ->
+    %% 6-element call record where the 5th slot is NOT {cp, _}: structural
+    %% error in fprof (FrameShape on the Rust side).  Symbolize the pid so
+    %% downstream entries have stable symbols, but exclude this entry from the
+    %% output sequence (already covered by parse_errors; not a decoded event on
+    %% the Rust side).
+    {_PSym, PM1} = pid_sym(P, PM),
+    _Callee = lists:flatten(mfa_key(MFA)),
+    {skip, PM1};
+event_seq_entry({trace_ts, P, call, MFA, _Ts}, PM) ->
+    %% 5-element call record without {cp,_}: structural error in fprof
+    %% (FrameShape on the Rust side, same class as the 6-element case above).
+    %% Produced by erlang:trace_pattern with {exception_trace}.  Symbolize
+    %% the pid for stable downstream symbols; skip from the sequence.
+    {_PSym, PM1} = pid_sym(P, PM),
+    _Callee = lists:flatten(mfa_key(MFA)),
+    {skip, PM1};
+event_seq_entry({trace_ts, P, return_to, MFA, _Ts}, PM) ->
+    {PSym, PM1} = pid_sym(P, PM),
+    Entry = case MFA of
+        undefined ->
+            io_lib:format("return_to,~s", [PSym]);
+        _ ->
+            io_lib:format("return_to,~s,target=~s", [PSym, lists:flatten(mfa_key(MFA))])
+    end,
+    {Entry, PM1};
+event_seq_entry({trace_ts, P, in, MFA, _Ts}, PM) ->
+    {PSym, PM1} = pid_sym(P, PM),
+    Entry = case MFA of
+        0 -> io_lib:format("in,~s", [PSym]);
+        _ -> io_lib:format("in,~s,mfa=~s", [PSym, lists:flatten(mfa_key(MFA))])
+    end,
+    {Entry, PM1};
+event_seq_entry({trace_ts, P, out, MFA, _Ts}, PM) ->
+    {PSym, PM1} = pid_sym(P, PM),
+    Entry = case MFA of
+        0 -> io_lib:format("out,~s", [PSym]);
+        _ -> io_lib:format("out,~s,mfa=~s", [PSym, lists:flatten(mfa_key(MFA))])
+    end,
+    {Entry, PM1};
+event_seq_entry({trace_ts, P, gc_minor_start, _Info, _Ts}, PM) ->
+    {PSym, PM1} = pid_sym(P, PM),
+    {io_lib:format("gc_minor_start,~s", [PSym]), PM1};
+event_seq_entry({trace_ts, P, gc_minor_end, _Info, _Ts}, PM) ->
+    {PSym, PM1} = pid_sym(P, PM),
+    {io_lib:format("gc_minor_end,~s", [PSym]), PM1};
+event_seq_entry({trace_ts, P, gc_major_start, _Info, _Ts}, PM) ->
+    {PSym, PM1} = pid_sym(P, PM),
+    {io_lib:format("gc_major_start,~s", [PSym]), PM1};
+event_seq_entry({trace_ts, P, gc_major_end, _Info, _Ts}, PM) ->
+    {PSym, PM1} = pid_sym(P, PM),
+    {io_lib:format("gc_major_end,~s", [PSym]), PM1};
+event_seq_entry({trace_ts, P, gc_start, _Info, _Ts}, PM) ->
+    {PSym, PM1} = pid_sym(P, PM),
+    {io_lib:format("gc_start,~s", [PSym]), PM1};
+event_seq_entry({trace_ts, P, gc_end, _Info, _Ts}, PM) ->
+    {PSym, PM1} = pid_sym(P, PM),
+    {io_lib:format("gc_end,~s", [PSym]), PM1};
+event_seq_entry({trace_ts, P, spawn, Child, _MFA, _Ts}, PM) ->
+    %% pre-OTP-19 spawn: P is the parent, Child is the new pid.
+    {PSym, PM1} = pid_sym(P, PM),
+    {ChildSym, PM2} = pid_sym(Child, PM1),
+    Entry = io_lib:format("spawned,~s,parent=~s", [ChildSym, PSym]),
+    {Entry, PM2};
+event_seq_entry({trace_ts, P, spawned, Parent, _MFA, _Ts}, PM) ->
+    %% OTP-19+ spawned: P is the new pid, Parent is the spawning process.
+    {PSym, PM1} = pid_sym(P, PM),
+    {ParentSym, PM2} = pid_sym(Parent, PM1),
+    Entry = io_lib:format("spawned,~s,parent=~s", [PSym, ParentSym]),
+    {Entry, PM2};
+event_seq_entry({trace_ts, P, exception_from, _MFA, {Class, _Value}, _Ts}, PM) ->
+    {PSym, PM1} = pid_sym(P, PM),
+    ClassStr = atom_to_list(Class),
+    Entry = io_lib:format("exception_from,~s,class=~s", [PSym, ClassStr]),
+    {Entry, PM1};
+event_seq_entry({trace_ts, P, exit, _Reason, _Ts}, PM) ->
+    {PSym, PM1} = pid_sym(P, PM),
+    {io_lib:format("exit,~s", [PSym]), PM1};
+event_seq_entry({drop, N}, PM) ->
+    {io_lib:format("drop,_,n=~w", [N]), PM};
+event_seq_entry({trace, P, call, MFA, {cp, CP}}, PM) ->
+    {PSym, PM1} = pid_sym(P, PM),
+    Callee = lists:flatten(mfa_key(MFA)),
+    CallerStr = case CP of
+        undefined -> "";
+        _ -> ",caller=" ++ lists:flatten(mfa_key(CP))
+    end,
+    Entry = io_lib:format("call,~s,callee=~s~s", [PSym, Callee, CallerStr]),
+    {Entry, PM1};
+event_seq_entry({trace, P, call, MFA, _Cp}, PM) ->
+    %% Same as above: structural error on the Rust side; skip from sequence.
+    {_PSym, PM1} = pid_sym(P, PM),
+    _Callee = lists:flatten(mfa_key(MFA)),
+    {skip, PM1};
+event_seq_entry(Other, PM) ->
+    Tag = classify(Other),
+    {io_lib:format("~s,_", [Tag]), PM}.
 
 probe_analysis(Path, Basename) ->
     %% Load the trace into fprof and run analyse to get per-MFA

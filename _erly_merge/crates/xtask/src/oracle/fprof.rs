@@ -111,6 +111,12 @@ enum FprofOracleEntry {
         /// Per-tag event counts for decoded events only (not errors).
         tag_counts: Vec<(String, u32)>,
         top_mfa_calls: Vec<(String, u32)>,
+        /// Per-event sequence oracle: first N events (up to 50) as
+        /// symbolized entries.  Each string has the form
+        /// `"tag,PSYM[,key=val...]"` where PSYM is a deterministic
+        /// pid symbol ("P1", "P2", ...) assigned in first-seen order.
+        /// Real pid values and timestamps are not included (non-deterministic).
+        event_sequence: Vec<String>,
     },
     /// Analysis-layer oracle: per-MFA CNT/ACC/OWN from `fprof:analyse/1`.
     /// One entry per fixture. Asserted by `analysis_oracle_matches_every_fixture`.
@@ -252,7 +258,10 @@ pub fn gen_fprof_oracle() -> Result<(), String> {
          #   kind = \"profile\" -- one per fixture; decode-layer oracle.\n\
          #     fixture, event_count,\n\
          #     tag_counts: list of (tag-name, count) sorted by tag,\n\
-         #     top_mfa_calls: top 20 MFAs by call count, sorted lex.\n\
+         #     top_mfa_calls: top 20 MFAs by call count, sorted lex,\n\
+         #     event_sequence: first N (<=50) events as symbolized strings\n\
+         #       \"tag,PSYM[,key=val...]\" -- pid identity preserved as P1/P2/...\n\
+         #       in first-seen order; timestamps excluded (non-deterministic).\n\
          #   kind = \"analysis\" -- one per fixture; analysis-layer oracle.\n\
          #     fixture, mfa_timings: (mfa, cnt, acc_us, own_us) sorted lex.\n",
     );
@@ -331,7 +340,7 @@ fn parse_fprof_profile_line(fixture_path: &Path, line: &str) -> Result<FprofOrac
         .and_then(|n| n.to_str())
         .unwrap_or("unknown")
         .to_string();
-    if parts[1] != "profile" || parts.len() < 5 {
+    if parts[1] != "profile" || parts.len() < 6 {
         return Err(format!(
             "unrecognised fprof probe line for {}: {line:?}",
             fixture_path.display()
@@ -344,6 +353,8 @@ fn parse_fprof_profile_line(fixture_path: &Path, line: &str) -> Result<FprofOrac
         parse_kv_list(parts[3]).map_err(|e| format!("tag_counts for {fixture}: {e}"))?;
     let top_mfa_calls =
         parse_kv_list(parts[4]).map_err(|e| format!("top_mfa_calls for {fixture}: {e}"))?;
+    let event_sequence =
+        parse_event_sequence(parts[5]).map_err(|e| format!("event_sequence for {fixture}: {e}"))?;
     Ok(FprofOracleEntry::Profile {
         fixture,
         event_count,
@@ -354,6 +365,7 @@ fn parse_fprof_profile_line(fixture_path: &Path, line: &str) -> Result<FprofOrac
         parse_errors: 0,
         tag_counts,
         top_mfa_calls,
+        event_sequence,
     })
 }
 
@@ -428,6 +440,18 @@ fn parse_timing_kvs(s: &str) -> Result<std::collections::HashMap<&str, i64>, Str
         map.insert(k, n);
     }
     Ok(map)
+}
+
+/// Parse the event-sequence field produced by `render_event_sequence` in the
+/// probe.  The field is `"|"`-separated; each entry is a raw string of the
+/// form `"tag,PSYM[,key=val...]"`.  We return the entries verbatim -- the
+/// oracle TOML stores them as an array of strings and the test compares
+/// them against our own symbolized output.
+fn parse_event_sequence(s: &str) -> Result<Vec<String>, String> {
+    if s.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(s.split('|').map(|e| e.to_string()).collect())
 }
 
 /// Parse "key1=N1,key2=N2,..." into a Vec<(String, u32)> in
