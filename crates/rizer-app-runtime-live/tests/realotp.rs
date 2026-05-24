@@ -78,6 +78,23 @@ fn app_runtime_live_against_real_otp() {
         "stdlib should be in which_applications"
     );
 
+    // -- loaded_applications() -> contains kernel and stdlib --
+    // Loaded applications is a superset of running applications; kernel
+    // and stdlib are always loaded (they boot before the node is ready).
+    let loaded = live.loaded_applications().expect("loaded_applications");
+    eprintln!(
+        "loaded applications: {:?}",
+        loaded.iter().map(|a| a.name.as_str()).collect::<Vec<_>>()
+    );
+    assert!(
+        loaded.iter().any(|a| a.name.as_str() == "kernel"),
+        "kernel should be in loaded_applications"
+    );
+    assert!(
+        loaded.iter().any(|a| a.name.as_str() == "stdlib"),
+        "stdlib should be in loaded_applications"
+    );
+
     // -- get_all_env(kernel) -> non-empty --
     let kernel_env = live
         .get_all_env(atom("kernel"))

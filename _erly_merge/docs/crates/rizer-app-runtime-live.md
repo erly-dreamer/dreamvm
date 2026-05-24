@@ -28,19 +28,18 @@ connection-driving wrapper:
   wires this client to the Node-owned adapter, and returns
   `(AppRuntimeLive, Pid)` so the consumer can `recv` on the
   mailbox. See *Identity sources* below.
-- Five typed methods, one per BIF (`which_applications`,
-  `get_all_env`, `get_all_key`, `get_application`, `get_key`),
-  each of which encodes its arguments via the sans-io
-  sibling's encoder, drives the RPC round trip, and decodes
-  the reply via the sibling's decoder.
-- `AppRuntimeLiveError` -- the live error type, with nine
+- Six typed methods, one per BIF (`which_applications`,
+  `loaded_applications`, `get_all_env`, `get_all_key`,
+  `get_application`, `get_key`), each of which encodes its
+  arguments via the sans-io sibling's encoder, drives the RPC
+  round trip, and decodes the reply via the sibling's decoder.
+- `AppRuntimeLiveError` -- the live error type, with eight
   variants covering both codec-side failures (re-surfaced via
   `From<AppRuntimeError>`: `BadRpc`, `UnexpectedReply`,
   `DecodeKey`) and live-only failures (`Connect`, `Adapter`,
-  `SpawnNotNegotiated`, `RpcTimeout`, `NodeDown`,
-  `ZeroCreation`). `SpawnNotNegotiated` originates from
-  `rizer-rpc`; the others come from the `rizer-rpc-live::LiveError`
-  trait surface shared with the other phase-9.5 `-live` wrappers.
+  `RpcTimeout`, `NodeDown`, `ZeroCreation`). These come from
+  the `rizer-rpc-live::LiveError` trait surface shared with
+  the other phase-9.5 `-live` wrappers.
 
 Per ADR 0017, the sans-io codec is `rizer-app-runtime`. Tool
 builders that want only the encoders / decoders without the I/O
@@ -86,11 +85,10 @@ was used.
 
 ## Scope
 
-This crate adds nothing to the BIF family that
-`rizer-app-runtime` does not already cover -- it is the I/O
-adapter for the codec, no more. The full BIF coverage,
-behavioural guarantees, type rationale, performance budget,
-test strategy, and design notes live in
+This crate's BIF coverage mirrors `rizer-app-runtime` exactly --
+it is the I/O adapter for the codec, no more. The full BIF
+coverage, behavioural guarantees, type rationale, performance
+budget, test strategy, and design notes live in
 `docs/crates/rizer-app-runtime.md`. The shared content is
 deliberately not duplicated here: the codec doc is the
 authority.
@@ -98,11 +96,11 @@ authority.
 What this crate adds on top of the codec:
 
 - The `AppRuntimeLive` type and its `connect` constructor.
-- The five live methods that drive each BIF round trip through
-  an `Adapter`.
-- The six live-only `AppRuntimeLiveError` variants (`Connect`,
-  `Adapter`, `SpawnNotNegotiated`, `RpcTimeout`, `NodeDown`,
-  `ZeroCreation`).
+- The six live methods that drive each BIF round trip through
+  an `Adapter` (`which_applications`, `loaded_applications`,
+  `get_all_env`, `get_all_key`, `get_application`, `get_key`).
+- The five live-only `AppRuntimeLiveError` variants (`Connect`,
+  `Adapter`, `RpcTimeout`, `NodeDown`, `ZeroCreation`).
 - `From<AppRuntimeError> for AppRuntimeLiveError` so codec
   errors flatten naturally into the live error during `?`
   propagation.
@@ -132,9 +130,10 @@ What this crate adds on top of the codec:
 
 ## Definition of done for v0.1
 
-- The five methods (`which_applications`, `get_all_env`,
-  `get_all_key`, `get_application`, `get_key`) work end-to-end
-  against a real OTP node (realotp integration test).
+- The six methods (`which_applications`, `loaded_applications`,
+  `get_all_env`, `get_all_key`, `get_application`, `get_key`)
+  work end-to-end against a real OTP node (realotp integration
+  test).
 - Mock-adapter lifecycle tests confirm: reentrant in sequence,
   no extra envelopes on drop, connection remains usable after
   a decoder error.
@@ -213,13 +212,10 @@ the rest of the phase-9.5 live family.
   signal distinction between a transient remote failure
   (`BadRpc`) and a genuine protocol violation
   (`UnexpectedReply`). Call sites use `?` naturally without
-  explicit conversion. `SpawnNotNegotiated` originates from
-  `rizer-rpc::SpawnNotNegotiated`. `Connect`, `Adapter`,
-  `RpcTimeout`, `NodeDown`, and `ZeroCreation` come from the
+  explicit conversion. `Connect`, `Adapter`, `RpcTimeout`,
+  `NodeDown`, and `ZeroCreation` come from the
   `rizer-rpc-live::LiveError` trait surface shared with the
-  other phase-9.5 `-live` wrappers. Per ADR 0017's API-
-  stability commitment, the variant set matches the pre-split
-  `AppRuntimeLiveError`.
+  other phase-9.5 `-live` wrappers.
 
 ## Cross-references
 

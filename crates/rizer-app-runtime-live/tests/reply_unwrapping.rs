@@ -34,6 +34,26 @@ fn build_failing_live() -> AppRuntimeLive<MockAdapter> {
 // Lifecycle sanity: reply envelopes flow end-to-end
 // ---------------------------------------------------------------------------
 
+/// `loaded_applications` reply flows through the drive loop and surfaces as
+/// a typed `ApplicationEntry` list.
+#[test]
+fn loaded_applications_entry_flows_through_drive_loop() {
+    // Wire shape: [{Name, Description, Vsn}] where Description and Vsn are
+    // charlists. Use the same shape as the which_applications decoder.
+    let entry = Term::Tuple(vec![
+        atom_term("myapp"),
+        charlist("My Application"),
+        charlist("0.1.0"),
+    ]);
+    let reply = proper_list(vec![entry]);
+    let mut live = build_live(vec![reply]);
+    let result = live.loaded_applications().expect("loaded_applications");
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0].name.as_str(), "myapp");
+    assert_eq!(result[0].description, "My Application");
+    assert_eq!(result[0].version, "0.1.0");
+}
+
 /// `undefined` envelope flows through the drive loop and surfaces as `None`.
 #[test]
 fn get_all_key_undefined_returns_none() {

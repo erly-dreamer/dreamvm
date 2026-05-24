@@ -5,9 +5,9 @@ use std::time::Duration;
 use rizer_app_runtime::{
     AppKeys, ApplicationEntry, ApplicationKey, ApplicationKeyValue, PidOrModule,
     encode_get_all_env_call, encode_get_all_key_call, encode_get_application_call,
-    encode_get_key_call, encode_which_applications_call, parse_get_all_env_reply,
-    parse_get_all_key_reply, parse_get_application_reply, parse_get_key_reply,
-    parse_which_applications_reply,
+    encode_get_key_call, encode_loaded_applications_call, encode_which_applications_call,
+    parse_get_all_env_reply, parse_get_all_key_reply, parse_get_application_reply,
+    parse_get_key_reply, parse_which_applications_reply,
 };
 use rizer_erldist::{HandshakeIdentity, PeerInfo};
 use rizer_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
@@ -20,9 +20,10 @@ use crate::error::AppRuntimeLiveError;
 
 /// A live connection to a remote BEAM node for querying application information.
 ///
-/// Wraps `application:which_applications/0`, `application:get_all_env/1`,
-/// `application:get_all_key/1`, `application:get_application/1`, and
-/// `application:get_key/2` via the BEAM distribution protocol.
+/// Wraps `application:which_applications/0`, `application:loaded_applications/0`,
+/// `application:get_all_env/1`, `application:get_all_key/1`,
+/// `application:get_application/1`, and `application:get_key/2` via the BEAM
+/// distribution protocol.
 ///
 /// A thin newtype over the shared [`LiveClient`] (which owns the adapter, the
 /// RPC correlation state machine, and the per-call timeout); this type adds the
@@ -92,6 +93,22 @@ impl<A: Adapter> AppRuntimeLive<A> {
     pub fn which_applications(&mut self) -> Result<Vec<ApplicationEntry>, AppRuntimeLiveError> {
         let reply = self.0.run_rpc(encode_which_applications_call())?;
         parse_which_applications_reply(reply, "application:which_applications").map_err(Into::into)
+    }
+
+    // ----- loaded_applications -----
+
+    /// Query `application:loaded_applications/0`.
+    ///
+    /// Returns the list of all *loaded* applications (started or not) as typed
+    /// `ApplicationEntry` values. The reply wire shape is identical to
+    /// `which_applications/0` -- `[{Name, Description, Vsn}]` -- so the same
+    /// decoder handles both.
+    ///
+    /// Reference: `lib/kernel/src/application.erl::loaded_applications/0` spec,
+    /// lines 740-752.
+    pub fn loaded_applications(&mut self) -> Result<Vec<ApplicationEntry>, AppRuntimeLiveError> {
+        let reply = self.0.run_rpc(encode_loaded_applications_call())?;
+        parse_which_applications_reply(reply, "application:loaded_applications").map_err(Into::into)
     }
 
     // ----- get_all_env -----
