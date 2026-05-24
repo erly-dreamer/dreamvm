@@ -42,6 +42,7 @@
 //!   - `normal` exit from link to non-trapping process is ignored [F-0003]
 //!   - explicit `exit(Pid, normal)` kills a non-trapping process [F-0003 regression guard]
 //! - `NodeError::DispatchFailed` preserves typed `PeerConnError` source chain.
+//! - `DistMessage::GroupLeader` (DOP op 7) surfaces as `NodeEvent::IncomingGroupLeader` [F-0010]
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -2157,6 +2158,79 @@ fn spawn_request_handle_drop_guard_auto_refuses() {
     // The peer is not connected so the send is silently dropped (fire-and-forget).
     // We assert no panic occurs and the poll completes without error.
     let _ = node.poll(Duration::from_millis(1));
+
+    node.shutdown().unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// GROUP_LEADER (DOP op 7) surfaces as NodeEvent::IncomingGroupLeader [F-0010]
+// ---------------------------------------------------------------------------
+
+/// F-0010: an inbound `DOP_GROUP_LEADER` (op 7) must surface as a typed
+/// `NodeEvent::IncomingGroupLeader { from, to }` so the consumer can update
+/// per-process group_leader state.
+///
+/// Before the fix: `route_dist_event`'s `DistMessage::GroupLeader` arm was
+/// absent; the message fell through to the catch-all `_ => {}` and was
+/// silently dropped with no observable event. A consumer relying on inbound
+/// `erlang:group_leader/2` across nodes would never learn the request arrived.
+///
+/// OTP encode side: `dist.c:1832-1839`. OTP signal delivery on receive:
+/// `dist.c:2881` (`ERTS_PSQ_GROUP_LEADER`).
+#[test]
+fn group_leader_message_surfaces_as_incoming_group_leader_event() {
+    let cookie = "gl_event_cookie";
+    let node_name_str = "glnode@127.0.0.1";
+    let peer_name_str = "glpeer@127.0.0.1";
+
+    let mut node = Node::start_no_epmd(make_config_named(node_name_str, 1, cookie)).expect("start");
+    let mut peer_conn = connect_peer_to_node(&mut node, peer_name_str, node_name_str, cookie);
+
+    let _ = drain_until_or_timeout(
+        &mut node,
+        &mut peer_conn,
+        |e| matches!(e, NodeEvent::PeerConnected { .. }),
+        500,
+    );
+
+    // Construct two pids that will appear as from/to in the GROUP_LEADER op.
+    // Both are foreign (peer-side) pids; rizer-node surfaces them verbatim.
+    let from_pid = make_pid_for_peer(peer_name_str, 1);
+    let to_pid = make_pid_for_peer(peer_name_str, 2);
+
+    peer_conn
+        .send(DistMessage::GroupLeader {
+            from: from_pid.clone(),
+            to: to_pid.clone(),
+        })
+        .expect("send GROUP_LEADER");
+
+    // Poll until IncomingGroupLeader arrives or timeout.
+    let events = drain_until_or_timeout(
+        &mut node,
+        &mut peer_conn,
+        |e| matches!(e, NodeEvent::IncomingGroupLeader { .. }),
+        500,
+    );
+
+    let gl_events: Vec<_> = events
+        .iter()
+        .filter(|e| matches!(e, NodeEvent::IncomingGroupLeader { .. }))
+        .collect();
+    assert!(
+        !gl_events.is_empty(),
+        "expected IncomingGroupLeader event; got {} total events (none matched)",
+        events.len(),
+    );
+
+    if let NodeEvent::IncomingGroupLeader {
+        from: got_from,
+        to: got_to,
+    } = &gl_events[0]
+    {
+        assert_eq!(got_from, &from_pid, "from pid must match");
+        assert_eq!(got_to, &to_pid, "to pid must match");
+    }
 
     node.shutdown().unwrap();
 }

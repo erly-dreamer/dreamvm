@@ -1458,9 +1458,10 @@ Handled inbound + outbound:
   registry; falls through to the `net_kernel` / `global`
   responders if the atom matches.
 - `DOP_GROUP_LEADER` (7) -- peer asks us to set group
-  leader for one of our pids. Recorded against the pid's
-  group-leader slot; consumer can read via the open-question-12
-  follow-on getter.
+  leader for one of our pids. Surfaced as
+  `NodeEvent::IncomingGroupLeader { from, to }` so the
+  consumer can update its own per-process state; rizer-node
+  does not maintain a group-leader slot internally.
 - `DOP_EXIT2` (8), `DOP_EXIT2_TT` (18), `DOP_PAYLOAD_EXIT2` (26),
   `DOP_PAYLOAD_EXIT2_TT` (27) -- `exit/2` BIF analogue
   (the form used by `erlang:exit(Pid, kill)`). Same
@@ -2301,6 +2302,28 @@ trigger for revisiting.
    `connect` and `poll` concurrently, or via the
    `_test_mark_outbound_pending` doc-hidden seam used by
    the tiebreak unit tests).
+
+   **TLS listener predicate gap.** The `set_accept_predicate`
+   hook on a `NodeListener::Tls` variant is a no-op: the TLS
+   accept path in `rizer-erldist-tls-blocking` has no
+   pre-handshake predicate surface, so the predicate is
+   silently dropped. The only rizer-node consumer of
+   `set_accept_predicate` is the simultaneous-connect tiebreak
+   above; because that tiebreak fires post-accept in
+   `accept_pending`'s "peer already in registry" guard, the
+   no-op is safe for the current internal call-site -- the
+   correct outcome happens via the registry check regardless.
+   The performance gap: for TLS connections that will be refused
+   by the tiebreak, the full TLS handshake (cert verification,
+   key exchange) completes before `accept_pending` fires and
+   rejects the connection. OTP sidesteps this by applying its
+   tiebreak pre-handshake (`net_kernel.erl:1500-1542` calls the
+   handshake predicate before `dist_util:handshake_other_started`
+   completes the exchange). Lifting this gap requires
+   restructuring the TLS accept path to expose a
+   pre-handshake predicate hook analogous to the TCP path.
+   Trigger: a consumer encounters measurable handshake overhead
+   from rejected simultaneous-connect attempts over TLS.
 
 6. **Creation collision on restart.** EPMD assigns
    creation per `ALIVE2_REQ`: `epmd_srv.c:738-746` returns

@@ -131,9 +131,17 @@ impl NodeListener {
             // checking the negotiated peer name; the caller (accept_pending)
             // handles the case where the registry already has the peer.
             Self::Tls(_, _) => {
-                // No-op: TlsListener has no pre-handshake predicate surface.
-                // The simultaneous-connect tiebreak is handled by
-                // accept_pending's existing "peer already in registry" guard.
+                // TlsListener has no pre-handshake predicate hook; the predicate
+                // CANNOT be applied and would be silently dropped here.
+                //
+                // The simultaneous-connect tiebreak (the only predicate installed
+                // by rizer-node itself) is handled post-accept by accept_pending's
+                // "peer already in registry" guard (see `accept_pending`), so the
+                // tiebreak path does not need the hook.
+                //
+                // For any other caller: DO NOT call `set_accept_predicate` on a
+                // TLS listener. Full TLS predicate support requires restructuring
+                // the TLS accept path; see docs/crates/rizer-node.md.
                 let _ = predicate;
             }
         }
@@ -1667,6 +1675,13 @@ impl NodeCore {
                     self.push_to_mailbox(&to, event, from_peer);
                 }
                 self.monitor_registry.remove(&ref_);
+            }
+            DistMessage::GroupLeader { from, to } => {
+                // rizer-node does not maintain per-process group_leader state.
+                // Surface as a typed NodeEvent so the consumer can act on it.
+                // OTP: dist.c:1832-1839 (encode), dist.c:2881 (ERTS_PSQ_GROUP_LEADER signal).
+                self.pending_events
+                    .push_back(NodeEvent::IncomingGroupLeader { from, to });
             }
             _ => {}
         }
