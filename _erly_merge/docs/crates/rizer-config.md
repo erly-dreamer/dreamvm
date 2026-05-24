@@ -454,20 +454,15 @@ Sans-io per ADR 0002. Pure data + pure parser. No salsa
 
 ## Open questions
 
-1. **`merged_env` last-wins on duplicate keys within a single
-   env list, vs OTP's `proplists:get_value` first-wins.** When a
-   single `App` entry's env contains `[{k, 1}, {k, 2}]`, our
-   `BTreeMap::insert` collapses to last-wins (`k = 2`), but
-   OTP stores the flat list and `proplists:get_value/2` returns
-   the first match (`k = 1`). Across distinct `App` entries
-   with the same name, `application_controller:merge_app_env/2`
-   is itself last-wins, which our merge matches. The per-entry
-   divergence is real and v0.1 documents it via the
-   `within_app_first_wins_per_proplists` test (the test name is
-   aspirational; the assertion pins the diverging last-wins
-   value). Resolution earns its place when a consumer cares
-   about duplicate-key ordering -- in real-world sys.config
-   files the duplicate-within-entry pattern is rare.
+1. **Resolved.** `merged_env` within-entry duplicate keys now use
+   first-wins (`entry().or_insert_with()`), matching OTP's
+   `application_controller.erl::merge_app_env` chain:
+   `merge_app_env` reverses the env into `Res` (lines ~1747-1754),
+   `add_env` inserts each pair via `ets:insert` (overwrite-by-key,
+   line ~1364), and `get_env` retrieves via `ets:lookup_element` +
+   `proplists:get_value` which returns the first match. The prior
+   `BTreeMap::insert` loop produced last-wins. Fixed; test renamed
+   `within_app_duplicate_keys_are_first_wins`.
 2. **Bare-atom keys in sys.config.** OTP's `proplists` module
    also accepts `[some_flag, {key, value}]` (bare atom =
    boolean true); v0.1 rejects bare atoms via

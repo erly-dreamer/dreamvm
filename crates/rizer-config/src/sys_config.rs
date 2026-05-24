@@ -99,13 +99,11 @@ pub enum SysConfigError {
 }
 
 impl SysConfig {
-    /// Apply OTP's last-wins merge across all `App` entries.
+    /// Apply OTP's merge across all `App` entries.
     ///
     /// Includes are skipped (resolving them requires I/O). Within a
-    /// single `App` entry's env, duplicate keys are **last-wins**
-    /// (`BTreeMap::insert` semantics); note that this diverges from
-    /// OTP's `proplists:get_value` first-wins behaviour, documented
-    /// in the crate scope doc's Open Questions (#1). Across `App`
+    /// single `App` entry's env, duplicate keys are **first-wins**,
+    /// matching OTP's `proplists:get_value` semantics. Across `App`
     /// entries with the same name, later entries overwrite earlier
     /// ones per `application_controller:merge_env/2` (which we DO
     /// match).
@@ -119,10 +117,18 @@ impl SysConfig {
         let mut out: BTreeMap<Atom, BTreeMap<Atom, Term>> = BTreeMap::new();
         for entry in &self.entries {
             if let SysConfigEntry::App { name, env } = entry {
-                let bucket = out.entry(name.clone()).or_default();
+                // Build a first-wins map for this single entry's env list,
+                // matching OTP's proplists:get_value semantics (first occurrence
+                // of a duplicate key wins within one entry).
+                let mut entry_env: BTreeMap<Atom, Term> = BTreeMap::new();
                 for (k, v) in env {
-                    bucket.insert(k.clone(), v.clone());
+                    entry_env.entry(k.clone()).or_insert_with(|| v.clone());
                 }
+                // Merge into the accumulator: across distinct App entries with
+                // the same name, later entries overwrite earlier ones
+                // (application_controller:merge_env/2 last-wins semantics).
+                let bucket = out.entry(name.clone()).or_default();
+                bucket.extend(entry_env);
             }
         }
         out
@@ -537,16 +543,15 @@ mod tests {
     }
 
     #[test]
-    fn within_app_duplicate_keys_are_last_wins() {
-        // merged_env uses BTreeMap::insert, so duplicate keys within a
-        // single App env are last-wins. This diverges from OTP's
-        // proplists:get_value first-wins semantics; see the crate scope
-        // doc's Open Questions (#1).
+    fn within_app_duplicate_keys_are_first_wins() {
+        // OTP's application_controller stores the flat env list and resolves
+        // via proplists:get_value, which returns the first match. merged_env
+        // uses entry().or_insert_with() to match that first-wins behaviour.
         let cfg = parse("[{a, [{k, 1}, {k, 2}]}].").expect("parses");
         let env = cfg.merged_env();
         let a: Atom = "a".parse().unwrap();
         let k: Atom = "k".parse().unwrap();
-        assert_eq!(env.get(&a).unwrap().get(&k), Some(&Term::SmallInteger(2)));
+        assert_eq!(env.get(&a).unwrap().get(&k), Some(&Term::SmallInteger(1)));
     }
 
     #[test]
