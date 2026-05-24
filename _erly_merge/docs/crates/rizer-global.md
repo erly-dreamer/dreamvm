@@ -90,15 +90,23 @@ consumer that wants the discrimination yet.
 
 ```text
 pub enum GlobalError {
+    BadRpc { call: &'static str, reason: Box<Term> },
     UnexpectedReply { call: &'static str, term: Box<Term> },
 }
 ```
 
 The live wrapping (`rizer-global-live::GlobalLiveError`)
-re-surfaces this variant verbatim and adds four live-only
+re-surfaces both variants verbatim and adds four live-only
 variants (`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`).
 `From<GlobalError> for GlobalLiveError` lets live methods
 `?`-propagate.
+
+`BadRpc` fires first, before shape-checking begins, whenever the
+reply carries a `{badrpc, Reason}` envelope. OTP's `rpc:call/4`
+wraps remote crashes and nodedown failures in this shape at
+`rpc.erl::rpcify_exception/1` lines 540-563. The `reason` field
+preserves the full reason term so consumers can distinguish
+`nodedown` from `{'EXIT', system_limit}` and other crash shapes.
 
 `UnexpectedReply` fires when the reply is neither a list (for
 `registered_names`) nor a `pid()` / `undefined` (for

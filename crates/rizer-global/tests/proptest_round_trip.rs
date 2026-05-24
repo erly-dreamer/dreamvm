@@ -17,7 +17,7 @@
 //   - `whereis_name`: `Option<Pid>` (pid or `undefined` atom)
 
 use proptest::prelude::*;
-use rizer_etf::Term;
+use rizer_etf::{EtfFloat, Term};
 use rizer_global::{parse_registered_names_reply, parse_whereis_name_reply};
 use rizer_symbols::{Atom, Pid};
 
@@ -39,13 +39,20 @@ fn arb_pid() -> impl Strategy<Value = Pid> {
         .prop_map(|(node, id, serial, creation)| Pid::new(node, id, serial, creation))
 }
 
-/// A name term: either an atom or an integer. `global`'s names are arbitrary
-/// terms; the decoder passes them through opaque.
+/// A name term: atom, integer, small tuple, binary, or finite float.
+/// `global`'s names are arbitrary terms; the decoder passes them through
+/// opaque. OTP allows any `term()` for global names (e.g. `{shard, 17}`).
 fn arb_name_term() -> impl Strategy<Value = Term> {
     prop_oneof![
         arb_atom().prop_map(Term::Atom),
         any::<u8>().prop_map(Term::SmallInteger),
         any::<i32>().prop_map(Term::Integer),
+        (arb_atom(), any::<i32>())
+            .prop_map(|(a, n)| Term::Tuple(vec![Term::Atom(a), Term::Integer(n)])),
+        prop::collection::vec(any::<u8>(), 0..8).prop_map(Term::Binary),
+        any::<f64>()
+            .prop_filter("finite f64", |f| f.is_finite())
+            .prop_map(|f| Term::Float(EtfFloat::try_from(f).expect("finite"))),
     ]
 }
 
