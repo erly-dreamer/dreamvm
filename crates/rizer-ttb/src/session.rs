@@ -219,13 +219,14 @@ pub fn open(path: impl AsRef<Path>) -> Result<TtbSession, TtbError> {
 /// `MetadataParseFailed`, `NodeKeyMissing`, and `TraceFileMissing`.
 /// Root-level variants (`NoMetadataFiles`, `OrphanTraceFile`,
 /// `UnsupportedWrapSegment`) are constructed directly on
-/// `SessionIntegrity` and never enter per-node issue lists. The
-/// caller's filter (`!matches!(i, IntegrityIssue::TraceFileMissing {
-/// .. })`) additionally drops `TraceFileMissing` because a missing
-/// trace file is non-blocking at open time (trace I/O is lazy). The
-/// three remaining variants are the only reachable arms below; the
-/// `unreachable!()` arm is sound by construction, not by the filter
-/// alone.
+/// `SessionIntegrity` and never enter per-node issue lists -- they
+/// are structurally absent from the input, not filtered away by the
+/// caller. The caller's filter (`!matches!(i, IntegrityIssue::
+/// TraceFileMissing { .. })`) additionally excludes `TraceFileMissing`
+/// because a missing trace file is non-blocking at open time (trace
+/// I/O is lazy). The three remaining variants are the only reachable
+/// arms below; the `unreachable!()` arm is sound because the
+/// unreachable variants never appear in per-node issue lists.
 fn issue_to_strict_error(issue: IntegrityIssue) -> TtbError {
     match issue {
         IntegrityIssue::MetadataReadFailed { path, source } => {
@@ -251,8 +252,10 @@ fn issue_to_strict_error(issue: IntegrityIssue) -> TtbError {
             }
         }
         IntegrityIssue::NodeKeyMissing { path } => TtbError::NodeKeyMissing { path },
-        // The caller filters these out before reaching here. A live
-        // call means the filter is broken.
+        // These variants never appear in per-node issue lists
+        // (root-level variants) or are excluded by the caller's
+        // TraceFileMissing filter. Reaching here means the filter
+        // or the construction invariant is broken.
         IntegrityIssue::TraceFileMissing { .. }
         | IntegrityIssue::NoMetadataFiles { .. }
         | IntegrityIssue::OrphanTraceFile { .. }
