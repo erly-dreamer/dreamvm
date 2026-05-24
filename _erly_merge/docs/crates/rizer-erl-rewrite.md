@@ -366,10 +366,13 @@ pub enum RewriteError {
 }
 ```
 
-No `panic!` on user input; no `unwrap` outside tests. The pass
-trait's `Result` shape lets a downstream pass surface "we cannot
-proceed because the prior pass's output is malformed" without
-collapsing to an opaque error.
+No `panic!` on user input. `.expect("static atom")` at internal
+synthesis sites is infallible by construction (compile-time-known
+ASCII identifiers under the OTP 255-char cap); it is not
+reachable from user-supplied data. The pass trait's `Result`
+shape lets a downstream pass surface "we cannot proceed because
+the prior pass's output is malformed" without collapsing to an
+opaque error.
 
 ## Out of scope
 
@@ -588,8 +591,14 @@ deferred for a concrete engineering reason.
   --workspace --all-targets -- -D warnings`, `cargo test
   --workspace`, `cargo fmt --check --all`, `cargo xtask
   check-layers`.
-- Public API has no `unsafe`, no panics on user input, and no
-  `unwrap` in non-test code.
+- Public API has no `unsafe` and no panics on user input.
+  `.expect("static atom")` appears at internal synthesis sites
+  where a compile-time-known string literal (e.g. `"true"`,
+  `"false"`, `"erlang"`) is parsed into an `Atom`; these calls
+  are infallible by construction (every ASCII identifier well
+  under 255 chars is a valid atom) and are not reachable from
+  user-supplied input. No `unwrap` outside tests on user-supplied
+  data.
 - Scope-doc Status set to `ready` (Release: v0.1) and the
   Per-crate at-a-glance row in `02-roadmap.md` updated.
 
