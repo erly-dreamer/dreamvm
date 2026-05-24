@@ -15,7 +15,10 @@
 //!   `{ongoing_change_to, BigInt}` (ChangingTo), `ignored` atom (Ignored),
 //!   non-integer bare value (UnexpectedReply), wrong tuple tag
 //!   (UnexpectedReply), non-pos int in tuple (UnexpectedReply), atom reply
-//!   other than ignored (UnexpectedReply).
+//!   other than ignored (UnexpectedReply), bare SmallInteger(0) and Integer(0)
+//!   (UnexpectedReply -- zero is not a pos_integer).
+//! - `get_state` short-circuit: `started => no` with extra keys present is
+//!   short-circuited -- extras are ignored, decoder returns the Stopped state.
 //!
 //! Per ADR 0017's test-allocation discipline, these tests are pure-function
 //! sans-io; no `Adapter`, no `NetKernelLive`. Lifecycle, reply-envelope
@@ -572,5 +575,58 @@ fn allowed_non_atom_in_node_list_is_unexpected_reply() {
     assert!(
         matches!(err, NetKernelError::UnexpectedReply { .. }),
         "expected UnexpectedReply for non-atom in node list, got {err:?}"
+    );
+}
+
+// ===========================================================================
+// get_net_ticktime -- bare zero cases
+// ===========================================================================
+
+#[test]
+fn get_net_ticktime_bare_zero_is_unexpected_reply() {
+    // OTP spec is pos_integer() so 0 is not valid. Both SmallInteger and
+    // Integer encodings of 0 must surface as UnexpectedReply; the decoder
+    // must not coerce zero to a Seconds(0) or Ignored.
+    let small_zero = Term::SmallInteger(0);
+    let err = parse_get_net_ticktime_reply(small_zero, GET_NET_TICKTIME)
+        .expect_err("SmallInteger(0) should fail");
+    assert!(
+        matches!(err, NetKernelError::UnexpectedReply { .. }),
+        "expected UnexpectedReply for SmallInteger(0), got {err:?}"
+    );
+
+    let int_zero = Term::Integer(0);
+    let err = parse_get_net_ticktime_reply(int_zero, GET_NET_TICKTIME)
+        .expect_err("Integer(0) should fail");
+    assert!(
+        matches!(err, NetKernelError::UnexpectedReply { .. }),
+        "expected UnexpectedReply for Integer(0), got {err:?}"
+    );
+}
+
+// ===========================================================================
+// get_state -- short-circuit with extra keys
+// ===========================================================================
+
+#[test]
+fn get_state_started_no_with_extra_keys_is_short_circuited() {
+    // When started = no, the decoder short-circuits immediately after reading
+    // the `started` key. Extra keys (name, name_type, etc.) must be silently
+    // ignored; the decoder must not attempt to read or validate them.
+    let reply = Term::Map(vec![
+        (atom_term("started"), atom_term("no")),
+        (atom_term("name"), atom_term("foo")),
+        (atom_term("name_type"), atom_term("static")),
+    ]);
+    let state = parse_get_state_reply(reply, GET_STATE).expect("started=no with extras");
+    assert_eq!(
+        state,
+        DistState {
+            started: StartedKind::No,
+            name: None,
+            name_type: None,
+            name_domain: None,
+        },
+        "started=no should short-circuit; extra keys must not affect the result"
     );
 }

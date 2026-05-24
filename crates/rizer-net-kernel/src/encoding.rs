@@ -27,9 +27,11 @@ pub use rizer_rpc::RpcEnvelope;
 
 /// Encode a `net_kernel:nodename/0` envelope.
 ///
-/// Returns the local node atom (`State#state.node`) via `gen_server:call`.
-/// This is an undocumented internal function (`-doc false`) but is stable
-/// and present across all supported OTP versions. The reply is a bare atom.
+/// Returns the peer's own node name (from the caller's perspective on this
+/// `Rpc` connection) via `gen_server:call`. Internally reads
+/// `State#state.node` on the remote peer. This is an undocumented internal
+/// function (`-doc false`) but is stable and present across all supported
+/// OTP versions. The reply is a bare atom.
 ///
 /// Reference: `lib/kernel/src/net_kernel.erl::nodename/0` line 282;
 /// `handle_call(nodename, ...)` lines 1242-1243.
@@ -102,7 +104,7 @@ pub fn encode_allowed_call() -> RpcEnvelope {
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-/// Intern a statically-known UTF-8 atom.
+/// Allocate an Atom from a statically-known UTF-8 string.
 fn known_atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits the OTP cap")
 }

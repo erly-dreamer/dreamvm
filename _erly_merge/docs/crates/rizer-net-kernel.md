@@ -5,7 +5,7 @@ Release: v0.1
 Layer: 4 (depends on `rizer-symbols`, `rizer-etf`, `rizer-rpc`)
 Peer-OTP: 26.0+ (per `docs/stewardship/peer-otp-range.md` default;
 `nodename/0` and `get_net_ticktime/0` have been present since early OTP;
-`get_state/0` is available since OTP 25.0 -- within our peer floor; see
+`get_state/0` is available since OTP 25.0, so covered by our OTP-26+ peer floor; see
 Deferred for `nodes_info/0`)
 
 ## What this crate is
@@ -20,7 +20,7 @@ module:
   (decoded as `NodeName::Ignored`).
 - `net_kernel:get_state/0` -- returns a distribution state map describing
   how distribution is running on the peer (available since OTP 25.0,
-  within our OTP-26+ peer floor). Returns bare atom `ignored` on a race
+  so covered by our OTP-26+ peer floor). Returns bare atom `ignored` on a race
   path (decoded as `StartedKind::No`).
 - `net_kernel:get_net_ticktime/0` -- returns the current net tick time
   in seconds, whether a tick time change is in progress, or `ignored` if
