@@ -189,19 +189,32 @@ fn one_arg(t: Term) -> Term {
     }
 }
 
-/// Encode a filename string as a flat Erlang charlist (list of small integers).
+/// Encode a filename string as a flat Erlang charlist (list of Unicode codepoints).
 ///
-/// fprof uses `file:open/2` with the filename; OTP file functions accept
-/// both binary and charlist. We use charlist (the traditional form) for
-/// compatibility with older OTP versions.
+/// fprof uses `file:open/2` with the filename; OTP's file driver interprets
+/// integer-list filenames as Unicode codepoints, not as UTF-8 byte sequences.
+/// Each character maps to one integer element whose value is the character's
+/// Unicode scalar value (`char as u32`).
+///
+/// For ASCII characters (codepoint <= 255) we use `Term::SmallInteger` to
+/// keep the wire representation compact.  For codepoints 256-1114111
+/// (all non-BMP and most non-ASCII) we use `Term::Integer` (i32), which
+/// covers the full Unicode range (max codepoint 0x10FFFF = 1114111 << i32::MAX).
+///
+/// References:
+/// - OTP `file:open/2` filename type: `file_name()` = `string() | binary()`.
+/// - `string()` = `[char()]`, `char()` = Unicode codepoint (not UTF-8 byte).
+/// - `fprof.erl` uses standard `file:open/2` internally (`fprof.erl:1056`).
 fn binary_or_list_term(s: &str) -> Term {
-    // Encode as a flat charlist: proper list of SmallInteger codepoints.
     let elements: Vec<Term> = s
         .chars()
-        .flat_map(|c| {
-            let mut buf = [0u8; 4];
-            let encoded = c.encode_utf8(&mut buf);
-            encoded.bytes().map(Term::SmallInteger).collect::<Vec<_>>()
+        .map(|c| {
+            let cp = c as u32;
+            if cp <= 255 {
+                Term::SmallInteger(cp as u8)
+            } else {
+                Term::Integer(cp as i32)
+            }
         })
         .collect();
     if elements.is_empty() {

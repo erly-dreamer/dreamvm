@@ -320,3 +320,25 @@ fn sample_stop_failure_returns_error_without_sending_profile() {
         "expected 3 envelopes (no profile on stop failure)"
     );
 }
+
+/// A MockAdapter that never delivers a reply combined with a past deadline
+/// (rpc_timeout = Duration::ZERO) surfaces as `FprofLiveError::RpcTimeout`.
+///
+/// The mock's `poll` returns `Ok(vec![])` immediately (no reply enqueued);
+/// with a zero-length budget the drive loop hits `remaining.is_zero()` on
+/// the first iteration and returns `DriveError::Timeout`, which the
+/// `LiveClient` maps to `FprofLiveError::RpcTimeout`.
+#[test]
+fn rpc_timeout_surfaces_when_deadline_already_past() {
+    use std::time::Duration;
+    // No replies queued -- the mock poll returns Ok(vec![]) immediately.
+    let (adapter, _sent) = MockAdapter::new(vec![]);
+    let mut live = FprofLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    // Collapse the budget to zero so the deadline is already past on entry.
+    live.set_rpc_timeout(Duration::ZERO);
+    let result = live.trace_start("test.trace", &FprofProcs::CallerSpawned);
+    assert!(
+        matches!(result, Err(FprofLiveError::RpcTimeout { .. })),
+        "expected RpcTimeout with zero deadline, got {result:?}"
+    );
+}

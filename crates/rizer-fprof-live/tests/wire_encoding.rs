@@ -301,3 +301,116 @@ fn trace_start_filename_chars_match_ascii_codepoints() {
         other => panic!("expected charlist, got {other:?}"),
     }
 }
+
+/// OTP's file driver interprets integer-list filenames as Unicode codepoints,
+/// not as UTF-8 byte sequences.  A non-ASCII filename like "café.log" has
+/// 'é' at codepoint U+00E9 (233).  When encoded as UTF-8 that is the two-byte
+/// sequence [0xC3, 0xA9]; encoded as a codepoint charlist it is the single
+/// integer [233].  OTP interprets the list as Unicode so we must emit codepoints
+/// (one SmallInteger or Integer per character) rather than UTF-8 bytes.
+///
+/// This test must fail before the fix (the buggy code flat_maps UTF-8 bytes,
+/// producing [0xC3, 0xA9, ...] for 'é' rather than [233, ...]).
+#[test]
+fn trace_start_non_ascii_filename_encodes_codepoints_not_utf8_bytes() {
+    // 'é' = U+00E9 = 233 decimal.  Its UTF-8 encoding is [0xC3 = 195, 0xA9 = 169].
+    // The correct charlist is [SmallInteger(99), SmallInteger(97), SmallInteger(102), SmallInteger(233), ...].
+    let filename = "café.log";
+    let env = encode_trace_start_call(filename, &FprofProcs::CallerSpawned);
+    let options = trace_start_options(&env);
+    let file_charlist = match &options[1] {
+        Term::Tuple(t) => &t[1],
+        other => panic!("{other:?}"),
+    };
+    let elements = match file_charlist {
+        Term::List { elements, tail } => {
+            assert!(matches!(tail.as_ref(), Term::Nil));
+            elements
+        }
+        other => panic!("expected charlist, got {other:?}"),
+    };
+
+    // "café.log" has 8 characters (c, a, f, é, ., l, o, g).
+    assert_eq!(
+        elements.len(),
+        8,
+        "charlist must have one element per Unicode codepoint, not per UTF-8 byte"
+    );
+
+    // Collect the integer values: accept both SmallInteger and Integer variants.
+    let codepoints: Vec<u32> = elements
+        .iter()
+        .map(|t| match t {
+            Term::SmallInteger(b) => *b as u32,
+            Term::Integer(i) => *i as u32,
+            other => panic!("expected integer term for codepoint, got {other:?}"),
+        })
+        .collect();
+
+    // Verify key codepoints: 'c'=99, 'a'=97, 'f'=102, 'é'=233, '.'=46, 'l'=108, 'o'=111, 'g'=103.
+    let expected: Vec<u32> = "café.log".chars().map(|c| c as u32).collect();
+    assert_eq!(
+        codepoints, expected,
+        "charlist must contain Unicode codepoints, got {codepoints:?}, expected {expected:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// FprofProcs::Existing encodes {procs, existing}
+// ---------------------------------------------------------------------------
+
+/// `FprofProcs::Existing` maps to `{procs, existing}`.
+///
+/// Covers the `Existing` arm of `encode_procs_option`, which was previously
+/// untested (only `All` and `New` had direct wire tests).
+#[test]
+fn trace_start_existing_encodes_procs_existing() {
+    let env = encode_trace_start_call("fprof.trace", &FprofProcs::Existing);
+    let options = trace_start_options(&env);
+    assert_eq!(
+        options.len(),
+        3,
+        "Existing: options list must have 3 elements (start + file + procs)"
+    );
+    match &options[2] {
+        Term::Tuple(t) => {
+            assert_eq!(t.len(), 2);
+            assert_eq!(t[0], atom_term("procs"), "key is `procs`");
+            assert_eq!(t[1], atom_term("existing"), "value is `existing`");
+        }
+        other => panic!("expected {{procs, existing}} tuple, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// encode_sleep_call: BigInt arm coverage for u64 > i32::MAX
+// ---------------------------------------------------------------------------
+
+/// `encode_sleep_call` uses `Term::BigInt` for values above `i32::MAX`
+/// (approximately 25 days in milliseconds).  Covers the BigInt arm of
+/// `u64_ms_term`, which was previously unreachable from the existing tests.
+#[test]
+fn sleep_above_i32_max_encodes_bigint() {
+    let ms: u64 = (i32::MAX as u64) + 1; // 2147483648
+    let env = encode_sleep_call(ms);
+    match &env.args {
+        Term::List { elements, .. } => match &elements[0] {
+            Term::BigInt(bi) => {
+                // Verify the value round-trips: reconstruct the u64 from little-endian digits.
+                let reconstructed: u64 = bi
+                    .digits
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &b)| (b as u64) << (8 * i))
+                    .sum();
+                assert_eq!(
+                    reconstructed, ms,
+                    "BigInt digits must encode the original ms value"
+                );
+                assert_eq!(bi.sign, rizer_etf::Sign::Positive);
+            }
+            other => panic!("expected Term::BigInt for ms > i32::MAX, got {other:?}"),
+        },
+        other => panic!("expected List, got {other:?}"),
+    }
+}
