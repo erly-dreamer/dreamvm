@@ -11,7 +11,7 @@
 //! oracle file. Real-fixture corpus + property round-trip + per-error
 //! unit tests are the discipline.
 
-use rizer_app_resource::{Vsn, from_source_bytes};
+use rizer_app_resource::{MaxLimit, Vsn, from_source_bytes};
 
 fn fixture(name: &str) -> Vec<u8> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -195,6 +195,68 @@ fn all_otp_fixtures_have_nonempty_modules() {
             "{name} must have at least one module"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// full_properties.app.src -- synthetic fixture exercising all typed fields
+// ---------------------------------------------------------------------------
+
+#[test]
+fn full_properties_fixture_exercises_all_typed_fields() {
+    let bytes = fixture("full_properties.app.src");
+    let app = from_source_bytes(&bytes).expect("full_properties.app.src must parse");
+
+    assert_eq!(app.name.as_str(), "full_properties");
+    assert_eq!(
+        app.description,
+        Some("Test full property coverage".to_string())
+    );
+    assert_eq!(app.id, Some("full-props-1.0".to_string()));
+    assert_eq!(app.vsn, Some(Vsn::Literal("1.0.0".to_string())));
+
+    let mod_names: Vec<&str> = app.modules.iter().map(|a| a.as_str()).collect();
+    assert_eq!(mod_names, vec!["mod_a", "mod_b"]);
+
+    let reg_names: Vec<&str> = app.registered.iter().map(|a| a.as_str()).collect();
+    assert_eq!(reg_names, vec!["proc_a"]);
+
+    let app_names: Vec<&str> = app.applications.iter().map(|a| a.as_str()).collect();
+    assert_eq!(app_names, vec!["kernel", "stdlib"]);
+
+    let opt_names: Vec<&str> = app
+        .optional_applications
+        .iter()
+        .map(|a| a.as_str())
+        .collect();
+    assert_eq!(opt_names, vec!["mnesia"]);
+
+    let incl_names: Vec<&str> = app
+        .included_applications
+        .iter()
+        .map(|a| a.as_str())
+        .collect();
+    assert_eq!(incl_names, vec!["helper_app"]);
+
+    assert_eq!(app.env.len(), 1);
+    assert_eq!(app.env[0].0.as_str(), "key1");
+
+    let cb = app
+        .mod_callback
+        .expect("full_properties must have mod callback");
+    assert_eq!(cb.module.as_str(), "full_properties_app");
+
+    let phases = app
+        .start_phases
+        .expect("full_properties must have start_phases");
+    assert_eq!(phases.len(), 1);
+    assert_eq!(phases[0].phase.as_str(), "init");
+
+    assert_eq!(app.max_p, Some(MaxLimit::Infinity));
+    assert_eq!(app.max_t, Some(MaxLimit::Limit(5000)));
+
+    assert_eq!(app.runtime_dependencies, vec!["kernel-9.0".to_string()]);
+
+    assert!(app.other.is_empty(), "no unrecognised properties expected");
 }
 
 #[test]

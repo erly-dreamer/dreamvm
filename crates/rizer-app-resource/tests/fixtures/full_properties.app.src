@@ -1,0 +1,16 @@
+{application, full_properties,
+ [{description, "Test full property coverage"},
+  {id, "full-props-1.0"},
+  {vsn, "1.0.0"},
+  {modules, [mod_a, mod_b]},
+  {registered, [proc_a]},
+  {applications, [kernel, stdlib]},
+  {optional_applications, [mnesia]},
+  {included_applications, [helper_app]},
+  {env, [{key1, value1}]},
+  {mod, {full_properties_app, []}},
+  {start_phases, [{init, [arg1]}]},
+  {maxP, infinity},
+  {maxT, 5000},
+  {runtime_dependencies, ["kernel-9.0"]}
+ ]}.

@@ -11,7 +11,7 @@
 //! property tests are the load-bearing coverage complement.
 
 use proptest::prelude::*;
-use rizer_app_resource::{App, ModCallback, StartPhase, Vsn, from_source_bytes, render};
+use rizer_app_resource::{App, MaxLimit, ModCallback, StartPhase, Vsn, from_source_bytes, render};
 use rizer_etf::Term;
 use rizer_symbols::Atom;
 
@@ -43,8 +43,11 @@ fn arb_simple_term() -> impl Strategy<Value = Term> {
     ]
 }
 
-fn arb_term_vec() -> impl Strategy<Value = Vec<Term>> {
-    prop::collection::vec(arb_simple_term(), 0..=3)
+fn arb_max_limit() -> impl Strategy<Value = MaxLimit> {
+    prop_oneof![
+        Just(MaxLimit::Infinity),
+        (1u64..=1_000_000u64).prop_map(MaxLimit::Limit),
+    ]
 }
 
 // ---------------------------------------------------------------------------
@@ -95,14 +98,18 @@ fn arb_runtime_dep_string() -> impl Strategy<Value = String> {
 // Filter the reserved set out of the strategy.
 const RESERVED_OTHER_KEYS: &[&str] = &[
     "description",
+    "id",
     "vsn",
     "modules",
     "registered",
     "applications",
+    "optional_applications",
     "env",
     "mod",
     "start_phases",
     "included_applications",
+    "maxP",
+    "maxT",
     "runtime_dependencies",
 ];
 
@@ -120,7 +127,7 @@ fn arb_other_entry() -> impl Strategy<Value = (Atom, Term)> {
 fn arb_mod_callback() -> impl Strategy<Value = Option<ModCallback>> {
     prop_oneof![
         Just(None),
-        (arb_atom(), arb_term_vec())
+        (arb_atom(), arb_simple_term())
             .prop_map(|(module, args)| { Some(ModCallback { module, args }) }),
     ]
 }
@@ -130,7 +137,7 @@ fn arb_mod_callback() -> impl Strategy<Value = Option<ModCallback>> {
 // ---------------------------------------------------------------------------
 
 fn arb_start_phase() -> impl Strategy<Value = StartPhase> {
-    (arb_atom(), arb_term_vec()).prop_map(|(phase, args)| StartPhase { phase, args })
+    (arb_atom(), arb_simple_term()).prop_map(|(phase, args)| StartPhase { phase, args })
 }
 
 fn arb_start_phases() -> impl Strategy<Value = Option<Vec<StartPhase>>> {
@@ -154,49 +161,57 @@ fn arb_env() -> impl Strategy<Value = Vec<(Atom, Term)>> {
 
 fn arb_app() -> impl Strategy<Value = App> {
     // proptest's Strategy impl for tuples tops out at 12 elements.
-    // Split into two sub-tuples and combine via prop_flat_map.
+    // Split into three sub-tuples and combine.
     let base = (
         arb_atom(),
         prop_oneof![Just(None), arb_description().prop_map(Some)],
+        prop_oneof![Just(None), "[a-zA-Z0-9._-]{1,20}".prop_map(Some)],
         prop_oneof![Just(None), arb_vsn().prop_map(Some)],
+        arb_atom_vec(),
         arb_atom_vec(),
         arb_atom_vec(),
         arb_atom_vec(),
         arb_env(),
         arb_mod_callback(),
+    );
+    let mid = (
         arb_start_phases(),
         arb_atom_vec(),
-    );
-    let ext = (
+        prop_oneof![Just(None), arb_max_limit().prop_map(Some)],
+        prop_oneof![Just(None), arb_max_limit().prop_map(Some)],
         prop::collection::vec(arb_runtime_dep_string(), 0..=5),
         prop::collection::vec(arb_other_entry(), 0..=5),
     );
-    (base, ext).prop_map(
+    (base, mid).prop_map(
         |(
             (
                 name,
                 description,
+                id,
                 vsn,
                 modules,
                 registered,
                 applications,
+                optional_applications,
                 env,
                 mod_callback,
-                start_phases,
-                included_applications,
             ),
-            (runtime_dependencies, other),
+            (start_phases, included_applications, max_p, max_t, runtime_dependencies, other),
         )| App {
             name,
             description,
+            id,
             vsn,
             modules,
             registered,
             applications,
+            optional_applications,
             env,
             mod_callback,
             start_phases,
             included_applications,
+            max_p,
+            max_t,
             runtime_dependencies,
             other,
         },
@@ -240,6 +255,7 @@ fn real_fixtures_round_trip() {
         "stdlib.app.src",
         "sasl.app.src",
         "runtime_tools.app.src",
+        "full_properties.app.src",
     ] {
         let bytes = fixture(name);
 

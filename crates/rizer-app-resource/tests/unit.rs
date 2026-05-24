@@ -1,6 +1,6 @@
 //! Unit tests: per-error-variant coverage and per-property happy-path tests.
 
-use rizer_app_resource::{AppResourceError, Vsn, from_source_bytes, from_term, render};
+use rizer_app_resource::{AppResourceError, MaxLimit, Vsn, from_source_bytes, from_term, render};
 use rizer_etf::{EtfFloat, Term};
 use rizer_symbols::Atom;
 
@@ -268,14 +268,18 @@ fn happy_minimal_empty_props() {
     let app = from_term(&term).expect("minimal empty app parses");
     assert_eq!(app.name.as_str(), "myapp");
     assert!(app.description.is_none());
+    assert!(app.id.is_none());
     assert!(app.vsn.is_none());
     assert!(app.modules.is_empty());
     assert!(app.registered.is_empty());
     assert!(app.applications.is_empty());
+    assert!(app.optional_applications.is_empty());
     assert!(app.env.is_empty());
     assert!(app.mod_callback.is_none());
     assert!(app.start_phases.is_none());
     assert!(app.included_applications.is_empty());
+    assert!(app.max_p.is_none());
+    assert!(app.max_t.is_none());
     assert!(app.runtime_dependencies.is_empty());
     assert!(app.other.is_empty());
 }
@@ -479,7 +483,7 @@ fn happy_mod_callback() {
     let app = from_term(&term).expect("mod callback parses");
     let cb = app.mod_callback.expect("mod_callback should be Some");
     assert_eq!(cb.module.as_str(), "foo_app");
-    assert!(cb.args.is_empty());
+    assert_eq!(cb.args, Term::Nil);
 }
 
 #[test]
@@ -512,7 +516,7 @@ fn happy_start_phases_list() {
     let phases = app.start_phases.expect("start_phases should be Some");
     assert_eq!(phases.len(), 1);
     assert_eq!(phases[0].phase.as_str(), "crypto");
-    assert!(phases[0].args.is_empty());
+    assert_eq!(phases[0].args, Term::Nil);
 }
 
 #[test]
@@ -592,14 +596,18 @@ fn render_map_in_other_does_not_silently_round_trip() {
     let app = rizer_app_resource::App {
         name: Atom::from_utf8(b"foo").unwrap(),
         description: None,
+        id: None,
         vsn: None,
         modules: vec![],
         registered: vec![],
         applications: vec![],
+        optional_applications: vec![],
         env: vec![],
         mod_callback: None,
         start_phases: None,
         included_applications: vec![],
+        max_p: None,
+        max_t: None,
         runtime_dependencies: vec![],
         other: vec![(key, map_term)],
     };
@@ -629,14 +637,18 @@ fn render_bignum_larger_than_u128_does_not_silently_truncate() {
     let app = rizer_app_resource::App {
         name: Atom::from_utf8(b"foo").unwrap(),
         description: None,
+        id: None,
         vsn: None,
         modules: vec![],
         registered: vec![],
         applications: vec![],
+        optional_applications: vec![],
         env: vec![],
         mod_callback: None,
         start_phases: None,
         included_applications: vec![],
+        max_p: None,
+        max_t: None,
         runtime_dependencies: vec![],
         other: vec![(key, Term::BigInt(big))],
     };
@@ -666,14 +678,18 @@ fn render_reserved_key_in_other_is_dropped() {
     let app = rizer_app_resource::App {
         name: Atom::from_utf8(b"foo").unwrap(),
         description: None,
+        id: None,
         vsn: None,
         modules: vec![],
         registered: vec![],
         applications: vec![Atom::from_utf8(b"kernel").unwrap()],
+        optional_applications: vec![],
         env: vec![],
         mod_callback: None,
         start_phases: None,
         included_applications: vec![],
+        max_p: None,
+        max_t: None,
         runtime_dependencies: vec![],
         other: vec![(applications_key, bogus)],
     };
@@ -728,4 +744,152 @@ fn api_funs_routes_through_other() {
     assert_eq!(reparsed.other.len(), 1);
     assert_eq!(reparsed.other[0].0.as_str(), "api_funs");
     assert_eq!(reparsed, app, "full round-trip must be identical");
+}
+
+// ---------------------------------------------------------------------------
+// Fix 1: id, optional_applications, maxP, maxT typed fields
+// ---------------------------------------------------------------------------
+
+#[test]
+fn happy_id_charlist() {
+    let term = app_tuple("foo", vec![kv("id", charlist("foo-1.0"))]);
+    let app = from_term(&term).expect("id charlist parses");
+    assert_eq!(app.id, Some("foo-1.0".to_string()));
+}
+
+#[test]
+fn err_id_not_charlist() {
+    let term = app_tuple("foo", vec![kv("id", atom("not_a_string"))]);
+    match from_term(&term) {
+        Err(AppResourceError::PropertyValueShape { property, .. }) => {
+            assert_eq!(property, "id");
+        }
+        other => panic!("expected PropertyValueShape for id, got {other:?}"),
+    }
+}
+
+#[test]
+fn happy_optional_applications_preserves_order() {
+    let term = app_tuple(
+        "foo",
+        vec![kv(
+            "optional_applications",
+            atom_list(&["mnesia", "observer", "wx"]),
+        )],
+    );
+    let app = from_term(&term).expect("optional_applications parses");
+    let names: Vec<&str> = app
+        .optional_applications
+        .iter()
+        .map(|a| a.as_str())
+        .collect();
+    assert_eq!(names, vec!["mnesia", "observer", "wx"]);
+}
+
+#[test]
+fn happy_max_p_infinity() {
+    let term = app_tuple("foo", vec![kv("maxP", atom("infinity"))]);
+    let app = from_term(&term).expect("maxP infinity parses");
+    assert_eq!(app.max_p, Some(MaxLimit::Infinity));
+}
+
+#[test]
+fn happy_max_p_positive_integer() {
+    let term = app_tuple("foo", vec![kv("maxP", Term::SmallInteger(100))]);
+    let app = from_term(&term).expect("maxP positive integer parses");
+    assert_eq!(app.max_p, Some(MaxLimit::Limit(100)));
+}
+
+#[test]
+fn err_max_p_zero() {
+    let term = app_tuple("foo", vec![kv("maxP", Term::SmallInteger(0))]);
+    match from_term(&term) {
+        Err(AppResourceError::PropertyValueShape { property, .. }) => {
+            assert_eq!(property, "maxP");
+        }
+        other => panic!("expected PropertyValueShape for maxP=0, got {other:?}"),
+    }
+}
+
+#[test]
+fn err_max_p_negative() {
+    let term = app_tuple("foo", vec![kv("maxP", Term::Integer(-1))]);
+    match from_term(&term) {
+        Err(AppResourceError::PropertyValueShape { property, .. }) => {
+            assert_eq!(property, "maxP");
+        }
+        other => panic!("expected PropertyValueShape for maxP=-1, got {other:?}"),
+    }
+}
+
+#[test]
+fn happy_max_t_round_trip() {
+    let term = app_tuple("foo", vec![kv("maxT", Term::Integer(5000))]);
+    let app = from_term(&term).expect("maxT positive integer parses");
+    assert_eq!(app.max_t, Some(MaxLimit::Limit(5000)));
+}
+
+// ---------------------------------------------------------------------------
+// Fix 2: start_phases args relaxed to Term
+// ---------------------------------------------------------------------------
+
+#[test]
+fn start_phases_bare_atom_args() {
+    // Regression: {start_phases, [{init, some_atom}]} was previously rejected
+    // because the parser required args to be a proper list.
+    let phase_entry = tuple(vec![atom("init"), atom("some_atom")]);
+    let phases_list = Term::List {
+        elements: vec![phase_entry],
+        tail: Box::new(nil()),
+    };
+    let term = app_tuple("foo", vec![kv("start_phases", phases_list)]);
+    let app = from_term(&term).expect("start_phases with bare atom args must parse");
+    let phases = app.start_phases.expect("start_phases should be Some");
+    assert_eq!(phases.len(), 1);
+    assert_eq!(phases[0].phase.as_str(), "init");
+    match &phases[0].args {
+        Term::Atom(a) => assert_eq!(a.as_str(), "some_atom"),
+        other => panic!("expected Atom args, got {other:?}"),
+    }
+}
+
+#[test]
+fn start_phases_integer_args() {
+    let phase_entry = tuple(vec![atom("init"), Term::SmallInteger(42)]);
+    let phases_list = Term::List {
+        elements: vec![phase_entry],
+        tail: Box::new(nil()),
+    };
+    let term = app_tuple("foo", vec![kv("start_phases", phases_list)]);
+    let app = from_term(&term).expect("start_phases with integer args must parse");
+    let phases = app.start_phases.expect("start_phases should be Some");
+    assert_eq!(phases[0].args, Term::SmallInteger(42));
+}
+
+// ---------------------------------------------------------------------------
+// Fix 3: mod callback args relaxed to Term
+// ---------------------------------------------------------------------------
+
+#[test]
+fn mod_callback_bare_atom_args() {
+    let mod_val = tuple(vec![atom("my_app"), atom("my_atom_arg")]);
+    let term = app_tuple("foo", vec![kv("mod", mod_val)]);
+    let app = from_term(&term).expect("mod callback with bare atom args must parse");
+    let cb = app.mod_callback.expect("mod_callback should be Some");
+    assert_eq!(cb.module.as_str(), "my_app");
+    match &cb.args {
+        Term::Atom(a) => assert_eq!(a.as_str(), "my_atom_arg"),
+        other => panic!("expected Atom args, got {other:?}"),
+    }
+}
+
+#[test]
+fn mod_callback_empty_list_args() {
+    // {mod, {my_app, []}} -- args is Nil (empty list term), not the
+    // top-level bare [] that means "library application".
+    let mod_val = tuple(vec![atom("my_app"), nil()]);
+    let term = app_tuple("foo", vec![kv("mod", mod_val)]);
+    let app = from_term(&term).expect("mod callback with [] args must parse");
+    let cb = app.mod_callback.expect("mod_callback should be Some");
+    assert_eq!(cb.args, Term::Nil);
 }

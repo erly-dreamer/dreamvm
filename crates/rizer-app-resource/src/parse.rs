@@ -8,7 +8,7 @@ use rizer_etf::Term;
 use rizer_symbols::Atom;
 
 use crate::error::AppResourceError;
-use crate::types::{App, ModCallback, StartPhase, Vsn};
+use crate::types::{App, MaxLimit, ModCallback, StartPhase, Vsn};
 
 // ---------------------------------------------------------------------------
 // Public entry points
@@ -66,14 +66,18 @@ pub fn from_source_bytes(bytes: &[u8]) -> Result<App, AppResourceError> {
 
 fn parse_properties(name: Atom, props: Vec<&Term>) -> Result<App, AppResourceError> {
     let mut description: Option<String> = None;
+    let mut id: Option<String> = None;
     let mut vsn: Option<Vsn> = None;
     let mut modules: Vec<Atom> = Vec::new();
     let mut registered: Vec<Atom> = Vec::new();
     let mut applications: Vec<Atom> = Vec::new();
+    let mut optional_applications: Vec<Atom> = Vec::new();
     let mut env: Vec<(Atom, Term)> = Vec::new();
     let mut mod_callback: Option<ModCallback> = None;
     let mut start_phases: Option<Vec<StartPhase>> = None;
     let mut included_applications: Vec<Atom> = Vec::new();
+    let mut max_p: Option<MaxLimit> = None;
+    let mut max_t: Option<MaxLimit> = None;
     let mut runtime_dependencies: Vec<String> = Vec::new();
     let mut other: Vec<(Atom, Term)> = Vec::new();
 
@@ -98,6 +102,14 @@ fn parse_properties(name: Atom, props: Vec<&Term>) -> Result<App, AppResourceErr
                     })?;
                 description = Some(s);
             }
+            "id" => {
+                let s =
+                    parse_charlist(val).ok_or_else(|| AppResourceError::PropertyValueShape {
+                        property: "id",
+                        detail: "expected a charlist (list of integer codepoints)".to_string(),
+                    })?;
+                id = Some(s);
+            }
             "vsn" => {
                 vsn = Some(parse_vsn(val)?);
             }
@@ -109,6 +121,9 @@ fn parse_properties(name: Atom, props: Vec<&Term>) -> Result<App, AppResourceErr
             }
             "applications" => {
                 applications = parse_atom_list(val, "applications")?;
+            }
+            "optional_applications" => {
+                optional_applications = parse_atom_list(val, "optional_applications")?;
             }
             "env" => {
                 env = parse_proplist(val, "env")?;
@@ -122,6 +137,12 @@ fn parse_properties(name: Atom, props: Vec<&Term>) -> Result<App, AppResourceErr
             "included_applications" => {
                 included_applications = parse_atom_list(val, "included_applications")?;
             }
+            "maxP" => {
+                max_p = Some(parse_max_limit(val, "maxP")?);
+            }
+            "maxT" => {
+                max_t = Some(parse_max_limit(val, "maxT")?);
+            }
             "runtime_dependencies" => {
                 runtime_dependencies = parse_charlist_list(val, "runtime_dependencies")?;
             }
@@ -134,14 +155,18 @@ fn parse_properties(name: Atom, props: Vec<&Term>) -> Result<App, AppResourceErr
     Ok(App {
         name,
         description,
+        id,
         vsn,
         modules,
         registered,
         applications,
+        optional_applications,
         env,
         mod_callback,
         start_phases,
         included_applications,
+        max_p,
+        max_t,
         runtime_dependencies,
         other,
     })
@@ -302,18 +327,12 @@ fn parse_mod_callback(val: &Term) -> Result<Option<ModCallback>, AppResourceErro
         }
     };
 
-    let args = as_proper_list(&tuple[1]).ok_or_else(|| AppResourceError::PropertyValueShape {
-        property: "mod",
-        detail: "Args in {Module, Args} must be a proper list".to_string(),
-    })?;
-
-    // Degenerate library shape: {mod, {SomeMod, []}} where args is empty
-    // is NOT treated as None -- only the bare `[]` top-level is.
-    // A {Mod, []} with a real module name IS a valid mod callback.
-
+    // OTP defines StartArgs as `term()` (application_controller.erl:1579-1582
+    // and systools_make.erl:717-718 only validate the module atom). Accept any
+    // term in the args slot.
     Ok(Some(ModCallback {
         module,
-        args: args.into_iter().cloned().collect(),
+        args: tuple[1].clone(),
     }))
 }
 
@@ -358,19 +377,39 @@ fn parse_start_phases(val: &Term) -> Result<Option<Vec<StartPhase>>, AppResource
                     });
                 }
             };
-            let args =
-                as_proper_list(&kv[1]).ok_or_else(|| AppResourceError::PropertyValueShape {
-                    property: "start_phases",
-                    detail: "Args in {Phase, Args} must be a proper list".to_string(),
-                })?;
+            // OTP defines PhaseArgs as `term()` (app.md:79; systools_make.erl:2164-2166
+            // only validates the outer list and the phase atom). Accept any term.
             Ok(StartPhase {
                 phase,
-                args: args.into_iter().cloned().collect(),
+                args: kv[1].clone(),
             })
         })
         .collect::<Result<Vec<StartPhase>, AppResourceError>>()?;
 
     Ok(Some(phases))
+}
+
+/// Parse a `pos_integer | infinity` value (used by `maxP` and `maxT`).
+///
+/// Accepts:
+/// - The atom `infinity` -> `MaxLimit::Infinity`
+/// - A positive `SmallInteger` or `Integer` -> `MaxLimit::Limit(n as u64)`
+/// - `BigInt` is out-of-domain for this slot (a `pos_integer` that does not
+///   fit in u64 is not a realistic maxP/maxT value); surfaces `PropertyValueShape`.
+/// - Any other shape -> `PropertyValueShape`.
+fn parse_max_limit(val: &Term, property: &'static str) -> Result<MaxLimit, AppResourceError> {
+    match val {
+        Term::Atom(a) if a.as_str() == "infinity" => Ok(MaxLimit::Infinity),
+        Term::SmallInteger(n) if *n > 0 => Ok(MaxLimit::Limit(*n as u64)),
+        Term::Integer(n) if *n > 0 => Ok(MaxLimit::Limit(*n as u64)),
+        _ => Err(AppResourceError::PropertyValueShape {
+            property,
+            detail: format!(
+                "expected `infinity` or a positive integer, found {}",
+                term_type_name(val)
+            ),
+        }),
+    }
 }
 
 /// Parse a list of charlist strings (e.g. `runtime_dependencies`).

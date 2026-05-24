@@ -26,6 +26,11 @@ pub struct App {
     /// but not required by the parser; missing entries surface as `None`.
     pub description: Option<String>,
 
+    /// The application `id` property. OTP defines this as a free-form charlist
+    /// (per `~/github/erlang/otp/lib/sasl/src/systools_make.erl` lines
+    /// 726-730).
+    pub id: Option<String>,
+
     /// Application version. Mix-style `.app.src` files carry literal
     /// strings (often the `"%VSN%"` placeholder pre-substitution).
     /// rebar3 `.app.src` files may carry directive shapes that rebar3
@@ -43,6 +48,11 @@ pub struct App {
     /// Other applications this application depends on at start time. Order
     /// is preserved (start order matters for release_handler).
     pub applications: Vec<Atom>,
+
+    /// Applications this application optionally depends on. Started if
+    /// available; no error if missing. OTP enforces an atom list per
+    /// `~/github/erlang/otp/lib/sasl/src/systools_make.erl` lines 741-745.
+    pub optional_applications: Vec<Atom>,
 
     /// Application environment as a key/value list. Values are arbitrary
     /// terms; the parser carries them through as `rizer_etf::Term` rather
@@ -64,6 +74,14 @@ pub struct App {
     /// start-time dependencies.
     pub included_applications: Vec<Atom>,
 
+    /// Maximum number of processes the application is allowed to have.
+    /// OTP spec: `pos_integer | infinity` (default `infinity`).
+    pub max_p: Option<MaxLimit>,
+
+    /// Maximum restart intensity time window in seconds.
+    /// OTP spec: `pos_integer | infinity` (default `infinity`).
+    pub max_t: Option<MaxLimit>,
+
     /// Minimum-version runtime dependency strings (OTP-26+ `runtime_dependencies`
     /// property). Each entry is an `"AppName-X.Y"` string; v0.1 carries them
     /// as raw `String` values without typed parsing.
@@ -79,6 +97,15 @@ pub struct App {
 // Sub-types
 // ---------------------------------------------------------------------------
 
+/// OTP `pos_integer | infinity` shape used by `maxP` and `maxT`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaxLimit {
+    /// A positive integer limit.
+    Limit(u64),
+    /// The atom `infinity`.
+    Infinity,
+}
+
 /// The `{Module, StartArgs}` callback declared in the `mod` property.
 ///
 /// Present for active OTP applications; absent (`None` on [`App`]) for
@@ -87,9 +114,9 @@ pub struct App {
 pub struct ModCallback {
     /// The callback module (typically `<app>_app` or the application name).
     pub module: Atom,
-    /// Start arguments passed to `Module:start/2`. Arbitrary terms; the
-    /// parser does not interpret them.
-    pub args: Vec<Term>,
+    /// Start arguments passed to `Module:start/2`. OTP defines this as
+    /// `term()` (any Erlang term).
+    pub args: Term,
 }
 
 /// Application `vsn` slot.
@@ -145,6 +172,7 @@ pub enum Vsn {
 pub struct StartPhase {
     /// The phase atom (e.g. `crypto`, `kernel`).
     pub phase: Atom,
-    /// Phase arguments passed to `Module:start_phase/3`. Arbitrary terms.
-    pub args: Vec<Term>,
+    /// Phase arguments passed to `Module:start_phase/3`. OTP defines this as
+    /// `term()` (any Erlang term).
+    pub args: Term,
 }

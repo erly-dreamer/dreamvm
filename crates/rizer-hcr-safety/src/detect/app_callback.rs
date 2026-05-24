@@ -55,6 +55,7 @@ pub(crate) fn check(app: &App, module_atom: &Atom) -> Option<Finding> {
 #[cfg(test)]
 mod tests {
     use rizer_app_resource::{App, ModCallback};
+    use rizer_etf::Term;
     use rizer_symbols::Atom;
 
     use super::*;
@@ -68,17 +69,21 @@ mod tests {
         App {
             name: atom(app_name),
             description: None,
+            id: None,
             vsn: None,
             modules: vec![],
             registered: vec![],
             applications: vec![],
+            optional_applications: vec![],
             env: vec![],
             mod_callback: Some(ModCallback {
                 module: atom(callback_module),
-                args: vec![],
+                args: Term::Nil,
             }),
             start_phases: None,
             included_applications: vec![],
+            max_p: None,
+            max_t: None,
             runtime_dependencies: vec![],
             other: vec![],
         }
@@ -88,14 +93,18 @@ mod tests {
         App {
             name: atom(app_name),
             description: None,
+            id: None,
             vsn: None,
             modules: vec![],
             registered: vec![],
             applications: vec![],
+            optional_applications: vec![],
             env: vec![],
             mod_callback: None,
             start_phases: None,
             included_applications: vec![],
+            max_p: None,
+            max_t: None,
             runtime_dependencies: vec![],
             other: vec![],
         }

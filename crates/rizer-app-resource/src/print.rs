@@ -11,7 +11,7 @@
 use rizer_etf::Term;
 use rizer_symbols::Atom;
 
-use crate::types::{App, ModCallback, StartPhase, Vsn};
+use crate::types::{App, MaxLimit, ModCallback, StartPhase, Vsn};
 
 // ---------------------------------------------------------------------------
 // Public entry point
@@ -51,6 +51,13 @@ pub fn render(app: &App) -> String {
         out.push('}');
     }
 
+    if let Some(id) = &app.id {
+        sep!();
+        out.push_str("  {id, ");
+        push_string(&mut out, id);
+        out.push('}');
+    }
+
     if let Some(vsn) = &app.vsn {
         sep!();
         out.push_str("  {vsn, ");
@@ -73,6 +80,13 @@ pub fn render(app: &App) -> String {
     push_atom_list_inner(&mut out, &app.applications);
     out.push_str("]}");
 
+    if !app.optional_applications.is_empty() {
+        sep!();
+        out.push_str("  {optional_applications, [");
+        push_atom_list_inner(&mut out, &app.optional_applications);
+        out.push_str("]}");
+    }
+
     sep!();
     out.push_str("  {env, [");
     push_proplist_inner(&mut out, &app.env);
@@ -93,6 +107,20 @@ pub fn render(app: &App) -> String {
         out.push_str("  {included_applications, [");
         push_atom_list_inner(&mut out, &app.included_applications);
         out.push_str("]}");
+    }
+
+    if let Some(limit) = app.max_p {
+        sep!();
+        out.push_str("  {maxP, ");
+        push_max_limit(&mut out, limit);
+        out.push('}');
+    }
+
+    if let Some(limit) = app.max_t {
+        sep!();
+        out.push_str("  {maxT, ");
+        push_max_limit(&mut out, limit);
+        out.push('}');
     }
 
     if !app.runtime_dependencies.is_empty() {
@@ -130,9 +158,9 @@ pub fn render(app: &App) -> String {
 fn push_mod_callback(out: &mut String, cb: &ModCallback) {
     out.push_str("  {mod, {");
     push_atom(out, &cb.module);
-    out.push_str(", [");
-    push_term_list_inner(out, &cb.args);
-    out.push_str("]}}");
+    out.push_str(", ");
+    push_term(out, &cb.args);
+    out.push_str("}}");
 }
 
 fn push_start_phases(out: &mut String, phases: &[StartPhase]) {
@@ -145,9 +173,9 @@ fn push_start_phases(out: &mut String, phases: &[StartPhase]) {
         first = false;
         out.push('{');
         push_atom(out, &phase.phase);
-        out.push_str(", [");
-        push_term_list_inner(out, &phase.args);
-        out.push_str("]}");
+        out.push_str(", ");
+        push_term(out, &phase.args);
+        out.push('}');
     }
     out.push_str("]}");
 }
@@ -167,6 +195,13 @@ fn push_proplist_inner(out: &mut String, pairs: &[(Atom, Term)]) {
     }
 }
 
+fn push_max_limit(out: &mut String, limit: MaxLimit) {
+    match limit {
+        MaxLimit::Infinity => out.push_str("infinity"),
+        MaxLimit::Limit(n) => out.push_str(&n.to_string()),
+    }
+}
+
 fn push_atom_list_inner(out: &mut String, atoms: &[Atom]) {
     let mut first = true;
     for atom in atoms {
@@ -175,17 +210,6 @@ fn push_atom_list_inner(out: &mut String, atoms: &[Atom]) {
         }
         first = false;
         push_atom(out, atom);
-    }
-}
-
-fn push_term_list_inner(out: &mut String, terms: &[Term]) {
-    let mut first = true;
-    for term in terms {
-        if !first {
-            out.push_str(", ");
-        }
-        first = false;
-        push_term(out, term);
     }
 }
 
@@ -240,14 +264,18 @@ fn is_reserved_key(name: &str) -> bool {
     matches!(
         name,
         "description"
+            | "id"
             | "vsn"
             | "modules"
             | "registered"
             | "applications"
+            | "optional_applications"
             | "env"
             | "mod"
             | "start_phases"
             | "included_applications"
+            | "maxP"
+            | "maxT"
             | "runtime_dependencies"
     )
 }
