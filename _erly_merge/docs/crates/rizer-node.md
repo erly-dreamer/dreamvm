@@ -358,7 +358,7 @@ pub struct Node {
     //   identity: NodeName + creation
     //   listener: TcpListener (bound on configured addr)
     //   epmd_registration: handle to the EPMD entry
-    //   peer_pool: rizer_dist_pool::Pool<DistConnection>
+    //   peer_registry: PeerRegistry
     //   peer_inbound: HashMap<NodeName, AcceptedConnection>
     //   process_registry: ProcessRegistry
     //   named_processes: HashMap<Atom, Pid>

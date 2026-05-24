@@ -8,6 +8,7 @@ use rizer_symbols::{NodeName, Pid, Ref};
 use crate::events::NodeDownReason;
 
 /// What to do when a mailbox fills up.
+#[derive(Clone)]
 pub enum MailboxOverflowPolicy {
     /// Unbounded mailbox. Matches OTP semantics: no bounds check on enqueue.
     Unbounded,

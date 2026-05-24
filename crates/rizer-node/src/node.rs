@@ -605,7 +605,7 @@ impl NodeCore {
     pub(crate) fn allocate_client_pid(&mut self) -> (Pid, Mailbox) {
         let pid = self.process_registry.allocate_pid();
         let options = MailboxOptions {
-            policy: self.mailbox_overflow_default_clone(),
+            policy: self.mailbox_overflow_default.clone(),
             trap_exit: false,
         };
         let (_, mailbox) = self.mailbox_manager.subscribe(pid.clone(), options);
@@ -640,7 +640,7 @@ impl NodeCore {
         if !self.is_local_pid(&pid) {
             return None;
         }
-        let policy = self.mailbox_overflow_default_clone();
+        let policy = self.mailbox_overflow_default.clone();
         let options = MailboxOptions {
             policy,
             trap_exit: false,
@@ -2554,30 +2554,6 @@ impl NodeCore {
         let node_atom = Atom::from_utf8(self.name.as_str().as_bytes())
             .expect("NodeName already validated UTF-8");
         pid.node() == &node_atom && pid.creation() == self.creation
-    }
-
-    /// Consume the mailbox_overflow_default field as a clone-like operation.
-    ///
-    /// `MailboxOverflowPolicy` is not `Clone` because `Term` is not `Clone`...
-    /// actually `Term` is `Clone` per rizer-etf. This helper clones the default
-    /// policy for use in subscribe.
-    fn mailbox_overflow_default_clone(&self) -> MailboxOverflowPolicy {
-        match &self.mailbox_overflow_default {
-            MailboxOverflowPolicy::Unbounded => MailboxOverflowPolicy::Unbounded,
-            MailboxOverflowPolicy::Backpressure {
-                high_water,
-                low_water,
-            } => MailboxOverflowPolicy::Backpressure {
-                high_water: *high_water,
-                low_water: *low_water,
-            },
-            MailboxOverflowPolicy::KillSubscription { max, reason } => {
-                MailboxOverflowPolicy::KillSubscription {
-                    max: *max,
-                    reason: reason.clone(),
-                }
-            }
-        }
     }
 }
 
