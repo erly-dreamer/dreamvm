@@ -323,6 +323,10 @@ fn reply_parse_error_from_process_info(err: ProcessInfoError) -> ReplyParseError
     }
 
     match err {
+        ProcessInfoError::BadRpc { call, reason } => ReplyParseError::UnexpectedShape {
+            context: call,
+            got: crate::error::describe_term(&reason),
+        },
         ProcessInfoError::UnexpectedReply { call, term } => ReplyParseError::UnexpectedShape {
             context: call,
             got: crate::error::describe_term(&term),
