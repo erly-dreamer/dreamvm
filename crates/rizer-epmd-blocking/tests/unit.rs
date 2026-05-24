@@ -282,6 +282,69 @@ fn register_rejected() {
 }
 
 // ---------------------------------------------------------------------------
+// register: mid-reply close (tag byte received, rest of reply absent)
+// ---------------------------------------------------------------------------
+
+/// Spawn a harness that sends `reply_bytes` then immediately closes.
+///
+/// Unlike `spawn_register_harness`, this variant closes the connection after
+/// writing, so it can be used to test close-after-partial-reply scenarios.
+fn spawn_register_harness_then_close(reply_bytes: Vec<u8>) -> (u16, JoinHandle<Vec<u8>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().expect("local_addr").port();
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        stream
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .ok();
+        let mut received = Vec::new();
+        loop {
+            let mut buf = [0u8; 256];
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => received.extend_from_slice(&buf[..n]),
+                Err(ref e)
+                    if e.kind() == std::io::ErrorKind::TimedOut
+                        || e.kind() == std::io::ErrorKind::WouldBlock =>
+                {
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        stream.write_all(&reply_bytes).ok();
+        // Drop the stream immediately -- this is the close-after-partial-reply
+        // harness, in contrast to `spawn_register_harness` which keeps it open.
+        received
+    });
+    (port, handle)
+}
+
+/// Closed { MidReply }: `register` reads the reply in two sequential
+/// `read_exact_n` calls (tag byte first, remainder second). If the daemon
+/// closes after sending only the tag byte, the second call reports
+/// `BeforeReply` from its own perspective (it received 0 bytes). From
+/// `register`'s perspective the daemon already sent 1 byte, so the correct
+/// stage is `MidReply`. Verify the stage is mapped correctly.
+#[test]
+fn register_closed_after_tag_byte_is_mid_reply() {
+    // Send only the tag byte for ALIVE2_X_RESP then close.
+    let (port, _handle) = spawn_register_harness_then_close(vec![118]);
+    let req = RegisterRequest::new("closenode".to_owned(), 7777);
+    let opts = opts_loopback(port);
+    let err = register(&req, &opts).expect_err("should fail with mid-reply close");
+    assert!(
+        matches!(
+            err,
+            EpmdBlockingError::Closed {
+                stage: CloseStage::MidReply
+            }
+        ),
+        "expected Closed(MidReply), got: {err}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // register: legacy ALIVE2_RESP (tag 121, pre-OTP-23)
 // ---------------------------------------------------------------------------
 

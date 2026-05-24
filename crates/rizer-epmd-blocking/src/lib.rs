@@ -739,7 +739,18 @@ pub fn register(
         }
     };
     let mut reply = tag_byte;
-    let rest = read_exact_n(&mut stream, total - 1)?;
+    // The tag byte was already received above, so if the daemon closes while
+    // we are reading the remainder, `read_exact_n` will report `BeforeReply`
+    // (it saw 0 bytes itself) -- but from register's perspective the daemon
+    // already sent 1 byte before closing, so the correct stage is `MidReply`.
+    let rest = read_exact_n(&mut stream, total - 1).map_err(|e| match e {
+        EpmdBlockingError::Closed {
+            stage: CloseStage::BeforeReply,
+        } => EpmdBlockingError::Closed {
+            stage: CloseStage::MidReply,
+        },
+        other => other,
+    })?;
     reply.extend_from_slice(&rest);
 
     let resp =
