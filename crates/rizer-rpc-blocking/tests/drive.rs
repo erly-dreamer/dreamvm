@@ -52,6 +52,40 @@ fn times_out_when_no_reply_arrives() {
 }
 
 #[test]
+fn timeout_cancels_pending_entry() {
+    // After a timeout, `drive` must cancel the pending slot so that any
+    // late-arriving reply is silently dropped instead of accumulating in
+    // `Rpc::pending` indefinitely (entry leak on every timed-out call).
+    //
+    // Verification: `Rpc::cancel` is idempotent -- calling it on an
+    // already-Cancelled entry inserts the tombstone again and returns
+    // `Status::Unknown`.  Calling it on a still-Awaiting entry returns
+    // `Status::Pending`.  So a second `cancel` returning `Status::Unknown`
+    // proves that `drive` already cancelled the slot before returning.
+    let (mut adapter, _sent) = MockAdapter::new(vec![]);
+    let mut rpc = mock_rpc();
+    let pending_id = start_call(&mut adapter, &mut rpc);
+
+    let err = drive(
+        &mut adapter,
+        &mut rpc,
+        pending_id,
+        Duration::from_millis(10),
+    )
+    .expect_err("drive should time out");
+    assert!(matches!(err, DriveError::Timeout), "got {err:?}");
+
+    // A second cancel on the same id must return Status::Unknown, proving
+    // drive already inserted the Cancelled tombstone.
+    use rizer_rpc::Status;
+    let second_cancel = rpc.cancel(pending_id);
+    assert!(
+        matches!(second_cancel, Status::Unknown),
+        "expected Status::Unknown (entry already Cancelled by drive), got {second_cancel:?}"
+    );
+}
+
+#[test]
 fn node_down_when_connection_closes_mid_call() {
     // dropping_after_send emits DistEvent::Closed on the poll following the
     // initial send; Rpc::on_event(Closed) -> on_disconnect, so the pending

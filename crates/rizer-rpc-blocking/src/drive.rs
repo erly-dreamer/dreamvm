@@ -58,6 +58,7 @@ pub fn drive<A: Adapter>(
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
+            rpc.cancel(pending_id);
             return Err(DriveError::Timeout);
         }
         let events = adapter
@@ -73,6 +74,7 @@ pub fn drive<A: Adapter>(
             Status::Ready(reply) => return Ok(reply),
             Status::Pending => {
                 if Instant::now() >= deadline {
+                    rpc.cancel(pending_id);
                     return Err(DriveError::Timeout);
                 }
             }
