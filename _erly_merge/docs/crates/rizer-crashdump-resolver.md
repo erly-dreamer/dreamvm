@@ -111,10 +111,10 @@ impl<'cd, 'a> HeapResolver<'cd, 'a> {
 /// Distinct from `TermValue` so consumers cannot conflate "this
 /// is what the parser saw" with "this is what the resolver
 /// produced." The variants mirror `TermValue` for
-/// already-materialised data; the trailing three variants
-/// (`Cycle`, `Unresolved`, `DepthCut`) are typed markers for
-/// the three ways a pointer chase can terminate without
-/// producing a value.
+/// already-materialised data; the trailing five variants
+/// (`Cycle`, `Unresolved`, `Truncated`, `DepthCut`,
+/// `IncompleteMap`) are typed markers for the ways a pointer
+/// chase can terminate without producing a complete value.
 pub enum ResolvedTerm {
     Atom(String),
     SmallInt(i64),
@@ -145,12 +145,26 @@ pub enum ResolvedTerm {
     /// `Cycle`: this address was never seen, not visited again.
     /// Common cause: a dump that did not capture the literal
     /// area, or a refc binary whose `=binary` section was
-    /// truncated.
+    /// truncated. Distinct from `Truncated`: `Unresolved` means
+    /// the address itself was never registered.
     Unresolved { addr: u64 },
+    /// A binary-bearing entry at `addr` was found, but the cited
+    /// slice (`offset..offset+size`) extends past the section's
+    /// byte span. Distinct from `Unresolved`: the pointer chase
+    /// succeeded, only the bytes promised were not all captured.
+    Truncated { addr: u64, offset: u64, size: u64 },
     /// Resolution stopped at the configured maximum depth. The
     /// pointer remains pointed-to but unfollowed; consumers can
     /// re-resolve from `addr` with a deeper budget.
     DepthCut { addr: u64 },
+    /// A flat-map's `keys` field resolved to something other than
+    /// a tuple. Mirrors OTP's `crashdump_viewer.erl` guard on
+    /// `is_tuple(Keys)` (lines 2934-2946): the non-tuple value is
+    /// surfaced verbatim rather than fabricating a map entry.
+    IncompleteMap {
+        keys: Box<ResolvedTerm>,
+        values: Vec<ResolvedTerm>,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -314,8 +328,8 @@ revisit triggers.
 - `HeapResolver`, `ResolvedTerm`, `ResolveOptions` implemented;
   `new`, `with_options`, `resolve`, `resolve_at`, `owner_of`,
   `iter_addresses` total over their documented inputs.
-- `ResolvedTerm::Cycle`, `Unresolved`, and `DepthCut` each
-  reachable via at least one unit test.
+- `ResolvedTerm::Cycle`, `Unresolved`, `DepthCut`, `Truncated`,
+  and `IncompleteMap` each reachable via at least one unit test.
 - Sub-binary chain resolution: a hand-constructed `SubBinary
   -> SubBinary -> HeapBinary` chain materialises the correct
   byte slice; a chain that exceeds `max_depth` produces

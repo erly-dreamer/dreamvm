@@ -23,7 +23,7 @@ pub struct ResolveOptions {
     /// When `true` (the default), an address that has already produced
     /// a fully resolved value during this traversal is materialised again
     /// on a second occurrence (sharing-preserving behaviour): after
-    /// `resolve_inner` materialises a subtree at address X, X is removed
+    /// `resolve_addr` materialises a subtree at address X, X is removed
     /// from the visited set (post-order pop) so a sibling reference to X
     /// resolves again rather than collapsing to
     /// [`crate::ResolvedTerm::Cycle`].

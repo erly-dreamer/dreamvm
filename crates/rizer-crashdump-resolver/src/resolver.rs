@@ -229,7 +229,7 @@ impl<'cd, 'a> HeapResolver<'cd, 'a> {
     fn resolve_entry(
         &self,
         entry: &HeapEntry,
-        addr: u64,
+        _addr: u64,
         visited: &mut HashSet<u64>,
         depth: usize,
     ) -> ResolvedTerm {
@@ -253,7 +253,7 @@ impl<'cd, 'a> HeapResolver<'cd, 'a> {
                 self.resolve_refc_binary(*ptr, *offset, *size)
             }
             HeapEntry::SubBinary { ptr, offset, size } => {
-                self.resolve_sub_binary(*ptr, *offset, *size, addr, depth, 0)
+                self.resolve_sub_binary(*ptr, *offset, *size, depth, 0)
             }
             HeapEntry::Map(map_data) => self.resolve_map(map_data, visited, depth),
             HeapEntry::ExternalPid { node, id, serial } => ResolvedTerm::Pid {
@@ -303,7 +303,6 @@ impl<'cd, 'a> HeapResolver<'cd, 'a> {
         ptr: u64,
         offset: u64,
         size: u64,
-        _self_addr: u64,
         depth: usize,
         chain_depth: usize,
     ) -> ResolvedTerm {
@@ -349,7 +348,6 @@ impl<'cd, 'a> HeapResolver<'cd, 'a> {
                         *inner_ptr,
                         combined_offset,
                         size,
-                        ptr,
                         depth + 1,
                         chain_depth + 1,
                     )
