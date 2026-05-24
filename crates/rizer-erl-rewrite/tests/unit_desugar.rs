@@ -5,7 +5,7 @@
 // be produced by this pass (none for the default config -- desugar is total)
 // and the two-clause mode are exercised.
 
-use rizer_erl_ast::{Anno, BinOpKind, Clause, Expr, Form, Module};
+use rizer_erl_ast::{Anno, BinOpKind, Clause, Expr, Form, Module, Qualifier};
 use rizer_erl_rewrite::{DesugarBooleanOps, Pass};
 use rizer_symbols::Atom;
 
@@ -272,6 +272,73 @@ fn guards_are_not_desugared() {
                 ),
                 "andalso in guard must not be desugared"
             );
+        }
+        _ => panic!("expected Function"),
+    }
+}
+
+#[test]
+fn filter_qualifier_andalso_not_desugared() {
+    // `[X || X <- L, A andalso B]` -- the filter qualifier is a guard-test
+    // context; desugaring `andalso` there would turn a silent guard failure
+    // (element excluded from the list) into a raised exception (case_clause).
+    // Per OTP's sys_coverage.erl:122-187, this position must be left intact.
+    let filter_expr = binop(BinOpKind::AndAlso, var("A"), var("B"));
+    let filter_expr_clone = filter_expr.clone();
+
+    let module = Module {
+        name: "test".parse::<Atom>().unwrap(),
+        forms: vec![Form::Function {
+            name: "h".parse::<Atom>().unwrap(),
+            arity: 1,
+            clauses: vec![Clause {
+                patterns: vec![var("L")],
+                guards: vec![],
+                body: vec![Expr::Lc {
+                    elements: vec![var("X")],
+                    qualifiers: vec![
+                        Qualifier::Generate {
+                            strict: false,
+                            pattern: Box::new(var("X")),
+                            expr: Box::new(var("L")),
+                            anno: Anno::new(1),
+                        },
+                        Qualifier::Filter {
+                            expr: Box::new(filter_expr),
+                            anno: Anno::new(1),
+                        },
+                    ],
+                    anno: Anno::new(1),
+                }],
+                anno: Anno::new(1),
+            }],
+            anno: Anno::new(1),
+        }],
+    };
+
+    let result = DesugarBooleanOps::default().run(module).unwrap();
+
+    // The filter qualifier's expression must still be the original andalso BinOp.
+    match &result.forms[0] {
+        Form::Function { clauses, .. } => {
+            let body = &clauses[0].body;
+            match &body[0] {
+                Expr::Lc { qualifiers, .. } => {
+                    let filter = qualifiers.iter().find_map(|q| {
+                        if let Qualifier::Filter { expr, .. } = q {
+                            Some(expr.as_ref())
+                        } else {
+                            None
+                        }
+                    });
+                    let filter_expr = filter.expect("expected a Filter qualifier");
+                    assert_eq!(
+                        filter_expr, &filter_expr_clone,
+                        "andalso inside comprehension filter must not be desugared"
+                    );
+                }
+                other => panic!("expected Lc, got {other:?}"),
+            }
         }
         _ => panic!("expected Function"),
     }

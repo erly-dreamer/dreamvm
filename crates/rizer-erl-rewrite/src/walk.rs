@@ -2,10 +2,13 @@
 //!
 //! Module-level entry point [`walk_module_bodies_no_guards`] applies a
 //! caller-supplied closure to every `Expr` in every `Form::Function`'s
-//! clause patterns and bodies. Guards are intentionally left intact at
-//! every clause depth -- rewriting them would turn a silent guard
-//! failure into a raised exception, matching the OTP
-//! `sys_coverage.erl::expand/3` precedent.
+//! clause patterns and bodies. Guard contexts are intentionally left
+//! intact at every clause depth -- rewriting there would turn a silent
+//! guard failure into a raised exception, changing observable semantics.
+//! Specifically: clause guard sequences (`Clause.guards`) and comprehension
+//! filter qualifier expressions (`Qualifier::Filter`) are both guard-test
+//! contexts and are passed through unchanged. This matches the OTP
+//! `sys_coverage.erl::expand/3` precedent (lines 122-187).
 //!
 //! [`walk_expr_bottom_up`] is the workhorse: it recurses into all
 //! sub-expressions and then applies the closure to the result.
@@ -23,13 +26,13 @@ use crate::error::RewriteError;
 // ---------------------------------------------------------------------------
 
 /// Walk every `Expr` in every `Form::Function` in `module`, applying `f`
-/// bottom-up to body and pattern positions. Guard sequences are left
-/// alone at every clause depth (function clauses, `case` arms, lambda
-/// clauses, comprehension filters that ARE guard tests, ...).
+/// bottom-up to body and pattern positions. Guard contexts are left alone:
+/// clause guard sequences (`Clause.guards`) and comprehension filter
+/// qualifier expressions (`Qualifier::Filter`) are passed through unchanged.
 ///
-/// Per OTP's `sys_coverage.erl::expand/3`: desugaring guard boolean-ops
-/// into body `case` expressions would change observable behaviour
-/// (silent guard-failure becomes a raised exception). v0.1 has no
+/// Per OTP's `sys_coverage.erl::expand/3` (lines 122-187): desugaring
+/// guard boolean-ops into body `case` expressions would change observable
+/// behaviour (silent guard-failure becomes a raised exception). v0.1 has no
 /// consumer for a "walk guards too" variant; one earns its place if a
 /// pass surfaces the need.
 pub fn walk_module_bodies_no_guards(
@@ -487,14 +490,12 @@ fn walk_qualifier(
             qualifiers: walk_qualifiers(qualifiers, f)?,
             anno,
         }),
-        // Filter: walk the sub-expression. Note: DesugarBooleanOps skips
-        // andalso/orelse inside Filter qualifiers for correctness (guard-test
-        // context; desugaring would change silent failure to raised exception).
-        // The walk itself still recurses into the filter expression; the
-        // skip is handled in the closure supplied by DesugarBooleanOps, not here.
-        Qualifier::Filter { expr, anno } => Ok(Qualifier::Filter {
-            expr: Box::new(walk_expr_bottom_up(*expr, f)?),
-            anno,
-        }),
+        // Filter: the filter expression is a guard-test context -- desugaring
+        // boolean ops here would turn a silent guard failure (element excluded
+        // from the comprehension) into a raised case_clause exception, changing
+        // observable semantics. Consistent with how clause guard sequences are
+        // handled, the filter expression is left intact and the closure is not
+        // applied. Per OTP sys_coverage.erl:122-187.
+        Qualifier::Filter { expr, anno } => Ok(Qualifier::Filter { expr, anno }),
     }
 }
