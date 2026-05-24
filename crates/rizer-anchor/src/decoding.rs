@@ -706,6 +706,68 @@ mod tests {
         }
     }
 
+    /// Cross-decoder sweep: a `{badrpc, undef}` reply MUST surface as
+    /// `AnchorError::BadRpc { call, .. }` from every reply decoder, with the
+    /// `call` label naming the companion function. This catches the
+    /// regression where a future decoder is added (or an existing one
+    /// refactored) without the `check_badrpc(&reply, "...")` guard at the
+    /// top of the body, leaving a remote `undef` / `nodedown` / crash to
+    /// fall through to `UnexpectedReply` and lose the typed source.
+    ///
+    /// The eight decoder shapes have slightly different signatures
+    /// (extra `_supported_range` on `decode_otp_release`, `elapsed` on
+    /// `decode_cleanup_anchor`); we drive each by name rather than via a
+    /// generic helper so a signature change is a compile-time prompt to
+    /// update this test.
+    #[test]
+    fn every_reply_decoder_surfaces_badrpc() {
+        fn assert_badrpc<T>(result: Result<T, AnchorError<std::io::Error>>, expected_call: &str)
+        where
+            T: std::fmt::Debug,
+        {
+            match result {
+                Err(AnchorError::BadRpc { call, reason }) => {
+                    assert_eq!(call, expected_call);
+                    assert!(
+                        matches!(&*reason, Term::Atom(a) if a.as_str() == "undef"),
+                        "expected reason atom `undef`, got {reason:?}"
+                    );
+                }
+                other => panic!("expected BadRpc {{ call: {expected_call} }}, got {other:?}"),
+            }
+        }
+        fn badrpc_reply() -> Term {
+            Term::Tuple(vec![atom_term("badrpc"), atom_term("undef")])
+        }
+
+        assert_badrpc(decode_version(badrpc_reply()), "rizer_companion:version");
+        assert_badrpc(
+            decode_otp_release(badrpc_reply(), (26, 28)),
+            "erlang:system_info(otp_release)",
+        );
+        assert_badrpc(decode_load_binary(badrpc_reply()), "code:load_binary");
+        assert_badrpc(
+            decode_install_anchor(badrpc_reply()),
+            "rizer_companion:install_anchor",
+        );
+        assert_badrpc(
+            decode_update_anchor(badrpc_reply()),
+            "rizer_companion:update_anchor",
+        );
+        assert_badrpc(
+            decode_ping_anchor(badrpc_reply()),
+            "rizer_companion:ping_anchor",
+        );
+        assert_badrpc(
+            decode_cleanup_anchor(badrpc_reply(), Duration::from_millis(0)),
+            "rizer_companion:cleanup_anchor",
+        );
+        assert_badrpc(
+            decode_dismiss_anchor(badrpc_reply()),
+            "rizer_companion:dismiss_anchor",
+        );
+    }
+
     // --- dismiss_anchor ---
 
     #[test]
