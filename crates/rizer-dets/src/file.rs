@@ -89,7 +89,10 @@ impl<'a> DetsFile<'a> {
 }
 
 /// Parse a DETS v9 file. Strict variant: rejects files with
-/// `closed_properly = NotProperlyClosed` and trailer mismatches.
+/// `closed_properly = NotProperlyClosed`, trailer mismatches, and
+/// header MD5 digest mismatches (for v9(c)/v9(d) files where the
+/// stored MD5 is non-zero). Matches OTP's `dets:open_file/2` ->
+/// `dets_v9.erl::check_file_header/2` lines 532-534 behaviour.
 /// Consumers wanting to inspect a possibly-corrupt file call
 /// [`parse_permissive`].
 pub fn parse(bytes: &[u8]) -> Result<DetsFile<'_>, DetsError> {
@@ -97,9 +100,11 @@ pub fn parse(bytes: &[u8]) -> Result<DetsFile<'_>, DetsError> {
 }
 
 /// Permissive variant of [`parse`]. Accepts files with
-/// `NotProperlyClosed` and trailer mismatches; the caller
-/// inspects `header().closed_properly` to discover the
-/// condition.
+/// `NotProperlyClosed`, trailer mismatches, and MD5 digest
+/// mismatches; the caller inspects `header().closed_properly` to
+/// discover the unclosed condition, and may call
+/// `verify_header_md5()` explicitly if it needs to distinguish
+/// corruption from a v9(a)/v9(b) file.
 pub fn parse_permissive(bytes: &[u8]) -> Result<DetsFile<'_>, DetsError> {
     parse_inner(bytes, /* permissive = */ true)
 }
@@ -123,5 +128,16 @@ fn parse_inner(bytes: &[u8], permissive: bool) -> Result<DetsFile<'_>, DetsError
         }
     }
 
-    Ok(DetsFile { bytes, header })
+    let file = DetsFile { bytes, header };
+
+    // OTP's dets:open_file/2 mandatorily validates the header MD5 digest
+    // when has_md5 = true (stored MD5 is non-zero). Per dets_v9.erl
+    // check_file_header/2 lines 532-534, mismatches surface as
+    // {error, not_a_dets_file}. Strict parse matches this behaviour;
+    // permissive parse skips the check so callers can inspect corrupt files.
+    if !permissive {
+        file.verify_header_md5()?;
+    }
+
+    Ok(file)
 }

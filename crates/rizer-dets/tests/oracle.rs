@@ -7,11 +7,10 @@
 //! `dets_oracle.toml`. This test parses the same fixtures via
 //! `rizer_dets::parse`, encodes each decoded object via
 //! `rizer_etf::encode_with_prefix`, and asserts the sorted hex
-//! sequences match the oracle byte-for-byte. Header metadata
-//! (table_type, keypos, no_objects, no_keys) is asserted against
-//! the oracle on every fixture.
+//! sequences match the oracle byte-for-byte. All 17 documented
+//! header fields are asserted against the oracle on every fixture.
 
-use rizer_dets::{TableType, parse};
+use rizer_dets::{ClosedStatus, HashMethod, TableType, parse};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fs;
@@ -29,6 +28,19 @@ struct OracleEntry {
     keypos: u32,
     no_objects: u32,
     no_keys: u32,
+    freelist_pos: u32,
+    cookie: u32,
+    closed_properly: u32,
+    version: u32,
+    m: u32,
+    next: u32,
+    min_no_slots: u32,
+    max_no_slots: u32,
+    hash_method: u32,
+    n: u32,
+    buddy_counters: String,
+    md5: String,
+    fl_base: u32,
     objects_hex: Vec<String>,
 }
 
@@ -47,6 +59,13 @@ fn type_to_str(t: TableType) -> &'static str {
         TableType::Set => "set",
         TableType::Bag => "bag",
         TableType::DuplicateBag => "duplicate_bag",
+    }
+}
+
+fn hash_method_to_code(h: HashMethod) -> u32 {
+    match h {
+        HashMethod::Phash => 0,
+        HashMethod::Phash2 => 1,
     }
 }
 
@@ -83,6 +102,7 @@ fn oracle_matches_every_fixture() {
         let dets = parse(&bytes).unwrap_or_else(|e| panic!("parsing {}: {e}", entry.fixture));
 
         let header = dets.header();
+        // --- All 17 documented header fields ---
         assert_eq!(
             type_to_str(header.table_type),
             entry.table_type,
@@ -102,6 +122,72 @@ fn oracle_matches_every_fixture() {
         assert_eq!(
             header.no_keys, entry.no_keys,
             "{}: no_keys mismatch",
+            entry.fixture
+        );
+        assert_eq!(
+            header.freelist_pos, entry.freelist_pos,
+            "{}: freelist_pos mismatch",
+            entry.fixture
+        );
+        assert_eq!(
+            header.cookie, entry.cookie,
+            "{}: cookie mismatch",
+            entry.fixture
+        );
+        let closed_code = match header.closed_properly {
+            ClosedStatus::ClosedProperly => 1u32,
+            ClosedStatus::NotProperlyClosed => 0u32,
+        };
+        assert_eq!(
+            closed_code, entry.closed_properly,
+            "{}: closed_properly mismatch",
+            entry.fixture
+        );
+        assert_eq!(
+            header.version, entry.version,
+            "{}: version mismatch",
+            entry.fixture
+        );
+        assert_eq!(header.m, entry.m, "{}: m mismatch", entry.fixture);
+        assert_eq!(header.next, entry.next, "{}: next mismatch", entry.fixture);
+        assert_eq!(
+            header.min_no_slots, entry.min_no_slots,
+            "{}: min_no_slots mismatch",
+            entry.fixture
+        );
+        assert_eq!(
+            header.max_no_slots, entry.max_no_slots,
+            "{}: max_no_slots mismatch",
+            entry.fixture
+        );
+        assert_eq!(
+            hash_method_to_code(header.hash_method),
+            entry.hash_method,
+            "{}: hash_method mismatch",
+            entry.fixture
+        );
+        assert_eq!(header.n, entry.n, "{}: n mismatch", entry.fixture);
+        // buddy_counters: encode each u32 as 4 big-endian bytes, then hex the whole block.
+        let buddy_bytes: Vec<u8> = header
+            .buddy_counters
+            .iter()
+            .flat_map(|v| v.to_be_bytes())
+            .collect();
+        assert_eq!(
+            hex(&buddy_bytes),
+            entry.buddy_counters,
+            "{}: buddy_counters mismatch",
+            entry.fixture
+        );
+        assert_eq!(
+            hex(&header.md5),
+            entry.md5,
+            "{}: md5 mismatch",
+            entry.fixture
+        );
+        assert_eq!(
+            header.fl_base, entry.fl_base,
+            "{}: fl_base mismatch",
             entry.fixture
         );
 

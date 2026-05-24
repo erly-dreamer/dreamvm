@@ -239,3 +239,45 @@ fn verify_header_md5_detects_corruption() {
         other => panic!("expected Md5Mismatch, got {other:?}"),
     }
 }
+
+// --- parse() mandatory MD5 validation tests (Fix F-0001) --------------------
+
+/// Strict parse must reject a v9(c) file whose MD5 digest region has been
+/// corrupted (OTP dets_v9.erl::check_file_header/2 lines 532-534). Flipping
+/// one byte in the digested span [12..168] leaves the stored MD5 intact but
+/// makes the recomputed digest disagree.
+#[test]
+fn strict_parse_rejects_md5_mismatch() {
+    let mut bytes = fs::read(fixture_path("set-typical.dets")).expect("read fixture");
+
+    // Flip a byte inside the digested span to invalidate the MD5.
+    let original = bytes[20];
+    bytes[20] = original.wrapping_add(1);
+
+    let err = parse(&bytes).unwrap_err();
+    assert!(
+        matches!(err, DetsError::Md5Mismatch { .. }),
+        "expected Md5Mismatch from strict parse; got: {err:?}"
+    );
+}
+
+/// Permissive parse must accept the same MD5-corrupted file that strict parse
+/// rejects. The caller can then call verify_header_md5() explicitly if needed.
+#[test]
+fn permissive_parse_accepts_md5_mismatch() {
+    let mut bytes = fs::read(fixture_path("set-typical.dets")).expect("read fixture");
+
+    // Same corruption as strict_parse_rejects_md5_mismatch.
+    let original = bytes[20];
+    bytes[20] = original.wrapping_add(1);
+
+    // permissive parse must succeed despite the corrupt digest.
+    let dets = parse_permissive(&bytes).expect("permissive parse must accept MD5-corrupted file");
+
+    // Confirm the underlying digest really is invalid so we know the test
+    // exercises the right path.
+    assert!(
+        matches!(dets.verify_header_md5(), Err(DetsError::Md5Mismatch { .. })),
+        "verify_header_md5 must report mismatch after permissive parse"
+    );
+}

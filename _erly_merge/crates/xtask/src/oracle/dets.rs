@@ -109,6 +109,32 @@ struct DetsOracleEntry {
     keypos: u32,
     no_objects: u32,
     no_keys: u32,
+    /// On-disk position of the free-lists section.
+    freelist_pos: u32,
+    /// Magic cookie (0x00abcdef for a valid v9 file).
+    cookie: u32,
+    /// closed_properly flag (1 = closed cleanly, 0 = not).
+    closed_properly: u32,
+    /// File-format version (always 9).
+    version: u32,
+    /// Current hash-table size (slot count).
+    m: u32,
+    /// Linear-hashing growth boundary.
+    next: u32,
+    /// Configured slot floor.
+    min_no_slots: u32,
+    /// Configured slot ceiling.
+    max_no_slots: u32,
+    /// Hash function code (0 = phash, 1 = phash2).
+    hash_method: u32,
+    /// Linear-hashing split counter.
+    n: u32,
+    /// 28-entry buddy-system size counters as hex (112 bytes = 224 hex chars).
+    buddy_counters: String,
+    /// MD5 digest of the digested header span; hex-encoded (16 bytes = 32 hex chars).
+    md5: String,
+    /// Buddy-system base offset.
+    fl_base: u32,
     /// term_to_binary(Object) for each active object, hex-encoded,
     /// sorted lexicographically.
     objects_hex: Vec<String>,
@@ -184,15 +210,28 @@ pub fn gen_dets_oracle() -> Result<(), String> {
          #\n\
          # Schema:\n\
          #   [[entry]]\n\
-         #   fixture     -- fixture filename\n\
-         #   table_type  -- \"set\" / \"bag\" / \"duplicate_bag\"\n\
-         #   keypos      -- 1-indexed key position within stored tuples\n\
-         #   no_objects  -- header.size value\n\
-         #   no_keys     -- header.no_keys value\n\
-         #   objects_hex -- term_to_binary(Object) per object, hex-encoded,\n\
-         #                  sorted lexicographically. Rust encodes its own\n\
-         #                  decoded objects via rizer_etf::encode_with_prefix\n\
-         #                  and asserts the sorted hex sequences match.\n",
+         #   fixture         -- fixture filename\n\
+         #   table_type      -- \"set\" / \"bag\" / \"duplicate_bag\"\n\
+         #   keypos          -- 1-indexed key position within stored tuples\n\
+         #   no_objects      -- header no_objects value\n\
+         #   no_keys         -- header no_keys value\n\
+         #   freelist_pos    -- on-disk offset of the free-lists section\n\
+         #   cookie          -- magic cookie (0x00abcdef = 11259375 for valid v9)\n\
+         #   closed_properly -- 1 = closed cleanly, 0 = not properly closed\n\
+         #   version         -- file-format version (always 9)\n\
+         #   m               -- current hash-table size (slot count)\n\
+         #   next            -- linear-hashing growth boundary\n\
+         #   min_no_slots    -- configured slot floor\n\
+         #   max_no_slots    -- configured slot ceiling\n\
+         #   hash_method     -- hash function code (0 = phash, 1 = phash2)\n\
+         #   n               -- linear-hashing split counter\n\
+         #   buddy_counters  -- 28 x u32 buddy-system counters, hex-encoded (224 hex chars)\n\
+         #   md5             -- header MD5 digest, hex-encoded (32 hex chars; zero = v9(a)/v9(b))\n\
+         #   fl_base         -- buddy-system base offset (0 = use default 1336)\n\
+         #   objects_hex     -- term_to_binary(Object) per object, hex-encoded,\n\
+         #                      sorted lexicographically. Rust encodes its own\n\
+         #                      decoded objects via rizer_etf::encode_with_prefix\n\
+         #                      and asserts the sorted hex sequences match.\n",
     );
 
     let count = entries.len();
@@ -205,13 +244,16 @@ pub fn gen_dets_oracle() -> Result<(), String> {
     Ok(())
 }
 
-/// Parse one tab-separated oracle line:
-///   fixture\ttype\tkeypos\tno_objects\tno_keys\thex1,hex2,...
+/// Parse one tab-separated oracle line (19 fields):
+///   fixture\ttype\tkeypos\tno_objects\tno_keys\t
+///   freelist_pos\tcookie\tclosed_properly\tversion\t
+///   m\tnext\tmin_no_slots\tmax_no_slots\thash_method\t
+///   n\tbuddy_counters_hex\tmd5_hex\tfl_base\thex1,hex2,...
 fn parse_dets_oracle_line(fixture_path: &Path, line: &str) -> Result<DetsOracleEntry, String> {
     let parts: Vec<&str> = line.split('\t').collect();
-    if parts.len() < 6 {
+    if parts.len() < 19 {
         return Err(format!(
-            "probe output for {} has {} fields, expected >=6: {line:?}",
+            "probe output for {} has {} fields, expected >=19: {line:?}",
             fixture_path.display(),
             parts.len()
         ));
@@ -240,11 +282,46 @@ fn parse_dets_oracle_line(fixture_path: &Path, line: &str) -> Result<DetsOracleE
     let no_keys: u32 = parts[4]
         .parse()
         .map_err(|e| format!("no_keys parse error for {fixture}: {e}"))?;
+    let freelist_pos: u32 = parts[5]
+        .parse()
+        .map_err(|e| format!("freelist_pos parse error for {fixture}: {e}"))?;
+    let cookie: u32 = parts[6]
+        .parse()
+        .map_err(|e| format!("cookie parse error for {fixture}: {e}"))?;
+    let closed_properly: u32 = parts[7]
+        .parse()
+        .map_err(|e| format!("closed_properly parse error for {fixture}: {e}"))?;
+    let version: u32 = parts[8]
+        .parse()
+        .map_err(|e| format!("version parse error for {fixture}: {e}"))?;
+    let m: u32 = parts[9]
+        .parse()
+        .map_err(|e| format!("m parse error for {fixture}: {e}"))?;
+    let next: u32 = parts[10]
+        .parse()
+        .map_err(|e| format!("next parse error for {fixture}: {e}"))?;
+    let min_no_slots: u32 = parts[11]
+        .parse()
+        .map_err(|e| format!("min_no_slots parse error for {fixture}: {e}"))?;
+    let max_no_slots: u32 = parts[12]
+        .parse()
+        .map_err(|e| format!("max_no_slots parse error for {fixture}: {e}"))?;
+    let hash_method: u32 = parts[13]
+        .parse()
+        .map_err(|e| format!("hash_method parse error for {fixture}: {e}"))?;
+    let n: u32 = parts[14]
+        .parse()
+        .map_err(|e| format!("n parse error for {fixture}: {e}"))?;
+    let buddy_counters = parts[15].to_string();
+    let md5 = parts[16].to_string();
+    let fl_base: u32 = parts[17]
+        .parse()
+        .map_err(|e| format!("fl_base parse error for {fixture}: {e}"))?;
 
-    let mut objects_hex: Vec<String> = if parts[5].is_empty() {
+    let mut objects_hex: Vec<String> = if parts[18].is_empty() {
         vec![]
     } else {
-        parts[5].split(',').map(|s| s.trim().to_string()).collect()
+        parts[18].split(',').map(|s| s.trim().to_string()).collect()
     };
     // Probe emits sorted; re-sort defensively so a future probe-side
     // ordering change does not silently break the test.
@@ -256,6 +333,19 @@ fn parse_dets_oracle_line(fixture_path: &Path, line: &str) -> Result<DetsOracleE
         keypos,
         no_objects,
         no_keys,
+        freelist_pos,
+        cookie,
+        closed_properly,
+        version,
+        m,
+        next,
+        min_no_slots,
+        max_no_slots,
+        hash_method,
+        n,
+        buddy_counters,
+        md5,
+        fl_base,
         objects_hex,
     })
 }
