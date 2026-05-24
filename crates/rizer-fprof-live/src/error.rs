@@ -25,6 +25,20 @@ pub enum FprofLiveError {
     #[error("control-plane adapter failed: {0}")]
     Adapter(#[source] Box<dyn StdError + Send + Sync>),
 
+    /// The remote `rpc:call/4` returned a `{badrpc, Reason}` envelope
+    /// indicating a remote-side failure (system_limit on spawn, code_server
+    /// crash, node going down mid-call, etc.). Per OTP's
+    /// `~/github/erlang/otp/lib/kernel/src/rpc.erl::rpcify_exception/1`
+    /// lines 540-563.
+    #[error("remote call returned {{badrpc, _}}: {call}: {reason:?}")]
+    BadRpc {
+        /// The call site name (e.g. "fprof:trace/1 start").
+        call: &'static str,
+        /// The badrpc reason term. Boxed so this variant stays the same
+        /// size as the others.
+        reason: Box<Term>,
+    },
+
     /// RPC reply was an unexpected shape.
     ///
     /// Fired when a call expected to return `ok` (or `{ok, _}` for
@@ -127,6 +141,17 @@ mod tests {
 
     fn known_atom(s: &str) -> Atom {
         Atom::from_utf8(s.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn bad_rpc_displays_call_name_and_badrpc() {
+        let err = FprofLiveError::BadRpc {
+            call: "fprof:trace/1 start",
+            reason: Box::new(Term::Atom(known_atom("nodedown"))),
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("fprof:trace/1 start"), "{msg}");
+        assert!(msg.contains("badrpc"), "{msg}");
     }
 
     #[test]

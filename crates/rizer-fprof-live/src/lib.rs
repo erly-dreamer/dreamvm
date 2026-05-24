@@ -84,7 +84,8 @@ pub use rizer_erldist_blocking::ConnectOptions;
 #[doc(hidden)]
 pub mod _internals {
     pub use crate::client::{
-        DEFAULT_RPC_TIMEOUT, DEFAULT_TRACE_FILE, duration_to_ms, sample_sleep_timeout,
+        DEFAULT_RPC_TIMEOUT, DEFAULT_TRACE_FILE, bootstrap_default_gleader, duration_to_ms,
+        sample_sleep_timeout,
     };
     pub use crate::procs::FprofProcs;
     pub use crate::wire::{

@@ -6,7 +6,7 @@ use rizer_erldist::HandshakeIdentity;
 use rizer_erldist::PeerInfo;
 use rizer_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use rizer_etf::Term;
-use rizer_rpc::Rpc;
+use rizer_rpc::{Rpc, is_badrpc};
 use rizer_rpc_live::LiveClient;
 use rizer_symbols::{Atom, NodeName};
 
@@ -177,6 +177,12 @@ impl<A: Adapter> FprofLive<A> {
             label: "erlang:node/0",
         };
         let reply = self.0.run_rpc(env)?;
+        if let Some(reason) = is_badrpc(&reply) {
+            return Err(FprofLiveError::BadRpc {
+                call: "erlang:node/0",
+                reason: Box::new(reason.clone()),
+            });
+        }
         match reply {
             Term::Atom(a) => Ok(a),
             other => Err(FprofLiveError::UnexpectedReply {
@@ -367,8 +373,16 @@ impl<A: Adapter> FprofLive<A> {
 /// Expect an `ok` atom reply from a BIF call.
 ///
 /// fprof's `trace/1` and `profile/0,1` return `ok` on success.
+/// `{badrpc, Reason}` is surfaced as `BadRpc` before any other pattern
+/// match so remote crashes are not conflated with legitimate reply shapes.
 /// Any other term is `UnexpectedReply`.
 fn expect_ok(reply: Term, call: &'static str) -> Result<(), FprofLiveError> {
+    if let Some(reason) = is_badrpc(&reply) {
+        return Err(FprofLiveError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
     match &reply {
         Term::Atom(a) if a.as_str() == "ok" => Ok(()),
         _ => Err(FprofLiveError::UnexpectedReply {
@@ -388,7 +402,10 @@ fn expect_ok(reply: Term, call: &'static str) -> Result<(), FprofLiveError> {
 /// Called once during `FprofLive::connect`: fprof's profile/analyse produce
 /// IO that must reach the peer-side `user` server, so the default group leader
 /// is bootstrapped here before any profiling RPC is issued.
-fn bootstrap_default_gleader<A: Adapter>(
+///
+/// Exposed as `pub` so that integration tests in `_internals` can exercise the
+/// `{badrpc, Reason}` path without going through the full `connect` handshake.
+pub fn bootstrap_default_gleader<A: Adapter>(
     inner: &mut LiveClient<A, FprofLiveError>,
 ) -> Result<(), FprofLiveError> {
     const WHEREIS_LABEL: &str = "erlang:whereis(user)";
@@ -401,6 +418,12 @@ fn bootstrap_default_gleader<A: Adapter>(
         },
         label: WHEREIS_LABEL,
     })?;
+    if let Some(reason) = is_badrpc(&reply) {
+        return Err(FprofLiveError::BadRpc {
+            call: WHEREIS_LABEL,
+            reason: Box::new(reason.clone()),
+        });
+    }
     match reply {
         Term::Pid(p) => inner.set_default_gleader(Some(p)),
         Term::Atom(a) if a.as_str() == "undefined" => {}
