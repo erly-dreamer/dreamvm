@@ -130,7 +130,7 @@ where
         let cfg = config.clone();
 
         // First pass: fan_out to all currently-Up peers.
-        let initial: FanOutResult<(Rpc, PeerCoverState), String> =
+        let initial: FanOutResult<(Rpc, PeerCoverState), CoverLiveError> =
             pool.fan_out(|_node, adapter| {
                 let mut rpc = Rpc::new(local.clone(), false);
                 let mut cs = PeerCoverState {
@@ -140,9 +140,7 @@ where
                     mode: cfg.mode,
                     form_patch_states: Vec::new(),
                 };
-                begin_peer(&mut rpc, adapter, &mut cs, &cfg, timeout)
-                    .map(|()| (rpc, cs))
-                    .map_err(|e| e.to_string())
+                begin_peer(&mut rpc, adapter, &mut cs, &cfg, timeout).map(|()| (rpc, cs))
             });
 
         let mut rpcs: HashMap<NodeName, Rpc> = HashMap::new();
@@ -225,13 +223,17 @@ where
         self.warm_pool(Duration::from_secs(3));
         let rpcs = &mut self.rpcs;
         let cover = &mut self.cover_state;
-        let fan: FanOutResult<CoverageSnapshot, String> = self.pool.fan_out(|node, adapter| {
-            if let (Some(rpc), Some(cs)) = (rpcs.get_mut(node), cover.get(node)) {
-                peer_snapshot(rpc, adapter, cs, timeout).map_err(|e| e.to_string())
-            } else {
-                Err(format!("no cover state for peer {node}"))
-            }
-        });
+        let fan: FanOutResult<CoverageSnapshot, CoverLiveError> =
+            self.pool.fan_out(|node, adapter| {
+                if let (Some(rpc), Some(cs)) = (rpcs.get_mut(node), cover.get(node)) {
+                    peer_snapshot(rpc, adapter, cs, timeout)
+                } else {
+                    Err(CoverLiveError::UnexpectedReply {
+                        context: "survey: no cover state for peer",
+                        term: TermDescription::OtherShape,
+                    })
+                }
+            });
         fan_to_fleet(fan)
     }
 
@@ -240,15 +242,19 @@ where
         self.warm_pool(Duration::from_secs(3));
         let rpcs = &mut self.rpcs;
         let cover = &mut self.cover_state;
-        let fan: FanOutResult<CoverageSnapshot, String> = self.pool.fan_out(|node, adapter| {
-            if let (Some(rpc), Some(cs)) = (rpcs.get_mut(node), cover.get(node)) {
-                let snap = peer_snapshot(rpc, adapter, cs, timeout).map_err(|e| e.to_string())?;
-                peer_reset(rpc, adapter, cs, timeout).map_err(|e| e.to_string())?;
-                Ok(snap)
-            } else {
-                Err(format!("no cover state for peer {node}"))
-            }
-        });
+        let fan: FanOutResult<CoverageSnapshot, CoverLiveError> =
+            self.pool.fan_out(|node, adapter| {
+                if let (Some(rpc), Some(cs)) = (rpcs.get_mut(node), cover.get(node)) {
+                    let snap = peer_snapshot(rpc, adapter, cs, timeout)?;
+                    peer_reset(rpc, adapter, cs, timeout)?;
+                    Ok(snap)
+                } else {
+                    Err(CoverLiveError::UnexpectedReply {
+                        context: "survey_and_reset: no cover state for peer",
+                        term: TermDescription::OtherShape,
+                    })
+                }
+            });
         fan_to_fleet(fan)
     }
 
@@ -257,23 +263,27 @@ where
         self.warm_pool(Duration::from_secs(3));
         let rpcs = &mut self.rpcs;
         let cover = &mut self.cover_state;
-        let fan: FanOutResult<CoverageSnapshot, String> = self.pool.fan_out(|node, adapter| {
-            if let (Some(rpc), Some(cs)) = (rpcs.get_mut(node), cover.get(node)) {
-                let snap = peer_snapshot(rpc, adapter, cs, timeout).map_err(|e| e.to_string())?;
-                // Form-patch: uncover modules (best-effort; first error returned).
-                if cs.resolved_path == CoverPath::FormPatch && !cs.form_patch_states.is_empty() {
-                    fp_uncover_all(rpc, adapter, &cs.form_patch_states, timeout)
-                        .map_err(|e| e.to_string())?;
+        let fan: FanOutResult<CoverageSnapshot, CoverLiveError> =
+            self.pool.fan_out(|node, adapter| {
+                if let (Some(rpc), Some(cs)) = (rpcs.get_mut(node), cover.get(node)) {
+                    let snap = peer_snapshot(rpc, adapter, cs, timeout)?;
+                    // Form-patch: uncover modules (best-effort; first error returned).
+                    if cs.resolved_path == CoverPath::FormPatch && !cs.form_patch_states.is_empty()
+                    {
+                        fp_uncover_all(rpc, adapter, &cs.form_patch_states, timeout)?;
+                    }
+                    if let Some((ref pid, action_count)) = cs.anchor_pid {
+                        // Best-effort anchor cleanup; ignore errors.
+                        let _ = cleanup_anchor(rpc, adapter, pid, action_count, timeout);
+                    }
+                    Ok(snap)
+                } else {
+                    Err(CoverLiveError::UnexpectedReply {
+                        context: "end: no cover state for peer",
+                        term: TermDescription::OtherShape,
+                    })
                 }
-                if let Some((ref pid, action_count)) = cs.anchor_pid {
-                    // Best-effort anchor cleanup; ignore errors.
-                    let _ = cleanup_anchor(rpc, adapter, pid, action_count, timeout);
-                }
-                Ok(snap)
-            } else {
-                Err(format!("no cover state for peer {node}"))
-            }
-        });
+            });
         fan_to_fleet(fan)
     }
 }
@@ -618,13 +628,13 @@ fn parse_loaded_atoms(reply: Term) -> Result<Vec<Atom>, CoverLiveError> {
 // FanOutResult -> FleetResult
 // ---------------------------------------------------------------------------
 
-fn fan_to_fleet<T>(fan: FanOutResult<T, String>) -> FleetResult<T> {
+fn fan_to_fleet<T>(fan: FanOutResult<T, CoverLiveError>) -> FleetResult<T> {
     FleetResult {
         successes: fan.successes,
         failures: fan
             .failures
             .into_iter()
-            .map(|(n, e)| (n, FleetError::Cluster(e)))
+            .map(|(n, e)| (n, FleetError::Adapter(Box::new(e))))
             .collect(),
         skipped: fan.skipped.into_iter().map(|(n, _)| n).collect(),
     }

@@ -119,9 +119,12 @@ impl<T> FleetResult<T> {
 }
 
 pub enum FleetError {
-    Cluster(String),
-    Adapter(String),
+    Cluster(rizer_cluster::ClusterError),
+    BadReply { reason: rizer_cluster::ReplyParseError },
+    BadRpc(rizer_etf::Term),
+    Adapter(Box<dyn std::error::Error + Send + Sync + 'static>),
     Timeout,
+    NodeDown,
     NoPeers,
 }
 
@@ -201,13 +204,16 @@ adds the multi-peer dispatch, the per-target outcome bucket,
 and the timeout enforcement around each call.
 
 A peer that returns `Err(SessionError::Adapter(_))` records in
-`failures` with `FleetError::Adapter`; a `Cluster` /
-`BadReply` / `BadRpc` records as `FleetError::Cluster`; a
-`Timeout` records as `FleetError::Timeout`; a `NodeDown`
-records as `FleetError::Cluster` (the peer is alive enough to
-be in `Up` state but the RPC saw the disconnect mid-call, so
-the per-peer adapter drives toward `Failed` on the next pool
-`tick`).
+`failures` with `FleetError::Adapter` (boxed, source chain
+preserved); `SessionError::Cluster` records as
+`FleetError::Cluster`; `SessionError::BadReply` records as
+`FleetError::BadReply`; `SessionError::BadRpc` records as
+`FleetError::BadRpc` (carrying the `Reason` term verbatim);
+`Timeout` records as `FleetError::Timeout`; `NodeDown` records
+as `FleetError::NodeDown`. Every typed source is preserved so
+consumers can distinguish retryable failures (`Timeout`,
+`NodeDown`) from fatal ones (`BadRpc`, `BadReply`, `Cluster`)
+without string-matching.
 
 `FleetError::NoPeers` is reserved for the pool having zero
 peers in `Up` state at the start of the survey, distinguishing
@@ -427,11 +433,15 @@ crate does.
   other peers' calls land in `successes`; the survey
   completes.
 - `FleetError` variants discriminate correctly: `Timeout`
-  fires when a per-peer call exceeds the budget; `Adapter`
-  wraps the adapter's error; `Cluster` wraps every
-  cluster-side `SessionError` shape (including `NodeDown` and
-  `BadRpc`); `NoPeers` fires when the pool has zero `Up`
-  peers at survey start.
+  fires when a per-peer call exceeds the budget; `NodeDown`
+  fires when the RPC state machine detects a disconnect mid-
+  call; `Adapter` wraps the transport error (boxed, source
+  chain intact); `Cluster` wraps encode-side errors;
+  `BadReply` wraps reply-parse failures; `BadRpc` carries the
+  OTP `{badrpc, Reason}` term verbatim; `NoPeers` fires when
+  the pool has zero `Up` peers at survey start. Each source is
+  typed so consumers can pattern-match retryable vs fatal
+  without string-matching.
 - `FleetResult::is_complete`, `success_count`, `failure_count`
   agree on bookkeeping (`successes.len() + failures.len() +
   skipped.len()` equals the pool's known-peer count).

@@ -6,6 +6,8 @@
 //! - `FleetResult` bookkeeping invariants (`is_complete`, `success_count`,
 //!   `failure_count`).
 //! - `FleetError` variant construction and `Display`.
+//! - `FleetError` typed discrimination: consumers can distinguish retryable
+//!   from fatal failures without string-matching.
 //! - `HealthFingerprint` shape construction.
 //! - `PartitionView` consensus-set and disagreement computation against
 //!   hand-constructed `views_by_node` maps.
@@ -13,8 +15,10 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
+use rizer_cluster::{ClusterError, ReplyParseError, TermDescription};
 use rizer_cluster_fanout::{FleetError, FleetResult, HealthFingerprint, PartitionView};
-use rizer_symbols::NodeName;
+use rizer_etf::Term;
+use rizer_symbols::{Atom, NodeName};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -84,9 +88,14 @@ fn fleet_result_empty_is_complete() {
 
 #[test]
 fn fleet_result_mixed_buckets() {
+    use std::io;
+
+    let io_err: Box<dyn std::error::Error + Send + Sync + 'static> =
+        Box::new(io::Error::new(io::ErrorKind::ConnectionReset, "io error"));
+
     let r: FleetResult<u32> = make_fleet_result(
         vec![("n1@127.0.0.1", 42)],
-        vec![("n2@127.0.0.1", FleetError::Adapter("io error".to_owned()))],
+        vec![("n2@127.0.0.1", FleetError::Adapter(io_err))],
         vec!["n3@127.0.0.1"],
     );
     // Total peer count = 1 + 1 + 1 = 3
@@ -100,15 +109,45 @@ fn fleet_result_mixed_buckets() {
 
 #[test]
 fn fleet_error_cluster_display() {
-    let e = FleetError::Cluster("bad reply shape".to_owned());
+    let e = FleetError::Cluster(ClusterError::InvalidArgument {
+        reason: "bad argument",
+    });
     let s = e.to_string();
-    assert!(s.contains("cluster error"), "got: {s}");
-    assert!(s.contains("bad reply shape"), "got: {s}");
+    assert!(s.contains("cluster request error"), "got: {s}");
+    assert!(s.contains("bad argument"), "got: {s}");
+}
+
+#[test]
+fn fleet_error_bad_reply_display() {
+    let e = FleetError::BadReply {
+        reason: ReplyParseError::UnexpectedShape {
+            context: "system_info(process_count)",
+            got: TermDescription::Atom("undefined".to_owned()),
+        },
+    };
+    let s = e.to_string();
+    assert!(s.contains("reply parse error"), "got: {s}");
+    assert!(s.contains("system_info"), "got: {s}");
+}
+
+#[test]
+fn fleet_error_bad_rpc_display() {
+    let atom = Atom::from_utf8(b"noconnection").expect("valid atom");
+    let e = FleetError::BadRpc(Term::Atom(atom));
+    let s = e.to_string();
+    assert!(s.contains("badrpc"), "got: {s}");
+    assert!(s.contains("noconnection"), "got: {s}");
 }
 
 #[test]
 fn fleet_error_adapter_display() {
-    let e = FleetError::Adapter("connection reset".to_owned());
+    use std::io;
+
+    let io_err: Box<dyn std::error::Error + Send + Sync + 'static> = Box::new(io::Error::new(
+        io::ErrorKind::ConnectionReset,
+        "connection reset",
+    ));
+    let e = FleetError::Adapter(io_err);
     let s = e.to_string();
     assert!(s.contains("adapter error"), "got: {s}");
     assert!(s.contains("connection reset"), "got: {s}");
@@ -122,10 +161,100 @@ fn fleet_error_timeout_display() {
 }
 
 #[test]
+fn fleet_error_node_down_display() {
+    let e = FleetError::NodeDown;
+    let s = e.to_string();
+    assert!(s.contains("node down"), "got: {s}");
+}
+
+#[test]
 fn fleet_error_no_peers_display() {
     let e = FleetError::NoPeers;
     let s = e.to_string();
     assert!(s.contains("no peers"), "got: {s}");
+}
+
+// ---------------------------------------------------------------------------
+// FleetError typed discrimination
+//
+// Demonstrates that consumers can distinguish retryable from fatal failures
+// programmatically, without string-matching on a flattened message.
+// This is the load-bearing resilience guarantee introduced by the typed
+// variants (docs/stewardship/resilience.md: errors are values, source chain
+// preserved).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn fleet_error_typed_discrimination_timeout_vs_bad_rpc() {
+    // A consumer deciding whether to retry a failed peer can distinguish
+    // a transient timeout from a definitive {badrpc, Reason} without
+    // parsing any string.
+    let timeout_err = FleetError::Timeout;
+    let bad_rpc_err = FleetError::BadRpc(Term::Atom(
+        Atom::from_utf8(b"noconnection").expect("valid atom"),
+    ));
+
+    let is_retryable = |e: &FleetError| matches!(e, FleetError::Timeout | FleetError::NodeDown);
+    let is_fatal = |e: &FleetError| {
+        matches!(
+            e,
+            FleetError::BadRpc(_) | FleetError::BadReply { .. } | FleetError::Cluster(_)
+        )
+    };
+
+    assert!(is_retryable(&timeout_err), "Timeout should be retryable");
+    assert!(!is_fatal(&timeout_err), "Timeout should not be fatal");
+
+    assert!(
+        !is_retryable(&bad_rpc_err),
+        "BadRpc should not be retryable"
+    );
+    assert!(is_fatal(&bad_rpc_err), "BadRpc should be fatal");
+}
+
+#[test]
+fn fleet_error_typed_discrimination_cluster_vs_node_down() {
+    // ClusterError (encode failure) is a different failure kind from
+    // NodeDown (connection lost mid-call); both were collapsed into
+    // FleetError::Cluster(String) before this fix.
+    let cluster_err = FleetError::Cluster(ClusterError::InvalidArgument {
+        reason: "spawn not negotiated",
+    });
+    let node_down_err = FleetError::NodeDown;
+
+    assert!(
+        matches!(cluster_err, FleetError::Cluster(_)),
+        "encode error should be Cluster"
+    );
+    assert!(
+        matches!(node_down_err, FleetError::NodeDown),
+        "disconnect mid-call should be NodeDown, not Cluster"
+    );
+}
+
+#[test]
+fn fleet_error_typed_discrimination_bad_reply_inner() {
+    // Consumers can inspect the inner ReplyParseError to decide how to
+    // handle a malformed reply (e.g., surface context for diagnostics).
+    let e = FleetError::BadReply {
+        reason: ReplyParseError::UnexpectedShape {
+            context: "system_info(process_count)",
+            got: TermDescription::Nil,
+        },
+    };
+
+    match &e {
+        FleetError::BadReply {
+            reason:
+                ReplyParseError::UnexpectedShape {
+                    context,
+                    got: TermDescription::Nil,
+                },
+        } => {
+            assert_eq!(*context, "system_info(process_count)");
+        }
+        other => panic!("expected BadReply(UnexpectedShape(Nil)), got: {other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------

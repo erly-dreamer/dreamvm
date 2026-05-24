@@ -165,10 +165,11 @@ fn fan_out_one_adapter_error() {
 
     let (_, err) = &result.failures[0];
     match err {
-        FleetError::Adapter(msg) => {
+        FleetError::Adapter(e) => {
+            let msg = e.to_string();
             assert!(
                 msg.contains("broken pipe"),
-                "expected 'broken pipe' in: {msg}"
+                "expected 'broken pipe' in adapter error: {msg}"
             );
         }
         other => panic!("expected FleetError::Adapter, got: {other:?}"),
@@ -176,9 +177,10 @@ fn fan_out_one_adapter_error() {
 }
 
 /// One peer succeeds, one returns SessionError::NodeDown.
-/// Verify: NodeDown maps to FleetError::Cluster.
+/// Verify: NodeDown maps to FleetError::NodeDown (its own typed variant,
+/// distinct from FleetError::Cluster which covers encode-side errors).
 #[test]
-fn fan_out_node_down_maps_to_cluster() {
+fn fan_out_node_down_maps_to_node_down() {
     let n1 = node("fanout_g@127.0.0.1");
     let n2 = node("fanout_h@127.0.0.1");
 
@@ -205,8 +207,8 @@ fn fan_out_node_down_maps_to_cluster() {
 
     let (_, err) = &result.failures[0];
     assert!(
-        matches!(err, FleetError::Cluster(_)),
-        "NodeDown should map to FleetError::Cluster, got: {err:?}"
+        matches!(err, FleetError::NodeDown),
+        "NodeDown should map to FleetError::NodeDown, got: {err:?}"
     );
 }
 
@@ -278,9 +280,10 @@ fn fan_out_empty_pool_all_empty() {
     assert!(result.is_complete());
 }
 
-/// Verify that `BadRpc` SessionError maps to FleetError::Cluster.
+/// Verify that `BadRpc` SessionError maps to FleetError::BadRpc (its own
+/// typed variant, preserving the Reason term).
 #[test]
-fn fan_out_bad_rpc_maps_to_cluster() {
+fn fan_out_bad_rpc_maps_to_bad_rpc() {
     let n1 = node("fanout_k@127.0.0.1");
 
     let mut pool = make_pool(vec![Ok(healthy_adapter())]);
@@ -300,8 +303,8 @@ fn fan_out_bad_rpc_maps_to_cluster() {
     assert_eq!(result.failure_count(), 1);
     let (_, err) = &result.failures[0];
     assert!(
-        matches!(err, FleetError::Cluster(_)),
-        "BadRpc should map to FleetError::Cluster, got: {err:?}"
+        matches!(err, FleetError::BadRpc(_)),
+        "BadRpc should map to FleetError::BadRpc, got: {err:?}"
     );
 }
 

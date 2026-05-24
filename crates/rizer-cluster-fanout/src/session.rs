@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::fmt;
 use std::time::{Duration, Instant};
 
 use rizer_cluster::{Session, SessionError};
@@ -34,7 +33,6 @@ pub struct FleetSession<'a, A: rizer_erldist::Adapter> {
 impl<'a, A> FleetSession<'a, A>
 where
     A: rizer_erldist::Adapter,
-    A::Error: fmt::Display,
 {
     /// Create a new `FleetSession`.
     ///

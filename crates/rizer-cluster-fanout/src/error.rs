@@ -1,22 +1,46 @@
 use std::fmt;
 
-use rizer_cluster::SessionError;
+use rizer_cluster::{ClusterError, ReplyParseError, SessionError};
+use rizer_etf::Term;
 
 /// An error that occurred while querying a single peer during a fleet
 /// operation.
 ///
 /// Returned in [`FleetResult::failures`] and from single-answer aggregation
 /// helpers (`whereis_anywhere`, `partition_view`).
-#[derive(Debug, Clone)]
+///
+/// Each variant preserves the typed source so consumers can distinguish
+/// retryable failures (`Timeout`, `NodeDown`) from fatal ones (`BadRpc`,
+/// `BadReply`) programmatically, without string-matching on a flattened
+/// message.
+#[derive(Debug)]
 pub enum FleetError {
-    /// A cluster-protocol error: failed request encoding, bad reply shape,
-    /// `{badrpc, Reason}`, or `NodeDown`. Carries a short context string.
-    Cluster(String),
+    /// An error building the cluster RPC request (encode side, invalid
+    /// argument, or spawn not negotiated).
+    Cluster(ClusterError),
+    /// A reply arrived but the parser rejected it (wrong shape, bad atom,
+    /// encoding mismatch, etc.).
+    BadReply {
+        /// The underlying reply-parse error.
+        reason: ReplyParseError,
+    },
+    /// The remote call returned `{badrpc, Reason}`.
+    ///
+    /// Carries the `Reason` term verbatim, preserving the OTP envelope.
+    BadRpc(Term),
     /// The transport adapter returned an error (I/O failure, connection
     /// reset, etc.).
-    Adapter(String),
+    ///
+    /// Boxed because the adapter error type is open (the generic `A::Error`
+    /// from `SessionError<E>` cannot be named in a non-generic `FleetError`).
+    /// The source chain is preserved; consumers can downcast to the concrete
+    /// adapter error type when needed.
+    Adapter(Box<dyn std::error::Error + Send + Sync + 'static>),
     /// The per-peer call timed out before a reply arrived.
     Timeout,
+    /// The RPC state machine detected a disconnect mid-call (`Status::Unknown`
+    /// on a pending id that should still be in flight).
+    NodeDown,
     /// The pool had zero peers in `Up` state at survey start. Distinguishes
     /// "no survey was possible" from "the survey ran and everything failed."
     NoPeers,
@@ -25,27 +49,48 @@ pub enum FleetError {
 impl fmt::Display for FleetError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Cluster(s) => write!(f, "cluster error: {s}"),
-            Self::Adapter(s) => write!(f, "adapter error: {s}"),
+            Self::Cluster(e) => write!(f, "cluster request error: {e}"),
+            Self::BadReply { reason } => write!(f, "reply parse error: {reason}"),
+            Self::BadRpc(term) => write!(f, "remote RPC error: {{badrpc, {term:?}}}"),
+            Self::Adapter(e) => write!(f, "adapter error: {e}"),
             Self::Timeout => write!(f, "timeout waiting for RPC reply"),
+            Self::NodeDown => write!(f, "node down: pending RPC id became unknown"),
             Self::NoPeers => write!(f, "no peers in Up state at survey start"),
         }
     }
 }
 
-impl std::error::Error for FleetError {}
+impl std::error::Error for FleetError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Cluster(e) => Some(e),
+            Self::BadReply { reason } => Some(reason),
+            Self::Adapter(e) => Some(e.as_ref()),
+            Self::BadRpc(_) | Self::Timeout | Self::NodeDown | Self::NoPeers => None,
+        }
+    }
+}
 
 /// Translate a per-peer [`SessionError`] into the crate-level [`FleetError`]
 /// type used in [`FleetResult::failures`] and the aggregation helpers.
-pub(crate) fn session_error_to_fleet_error<E: fmt::Display>(e: SessionError<E>) -> FleetError {
+///
+/// Every typed source is preserved:
+/// - `SessionError::Cluster(e)` -> `FleetError::Cluster(e)`
+/// - `SessionError::BadReply { reason }` -> `FleetError::BadReply { reason }`
+/// - `SessionError::BadRpc(term)` -> `FleetError::BadRpc(term)`
+/// - `SessionError::Adapter(e)` -> `FleetError::Adapter(Box::new(e))`
+/// - `SessionError::Timeout` -> `FleetError::Timeout`
+/// - `SessionError::NodeDown` -> `FleetError::NodeDown`
+pub(crate) fn session_error_to_fleet_error<E>(e: SessionError<E>) -> FleetError
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
     match e {
-        SessionError::Adapter(e) => FleetError::Adapter(e.to_string()),
+        SessionError::Cluster(c) => FleetError::Cluster(c),
+        SessionError::BadReply { reason } => FleetError::BadReply { reason },
+        SessionError::BadRpc(term) => FleetError::BadRpc(term),
+        SessionError::Adapter(e) => FleetError::Adapter(Box::new(e)),
         SessionError::Timeout => FleetError::Timeout,
-        SessionError::Cluster(c) => FleetError::Cluster(c.to_string()),
-        SessionError::BadReply { reason } => FleetError::Cluster(reason.to_string()),
-        SessionError::BadRpc(term) => FleetError::Cluster(format!("{{badrpc, {term:?}}}")),
-        SessionError::NodeDown => {
-            FleetError::Cluster("node down: pending RPC id became unknown".to_owned())
-        }
+        SessionError::NodeDown => FleetError::NodeDown,
     }
 }
