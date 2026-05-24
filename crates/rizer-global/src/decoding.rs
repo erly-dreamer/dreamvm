@@ -9,6 +9,7 @@
 //! maps to `Ok(None)`, not an error.
 
 use rizer_etf::Term;
+use rizer_rpc::is_badrpc;
 use rizer_symbols::Pid;
 
 use crate::error::GlobalError;
@@ -32,6 +33,12 @@ pub fn parse_registered_names_reply(
     term: Term,
     call: &'static str,
 ) -> Result<Vec<Term>, GlobalError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(GlobalError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
     match term {
         Term::Nil => Ok(vec![]),
         Term::List { elements, .. } => Ok(elements),
@@ -61,6 +68,12 @@ pub fn parse_whereis_name_reply(
     term: Term,
     call: &'static str,
 ) -> Result<Option<Pid>, GlobalError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(GlobalError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
     match term {
         // The registered name was found; reply is the owning pid.
         Term::Pid(p) => Ok(Some(p)),

@@ -67,8 +67,8 @@ fn registered_names_preserves_order() {
 
 #[test]
 fn registered_names_non_list_is_unexpected_reply() {
-    // {badrpc, nodedown} -- not a list at all.
-    let reply = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
+    // A non-list tuple that is NOT a badrpc envelope -> UnexpectedReply.
+    let reply = Term::Tuple(vec![atom_term("some_tag"), atom_term("value")]);
     let err = parse_registered_names_reply(reply, REGISTERED_NAMES).expect_err("should fail");
     assert!(
         matches!(err, GlobalError::UnexpectedReply { .. }),
@@ -124,7 +124,8 @@ fn whereis_name_other_atom_is_unexpected_reply() {
 
 #[test]
 fn whereis_name_tuple_is_unexpected_reply() {
-    let reply = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
+    // A non-badrpc tuple is not a valid reply shape.
+    let reply = Term::Tuple(vec![atom_term("some_tag"), atom_term("value")]);
     let err = parse_whereis_name_reply(reply, WHEREIS_NAME).expect_err("should fail");
     assert!(
         matches!(err, GlobalError::UnexpectedReply { .. }),
@@ -160,7 +161,9 @@ fn whereis_name_nil_is_unexpected_reply() {
 fn unexpected_reply_carries_the_bad_term() {
     let bad = Term::Tuple(vec![atom_term("x")]);
     let err = parse_registered_names_reply(bad.clone(), REGISTERED_NAMES).expect_err("should fail");
-    let GlobalError::UnexpectedReply { term, .. } = err;
+    let GlobalError::UnexpectedReply { term, .. } = err else {
+        panic!("expected UnexpectedReply");
+    };
     assert_eq!(*term, bad);
 }
 
@@ -168,7 +171,9 @@ fn unexpected_reply_carries_the_bad_term() {
 fn whereis_name_unexpected_reply_carries_the_bad_term() {
     let bad = atom_term("not_undefined");
     let err = parse_whereis_name_reply(bad.clone(), WHEREIS_NAME).expect_err("should fail");
-    let GlobalError::UnexpectedReply { term, .. } = err;
+    let GlobalError::UnexpectedReply { term, .. } = err else {
+        panic!("expected UnexpectedReply");
+    };
     assert_eq!(*term, bad);
 }
 
@@ -191,4 +196,71 @@ fn whereis_name_pid_and_undefined_are_only_ok_shapes() {
     // Anything else -> Err.
     let r3 = parse_whereis_name_reply(atom_term("anything_else"), WHEREIS_NAME);
     assert!(r3.is_err());
+}
+
+// ===========================================================================
+// BadRpc detection -- every parse_*_reply must surface GlobalError::BadRpc
+// before attempting shape-level decoding.
+//
+// OTP's rpc:call/4 wraps remote crashes and nodedown in {badrpc, Reason}
+// (rpc.erl::execute_call/3 lines 306-323). Without first-check detection,
+// a {badrpc, nodedown} tuple would surface as UnexpectedReply -- typed
+// source discarded.
+// ===========================================================================
+
+/// Build a `{badrpc, Reason}` envelope.
+fn badrpc(reason: Term) -> Term {
+    Term::Tuple(vec![atom_term("badrpc"), reason])
+}
+
+#[test]
+fn registered_names_badrpc_nodedown_surfaces_bad_rpc() {
+    let reply = badrpc(atom_term("nodedown"));
+    let err = parse_registered_names_reply(reply, REGISTERED_NAMES).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            GlobalError::BadRpc {
+                call: "global:registered_names",
+                ..
+            }
+        ),
+        "expected BadRpc, got {err:?}"
+    );
+}
+
+#[test]
+fn registered_names_badrpc_exit_preserves_reason() {
+    let reason = Term::Tuple(vec![atom_term("EXIT"), atom_term("system_limit")]);
+    let err = parse_registered_names_reply(badrpc(reason.clone()), REGISTERED_NAMES).unwrap_err();
+    let GlobalError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
+}
+
+#[test]
+fn whereis_name_badrpc_nodedown_surfaces_bad_rpc() {
+    let reply = badrpc(atom_term("nodedown"));
+    let err = parse_whereis_name_reply(reply, WHEREIS_NAME).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            GlobalError::BadRpc {
+                call: "global:whereis_name",
+                ..
+            }
+        ),
+        "expected BadRpc, got {err:?}"
+    );
+}
+
+#[test]
+fn whereis_name_badrpc_exit_preserves_reason() {
+    let reason = Term::Tuple(vec![atom_term("EXIT"), atom_term("system_limit")]);
+    let err = parse_whereis_name_reply(badrpc(reason.clone()), WHEREIS_NAME).unwrap_err();
+    let GlobalError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
 }

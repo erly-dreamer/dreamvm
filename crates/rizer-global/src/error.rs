@@ -14,12 +14,29 @@ use rizer_etf::Term;
 
 /// Errors returned by the sans-io codec for the `global` BIF family.
 ///
-/// Covers the failure modes that surface without I/O: decoder-shape
-/// mismatches (`UnexpectedReply`). The live-drive-loop failures
-/// (Connect, Adapter, RpcTimeout, NodeDown) live in
-/// `rizer_global_live::GlobalLiveError`, which wraps this type.
+/// Covers the failure modes that surface without I/O: the `{badrpc, Reason}`
+/// remote-crash envelope (`BadRpc`) and decoder-shape mismatches
+/// (`UnexpectedReply`). The live-drive-loop failures (Connect, Adapter,
+/// RpcTimeout, NodeDown) live in `rizer_global_live::GlobalLiveError`, which
+/// wraps this type.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum GlobalError {
+    /// The remote node wrapped the reply in a `{badrpc, Reason}` envelope.
+    ///
+    /// OTP's `rpc:call/4` wraps remote crashes and nodedown failures in this
+    /// shape (`rpc.erl::execute_call/3` lines 306-323 and
+    /// `rpcify_exception/1` lines 550-563). The `reason` field preserves the
+    /// full reason term so consumers can distinguish `nodedown` from
+    /// `{'EXIT', system_limit}` and other crash shapes.
+    #[error("remote RPC error in {call}: {{badrpc, {reason:?}}}")]
+    BadRpc {
+        /// The remote call that returned the badrpc envelope.
+        call: &'static str,
+        /// The reason term from `{badrpc, Reason}`. Boxed so this variant
+        /// stays the same size as the others.
+        reason: Box<Term>,
+    },
+
     /// RPC reply was an unexpected shape (e.g. a non-list from
     /// `registered_names`, or a non-pid/non-undefined from `whereis_name`).
     #[error("unexpected reply to {call}: {term:?}")]
