@@ -35,7 +35,12 @@ pub(crate) fn check_load_would_kill(
             return None;
         }
 
-        let appup_pre_purge = appup.and_then(|a| pre_purge_for_module(a, module_atom, upgrade));
+        let base_vsn = upgrade.map(|d| match d {
+            UpgradeDirection::Up { base_vsn } => base_vsn,
+            UpgradeDirection::Down { base_vsn } => base_vsn,
+        });
+        let appup_pre_purge =
+            appup.and_then(|a| pre_purge_for_module(a, module_atom, upgrade, base_vsn));
 
         let severity = if appup_pre_purge == Some(PurgeKind::SoftPurge) {
             // Appup asked for soft purge but the load would kill processes.
@@ -78,7 +83,11 @@ pub(crate) fn check_soft_purge_would_block(
     upgrade: Option<&UpgradeDirection>,
 ) -> Option<Finding> {
     // Only check when the appup specifies soft_purge.
-    let pre_purge = appup.and_then(|a| pre_purge_for_module(a, module_atom, upgrade))?;
+    let base_vsn = upgrade.map(|d| match d {
+        UpgradeDirection::Up { base_vsn } => base_vsn,
+        UpgradeDirection::Down { base_vsn } => base_vsn,
+    });
+    let pre_purge = appup.and_then(|a| pre_purge_for_module(a, module_atom, upgrade, base_vsn))?;
     if pre_purge != PurgeKind::SoftPurge {
         return None;
     }
@@ -125,13 +134,16 @@ pub(crate) fn check_soft_purge_would_block(
 ///
 /// **Direction-unknown path** (`upgrade` is `None`): conservative aggregate.
 /// Both upgrade and downgrade sequences are searched and the most pessimistic
-/// `PurgeKind` is returned (`BrutalPurge` > `SoftPurge`). This ensures that
-/// callers without direction information receive a maximally-cautious result
-/// rather than `None`, preventing misclassification of downgrade severity.
+/// `PurgeKind` is returned (`BrutalPurge` > `SoftPurge`). When `base_vsn` is
+/// provided, only version entries whose `from_or_to` is an exact match are
+/// considered, preventing spuriously pessimistic results from unrelated version
+/// pairs. When `base_vsn` is `None`, all version entries are included (fully
+/// conservative -- original behavior).
 fn pre_purge_for_module(
     appup: &Appup,
     module_atom: &Atom,
     upgrade: Option<&UpgradeDirection>,
+    base_vsn: Option<&Version>,
 ) -> Option<PurgeKind> {
     match upgrade {
         Some(dir) => {
@@ -141,23 +153,28 @@ fn pre_purge_for_module(
             // TODO(scope-doc): Regex VersionMatch entries are not evaluated;
             // version-regex matching is deferred -- see rizer-hcr-safety.md
             // Open Questions.
-            let (sequences, base_vsn) = match dir {
+            let (sequences, dir_vsn) = match dir {
                 UpgradeDirection::Up { base_vsn } => (appup.upgrades.as_slice(), base_vsn),
                 UpgradeDirection::Down { base_vsn } => (appup.downgrades.as_slice(), base_vsn),
             };
             for vi in sequences {
-                if !version_match_exact(&vi.from_or_to, base_vsn) {
+                if !version_match_exact(&vi.from_or_to, dir_vsn) {
                     continue;
                 }
-                if let Some(kind) = first_pre_purge_in_instructions(&vi.instructions, module_atom) {
-                    return Some(kind);
+                let kinds = collect_pre_purges_in_instructions(&vi.instructions, module_atom);
+                let worst = kinds
+                    .into_iter()
+                    .fold(None, |acc, k| Some(most_pessimistic(acc, k)));
+                if worst.is_some() {
+                    return worst;
                 }
             }
             None
         }
         None => {
             // Conservative aggregate: walk all sequences in both directions.
-            // Return the most pessimistic PurgeKind found.
+            // Apply version_match_exact when base_vsn is known to avoid
+            // picking up purge instructions from unrelated version pairs.
             // Pessimism order: BrutalPurge > SoftPurge.
             // Rationale: callers without direction info must not under-report
             // severity; BrutalPurge can kill processes, SoftPurge may block --
@@ -166,14 +183,13 @@ fn pre_purge_for_module(
             let mut worst: Option<PurgeKind> = None;
             let all = appup.upgrades.iter().chain(appup.downgrades.iter());
             for vi in all {
-                for instr in &vi.instructions {
-                    let kind = match instr {
-                        Instruction::Update(u) if &u.module == module_atom => u.pre_purge,
-                        Instruction::LoadModule(l) if &l.module == module_atom => l.pre_purge,
-                        Instruction::Load(l) if &l.module == module_atom => l.pre_purge,
-                        Instruction::Remove(r) if &r.module == module_atom => r.pre_purge,
-                        _ => continue,
-                    };
+                if let Some(vsn) = base_vsn
+                    && !version_match_exact(&vi.from_or_to, vsn)
+                {
+                    continue;
+                }
+                let kinds = collect_pre_purges_in_instructions(&vi.instructions, module_atom);
+                for kind in kinds {
                     worst = Some(most_pessimistic(worst, kind));
                 }
             }
@@ -196,22 +212,33 @@ fn version_match_exact(vm: &VersionMatch, vsn: &Version) -> bool {
     matches!(vm, VersionMatch::Exact(v) if v == vsn)
 }
 
-/// Return the pre-purge kind for the first instruction in `instrs` that
-/// names `module_atom`, or `None` if no such instruction exists.
-fn first_pre_purge_in_instructions(
+/// Collect all pre-purge kinds for `module_atom` across the entire instruction
+/// list.
+///
+/// Mirrors OTP's `release_handler_1:check_old_processes/2` at
+/// `lib/sasl/src/release_handler_1.erl:164-173`, which uses `lists:flatmap`
+/// over the complete script to gather all `{load, ...}` and `{remove, ...}`
+/// instructions for a module. A module appearing in multiple instructions
+/// within a single version entry is fully covered.
+///
+/// Returns an empty `Vec` when no instruction names `module_atom`. Callers
+/// that need a single aggregate use
+/// `iter().fold(None, |acc, k| Some(most_pessimistic(acc, k)))`.
+fn collect_pre_purges_in_instructions(
     instrs: &[Instruction],
     module_atom: &Atom,
-) -> Option<PurgeKind> {
+) -> Vec<PurgeKind> {
+    let mut kinds = Vec::new();
     for instr in instrs {
         match instr {
-            Instruction::Update(u) if &u.module == module_atom => return Some(u.pre_purge),
-            Instruction::LoadModule(l) if &l.module == module_atom => return Some(l.pre_purge),
-            Instruction::Load(l) if &l.module == module_atom => return Some(l.pre_purge),
-            Instruction::Remove(r) if &r.module == module_atom => return Some(r.pre_purge),
+            Instruction::Update(u) if &u.module == module_atom => kinds.push(u.pre_purge),
+            Instruction::LoadModule(l) if &l.module == module_atom => kinds.push(l.pre_purge),
+            Instruction::Load(l) if &l.module == module_atom => kinds.push(l.pre_purge),
+            Instruction::Remove(r) if &r.module == module_atom => kinds.push(r.pre_purge),
             _ => {}
         }
     }
-    None
+    kinds
 }
 
 #[cfg(test)]
@@ -225,7 +252,7 @@ mod tests {
 
     use crate::input::UpgradeDirection;
 
-    use super::pre_purge_for_module;
+    use super::{collect_pre_purges_in_instructions, most_pessimistic, pre_purge_for_module};
 
     fn atom(s: &str) -> Atom {
         Atom::from_utf8(s.as_bytes()).expect("valid atom")
@@ -269,7 +296,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Direction-aware tests (new)
+    // Direction-aware tests
     // -----------------------------------------------------------------------
 
     /// Upgrade direction returns the value from the upgrades sequence and
@@ -291,7 +318,7 @@ mod tests {
             base_vsn: vsn("1.0.0"),
         };
         assert_eq!(
-            pre_purge_for_module(&appup, &atom("my_mod"), Some(&dir)),
+            pre_purge_for_module(&appup, &atom("my_mod"), Some(&dir), Some(&vsn("1.0.0"))),
             Some(PurgeKind::SoftPurge),
             "Up direction must use the upgrades sequence (SoftPurge), \
              not the downgrades sequence (BrutalPurge)"
@@ -317,7 +344,7 @@ mod tests {
             base_vsn: vsn("1.0.0"),
         };
         assert_eq!(
-            pre_purge_for_module(&appup, &atom("my_mod"), Some(&dir)),
+            pre_purge_for_module(&appup, &atom("my_mod"), Some(&dir), Some(&vsn("1.0.0"))),
             Some(PurgeKind::BrutalPurge),
             "Down direction must use the downgrades sequence (BrutalPurge), \
              not the upgrades sequence (SoftPurge)"
@@ -340,7 +367,7 @@ mod tests {
             )],
         };
         assert_eq!(
-            pre_purge_for_module(&appup, &atom("my_mod"), None),
+            pre_purge_for_module(&appup, &atom("my_mod"), None, None),
             Some(PurgeKind::BrutalPurge),
             "direction=None must return the most pessimistic value \
              across all sequences (BrutalPurge > SoftPurge)"
@@ -362,7 +389,7 @@ mod tests {
             )],
         };
         assert_eq!(
-            pre_purge_for_module(&appup, &atom("my_mod"), None),
+            pre_purge_for_module(&appup, &atom("my_mod"), None, None),
             None,
             "module absent in all sequences must return None"
         );
@@ -384,16 +411,111 @@ mod tests {
             base_vsn: vsn("2.0.0"),
         }; // wrong base version
         assert_eq!(
-            pre_purge_for_module(&appup, &atom("my_mod"), Some(&dir)),
+            pre_purge_for_module(&appup, &atom("my_mod"), Some(&dir), Some(&vsn("2.0.0"))),
             None,
             "base_vsn mismatch must skip the entry and return None"
         );
     }
 
     // -----------------------------------------------------------------------
-    // Existing tests updated to pass the direction argument
-    // (direction=None exercises the conservative aggregate path, which
-    // still searches all sequences -- backward compatible behaviour)
+    // Fix 2: version-matched conservative aggregate
+    // -----------------------------------------------------------------------
+
+    /// Direction unknown but base_vsn provided: only the matching version
+    /// entry is considered. The unrelated version pair's brutal_purge must NOT
+    /// be picked up; only the 2.0.0 entry's soft_purge is returned.
+    #[test]
+    fn conservative_aggregate_applies_version_matching_when_base_vsn_known() {
+        let appup = Appup {
+            current_vsn: vsn("3.0.0"),
+            upgrades: vec![
+                exact_vi(
+                    "0.5.0",
+                    vec![make_load_module_instr("my_mod", PurgeKind::BrutalPurge)],
+                ),
+                exact_vi(
+                    "2.0.0",
+                    vec![make_load_module_instr("my_mod", PurgeKind::SoftPurge)],
+                ),
+            ],
+            downgrades: vec![],
+        };
+        // Direction unknown, base_vsn = "2.0.0".
+        // The "0.5.0" entry specifies brutal_purge but must be skipped
+        // because it is for a different version pair.
+        assert_eq!(
+            pre_purge_for_module(&appup, &atom("my_mod"), None, Some(&vsn("2.0.0"))),
+            Some(PurgeKind::SoftPurge),
+            "version-matched conservative aggregate must ignore the 0.5.0 \
+             brutal_purge entry when base_vsn=2.0.0"
+        );
+    }
+
+    /// Direction unknown and no base_vsn: all version entries are walked
+    /// (fully conservative -- original behavior).
+    #[test]
+    fn conservative_aggregate_walks_all_versions_when_base_vsn_absent() {
+        let appup = Appup {
+            current_vsn: vsn("3.0.0"),
+            upgrades: vec![
+                exact_vi(
+                    "0.5.0",
+                    vec![make_load_module_instr("my_mod", PurgeKind::BrutalPurge)],
+                ),
+                exact_vi(
+                    "2.0.0",
+                    vec![make_load_module_instr("my_mod", PurgeKind::SoftPurge)],
+                ),
+            ],
+            downgrades: vec![],
+        };
+        assert_eq!(
+            pre_purge_for_module(&appup, &atom("my_mod"), None, None),
+            Some(PurgeKind::BrutalPurge),
+            "without base_vsn, all version entries are walked and the worst is returned"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Fix 3: collect_pre_purges_in_instructions -- collect all matches
+    // -----------------------------------------------------------------------
+
+    /// Module appearing twice in the instruction list -- once with soft_purge
+    /// and once with brutal_purge -- must have both purge kinds surfaced.
+    #[test]
+    fn collect_pre_purges_surfaces_all_matches_for_module() {
+        let instrs = vec![
+            make_load_module_instr("my_mod", PurgeKind::SoftPurge),
+            make_load_module_instr("other_mod", PurgeKind::BrutalPurge), // different module
+            make_update_instr("my_mod", PurgeKind::BrutalPurge),
+        ];
+        let kinds = collect_pre_purges_in_instructions(&instrs, &atom("my_mod"));
+        assert_eq!(
+            kinds.len(),
+            2,
+            "both my_mod instructions must be collected; got: {kinds:?}"
+        );
+        let worst = kinds
+            .into_iter()
+            .fold(None, |acc, k| Some(most_pessimistic(acc, k)));
+        assert_eq!(
+            worst,
+            Some(PurgeKind::BrutalPurge),
+            "worst-case aggregate of soft+brutal must be brutal_purge"
+        );
+    }
+
+    /// Module absent from instruction list returns empty vec.
+    #[test]
+    fn collect_pre_purges_returns_empty_when_module_absent() {
+        let instrs = vec![make_load_module_instr("other_mod", PurgeKind::BrutalPurge)];
+        let kinds = collect_pre_purges_in_instructions(&instrs, &atom("my_mod"));
+        assert!(kinds.is_empty(), "no match must return empty vec");
+    }
+
+    // -----------------------------------------------------------------------
+    // Regression: existing pre_purge_for_module path coverage (direction=None,
+    // base_vsn=None -- fully conservative, same as before the fix)
     // -----------------------------------------------------------------------
 
     #[test]
@@ -407,7 +529,7 @@ mod tests {
             downgrades: vec![],
         };
         assert_eq!(
-            pre_purge_for_module(&appup, &atom("my_mod"), None),
+            pre_purge_for_module(&appup, &atom("my_mod"), None, None),
             Some(PurgeKind::SoftPurge)
         );
     }
@@ -423,7 +545,7 @@ mod tests {
             )],
         };
         assert_eq!(
-            pre_purge_for_module(&appup, &atom("my_mod"), None),
+            pre_purge_for_module(&appup, &atom("my_mod"), None, None),
             Some(PurgeKind::SoftPurge),
             "downgrade sequences must be searched in conservative aggregate"
         );
@@ -447,7 +569,7 @@ mod tests {
             downgrades: vec![],
         };
         assert_eq!(
-            pre_purge_for_module(&appup, &atom("my_mod"), None),
+            pre_purge_for_module(&appup, &atom("my_mod"), None, None),
             Some(PurgeKind::SoftPurge),
             "low-level Load instructions carry pre_purge and must be matched"
         );
@@ -471,7 +593,7 @@ mod tests {
             downgrades: vec![],
         };
         assert_eq!(
-            pre_purge_for_module(&appup, &atom("my_mod"), None),
+            pre_purge_for_module(&appup, &atom("my_mod"), None, None),
             Some(PurgeKind::SoftPurge),
             "low-level Remove instructions carry pre_purge and must be matched"
         );
@@ -487,6 +609,9 @@ mod tests {
             )],
             downgrades: vec![],
         };
-        assert_eq!(pre_purge_for_module(&appup, &atom("my_mod"), None), None);
+        assert_eq!(
+            pre_purge_for_module(&appup, &atom("my_mod"), None, None),
+            None
+        );
     }
 }

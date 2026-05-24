@@ -156,6 +156,7 @@ pub fn analyze(input: &HcrSafetyInput<'_>) -> SafetyReport {
             &module_diff,
             &module_atom,
             gen_server_state_changed,
+            input.upgrade.as_ref(),
         ));
     } else {
         findings.push(skipped_finding(CHECK_APPUP, MISSING_APPUP));
