@@ -44,6 +44,28 @@ pub enum AnchorError<E: std::error::Error + 'static> {
     #[error("companion error: {0}")]
     Companion(#[source] CompanionError),
 
+    /// The remote `rex` process returned `{badrpc, Reason}` --
+    /// `nodedown`, `undef` (companion not loaded), `system_limit`
+    /// on spawn, or a caught exception. Carries the call label and
+    /// the raw reason term verbatim so consumers can downcast for
+    /// programmatic recovery.
+    ///
+    /// OTP's `rpc:call/4` wraps remote crashes and nodedown failures in
+    /// this shape (`rpc.erl::execute_call/3` lines 306-323 and
+    /// `rpcify_exception/1` lines 550-563). Detected ahead of any
+    /// success-shape matching by every `decode_*` reply function so that
+    /// a `{badrpc, _}` envelope surfaces as `BadRpc` rather than being
+    /// fabricated into a success or swallowed as `UnexpectedReply`.
+    #[error("remote RPC error in {call}: {{badrpc, {reason:?}}}")]
+    BadRpc {
+        /// The remote call that returned the badrpc envelope (e.g.
+        /// `rizer_companion:install_anchor`).
+        call: &'static str,
+        /// The reason term from `{badrpc, Reason}`. Boxed so this
+        /// variant stays the same size as the others.
+        reason: Box<Term>,
+    },
+
     /// `rizer-rpc` did not complete cleanly (badrpc, timeout,
     /// node-not-connected). Carries the final [`rizer_rpc::Status`]
     /// at the point the RPC was abandoned.

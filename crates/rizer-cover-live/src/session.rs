@@ -77,6 +77,9 @@ pub(crate) fn anchor_err_to_cover<E: std::error::Error>(e: AnchorError<E>) -> Co
         AnchorError::OrphanedInstall { .. } => CoverLiveError::AnchorRequired {
             reason: "anchor install orphaned: peer may have started cleanup",
         },
+        AnchorError::BadRpc { .. } => CoverLiveError::AnchorRequired {
+            reason: "anchor RPC returned {badrpc, _} envelope (nodedown, undef, system_limit, ...)",
+        },
     }
 }
 

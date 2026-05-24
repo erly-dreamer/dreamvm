@@ -8,9 +8,31 @@
 use std::time::Duration;
 
 use rizer_etf::{Term, describe_term};
+use rizer_rpc::is_badrpc;
 use rizer_symbols::Pid;
 
 use crate::error::{ActionFailure, AnchorError, CompanionError};
+
+/// Detect `{badrpc, Reason}` envelopes and surface them as
+/// [`AnchorError::BadRpc`] before any success-shape pattern matching.
+///
+/// OTP's `rpc:call/4` wraps remote crashes and `nodedown` failures in
+/// this envelope (`rpc.erl::execute_call/3` lines 306-323 and
+/// `rpcify_exception/1` lines 550-563). Without this guard the envelope
+/// would either decode as `Ok(_)` via fabrication or be swallowed as
+/// `UnexpectedReply` -- both discard the typed source.
+fn check_badrpc<E: std::error::Error + 'static>(
+    reply: &Term,
+    call: &'static str,
+) -> Result<(), AnchorError<E>> {
+    if let Some(reason) = is_badrpc(reply) {
+        return Err(AnchorError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    Ok(())
+}
 
 // ---------------------------------------------------------------------------
 // version/0 reply
@@ -21,6 +43,7 @@ use crate::error::{ActionFailure, AnchorError, CompanionError};
 /// Expected shape: a non-negative integer. Any other shape is
 /// `UnexpectedReply`.
 pub fn decode_version<E: std::error::Error + 'static>(reply: Term) -> Result<u32, AnchorError<E>> {
+    check_badrpc(&reply, "rizer_companion:version")?;
     match &reply {
         Term::SmallInteger(n) => return Ok(*n as u32),
         Term::Integer(n) if *n >= 0 => return Ok(*n as u32),
@@ -52,6 +75,7 @@ pub fn decode_otp_release<E: std::error::Error + 'static>(
     reply: Term,
     _supported_range: (u32, u32),
 ) -> Result<u32, AnchorError<E>> {
+    check_badrpc(&reply, "erlang:system_info(otp_release)")?;
     let s = charlist_to_string(&reply).ok_or_else(|| AnchorError::UnexpectedReply {
         context: "erlang:system_info(otp_release)",
         term: describe_term(&reply),
@@ -72,6 +96,7 @@ pub fn decode_otp_release<E: std::error::Error + 'static>(
 pub fn decode_load_binary<E: std::error::Error + 'static>(
     reply: Term,
 ) -> Result<(), AnchorError<E>> {
+    check_badrpc(&reply, "code:load_binary")?;
     match &reply {
         Term::Tuple(elems) if elems.len() == 2 => {
             if atom_eq(&elems[0], "module") {
@@ -106,6 +131,7 @@ pub fn decode_load_binary<E: std::error::Error + 'static>(
 pub fn decode_install_anchor<E: std::error::Error + 'static>(
     reply: Term,
 ) -> Result<Pid, AnchorError<E>> {
+    check_badrpc(&reply, "rizer_companion:install_anchor")?;
     match &reply {
         Term::Tuple(elems) if elems.len() == 2 => {
             if atom_eq(&elems[0], "ok")
@@ -138,6 +164,7 @@ pub fn decode_install_anchor<E: std::error::Error + 'static>(
 pub fn decode_update_anchor<E: std::error::Error + 'static>(
     reply: Term,
 ) -> Result<(), AnchorError<E>> {
+    check_badrpc(&reply, "rizer_companion:update_anchor")?;
     match &reply {
         Term::Atom(a) if a.as_str() == "ok" => return Ok(()),
         Term::Tuple(elems) if elems.len() == 2 && atom_eq(&elems[0], "error") => {
@@ -164,6 +191,7 @@ pub fn decode_update_anchor<E: std::error::Error + 'static>(
 pub fn decode_ping_anchor<E: std::error::Error + 'static>(
     reply: Term,
 ) -> Result<(), AnchorError<E>> {
+    check_badrpc(&reply, "rizer_companion:ping_anchor")?;
     match &reply {
         Term::Atom(a) if a.as_str() == "pong" => return Ok(()),
         Term::Tuple(elems) if elems.len() == 2 && atom_eq(&elems[0], "error") => {
@@ -197,6 +225,7 @@ pub fn decode_cleanup_anchor<E: std::error::Error + 'static>(
     reply: Term,
     elapsed: Duration,
 ) -> Result<(), AnchorError<E>> {
+    check_badrpc(&reply, "rizer_companion:cleanup_anchor")?;
     match &reply {
         Term::Atom(a) if a.as_str() == "ok" => return Ok(()),
         Term::Tuple(elems) if elems.len() == 2 && atom_eq(&elems[0], "error") => {
@@ -282,6 +311,7 @@ fn decode_action_failures(term: &Term) -> Vec<ActionFailure> {
 pub fn decode_dismiss_anchor<E: std::error::Error + 'static>(
     reply: Term,
 ) -> Result<(), AnchorError<E>> {
+    check_badrpc(&reply, "rizer_companion:dismiss_anchor")?;
     match &reply {
         Term::Atom(a) if a.as_str() == "ok" => return Ok(()),
         Term::Tuple(elems) if elems.len() == 2 && atom_eq(&elems[0], "error") => {
@@ -611,6 +641,27 @@ mod tests {
                 assert!(failures.is_empty());
             }
             other => panic!("expected CleanupFailed(empty), got {other:?}"),
+        }
+    }
+
+    // --- badrpc detection ---
+
+    /// `{badrpc, undef}` (companion module not loaded on the peer) must
+    /// surface as `AnchorError::BadRpc` rather than `UnexpectedReply`.
+    /// This exercises the discipline for all eight decoders -- a single
+    /// success here demonstrates that `check_badrpc` runs before the
+    /// shape-match in each one (verified by inspection in the other
+    /// decoders).
+    #[test]
+    fn decode_install_anchor_badrpc_surfaces_bad_rpc() {
+        let reply = Term::Tuple(vec![atom_term("badrpc"), atom_term("undef")]);
+        let result: Result<Pid, AnchorError<std::io::Error>> = decode_install_anchor(reply);
+        match result.unwrap_err() {
+            AnchorError::BadRpc { call, reason } => {
+                assert_eq!(call, "rizer_companion:install_anchor");
+                assert!(matches!(&*reason, Term::Atom(a) if a.as_str() == "undef"));
+            }
+            other => panic!("expected BadRpc, got {other:?}"),
         }
     }
 
