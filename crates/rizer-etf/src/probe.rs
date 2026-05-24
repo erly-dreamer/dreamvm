@@ -18,8 +18,11 @@
 /// any two-byte prefix `0x83 T` where `T` is a valid tag byte but the rest
 /// of the payload is truncated or corrupt.
 ///
-/// False negatives: none for well-formed ETF inputs -- any `term_to_binary/1`
-/// output will probe `true`.
+/// False negatives: none for well-formed ETF inputs produced by the
+/// `mise.toml`-pinned OTP toolchain (currently OTP 28). A `term_to_binary/1`
+/// output from a newer OTP that introduces a tag outside the 70..=121 range
+/// (e.g. OTP 29's `RECORD_EXT` at tag 67) will probe `false`; the range
+/// widens when the pin moves and the tag table is updated.
 ///
 /// # Never panics
 ///
