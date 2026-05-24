@@ -16,6 +16,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod check_ip;
 mod clock;
 mod connection;
 pub mod driver;
@@ -39,6 +40,7 @@ pub use rizer_erldist::{
 pub use rizer_epmd_blocking::AddressFamily;
 
 // Per-module public surface.
+pub use check_ip::{check_ip_for_peer, is_same_subnet};
 pub use clock::ClockSource;
 pub use connection::DistConnection;
 pub use driver::{BlockingDistState, DriverError};

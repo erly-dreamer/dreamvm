@@ -1794,6 +1794,7 @@ dependencies = [
 name = "rizer-erldist-blocking"
 version = "0.0.0"
 dependencies = [
+ "if-addrs",
  "md-5",
  "rizer-epmd-blocking",
  "rizer-erldist",
@@ -1806,7 +1807,6 @@ dependencies = [
 name = "rizer-erldist-tls-blocking"
 version = "0.0.0"
 dependencies = [
- "if-addrs",
  "md-5",
  "rcgen",
  "rizer-epmd-blocking",

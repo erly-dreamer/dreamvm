@@ -9,6 +9,7 @@ use rizer_erldist::{
 };
 use rizer_symbols::NodeName;
 
+use crate::check_ip::check_ip_for_peer;
 use crate::connection::DistConnection;
 use crate::error::DistBlockingError;
 use crate::events::TimeoutStage;
@@ -106,9 +107,9 @@ impl DistListener {
             .set_nonblocking(true)
             .map_err(|source| DistBlockingError::Accept { source })?;
 
-        let stream = loop {
+        let (stream, peer_addr) = loop {
             match self.listener.accept() {
-                Ok((stream, _)) => break stream,
+                Ok(pair) => break pair,
                 Err(e) if is_timeout_error(&e) || e.kind() == std::io::ErrorKind::WouldBlock => {
                     if Instant::now() >= deadline {
                         self.listener.set_nonblocking(false).ok();
@@ -125,6 +126,15 @@ impl DistListener {
             }
         };
         self.listener.set_nonblocking(false).ok();
+
+        if self.options.check_ip {
+            let local_ip = self.local_addr().ip();
+            if !check_ip_for_peer(local_ip, peer_addr.ip()) {
+                return Err(DistBlockingError::PeerOutsideLocalSubnet {
+                    peer: peer_addr.ip(),
+                });
+            }
+        }
 
         self.run_acceptor_handshake(stream)
     }
@@ -765,9 +775,9 @@ impl DistListenerNoEpmd {
             .set_nonblocking(true)
             .map_err(|source| DistBlockingError::Accept { source })?;
 
-        let stream = loop {
+        let (stream, peer_addr) = loop {
             match self.listener.accept() {
-                Ok((stream, _)) => break stream,
+                Ok(pair) => break pair,
                 Err(e) if is_timeout_error(&e) || e.kind() == std::io::ErrorKind::WouldBlock => {
                     if Instant::now() >= deadline {
                         self.listener.set_nonblocking(false).ok();
@@ -784,6 +794,15 @@ impl DistListenerNoEpmd {
             }
         };
         self.listener.set_nonblocking(false).ok();
+
+        if self.options.check_ip {
+            let local_ip = self.local_addr().ip();
+            if !check_ip_for_peer(local_ip, peer_addr.ip()) {
+                return Err(DistBlockingError::PeerOutsideLocalSubnet {
+                    peer: peer_addr.ip(),
+                });
+            }
+        }
 
         // Delegate to a shared helper using the same logic as DistListener.
         run_acceptor_handshake_inner(

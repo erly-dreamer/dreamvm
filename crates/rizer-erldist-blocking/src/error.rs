@@ -1,6 +1,6 @@
 use std::fmt;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use rizer_epmd_blocking::AddressFamily;
 use rizer_erldist::{AuthStage, CloseReason, DFlags, DistError};
@@ -210,6 +210,15 @@ pub enum DistBlockingError {
         /// The error returned by the resolver closure.
         source: std::io::Error,
     },
+
+    /// The peer's IP address is outside the listener's local subnet.
+    ///
+    /// Only produced when [`crate::AcceptOptions::check_ip`] is `true`.
+    /// Mirrors OTP's `check_ip/2` in `inet_tcp_dist.erl:559-570`.
+    PeerOutsideLocalSubnet {
+        /// The peer IP that was rejected.
+        peer: IpAddr,
+    },
 }
 
 impl fmt::Display for DistBlockingError {
@@ -365,6 +374,12 @@ impl fmt::Display for DistBlockingError {
                 write!(
                     f,
                     "wait_pending_resolver aborted the up_pending handshake: {source}"
+                )
+            }
+            Self::PeerOutsideLocalSubnet { peer } => {
+                write!(
+                    f,
+                    "peer IP {peer} is outside the listener's local subnet (check_ip)"
                 )
             }
         }

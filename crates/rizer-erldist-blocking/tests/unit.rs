@@ -3736,3 +3736,79 @@ fn up_pending_with_resolver_err_aborts_handshake() {
         received_after_reply
     );
 }
+
+// ---------------------------------------------------------------------------
+// check_ip subnet filter
+// ---------------------------------------------------------------------------
+
+/// When `check_ip = true` and the connecting peer is on the same subnet as
+/// the listener (loopback to loopback), the accept succeeds.
+///
+/// The subnet-membership logic is tested exhaustively in the unit tests inside
+/// `rizer-erldist-blocking/src/check_ip.rs`. This integration test confirms
+/// the option wires through the accept path correctly.
+#[test]
+fn check_ip_true_allows_same_subnet_loopback_peer() {
+    let local = HandshakeIdentity::new(
+        NodeName::parse("acceptor@127.0.0.1").expect("valid"),
+        HARNESS_CREATION,
+        HandshakeRole::Acceptor,
+        DFlags::default(),
+    );
+    let bind_addr: SocketAddr = "127.0.0.1:0".parse().expect("valid addr");
+
+    let opts = AcceptOptions {
+        handshake_timeout: Duration::from_secs(5),
+        check_ip: true, // enabled; both sides are loopback
+        ..Default::default()
+    };
+
+    let mut listener = bind_without_epmd(bind_addr, local, COOKIE.to_owned(), opts).expect("bind");
+    let listen_addr = listener.local_addr();
+
+    let initiator_peer = NodeName::parse("acceptor@127.0.0.1").expect("valid");
+    let initiator_handle = thread::spawn(move || {
+        let connect_opts = ConnectOptions {
+            address: Some(listen_addr.ip()),
+            address_family: AddressFamily::V4,
+            connect_timeout: Duration::from_secs(5),
+            ..Default::default()
+        };
+        connect_at(
+            listen_addr,
+            &local_identity(),
+            &initiator_peer,
+            COOKIE,
+            &connect_opts,
+        )
+    });
+
+    let server_result = listener.accept_with_timeout(Duration::from_secs(5));
+    let client_result = initiator_handle.join().expect("thread join");
+
+    assert!(
+        client_result.is_ok(),
+        "check_ip=true with loopback peer: client connect should succeed, got: {client_result:?}"
+    );
+    assert!(
+        server_result.is_ok(),
+        "check_ip=true with loopback peer: server accept should succeed, got: {server_result:?}"
+    );
+}
+
+/// `DistBlockingError::PeerOutsideLocalSubnet` is constructable and
+/// formats correctly.
+#[test]
+fn error_display_peer_outside_local_subnet() {
+    let peer: IpAddr = "10.0.1.5".parse().unwrap();
+    let err = DistBlockingError::PeerOutsideLocalSubnet { peer };
+    let s = err.to_string();
+    assert!(
+        s.contains("10.0.1.5"),
+        "Display must include peer IP; got: {s:?}"
+    );
+    assert!(
+        s.contains("check_ip"),
+        "Display must mention check_ip; got: {s:?}"
+    );
+}

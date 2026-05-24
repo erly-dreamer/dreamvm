@@ -148,6 +148,23 @@ pub struct AcceptOptions {
     /// to a closure that confirms the old per-peer connection is dead
     /// before returning `Ok`.
     pub wait_pending_resolver: Option<WaitPendingResolver>,
+    /// Reject inbound connections whose peer IP is outside the listener's
+    /// local subnet.
+    ///
+    /// Mirrors OTP's `application:get_env(check_ip)` / `check_ip/2` in
+    /// `inet_tcp_dist.erl:559-589`. When `true`, the listener compares the
+    /// peer's IP against the local interface's network using the exact
+    /// netmask reported by `if_addrs::get_if_addrs()`, mirroring OTP's
+    /// bitwise `PeerIp band Netmask =:= ListenIp band Netmask` test.
+    ///
+    /// If the listener is bound to a wildcard address (`0.0.0.0` / `::`)
+    /// and no matching interface is found, the check permits the connection
+    /// (same permissive fallback OTP uses when `inet:getif/1` returns an
+    /// unexpected shape).
+    ///
+    /// Default: `false` (matching OTP's default when `check_ip` env var is
+    /// unset).
+    pub check_ip: bool,
 }
 
 impl Default for AcceptOptions {
@@ -158,6 +175,7 @@ impl Default for AcceptOptions {
             tick: TickConfig::default(),
             max_simultaneous_handshakes: 16,
             wait_pending_resolver: None,
+            check_ip: false,
         }
     }
 }
@@ -180,6 +198,7 @@ impl fmt::Debug for AcceptOptions {
                     .as_ref()
                     .map(|_| "<WaitPendingResolver>"),
             )
+            .field("check_ip", &self.check_ip)
             .finish()
     }
 }
