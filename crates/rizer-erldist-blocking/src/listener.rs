@@ -393,8 +393,36 @@ impl DistListener {
                 HandshakeEvent::UnsupportedVersion { peer_supports } => {
                     return Err(DistBlockingError::PeerVersionTooOld { peer_supports });
                 }
-                // Other events (StatusAlive, EarlyStatus, etc.): loop.
-                _ => {}
+                // FlagNegotiationFailed: diagnostic companion to MissingMandatoryFlag;
+                // the blocking adapter already returns on the first MissingMandatoryFlag
+                // arm above.  Informational only at this site.
+                HandshakeEvent::FlagNegotiationFailed { .. } => {}
+                // The following variants cannot fire from AwaitingName (the only
+                // state active when dispatch_handshake_events processes the
+                // initial send_name frame on the normal acceptor path).
+                HandshakeEvent::HandshakeComplete { .. } => unreachable!(
+                    "HandshakeComplete cannot fire from AwaitingName on the normal acceptor path"
+                ),
+                HandshakeEvent::StatusAlive { .. } => {
+                    unreachable!("StatusAlive is initiator-only; cannot fire on the acceptor path")
+                }
+                HandshakeEvent::DynamicNameAssigned { .. } => unreachable!(
+                    "DynamicNameAssigned is initiator-only; cannot fire on the acceptor path"
+                ),
+                HandshakeEvent::EarlyStatus { .. } => {
+                    unreachable!("EarlyStatus is initiator-only; cannot fire on the acceptor path")
+                }
+                HandshakeEvent::ChallengeReplyMismatch { .. } => unreachable!(
+                    "ChallengeReplyMismatch cannot fire from AwaitingName; \
+                     only emitted during challenge_reply validation"
+                ),
+                HandshakeEvent::AcceptorUpPending { .. } => unreachable!(
+                    "AcceptorUpPending cannot fire on the normal (non-up_pending) acceptor path"
+                ),
+                HandshakeEvent::WaitPending { .. } => unreachable!(
+                    "WaitPending cannot fire from AwaitingName; \
+                     only emitted after challenge_reply on the up_pending path"
+                ),
             }
         }
         Ok(())

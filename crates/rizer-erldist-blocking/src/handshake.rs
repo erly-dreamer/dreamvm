@@ -250,7 +250,14 @@ fn run_handshake(
                             HandshakeEvent::Closed { reason } => {
                                 return Err(map_close_reason(reason));
                             }
-                            _ => {}
+                            // resolve_alive only emits WriteBytes (and on the
+                            // decline path transitions to Failed, surfaced above
+                            // as the early return below).  No other variants
+                            // are produced by this call.
+                            other => unreachable!(
+                                "resolve_alive cannot emit {other:?}; \
+                                 sans-io contract: only WriteBytes"
+                            ),
                         }
                     }
                     // If we declined, the state machine is now Failed. The
@@ -488,7 +495,37 @@ pub(crate) fn run_acceptor_state_machine_inner(
             HandshakeEvent::UnsupportedVersion { peer_supports } => {
                 return Err(DistBlockingError::PeerVersionTooOld { peer_supports });
             }
-            _ => {}
+            // FlagNegotiationFailed: diagnostic companion to MissingMandatoryFlag;
+            // the blocking adapter already returns on the first MissingMandatoryFlag
+            // arm above.  This event is informational only at this site.
+            HandshakeEvent::FlagNegotiationFailed { .. } => {}
+            // The following variants cannot fire from AwaitingName (the only
+            // state active when this initial feed_bytes call processes the
+            // send_name frame).  The state machine never transitions to Complete
+            // or emits initiator-side events on the acceptor path.
+            HandshakeEvent::HandshakeComplete { .. } => unreachable!(
+                "HandshakeComplete cannot fire from AwaitingName on the normal acceptor path"
+            ),
+            HandshakeEvent::StatusAlive { .. } => {
+                unreachable!("StatusAlive is initiator-only; cannot fire on the acceptor path")
+            }
+            HandshakeEvent::DynamicNameAssigned { .. } => unreachable!(
+                "DynamicNameAssigned is initiator-only; cannot fire on the acceptor path"
+            ),
+            HandshakeEvent::EarlyStatus { .. } => {
+                unreachable!("EarlyStatus is initiator-only; cannot fire on the acceptor path")
+            }
+            HandshakeEvent::ChallengeReplyMismatch { .. } => unreachable!(
+                "ChallengeReplyMismatch cannot fire from AwaitingName; \
+                 only emitted during challenge_reply validation"
+            ),
+            HandshakeEvent::AcceptorUpPending { .. } => unreachable!(
+                "AcceptorUpPending cannot fire on the normal (non-up_pending) acceptor path"
+            ),
+            HandshakeEvent::WaitPending { .. } => unreachable!(
+                "WaitPending cannot fire from AwaitingName; \
+                 only emitted after challenge_reply on the up_pending path"
+            ),
         }
     }
 
@@ -684,9 +721,37 @@ fn run_up_pending_state_machine_inner(
             HandshakeEvent::UnsupportedVersion { peer_supports } => {
                 return Err(DistBlockingError::PeerVersionTooOld { peer_supports });
             }
-            // AcceptorUpPending: informational; bytes are already being written above.
+            // AcceptorUpPending: informational; the "salive" WriteBytes was
+            // already dispatched above.  Emitted alongside WriteBytes when
+            // up_pending is set and recv_name succeeds.
             HandshakeEvent::AcceptorUpPending { .. } => {}
-            _ => {}
+            // FlagNegotiationFailed: diagnostic companion to MissingMandatoryFlag;
+            // the blocking adapter already returns on the first MissingMandatoryFlag
+            // arm above.  Informational only at this site.
+            HandshakeEvent::FlagNegotiationFailed { .. } => {}
+            // The following variants cannot fire from AwaitingName on the up_pending
+            // acceptor path.  The state machine processes only the send_name frame
+            // in this call; Complete and initiator-side events are impossible here.
+            HandshakeEvent::HandshakeComplete { .. } => unreachable!(
+                "HandshakeComplete cannot fire from AwaitingName on the up_pending acceptor path"
+            ),
+            HandshakeEvent::StatusAlive { .. } => {
+                unreachable!("StatusAlive is initiator-only; cannot fire on the acceptor path")
+            }
+            HandshakeEvent::DynamicNameAssigned { .. } => unreachable!(
+                "DynamicNameAssigned is initiator-only; cannot fire on the acceptor path"
+            ),
+            HandshakeEvent::EarlyStatus { .. } => {
+                unreachable!("EarlyStatus is initiator-only; cannot fire on the acceptor path")
+            }
+            HandshakeEvent::ChallengeReplyMismatch { .. } => unreachable!(
+                "ChallengeReplyMismatch cannot fire from AwaitingName; \
+                 only emitted during challenge_reply validation"
+            ),
+            HandshakeEvent::WaitPending { .. } => unreachable!(
+                "WaitPending cannot fire from AwaitingName; \
+                 only emitted after challenge_reply on the up_pending path"
+            ),
         }
     }
 
@@ -804,7 +869,13 @@ fn run_up_pending_state_machine_inner(
                             } => {
                                 break 'hs (peer, negotiated_flags);
                             }
-                            _ => {}
+                            // resolve_pending only emits WriteBytes(ack) +
+                            // HandshakeComplete; both are handled above.
+                            // No other variants are produced by this call.
+                            other => unreachable!(
+                                "resolve_pending cannot emit {other:?}; \
+                                 sans-io contract: only WriteBytes + HandshakeComplete"
+                            ),
                         }
                     }
                 }
