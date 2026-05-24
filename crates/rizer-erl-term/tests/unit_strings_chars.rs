@@ -205,6 +205,32 @@ fn char_literal_255() {
 }
 
 // ---------------------------------------------------------------------------
+// Adjacent string literal concatenation (F-0001)
+// OTP erl_parse.yrl:619-621: `strings -> string strings : '$1' ++ '$2'`
+// ---------------------------------------------------------------------------
+
+#[test]
+fn string_adjacent_concat_two() {
+    // "abc" "def" -> "abcdef" (charlist [97,98,99,100,101,102])
+    assert_eq!(
+        parse_term(b"\"abc\" \"def\"."),
+        Ok(list_of_bytes(b"abcdef"))
+    );
+}
+
+#[test]
+fn string_adjacent_concat_three() {
+    // "a" "b" "c" -> "abc"
+    assert_eq!(parse_term(b"\"a\" \"b\" \"c\"."), Ok(list_of_bytes(b"abc")));
+}
+
+#[test]
+fn string_adjacent_empty_lhs() {
+    // "" "hello" -> "hello"
+    assert_eq!(parse_term(b"\"\" \"hello\"."), Ok(list_of_bytes(b"hello")));
+}
+
+// ---------------------------------------------------------------------------
 // Control character escapes: \^X
 // ---------------------------------------------------------------------------
 

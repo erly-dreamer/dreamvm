@@ -153,7 +153,7 @@ pub enum ParseErrorKind {
     BadFloat { detail: String },
     BadBinarySegment { detail: String },
     BadMapKeyDuplicate { detail: String },  // strict for v0.1; see Open Q
-    AtomTooLong { detail: String },         // OTP's 255-byte cap (erlang:atom_length/1)
+    AtomTooLong { detail: String },         // OTP's 255-character cap (per erts/emulator/beam/atom.h::MAX_ATOM_CHARACTERS; erlang:atom_length/1 returns the character length, not byte length)
     UnsupportedSyntax { shape: &'static str },  // records, variables, expressions
     TrailingContent,                // for parse_term only
     InvalidUtf8 { detail: String },
@@ -273,6 +273,21 @@ printer is not the bar.
   surfaces non-UTF-8 input as `InvalidUtf8`. Latin-1 mode
   lands when a real-world consumer surfaces a fixture this
   rejects.
+- **`utf16` and `utf32` binary segment specifiers.** v0.1
+  rejects `<<X/utf16>>` and `<<X/utf32>>` with
+  `BadBinarySegment`. Engineering reason: implementing these
+  requires UCS-2/UTF-16 LE/BE conversion (the OTP semantics
+  depend on endianness flags), which warrants an `encoding_rs`
+  dep evaluation or hand-rolled conversion in its own focused
+  commit. `file:consult/1` files rarely use these specifiers
+  in practice; surfaces when a real consumer hits the gap.
+- **Non-byte-aligned binary segment sizes.** v0.1 rejects
+  segments where `size_bits % 8 != 0` (e.g. `<<X:3>>`).
+  Engineering reason: bit-precision tracking through the term
+  tree adds modelling cost (`Term::Binary` would need to carry
+  sub-byte trailing bits, or a new `Term::Bitstring` variant).
+  `file:consult/1` files rarely carry non-byte-aligned
+  binaries; surfaces when a real consumer hits the gap.
 
 ## Definition of done for v0.1
 
@@ -298,8 +313,11 @@ printer is not the bar.
   via `rizer-etf`, must match byte-for-byte (or
   structurally, with map-ordering carve-out -- see Open Q).
   Inputs cover: every syntactic construct, every escape
-  sequence, every base-prefixed integer, every binary segment
-  shape, every error variant.
+  sequence, every base-prefixed integer, byte-aligned binary
+  segments of every documented type specifier (integer with
+  default and explicit sizes, float with default and explicit
+  sizes, binary/bits/bitstring as rest, utf8). utf16/utf32
+  and non-byte-aligned sizes deferred per the Deferred section.
 - Layer 2 entry in `crates/xtask/src/main.rs::layer_map`. All
   five gates green.
 - Scope-doc Status set to `ready` (Release: v0.1) and the

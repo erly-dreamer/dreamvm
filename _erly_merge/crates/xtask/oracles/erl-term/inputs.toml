@@ -325,6 +325,46 @@ description = "map: atom keys"
 source = "#{a => b, c => d}"
 
 # ---------------------------------------------------------------------------
+# Atoms: @ and uppercase body chars (F-0009)
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "atom: bare with @ (node-name form)"
+source = "foo@bar"
+
+[[input]]
+description = "atom: bare with uppercase body"
+source = "fooBar"
+
+[[input]]
+description = "atom: bare with mixed uppercase and @"
+source = "myNode@host1"
+
+# ---------------------------------------------------------------------------
+# Binaries: negative integer segments and typed specifiers (F-0009)
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "binary: negative integer segment <<-1>>"
+source = "<<-1>>"
+
+[[input]]
+description = "binary: integer segment /big specifier"
+source = "<<42/big>>"
+
+[[input]]
+description = "binary: integer segment /unsigned specifier"
+source = "<<255/unsigned>>"
+
+[[input]]
+description = "binary: integer segment /integer specifier"
+source = "<<1/integer>>"
+
+[[input]]
+description = "binary: integer with explicit size /big"
+source = "<<256:16/big>>"
+
+# ---------------------------------------------------------------------------
 # Comments
 # ---------------------------------------------------------------------------
 # Note: multi-line sources with embedded newlines cannot be passed via the

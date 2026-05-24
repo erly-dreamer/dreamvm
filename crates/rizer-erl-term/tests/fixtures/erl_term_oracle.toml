@@ -364,6 +364,46 @@ source = "#{a => b, c => d}"
 encoded_hex = "837400000002770163770164770161770162"
 
 [[entry]]
+description = "atom: bare with @ (node-name form)"
+source = "foo@bar"
+encoded_hex = "837707666F6F40626172"
+
+[[entry]]
+description = "atom: bare with uppercase body"
+source = "fooBar"
+encoded_hex = "837706666F6F426172"
+
+[[entry]]
+description = "atom: bare with mixed uppercase and @"
+source = "myNode@host1"
+encoded_hex = "83770C6D794E6F646540686F737431"
+
+[[entry]]
+description = "binary: negative integer segment <<-1>>"
+source = "<<-1>>"
+encoded_hex = "836D00000001FF"
+
+[[entry]]
+description = "binary: integer segment /big specifier"
+source = "<<42/big>>"
+encoded_hex = "836D000000012A"
+
+[[entry]]
+description = "binary: integer segment /unsigned specifier"
+source = "<<255/unsigned>>"
+encoded_hex = "836D00000001FF"
+
+[[entry]]
+description = "binary: integer segment /integer specifier"
+source = "<<1/integer>>"
+encoded_hex = "836D0000000101"
+
+[[entry]]
+description = "binary: integer with explicit size /big"
+source = "<<256:16/big>>"
+encoded_hex = "836D000000020100"
+
+[[entry]]
 description = "tuple: 3-element vsn tuple"
 source = '{"1.0", [], []}'
 encoded_hex = "8368036B0003312E306A6A"

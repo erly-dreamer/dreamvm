@@ -256,3 +256,66 @@ fn float_very_small() {
     let t = parse_term(b"1.0e-300.").unwrap();
     assert!(matches!(t, Term::Float(_)));
 }
+
+// ---------------------------------------------------------------------------
+// Prefix `+` operator (F-0002, F-0004)
+// OTP erl_parse.yrl:1974-1976: `+Expr` normalises to the value itself.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn prefix_plus_integer() {
+    // +42 -> 42
+    assert_eq!(parse_term(b"+42."), Ok(Term::SmallInteger(42)));
+}
+
+#[test]
+fn prefix_plus_float() {
+    // +4.25 -> 4.25
+    let t = parse_term(b"+4.25.").unwrap();
+    if let Term::Float(f) = t {
+        assert!((f.value() - 4.25).abs() < 1e-10);
+    } else {
+        panic!("expected Float, got {t:?}");
+    }
+}
+
+#[test]
+fn prefix_plus_char() {
+    // +$a -> 97
+    assert_eq!(parse_term(b"+$a."), Ok(Term::SmallInteger(97)));
+}
+
+// ---------------------------------------------------------------------------
+// Prefix `-` with whitespace (F-0003, F-0004)
+// OTP erl_parse.yrl:1977-1979: `-Expr` negates the value.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn prefix_minus_with_space_integer() {
+    // - 42 -> -42 (whitespace between - and operand)
+    assert_eq!(parse_term(b"- 42."), Ok(Term::Integer(-42)));
+}
+
+#[test]
+fn prefix_minus_with_two_spaces_float() {
+    // -  4.25 -> -4.25
+    let t = parse_term(b"-  4.25.").unwrap();
+    if let Term::Float(f) = t {
+        assert!((f.value() - (-4.25)).abs() < 1e-10);
+    } else {
+        panic!("expected Float, got {t:?}");
+    }
+}
+
+#[test]
+fn prefix_minus_char() {
+    // -$a -> -97
+    assert_eq!(parse_term(b"-$a."), Ok(Term::Integer(-97)));
+}
+
+#[test]
+fn prefix_minus_no_space_still_works() {
+    // -42 (no whitespace) must still produce -42 via the eager NegativeInteger
+    // tokenizer path (regression guard).
+    assert_eq!(parse_term(b"-42."), Ok(Term::Integer(-42)));
+}

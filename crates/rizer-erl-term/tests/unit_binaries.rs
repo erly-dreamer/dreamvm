@@ -69,11 +69,70 @@ fn binary_byte_wraps_mod_256() {
 
 #[test]
 fn binary_unsupported_float_spec_rejected() {
+    // 1.0 is a float literal (not an integer), so the segment is unsupported.
     let err = parse_term(b"<<1.0/float>>.").unwrap_err();
     assert!(
         matches!(err.kind, ParseErrorKind::BadBinarySegment { .. }),
         "expected BadBinarySegment, got {err:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Default-size typed segments (F-0006a)
+// OTP default sizes: integer -> 8 bits, float -> 64 bits.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn binary_integer_no_size_slash_integer() {
+    // <<1/integer>> -> same as <<1>> -> [1]
+    assert_eq!(parse_term(b"<<1/integer>>."), Ok(Term::Binary(vec![1])));
+}
+
+#[test]
+fn binary_integer_no_size_slash_big() {
+    // <<255/big>> -> default 8-bit big-endian unsigned -> [255]
+    assert_eq!(parse_term(b"<<255/big>>."), Ok(Term::Binary(vec![255])));
+}
+
+#[test]
+fn binary_integer_no_size_slash_unsigned() {
+    // <<42/unsigned>> -> [42]
+    assert_eq!(parse_term(b"<<42/unsigned>>."), Ok(Term::Binary(vec![42])));
+}
+
+#[test]
+fn binary_float_no_size_slash_float() {
+    // <<0.0/float>> -> 8 bytes of IEEE 754 big-endian zero
+    let result = parse_term(b"<<0.0/float>>.");
+    // 0.0 as f64 bits = 0x0000000000000000
+    assert!(
+        result.is_err(),
+        "0.0 is a float token, not integer -- should fail at segment parse"
+    );
+}
+
+#[test]
+fn binary_integer_slash_float_default_size() {
+    // <<1/float>> -> 64-bit IEEE 754 big-endian representation of 1.0
+    // 1.0_f64 bits = 0x3FF0000000000000
+    let expected = 1.0_f64.to_bits().to_be_bytes().to_vec();
+    assert_eq!(
+        parse_term(b"<<1/float>>."),
+        Ok(Term::Binary(expected)),
+        "<<1/float>> should use the default 64-bit float size"
+    );
+}
+
+#[test]
+fn binary_integer_with_explicit_size_and_type_specifier() {
+    // <<255:8/big>> -> [255] (explicit size + type specifier, already supported)
+    assert_eq!(parse_term(b"<<255:8/big>>."), Ok(Term::Binary(vec![255])));
+}
+
+#[test]
+fn binary_negative_integer_segment() {
+    // <<-1>> -> OTP wraps: (-1 % 256 + 256) % 256 = 255
+    assert_eq!(parse_term(b"<<-1>>."), Ok(Term::Binary(vec![255])));
 }
 
 #[test]

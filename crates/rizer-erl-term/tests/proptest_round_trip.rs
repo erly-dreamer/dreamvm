@@ -24,8 +24,10 @@ const MAX_DEPTH: u32 = 4;
 const MAX_SIZE: usize = 8;
 
 fn atom_strategy() -> impl Strategy<Value = Term> {
-    // Generate valid unquoted atoms (lowercase start, alphanumeric body).
-    "[a-z][a-z0-9_]{0,10}".prop_map(|s| Term::Atom(Atom::from_utf8(s.as_bytes()).unwrap()))
+    // Generate valid unquoted bare atoms: lowercase start, body may include
+    // uppercase, digits, underscore, and `@` (per the lexer's lex_atom rule).
+    // F-0007: was `[a-z][a-z0-9_]{0,10}` -- missed uppercase body and `@`.
+    "[a-z][a-zA-Z0-9_@]{0,10}".prop_map(|s| Term::Atom(Atom::from_utf8(s.as_bytes()).unwrap()))
 }
 
 fn small_integer_strategy() -> impl Strategy<Value = Term> {
@@ -71,11 +73,22 @@ fn bigint_strategy() -> impl Strategy<Value = Term> {
 }
 
 fn float_strategy() -> impl Strategy<Value = Term> {
-    // Only finite floats; avoid NaN/Inf which EtfFloat rejects.
-    // Use a range that avoids pathological formatting.
-    (-1e15f64..=1e15f64)
-        .prop_filter("must be finite", |f| f.is_finite())
-        .prop_map(|f| Term::Float(EtfFloat::try_from(f).unwrap()))
+    // Only finite floats; NaN/Inf are not Erlang term literals.
+    // F-0008: extend beyond -1e15..=1e15 to cover -0.0, subnormals, near-MAX.
+    prop_oneof![
+        // General range -- bulk of values.
+        (-1e15f64..=1e15f64)
+            .prop_filter("must be finite", |f| f.is_finite())
+            .prop_map(|f| Term::Float(EtfFloat::try_from(f).unwrap())),
+        // Signed zero.
+        Just(Term::Float(EtfFloat::try_from(-0.0_f64).unwrap())),
+        Just(Term::Float(EtfFloat::try_from(0.0_f64).unwrap())),
+        // Subnormals: smallest positive subnormal = 5e-324 (f64::MIN_POSITIVE / 2^52).
+        Just(Term::Float(EtfFloat::try_from(5e-324_f64).unwrap())),
+        // Near-MAX values.
+        Just(Term::Float(EtfFloat::try_from(1.0e300_f64).unwrap())),
+        Just(Term::Float(EtfFloat::try_from(-1.0e300_f64).unwrap())),
+    ]
 }
 
 fn binary_strategy() -> impl Strategy<Value = Term> {

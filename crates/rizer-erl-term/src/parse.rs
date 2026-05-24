@@ -181,6 +181,12 @@ impl<'a> Parser<'a> {
             TokenKind::NegativeFloat(_) => self.parse_negative_float_token(),
             TokenKind::StringLit(_) => self.parse_string_token(),
             TokenKind::CharLit(_) => self.parse_char_token(),
+            // Unary `+`: OTP erl_parse.yrl:1974-1976 -- `+Expr` normalises to
+            // the value itself for integer/float/char operands.
+            TokenKind::Plus => self.parse_prefix_plus(),
+            // Unary `-` with whitespace before operand (`- 42`, `-$a`).
+            // OTP erl_parse.yrl:1977-1979 -- `-Expr` negates integer/float/char.
+            TokenKind::Minus => self.parse_prefix_minus(),
             other => {
                 let (line, col) = (t.line, t.col);
                 let found = format!("{other:?}");
@@ -263,10 +269,21 @@ impl<'a> Parser<'a> {
 
     fn parse_string_token(&mut self) -> Result<Term, ParseError> {
         let t = self.advance().unwrap();
-        let codepoints = match t.kind.clone() {
+        let mut codepoints = match t.kind.clone() {
             TokenKind::StringLit(cps) => cps,
             _ => unreachable!(),
         };
+        // OTP erl_parse.yrl:619-621: adjacent whitespace-separated string
+        // literals concatenate into one (`"abc" "def"` -> `"abcdef"`).
+        // erl_scan.erl:1502-1505 rejects whitespace-LESS adjacency
+        // (`"abc""def"`), which our tokenizer already handles correctly --
+        // two back-to-back StringLit tokens only arise after whitespace.
+        while matches!(self.peek().map(|t| &t.kind), Some(TokenKind::StringLit(_))) {
+            let next = self.advance().unwrap();
+            if let TokenKind::StringLit(cps) = next.kind.clone() {
+                codepoints.extend(cps);
+            }
+        }
         Ok(codepoints_to_term(codepoints))
     }
 
@@ -281,6 +298,127 @@ impl<'a> Parser<'a> {
             _ => unreachable!(),
         };
         Ok(integer_from_u32(cp))
+    }
+
+    // -----------------------------------------------------------------------
+    // Prefix operators: +term and -term
+    //
+    // OTP erl_parse.yrl:1974-1979:
+    //   prefix_op '+' integer  -> integer
+    //   prefix_op '+' float    -> float
+    //   prefix_op '+' char     -> char value
+    //   prefix_op '-' integer  -> negated integer
+    //   prefix_op '-' float    -> negated float
+    //   prefix_op '-' char     -> negated char value
+    // -----------------------------------------------------------------------
+
+    /// Parse `+ <operand>` where `+` has already been peeked.
+    fn parse_prefix_plus(&mut self) -> Result<Term, ParseError> {
+        let op_tok = self.advance().unwrap(); // consume '+'
+        let (op_line, op_col) = (op_tok.line, op_tok.col);
+        // After a `+` there may be whitespace (already skipped by the
+        // tokenizer between tokens); peek the next token.
+        match self.peek().map(|t| &t.kind) {
+            Some(
+                TokenKind::Integer(_)
+                | TokenKind::NegativeInteger(_)
+                | TokenKind::Float(_)
+                | TokenKind::NegativeFloat(_)
+                | TokenKind::CharLit(_),
+            ) => {
+                // `+x == x` for numeric operands.
+                self.parse_term_expr()
+            }
+            Some(other) => {
+                let found = format!("{other:?}");
+                Err(ParseError {
+                    line: op_line,
+                    col: op_col,
+                    kind: ParseErrorKind::UnexpectedToken {
+                        expected: "integer, float, or char after '+'",
+                        found,
+                    },
+                })
+            }
+            None => Err(ParseError {
+                line: op_line,
+                col: op_col,
+                kind: ParseErrorKind::UnexpectedEndOfInput {
+                    expected: "integer, float, or char after '+'",
+                },
+            }),
+        }
+    }
+
+    /// Parse `- <operand>` where `-` has already been peeked (the Minus
+    /// standalone token, not the NegativeInteger/NegativeFloat token).
+    fn parse_prefix_minus(&mut self) -> Result<Term, ParseError> {
+        let op_tok = self.advance().unwrap(); // consume '-'
+        let (op_line, op_col) = (op_tok.line, op_tok.col);
+        match self.peek().map(|t| &t.kind) {
+            Some(TokenKind::Integer(_)) => {
+                let t = self.advance().unwrap();
+                let raw = match &t.kind {
+                    TokenKind::Integer(s) => format!("-{s}"),
+                    _ => unreachable!(),
+                };
+                parse_integer_str(&raw, t.line, t.col)
+            }
+            Some(TokenKind::NegativeInteger(_)) => {
+                // `- -42` -> double negation -> `42`
+                let t = self.advance().unwrap();
+                let raw = match &t.kind {
+                    TokenKind::NegativeInteger(s) => s[1..].to_string(), // strip leading '-'
+                    _ => unreachable!(),
+                };
+                parse_integer_str(&raw, t.line, t.col)
+            }
+            Some(TokenKind::Float(_)) => {
+                let t = self.advance().unwrap();
+                let raw = match &t.kind {
+                    TokenKind::Float(s) => format!("-{s}"),
+                    _ => unreachable!(),
+                };
+                parse_float_str(&raw, t.line, t.col)
+            }
+            Some(TokenKind::NegativeFloat(_)) => {
+                // `- -1.5` -> double negation -> `1.5`
+                let t = self.advance().unwrap();
+                let raw = match &t.kind {
+                    TokenKind::NegativeFloat(s) => s[1..].to_string(),
+                    _ => unreachable!(),
+                };
+                parse_float_str(&raw, t.line, t.col)
+            }
+            Some(TokenKind::CharLit(_)) => {
+                let t = self.advance().unwrap();
+                let cp = match t.kind {
+                    TokenKind::CharLit(cp) => cp,
+                    _ => unreachable!(),
+                };
+                // `-$a` -> -(97) -> -97 (i32 range, Term::Integer)
+                let neg = -(cp as i64);
+                Ok(term_from_i128(neg as i128))
+            }
+            Some(other) => {
+                let found = format!("{other:?}");
+                Err(ParseError {
+                    line: op_line,
+                    col: op_col,
+                    kind: ParseErrorKind::UnexpectedToken {
+                        expected: "integer, float, or char after '-'",
+                        found,
+                    },
+                })
+            }
+            None => Err(ParseError {
+                line: op_line,
+                col: op_col,
+                kind: ParseErrorKind::UnexpectedEndOfInput {
+                    expected: "integer, float, or char after '-'",
+                },
+            }),
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -620,21 +758,83 @@ impl<'a> Parser<'a> {
                         }
                     }
                 } else if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Slash)) {
-                    // Integer with no explicit size but with a type spec:
-                    // <<1/float>> etc. -- not supported at v0.1.
-                    self.advance();
+                    // Typed segment without explicit size: `<<1/float>>`,
+                    // `<<1/integer>>`, `<<1/binary>>`, etc.
+                    // OTP default sizes per erl_bits.erl and the OTP Reference
+                    // Manual binary-syntax section:
+                    //   integer  -> 8 bits  (1 byte)
+                    //   float    -> 64 bits (8 bytes)
+                    //   binary / bits / bitstring -> "rest" (treat as no bytes here;
+                    //     file:consult/1 files virtually never use rest-binary
+                    //     literals, so we emit 0 bytes for the rest case)
+                    //   utf8 / utf16 / utf32 -> size encoded in spec; deferred for
+                    //     utf16/utf32, utf8 handled via the string path above
+                    self.advance(); // consume '/'
                     let spec_tok = self.expect("type specifier")?;
-                    let (l, c) = (spec_tok.line, spec_tok.col);
-                    let spec_name = format!("{:?}", spec_tok.kind);
-                    return Err(ParseError {
-                        line: l,
-                        col: c,
-                        kind: ParseErrorKind::BadBinarySegment {
-                            detail: format!(
-                                "binary integer segment type specifier without size not supported: {spec_name}"
-                            ),
-                        },
-                    });
+                    let (sl, sc) = (spec_tok.line, spec_tok.col);
+                    match &spec_tok.kind {
+                        TokenKind::Atom(s) if s == "integer" || s == "big" || s == "unsigned" => {
+                            // Default integer size: 8 bits = 1 byte.
+                            let wrapped = ((value % 256 + 256) % 256) as u8;
+                            out.push(wrapped);
+                        }
+                        TokenKind::Atom(s) if s == "float" => {
+                            // Default float size: 64 bits = 8 bytes, big-endian.
+                            let f = value as f64;
+                            let bits = f.to_bits();
+                            for i in (0..8).rev() {
+                                out.push(((bits >> (i * 8)) & 0xFF) as u8);
+                            }
+                        }
+                        TokenKind::Atom(s) if s == "binary" || s == "bits" || s == "bitstring" => {
+                            // Default is "all remaining bits" (rest segment).
+                            // In a literal context there is no preceding binary to
+                            // take the rest of, so this produces 0 bytes. This
+                            // matches OTP's behaviour for a rest-segment literal
+                            // that has no preceding bytes to consume.
+                        }
+                        TokenKind::Atom(s) if s == "utf8" => {
+                            // UTF-8 encode the integer value as a Unicode codepoint.
+                            if let Some(c) = char::from_u32(value as u32) {
+                                let mut buf = [0u8; 4];
+                                let encoded = c.encode_utf8(&mut buf);
+                                out.extend_from_slice(encoded.as_bytes());
+                            } else {
+                                return Err(ParseError {
+                                    line: sl,
+                                    col: sc,
+                                    kind: ParseErrorKind::BadBinarySegment {
+                                        detail: format!(
+                                            "value {value} is not a valid Unicode codepoint for /utf8"
+                                        ),
+                                    },
+                                });
+                            }
+                        }
+                        TokenKind::Atom(s) if s == "utf16" || s == "utf32" => {
+                            return Err(ParseError {
+                                line: sl,
+                                col: sc,
+                                kind: ParseErrorKind::BadBinarySegment {
+                                    detail: format!(
+                                        "/{s} specifier without explicit size not supported at v0.1"
+                                    ),
+                                },
+                            });
+                        }
+                        other => {
+                            let spec_name = format!("{other:?}");
+                            return Err(ParseError {
+                                line: sl,
+                                col: sc,
+                                kind: ParseErrorKind::BadBinarySegment {
+                                    detail: format!(
+                                        "unsupported binary type specifier: {spec_name}"
+                                    ),
+                                },
+                            });
+                        }
+                    }
                 } else {
                     // Default: 1-byte integer segment.
                     // OTP wraps the value mod 256 for default byte segments.

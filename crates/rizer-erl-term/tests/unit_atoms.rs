@@ -121,7 +121,7 @@ fn quoted_atom_uppercase_start() {
 
 #[test]
 fn atom_too_long_rejected() {
-    // Atom name longer than 255 bytes
+    // 256 single-byte chars -> 256 characters -> rejected (cap is 255 chars)
     let long: Vec<u8> = std::iter::once(b'\'')
         .chain(std::iter::repeat_n(b'a', 256))
         .chain(std::iter::once(b'\''))
@@ -129,6 +129,34 @@ fn atom_too_long_rejected() {
         .collect();
     let err = parse_term(&long).unwrap_err();
     assert!(matches!(err.kind, ParseErrorKind::AtomTooLong { .. }));
+}
+
+#[test]
+fn atom_256_bytes_128_chars_accepted() {
+    // F-0005: 128 multi-byte UTF-8 chars (2 bytes each = 256 bytes total)
+    // should be accepted because the cap is 255 *characters*, not bytes.
+    // U+00E9 (é) encodes as 2 bytes in UTF-8.
+    let name: String = "\u{00E9}".repeat(128); // 128 chars, 256 bytes
+    assert!(name.len() == 256, "sanity: 256 bytes");
+    assert!(name.chars().count() == 128, "sanity: 128 chars");
+    let src = format!("'{name}'.");
+    let result = parse_term(src.as_bytes());
+    assert!(
+        result.is_ok(),
+        "128 multi-byte chars should be accepted (under 255-char cap), got {result:?}"
+    );
+}
+
+#[test]
+fn atom_256_single_byte_chars_rejected() {
+    // F-0005: 256 single-byte chars -> 256 characters -> rejected.
+    let name: String = "a".repeat(256);
+    let src = format!("'{name}'.");
+    let err = parse_term(src.as_bytes()).unwrap_err();
+    assert!(
+        matches!(err.kind, ParseErrorKind::AtomTooLong { .. }),
+        "256 single-byte chars should be rejected, got {err:?}"
+    );
 }
 
 #[test]

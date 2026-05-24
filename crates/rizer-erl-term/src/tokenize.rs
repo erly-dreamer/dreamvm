@@ -38,6 +38,11 @@ pub enum TokenKind {
     Float(String),
     /// A negative float literal (minus included).
     NegativeFloat(String),
+    /// A unary `+` prefix operator token (standalone, no operand attached).
+    Plus,
+    /// A unary `-` prefix operator token (standalone, emitted when `-` is
+    /// not immediately followed by a digit -- i.e. `- 42` with whitespace).
+    Minus,
     /// A double-quoted string (already unescaped, as Unicode codepoints).
     ///
     /// Each `u32` is a character's codepoint value. The parser converts
@@ -279,6 +284,10 @@ impl Lexer {
                     ))
                 }
             }
+            '+' => {
+                self.advance();
+                Ok(TokenKind::Plus)
+            }
             '-' => self.lex_negative(),
             '"' => self.lex_string(),
             '\'' => self.lex_quoted_atom(),
@@ -316,6 +325,9 @@ impl Lexer {
         self.advance(); // consume '-'
         match self.peek() {
             Some(c) if c.is_ascii_digit() => {
+                // `-` immediately followed by a digit: eagerly produce a
+                // NegativeInteger / NegativeFloat token (the fast path that
+                // avoids two-token overhead for the common `-42` case).
                 let inner = self.lex_number_raw()?;
                 let with_sign = format!("-{inner}");
                 if inner.contains('.') || inner.contains('e') || inner.contains('E') {
@@ -325,11 +337,10 @@ impl Lexer {
                 }
             }
             _ => {
-                // bare '-' is not a valid term token in this context
-                Err(self.err(ParseErrorKind::UnexpectedToken {
-                    expected: "integer or float after -",
-                    found: "-".to_string(),
-                }))
+                // `-` followed by whitespace or another term-starter (e.g.
+                // `- 42`, `-$a`): emit a standalone Minus token; the parser
+                // handles the prefix-op semantics.
+                Ok(TokenKind::Minus)
             }
         }
     }
@@ -480,13 +491,16 @@ impl Lexer {
                 detail: e.to_string(),
             },
         })?;
-        // OTP: atom length is capped at 255 bytes (UTF-8).
-        if name.len() > 255 {
+        // OTP: atom length is capped at 255 Unicode characters
+        // (MAX_ATOM_CHARACTERS, per erts/emulator/beam/atom.h:29).
+        // `erlang:atom_length/1` returns the character length, not byte length.
+        let char_count = name.chars().count();
+        if char_count > 255 {
             return Err(self.err_at(
                 start_line,
                 start_col,
                 ParseErrorKind::AtomTooLong {
-                    detail: format!("atom '{name}' is {} bytes, max 255", name.len()),
+                    detail: format!("atom '{name}' is {char_count} characters, max 255"),
                 },
             ));
         }
