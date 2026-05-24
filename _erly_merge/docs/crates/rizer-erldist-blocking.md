@@ -805,12 +805,16 @@ crate does not pick these up.
 In-domain features a tool builder would reasonably expect,
 deferred for concrete engineering reasons.
 
-- **Round-trip property tests.** The committed
-  `rizer-erldist` oracle plus this adapter's integration
-  test against a real OTP node pin the wire shapes;
-  proptest-shaped randomised generation of `DistMessage`
-  values would add coverage but is concrete work that lands
-  when a regression escapes the curated coverage.
+- **Round-trip property tests.** The sans-io codec layer
+  (`rizer-erldist`) owns encode/decode round-trips; it has
+  a shipped proptest suite covering all 19 `DistMessage`
+  variants. This crate is an I/O adapter (blocking TCP);
+  a meaningful round-trip here requires a live OTP
+  connection, which is integration-test territory rather
+  than a proptest. *Engineering reason:* the adapter adds
+  no codec logic; sans-io round-trips belong in `rizer-erldist`;
+  this crate's correctness is pinned by its real-OTP
+  integration test.
 - **Async sibling adapter (`rizer-erldist-tokio`).** A
   focused sibling crate following the same shape as this
   one but driven over `tokio::net::TcpStream`. Engineering
