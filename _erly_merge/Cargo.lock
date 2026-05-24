@@ -1771,6 +1771,7 @@ name = "rizer-erldist"
 version = "0.0.0"
 dependencies = [
  "md-5",
+ "proptest",
  "rand",
  "rizer-etf",
  "rizer-symbols",
@@ -2270,6 +2271,7 @@ dependencies = [
 name = "rizer-rpc"
 version = "0.0.0"
 dependencies = [
+ "proptest",
  "rizer-erldist",
  "rizer-etf",
  "rizer-symbols",
