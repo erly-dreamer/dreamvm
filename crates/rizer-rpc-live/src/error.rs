@@ -3,8 +3,9 @@
 use std::error::Error as StdError;
 
 use rizer_erldist_blocking::DistBlockingError;
+use rizer_rpc::ZeroCreation;
 
-/// The four live-drive-loop failure modes a [`LiveClient`](crate::LiveClient)
+/// The five live-drive-loop failure modes a [`LiveClient`](crate::LiveClient)
 /// can produce, expressed as constructors so each wrapper crate keeps its own
 /// typed error enum.
 ///
@@ -20,6 +21,7 @@ use rizer_erldist_blocking::DistBlockingError;
 ///     fn from_adapter(e: Box<dyn Error + Send + Sync>) -> Self { Self::Adapter(e) }
 ///     fn from_rpc_timeout(call: &'static str) -> Self { Self::RpcTimeout { call } }
 ///     fn from_node_down(call: &'static str) -> Self { Self::NodeDown { call } }
+///     fn from_zero_creation(e: ZeroCreation) -> Self { Self::ZeroCreation(e) }
 /// }
 /// ```
 pub trait LiveError: Sized {
@@ -39,4 +41,11 @@ pub trait LiveError: Sized {
     /// The dist channel went down before the reply arrived. `call` names the
     /// remote operation that was outstanding.
     fn from_node_down(call: &'static str) -> Self;
+
+    /// The caller-supplied [`HandshakeIdentity`] carried `creation == 0`,
+    /// which is not valid for distribution-tier RPC (zero is the
+    /// pre-distribution / local-encoding marker per ADR 0012).
+    ///
+    /// [`HandshakeIdentity`]: rizer_erldist::HandshakeIdentity
+    fn from_zero_creation(source: ZeroCreation) -> Self;
 }

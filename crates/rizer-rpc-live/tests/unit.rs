@@ -6,10 +6,10 @@ use rizer_erldist::{DFlags, HandshakeIdentity, HandshakeRole};
 use rizer_erldist_blocking::DistBlockingError;
 use rizer_etf::Term;
 use rizer_otp_harness::mock::{MockAdapter, atom, mock_peer_info, mock_rpc};
-use rizer_rpc::{LocalCaller, RpcEnvelope};
+use rizer_rpc::{LocalCaller, RpcEnvelope, ZeroCreation};
 use rizer_rpc_live::{DEFAULT_RPC_TIMEOUT, LiveClient, LiveError};
 
-/// A minimal wrapper error implementing the trait, mirroring the four-variant
+/// A minimal wrapper error implementing the trait, mirroring the five-variant
 /// shape every real `-live` error carries.
 #[derive(Debug)]
 enum TestError {
@@ -17,6 +17,7 @@ enum TestError {
     Adapter(#[allow(dead_code)] Box<dyn StdError + Send + Sync>),
     RpcTimeout(&'static str),
     NodeDown(&'static str),
+    ZeroCreation(rizer_rpc::ZeroCreation),
 }
 
 impl LiveError for TestError {
@@ -31,6 +32,9 @@ impl LiveError for TestError {
     }
     fn from_node_down(call: &'static str) -> Self {
         Self::NodeDown(call)
+    }
+    fn from_zero_creation(source: ZeroCreation) -> Self {
+        Self::ZeroCreation(source)
     }
 }
 
@@ -132,13 +136,14 @@ fn no_reply_within_deadline_maps_to_rpc_timeout() {
 // panicked when `creation == 0`. The `HandshakeIdentity` type accepts zero
 // (creation=0 is a valid wire-format value per ADR 0012), so callers who
 // construct an identity for local use before EPMD assigns a real creation
-// could trigger the panic. The fix converts the `ZeroCreation` error into a
-// typed `DistBlockingError::InvalidLocalIdentity` via `E::from_connect`.
+// could trigger the panic. The fix converts the typed `ZeroCreation` error
+// directly via `E::from_zero_creation`, preserving the typed source -- no
+// stringification, no wrong-crate wrapping through `DistBlockingError`.
 //
 // `LiveClient::connect` performs real TCP before reaching the `try_from` call,
 // so we test the conversion step in isolation: verify that `LocalCaller::try_from`
-// returns `Err` for zero creation and that the error maps through `from_connect`
-// to a typed `TestError::Connect(DistBlockingError::InvalidLocalIdentity { .. })`.
+// returns `Err(ZeroCreation)` for zero creation and that the error maps through
+// `from_zero_creation` to a typed `TestError::ZeroCreation(ZeroCreation)`.
 
 #[test]
 fn connect_with_zero_creation_handshake_identity_returns_typed_error_not_panic() {
@@ -146,22 +151,24 @@ fn connect_with_zero_creation_handshake_identity_returns_typed_error_not_panic()
     let identity =
         HandshakeIdentity::new(node_name, 0, HandshakeRole::Initiator, DFlags::default());
 
-    // `LocalCaller::try_from` must fail for creation == 0.
+    // `LocalCaller::try_from` must fail for creation == 0, returning the typed source.
     let result = LocalCaller::try_from(&identity);
     assert!(
         result.is_err(),
         "LocalCaller::try_from must return Err for zero creation"
     );
+    assert_eq!(
+        result.unwrap_err(),
+        ZeroCreation,
+        "LocalCaller::try_from must return ZeroCreation for zero creation"
+    );
 
-    // The fixed path in `connect` maps this error via `E::from_connect`:
-    let err = TestError::from_connect(DistBlockingError::InvalidLocalIdentity {
-        reason: "creation == 0 is not valid for distribution-tier RPC",
-    });
+    // The fixed path in `connect` maps this error via `E::from_zero_creation`,
+    // preserving the typed `ZeroCreation` source all the way to the wrapper error --
+    // no stringification, no wrapping through the wrong-crate `DistBlockingError`.
+    let err = TestError::from_zero_creation(ZeroCreation);
     assert!(
-        matches!(
-            err,
-            TestError::Connect(DistBlockingError::InvalidLocalIdentity { .. })
-        ),
-        "zero-creation identity must map to a typed Connect(InvalidLocalIdentity) error, not a panic"
+        matches!(err, TestError::ZeroCreation(ZeroCreation)),
+        "zero-creation identity must map to a typed ZeroCreation error, not a panic"
     );
 }

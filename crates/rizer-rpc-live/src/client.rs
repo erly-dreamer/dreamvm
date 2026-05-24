@@ -4,7 +4,7 @@ use std::marker::PhantomData;
 use std::time::Duration;
 
 use rizer_erldist::{HandshakeIdentity, PeerInfo};
-use rizer_erldist_blocking::{Adapter, ConnectOptions, DistBlockingError, DistConnection};
+use rizer_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use rizer_etf::Term;
 use rizer_rpc::{LocalCaller, Rpc, RpcEnvelope};
 use rizer_rpc_blocking::DriveError;
@@ -54,13 +54,7 @@ impl<E: LiveError> LiveClient<DistConnection, E> {
         let conn = rizer_erldist_blocking::connect(local, peer, cookie, options)
             .map_err(E::from_connect)?;
         let peer_info = conn.peer().clone();
-        let lc = LocalCaller::try_from(local).map_err(|_| {
-            E::from_connect(DistBlockingError::InvalidLocalIdentity {
-                reason: "creation == 0 is not valid for distribution-tier RPC \
-                         (zero is the pre-distribution / local-encoding marker; \
-                         supply an EPMD-assigned non-zero creation)",
-            })
-        })?;
+        let lc = LocalCaller::try_from(local).map_err(E::from_zero_creation)?;
         Ok(Self::with_adapter(conn, Rpc::new(lc, false), peer_info))
     }
 }

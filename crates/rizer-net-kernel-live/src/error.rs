@@ -73,6 +73,12 @@ pub enum NetKernelLiveError {
         /// The remote call we were waiting for.
         call: &'static str,
     },
+    /// The caller-supplied [`HandshakeIdentity`] carried `creation == 0`,
+    /// which is not a valid distribution-tier caller identity (ADR 0012).
+    ///
+    /// [`HandshakeIdentity`]: rizer_erldist::HandshakeIdentity
+    #[error("handshake identity has zero creation: {0}")]
+    ZeroCreation(rizer_rpc::ZeroCreation),
 }
 
 impl rizer_rpc_live::LiveError for NetKernelLiveError {
@@ -87,6 +93,9 @@ impl rizer_rpc_live::LiveError for NetKernelLiveError {
     }
     fn from_node_down(call: &'static str) -> Self {
         Self::NodeDown { call }
+    }
+    fn from_zero_creation(source: rizer_rpc::ZeroCreation) -> Self {
+        Self::ZeroCreation(source)
     }
 }
 
