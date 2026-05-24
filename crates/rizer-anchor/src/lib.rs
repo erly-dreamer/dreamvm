@@ -50,7 +50,7 @@ mod encoding;
 pub mod error;
 mod types;
 
-pub use anchor::{Anchor, MIN_COMPANION_VERSION};
+pub use anchor::{Anchor, MIN_COMPANION_VERSION, min_cleanup_timeout};
 /// Re-exported for `rizer-cover-live` (and future live-family consumers) that
 /// stash only the `anchor_pid` rather than the full `Anchor` handle to avoid
 /// borrow co-ownership with the session. The session calls `cleanup_anchor`

@@ -80,6 +80,9 @@ pub(crate) fn anchor_err_to_cover<E: std::error::Error>(e: AnchorError<E>) -> Co
         AnchorError::BadRpc { .. } => CoverLiveError::AnchorRequired {
             reason: "anchor RPC returned {badrpc, _} envelope (nodedown, undef, system_limit, ...)",
         },
+        AnchorError::CleanupTimeoutTooShort { .. } => CoverLiveError::AnchorRequired {
+            reason: "cleanup_now timeout shorter than companion reply window for action count",
+        },
     }
 }
 

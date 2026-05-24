@@ -190,10 +190,25 @@ impl<'a, A: rizer_erldist::Adapter> Anchor<'a, A> {
     /// terminate the anchor process. The handle is
     /// consumed; the synchronous reply confirms the
     /// actions completed (or surfaces the typed error).
+    ///
+    /// `timeout` must be at least `min_cleanup_timeout(action_count)`,
+    /// matching the companion's `reply_timeout_for/1` formula
+    /// (per-action 5 s cap + 1 s dispatch margin). Anything
+    /// shorter is rejected up front with
+    /// `AnchorError::CleanupTimeoutTooShort`, because a
+    /// caller-side timeout shorter than the companion's reply
+    /// window guarantees the caller times out before the
+    /// companion can report `CleanupTimeoutStillRunning`.
     pub fn cleanup_now(
         self,
         timeout: Duration,
     ) -> Result<(), AnchorError<A::Error>>;
+
+    /// Minimum sensible cleanup timeout for an anchor with
+    /// `action_count` registered actions. Use to size
+    /// `cleanup_now` correctly without bringing a hard-coded
+    /// constant into the call site.
+    pub fn min_cleanup_timeout(action_count: usize) -> Duration;
 
     /// Terminate the peer-side anchor WITHOUT running its
     /// actions. The handle is consumed; the synchronous

@@ -23,6 +23,11 @@ use rizer_anchor::{Anchor, AnchorError, CleanupAction, CompanionError, OrphanSta
 use rizer_companion_beams::COMPANION_PROTOCOL_VSN;
 
 const TIMEOUT: Duration = Duration::from_millis(100);
+/// `cleanup_now` rejects timeouts shorter than `min_cleanup_timeout`; for
+/// reply-decode tests that script the companion's reply via MockAdapter,
+/// the wall-clock receive returns immediately, so a generous nominal
+/// timeout is fine and keeps the validation from tripping.
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn known_atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).unwrap()
@@ -366,7 +371,7 @@ fn cleanup_now_timeout_surfaces_still_running() {
     let anchor =
         Anchor::install(&mut rpc, &mut adapter, local_node(), vec![], TIMEOUT).expect("install");
 
-    let result = anchor.cleanup_now(TIMEOUT);
+    let result = anchor.cleanup_now(CLEANUP_TIMEOUT);
     assert!(
         matches!(
             result,
@@ -415,7 +420,7 @@ fn cleanup_now_action_failures_surfaces_cleanup_failed() {
     )
     .expect("install");
 
-    let result = anchor.cleanup_now(TIMEOUT);
+    let result = anchor.cleanup_now(CLEANUP_TIMEOUT);
     match result.unwrap_err() {
         AnchorError::Companion(CompanionError::CleanupFailed { failures }) => {
             assert_eq!(failures.len(), 1, "expected one failure entry");
@@ -427,4 +432,61 @@ fn cleanup_now_action_failures_surfaces_cleanup_failed() {
         other => panic!("expected CleanupFailed, got {other:?}"),
     }
     let _ = known_atom; // silence unused-import lint
+}
+
+// ---------------------------------------------------------------------------
+// cleanup_now timeout-validation
+// ---------------------------------------------------------------------------
+
+/// `cleanup_now` with a timeout shorter than `min_cleanup_timeout` for the
+/// registered action count surfaces `CleanupTimeoutTooShort` WITHOUT
+/// invoking the adapter. The MockAdapter is supplied with only the four
+/// install replies; if the validation failed to short-circuit, the adapter
+/// would attempt to dispatch the cleanup RPC and the test would observe a
+/// fifth send.
+#[test]
+fn cleanup_now_with_too_short_timeout_rejects_without_adapter_call() {
+    use rizer_anchor::min_cleanup_timeout;
+
+    let pid = make_pid();
+    // Only install replies -- no reply scripted for cleanup, since the
+    // RPC must not be sent.
+    let replies = vec![
+        charlist("27"),
+        Term::Tuple(vec![atom_term("module"), atom_term("rizer_companion")]),
+        Term::SmallInteger(COMPANION_PROTOCOL_VSN as u8),
+        ok_reply(Term::Pid(pid)),
+    ];
+    let (adapter, sent) = MockAdapter::new(replies);
+    let mut rpc = mock_rpc();
+    let mut adapter = adapter;
+
+    let action_count = 2;
+    let actions = vec![CleanupAction::StopTracer, CleanupAction::StopTracer];
+    let anchor =
+        Anchor::install(&mut rpc, &mut adapter, local_node(), actions, TIMEOUT).expect("install");
+
+    // 1ms is well below min_cleanup_timeout(2) == 11s.
+    let provided = Duration::from_millis(1);
+    let result = anchor.cleanup_now(provided);
+    match result.unwrap_err() {
+        AnchorError::CleanupTimeoutTooShort {
+            action_count: got_count,
+            provided: got_provided,
+            minimum,
+        } => {
+            assert_eq!(got_count, action_count);
+            assert_eq!(got_provided, provided);
+            assert_eq!(minimum, min_cleanup_timeout(action_count));
+        }
+        other => panic!("expected CleanupTimeoutTooShort, got {other:?}"),
+    }
+
+    // Only the four install envelopes were sent; cleanup_anchor must NOT
+    // have been dispatched.
+    assert_eq!(
+        count_sent(&sent),
+        4,
+        "cleanup_now must short-circuit on too-short timeout"
+    );
 }

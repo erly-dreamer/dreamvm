@@ -107,6 +107,31 @@ pub enum AnchorError<E: std::error::Error + 'static> {
         /// What the Rust side knows about the peer-side process state.
         last_known_state: OrphanState,
     },
+
+    /// `cleanup_now` was called with a timeout shorter than the
+    /// companion's reply window for the registered action count.
+    ///
+    /// The companion's `reply_timeout_for(ActionCount)` is
+    /// `ActionCount * 5_000 ms + 1_000 ms` (per-action cap +
+    /// dispatch margin); a caller-side timeout shorter than this
+    /// guarantees the caller times out before the companion can
+    /// surface [`CompanionError::CleanupTimeoutStillRunning`].
+    ///
+    /// Use [`crate::min_cleanup_timeout`] to compute the minimum
+    /// sensible timeout for a given action count.
+    #[error(
+        "cleanup_now timeout {provided:?} is shorter than the minimum {minimum:?} for \
+         {action_count} actions"
+    )]
+    CleanupTimeoutTooShort {
+        /// Number of cleanup actions registered at the time of the call.
+        action_count: usize,
+        /// Timeout the caller supplied.
+        provided: std::time::Duration,
+        /// Minimum timeout the caller should have supplied
+        /// (`min_cleanup_timeout(action_count)`).
+        minimum: std::time::Duration,
+    },
 }
 
 impl<E: std::error::Error + 'static> From<SpawnNotNegotiated> for AnchorError<E> {

@@ -32,6 +32,27 @@ use crate::types::CleanupAction;
 /// blobs must speak this version or higher.
 pub const MIN_COMPANION_VERSION: u32 = COMPANION_PROTOCOL_VSN;
 
+/// Minimum sensible cleanup timeout for an anchor with `action_count`
+/// registered actions.
+///
+/// The companion enforces a per-action 5 s cap plus a 1 s dispatch margin
+/// (matching `ACTION_TIMEOUT_MS` and `DISPATCH_MARGIN_MS` in
+/// `crates/rizer-companion-beams/companion/rizer_companion.erl`'s
+/// `reply_timeout_for/1`). A caller-side timeout shorter than this
+/// guarantees the caller times out before the companion can report
+/// [`CompanionError::CleanupTimeoutStillRunning`], collapsing useful
+/// recovery signal into a generic caller-side timeout.
+///
+/// [`Anchor::cleanup_now`] rejects timeouts shorter than this with
+/// [`AnchorError::CleanupTimeoutTooShort`].
+pub fn min_cleanup_timeout(action_count: usize) -> Duration {
+    // Constants must match the companion's `ACTION_TIMEOUT_MS` and
+    // `DISPATCH_MARGIN_MS`. Bumping either side without the other
+    // breaks the size-correctly contract; the values are duplicated
+    // here deliberately so the helper has no Erlang-side dependency.
+    Duration::from_secs(5) * (action_count as u32) + Duration::from_secs(1)
+}
+
 // ---------------------------------------------------------------------------
 // Anchor
 // ---------------------------------------------------------------------------
@@ -199,6 +220,14 @@ impl<'a, A: Adapter> Anchor<'a, A> {
     pub fn cleanup_now(self, timeout: Duration) -> Result<(), AnchorError<A::Error>> {
         let anchor_pid = self.anchor_pid.clone();
         let action_count = self.action_count;
+        let minimum = min_cleanup_timeout(action_count);
+        if timeout < minimum {
+            return Err(AnchorError::CleanupTimeoutTooShort {
+                action_count,
+                provided: timeout,
+                minimum,
+            });
+        }
         let (pending_id, msg) = self.rpc.call(
             atom("rizer_companion"),
             atom("cleanup_anchor"),

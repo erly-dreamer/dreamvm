@@ -26,6 +26,10 @@ use rizer_anchor::{Anchor, AnchorError, CleanupAction};
 use rizer_companion_beams::COMPANION_PROTOCOL_VSN;
 
 const TIMEOUT: Duration = Duration::from_millis(100);
+/// `cleanup_now` rejects timeouts shorter than the companion's
+/// `reply_timeout_for(action_count)`; pass a generous one for happy-path
+/// tests so the validation does not trip on the MockAdapter scripts.
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(60);
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -169,7 +173,7 @@ fn full_lifecycle_sends_correct_rpcs() {
             TIMEOUT,
         )
         .expect("update");
-    anchor.cleanup_now(TIMEOUT).expect("cleanup_now");
+    anchor.cleanup_now(CLEANUP_TIMEOUT).expect("cleanup_now");
 
     let messages = sent.borrow();
     // 4 install + 1 ping + 1 update + 1 cleanup = 7
