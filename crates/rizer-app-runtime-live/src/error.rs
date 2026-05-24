@@ -1,19 +1,17 @@
 //! Error type for the live application-runtime wrapper.
 //!
 //! Wraps `rizer_app_runtime::AppRuntimeError` (the sans-io codec
-//! error) and adds the four live-drive-loop failure modes:
-//! `Connect`, `Adapter`, `RpcTimeout`, `NodeDown`. Per ADR 0017's
-//! API-stability commitment the variant set is the same as the
-//! pre-split `AppRuntimeLiveError`; `From<AppRuntimeError>` flattens
-//! decoder errors into the matching variants so call sites can
-//! `?`-propagate without explicit conversion.
+//! error) and adds the five live-drive-loop failure modes:
+//! `Connect`, `Adapter`, `RpcTimeout`, `NodeDown`, `ZeroCreation`.
+//! `From<AppRuntimeError>` flattens decoder errors into the matching
+//! variants (`BadRpc`, `UnexpectedReply`, `DecodeKey`) so call sites
+//! can `?`-propagate without explicit conversion.
 
 use std::error::Error as StdError;
 
 use rizer_app_runtime::{AppRuntimeError, ErrorKey, TermDescription};
 use rizer_erldist_blocking::DistBlockingError;
 use rizer_etf::Term;
-use rizer_rpc::SpawnNotNegotiated;
 
 // ---------------------------------------------------------------------------
 // AppRuntimeLiveError
@@ -68,12 +66,6 @@ pub enum AppRuntimeLiveError {
         got: TermDescription,
     },
 
-    /// Spawn was not negotiated for this connection but an erpc call
-    /// was attempted. The wire layer never triggers this for standard
-    /// RPC calls (ADR 0012).
-    #[error("rpc encode failed: {0}")]
-    SpawnNotNegotiated(#[source] SpawnNotNegotiated),
-
     /// Round-trip exceeded the per-call timeout.
     #[error("rpc round-trip timed out for {call}")]
     RpcTimeout {
@@ -110,12 +102,6 @@ impl rizer_rpc_live::LiveError for AppRuntimeLiveError {
     }
     fn from_zero_creation(source: rizer_rpc::ZeroCreation) -> Self {
         Self::ZeroCreation(source)
-    }
-}
-
-impl From<SpawnNotNegotiated> for AppRuntimeLiveError {
-    fn from(e: SpawnNotNegotiated) -> Self {
-        AppRuntimeLiveError::SpawnNotNegotiated(e)
     }
 }
 
@@ -199,11 +185,5 @@ mod tests {
             }
             other => panic!("expected DecodeKey, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn spawn_not_negotiated_from_impl() {
-        let err = AppRuntimeLiveError::from(SpawnNotNegotiated);
-        assert!(matches!(err, AppRuntimeLiveError::SpawnNotNegotiated(_)));
     }
 }
