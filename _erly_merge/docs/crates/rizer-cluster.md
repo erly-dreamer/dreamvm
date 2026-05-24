@@ -763,13 +763,14 @@ record of what the ready bar required lives in git history.
   integration test is the live differential surface; no oracle
   file at this layer (the wire-format truth lives in `rizer-rpc` /
   `rizer-erldist`).
-- **Session-layer tests.** A dedicated session-layer test file
-  (composed with `rizer-erldist-blocking` as a dev-dep) is in
-  flight to exercise the `Session` wrapper against the realotp
-  scaffolding -- verifying the (build, send, poll, parse) flow
-  collapses correctly. Today the Session wrapper is exercised
-  indirectly through `tests/realotp.rs` and the harness-driven
-  unit coverage below.
+- **Session-layer tests** (`tests/session.rs`). Exercises the
+  `Session` wrapper against `MockAdapter` -- verifying the
+  (build, send, poll, parse) flow collapses correctly. Coverage:
+  smoke-path `process_list` happy reply (confirms one envelope
+  sent and pids returned); `loaded_applications` happy path;
+  one test per `SessionError` variant (Adapter, Timeout, BadRpc,
+  BadReply, NodeDown, Cluster) pinning all six variants in one
+  file.
 - **Mock-adapter unit tests** (`tests/unit.rs ::
   drive_loop_routing`) cover the
   `Status::Unknown -> SessionError::NodeDown` path via
