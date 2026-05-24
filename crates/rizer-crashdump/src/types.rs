@@ -130,6 +130,12 @@ pub enum WarningTag {
     HiddenNode,
     /// `=not_connected` -- the peer name was not a valid `NodeName`.
     NotConnected,
+    /// `=proc_heap:<Pid>` -- a heap entry line failed to parse.
+    ProcHeap,
+    /// `=proc_messages:<Pid>` -- a message line failed to parse.
+    ProcMessages,
+    /// `=proc_dictionary:<Pid>` -- a dictionary entry line failed to parse.
+    ProcDictionary,
 }
 
 impl WarningTag {
@@ -146,6 +152,9 @@ impl WarningTag {
             WarningTag::VisibleNode => "visible_node",
             WarningTag::HiddenNode => "hidden_node",
             WarningTag::NotConnected => "not_connected",
+            WarningTag::ProcHeap => "proc_heap",
+            WarningTag::ProcMessages => "proc_messages",
+            WarningTag::ProcDictionary => "proc_dictionary",
         }
     }
 }
@@ -189,8 +198,9 @@ impl<'a> CrashDump<'a> {
     ///
     /// `pid_str` is the literal id of the `=proc_heap:<id>` section
     /// (e.g. `"<0.42.0>"`). Returns `None` if no such section exists
-    /// or the body is unparsable.
-    pub fn parse_proc_heap(&self, pid_str: &str) -> Option<ProcessHeap> {
+    /// or the body is unparsable. Unparseable individual lines are recorded
+    /// as [`ParseWarning`]s in the second element of the returned tuple.
+    pub fn parse_proc_heap(&self, pid_str: &str) -> Option<(ProcessHeap, Vec<ParseWarning>)> {
         let section = self
             .sections
             .sections
@@ -203,14 +213,14 @@ impl<'a> CrashDump<'a> {
     }
 
     /// Stream every `=proc_heap:Pid` section, calling `f` with each
-    /// decoded heap.
+    /// decoded heap and its associated parse warnings.
     ///
     /// Streaming via callback rather than returning an iterator keeps
     /// peak memory bounded to one heap at a time -- callers that need
     /// every heap in memory call [`Self::load_all_terms`] instead.
     pub fn iter_proc_heaps<F>(&self, mut f: F)
     where
-        F: FnMut(ProcessHeap),
+        F: FnMut(ProcessHeap, Vec<ParseWarning>),
     {
         for section in self
             .sections
@@ -229,12 +239,18 @@ impl<'a> CrashDump<'a> {
             let Ok(body_str) = std::str::from_utf8(body) else {
                 continue;
             };
-            f(decode_proc_heap(pid, body_str));
+            let (heap, warnings) = decode_proc_heap(pid, body_str);
+            f(heap, warnings);
         }
     }
 
     /// Decode one process mailbox by section id, on demand.
-    pub fn parse_proc_messages(&self, pid_str: &str) -> Option<ProcessMessages> {
+    ///
+    /// Returns the decoded mailbox and any parse warnings for unparseable lines.
+    pub fn parse_proc_messages(
+        &self,
+        pid_str: &str,
+    ) -> Option<(ProcessMessages, Vec<ParseWarning>)> {
         let section = self
             .sections
             .sections
@@ -247,9 +263,11 @@ impl<'a> CrashDump<'a> {
     }
 
     /// Stream every `=proc_messages:Pid` section.
+    ///
+    /// `f` receives the decoded messages and any parse warnings for that section.
     pub fn iter_proc_messages<F>(&self, mut f: F)
     where
-        F: FnMut(ProcessMessages),
+        F: FnMut(ProcessMessages, Vec<ParseWarning>),
     {
         for section in self
             .sections
@@ -268,12 +286,18 @@ impl<'a> CrashDump<'a> {
             let Ok(body_str) = std::str::from_utf8(body) else {
                 continue;
             };
-            f(decode_proc_messages(pid, body_str));
+            let (msgs, warnings) = decode_proc_messages(pid, body_str);
+            f(msgs, warnings);
         }
     }
 
     /// Decode one process dictionary by section id, on demand.
-    pub fn parse_proc_dictionary(&self, pid_str: &str) -> Option<ProcessDictionary> {
+    ///
+    /// Returns the decoded dictionary and any parse warnings for unparseable lines.
+    pub fn parse_proc_dictionary(
+        &self,
+        pid_str: &str,
+    ) -> Option<(ProcessDictionary, Vec<ParseWarning>)> {
         let section = self
             .sections
             .sections
@@ -286,9 +310,11 @@ impl<'a> CrashDump<'a> {
     }
 
     /// Stream every `=proc_dictionary:Pid` section.
+    ///
+    /// `f` receives the decoded dictionary and any parse warnings for that section.
     pub fn iter_proc_dictionaries<F>(&self, mut f: F)
     where
-        F: FnMut(ProcessDictionary),
+        F: FnMut(ProcessDictionary, Vec<ParseWarning>),
     {
         for section in self
             .sections
@@ -307,7 +333,8 @@ impl<'a> CrashDump<'a> {
             let Ok(body_str) = std::str::from_utf8(body) else {
                 continue;
             };
-            f(decode_proc_dictionary(pid, body_str));
+            let (dict, warnings) = decode_proc_dictionary(pid, body_str);
+            f(dict, warnings);
         }
     }
 
@@ -373,18 +400,33 @@ impl<'a> CrashDump<'a> {
     pub fn load_all_terms(&mut self) {
         if self.proc_heaps.is_empty() {
             let mut heaps = Vec::new();
-            self.iter_proc_heaps(|h| heaps.push(h));
+            let mut heap_warnings = Vec::new();
+            self.iter_proc_heaps(|h, w| {
+                heaps.push(h);
+                heap_warnings.extend(w);
+            });
             self.proc_heaps = heaps;
+            self.parse_warnings.extend(heap_warnings);
         }
         if self.proc_messages_list.is_empty() {
             let mut msgs = Vec::new();
-            self.iter_proc_messages(|m| msgs.push(m));
+            let mut msg_warnings = Vec::new();
+            self.iter_proc_messages(|m, w| {
+                msgs.push(m);
+                msg_warnings.extend(w);
+            });
             self.proc_messages_list = msgs;
+            self.parse_warnings.extend(msg_warnings);
         }
         if self.proc_dictionaries.is_empty() {
             let mut dicts = Vec::new();
-            self.iter_proc_dictionaries(|d| dicts.push(d));
+            let mut dict_warnings = Vec::new();
+            self.iter_proc_dictionaries(|d, w| {
+                dicts.push(d);
+                dict_warnings.extend(w);
+            });
             self.proc_dictionaries = dicts;
+            self.parse_warnings.extend(dict_warnings);
         }
         if self.persistent_terms.is_empty() {
             self.persistent_terms = self.parse_persistent_terms();
@@ -446,49 +488,76 @@ impl<'a> CrashDump<'a> {
     }
 }
 
-fn decode_proc_heap(pid: rizer_symbols::Pid, body: &str) -> ProcessHeap {
+fn decode_proc_heap(pid: rizer_symbols::Pid, body: &str) -> (ProcessHeap, Vec<ParseWarning>) {
     use crate::parse::term::parse_heap_entry;
     let mut entries = Vec::new();
-    for line in body.lines() {
+    let mut warnings = Vec::new();
+    for (line_idx, line) in body.lines().enumerate() {
         let line = line.trim_end_matches('\r');
         if line.starts_with('=') || line.is_empty() {
             break;
         }
         if let Some((addr, entry)) = parse_heap_entry(line) {
             entries.push((addr, entry));
+        } else {
+            warnings.push(ParseWarning {
+                tag: WarningTag::ProcHeap,
+                line: line_idx as u32,
+                detail: format!("unparseable heap entry: {line}"),
+            });
         }
     }
-    ProcessHeap { pid, entries }
+    (ProcessHeap { pid, entries }, warnings)
 }
 
-fn decode_proc_messages(pid: rizer_symbols::Pid, body: &str) -> ProcessMessages {
+fn decode_proc_messages(
+    pid: rizer_symbols::Pid,
+    body: &str,
+) -> (ProcessMessages, Vec<ParseWarning>) {
     use crate::parse::term::parse_inline_term;
     let mut messages = Vec::new();
-    for line in body.lines() {
+    let mut warnings = Vec::new();
+    for (line_idx, line) in body.lines().enumerate() {
         let line = line.trim_end_matches('\r');
         if line.starts_with('=') || line.is_empty() {
             break;
         }
         if let Some((msg, _)) = parse_inline_term(line) {
             messages.push(msg);
+        } else {
+            warnings.push(ParseWarning {
+                tag: WarningTag::ProcMessages,
+                line: line_idx as u32,
+                detail: format!("unparseable message term: {line}"),
+            });
         }
     }
-    ProcessMessages { pid, messages }
+    (ProcessMessages { pid, messages }, warnings)
 }
 
-fn decode_proc_dictionary(pid: rizer_symbols::Pid, body: &str) -> ProcessDictionary {
+fn decode_proc_dictionary(
+    pid: rizer_symbols::Pid,
+    body: &str,
+) -> (ProcessDictionary, Vec<ParseWarning>) {
     use crate::parse::term::parse_inline_term;
     let mut entries = Vec::new();
-    for line in body.lines() {
+    let mut warnings = Vec::new();
+    for (line_idx, line) in body.lines().enumerate() {
         let line = line.trim_end_matches('\r');
         if line.starts_with('=') || line.is_empty() {
             break;
         }
         if let Some((term, _)) = parse_inline_term(line) {
             entries.push(term);
+        } else {
+            warnings.push(ParseWarning {
+                tag: WarningTag::ProcDictionary,
+                line: line_idx as u32,
+                detail: format!("unparseable dictionary entry: {line}"),
+            });
         }
     }
-    ProcessDictionary { pid, entries }
+    (ProcessDictionary { pid, entries }, warnings)
 }
 
 use crate::index::AtomHints;

@@ -79,7 +79,7 @@ pub fn parse_header(
         Some(ref s) => s.parse::<u32>().map_err(|_| CrashDumpError::SectionShape {
             tag: "erl_crash_dump",
             line: 0,
-            detail: format!("Atoms field is not a valid u32: {:?}", s),
+            detail: format!("Atoms field is not a valid u32: {}", s),
         })?,
         None => {
             return Err(if truncated {

@@ -118,20 +118,25 @@ impl<'a> CrashDump<'a> {
     /// Non-fatal degradations recorded while parsing typed section
     /// bodies. Per-line malformed values inside `=memory`, `=atoms`,
     /// `=mod:Name`, `=visible_node` / `=hidden_node` / `=not_connected`,
-    /// `=proc:Pid`, `=port:Id`, and `=ets:Pid` sections skip-and-
-    /// continue rather than rejecting the dump; each skipped line is
-    /// recorded here. Empty for a clean dump.
+    /// `=proc:Pid`, and `=port:Id` sections skip-and-continue rather than
+    /// rejecting the dump; each skipped line is recorded here. Lazy term
+    /// decoders (`=proc_heap`, `=proc_messages`, `=proc_dictionary`) also
+    /// record warnings for unparseable lines -- see `parse_proc_heap` etc.
+    /// Empty for a clean dump.
     pub fn parse_warnings(&self) -> &[ParseWarning];
 
     /// Lazy term-section access. Each `parse_*` decodes one section
-    /// on demand; each `iter_*` streams every matching section via
-    /// callback. `load_all_terms` populates every term-section field.
-    pub fn parse_proc_heap(&self, pid_str: &str) -> Option<ProcessHeap>;
-    pub fn iter_proc_heaps<F: FnMut(ProcessHeap)>(&self, f: F);
-    pub fn parse_proc_messages(&self, pid_str: &str) -> Option<ProcessMessages>;
-    pub fn iter_proc_messages<F: FnMut(ProcessMessages)>(&self, f: F);
-    pub fn parse_proc_dictionary(&self, pid_str: &str) -> Option<ProcessDictionary>;
-    pub fn iter_proc_dictionaries<F: FnMut(ProcessDictionary)>(&self, f: F);
+    /// on demand and returns the decoded value plus any parse warnings
+    /// for that section. Each `iter_*` streams every matching section
+    /// via callback with `(T, Vec<ParseWarning>)`. `load_all_terms`
+    /// populates every term-section field and accumulates warnings into
+    /// `CrashDump::parse_warnings`.
+    pub fn parse_proc_heap(&self, pid_str: &str) -> Option<(ProcessHeap, Vec<ParseWarning>)>;
+    pub fn iter_proc_heaps<F: FnMut(ProcessHeap, Vec<ParseWarning>)>(&self, f: F);
+    pub fn parse_proc_messages(&self, pid_str: &str) -> Option<(ProcessMessages, Vec<ParseWarning>)>;
+    pub fn iter_proc_messages<F: FnMut(ProcessMessages, Vec<ParseWarning>)>(&self, f: F);
+    pub fn parse_proc_dictionary(&self, pid_str: &str) -> Option<(ProcessDictionary, Vec<ParseWarning>)>;
+    pub fn iter_proc_dictionaries<F: FnMut(ProcessDictionary, Vec<ParseWarning>)>(&self, f: F);
     pub fn parse_persistent_terms(&self) -> Vec<PersistentTermEntry>;
     pub fn parse_literals(&self) -> Option<LiteralArea>;
     pub fn parse_binary(&self, addr_str: &str) -> Option<BinaryData>;
@@ -471,8 +476,8 @@ pub enum CrashDumpError {
 ```text
 /// Non-fatal degradation recorded during typed-section parsing.
 pub struct ParseWarning {
-    /// Section tag the malformed line belonged to (e.g. "memory").
-    pub tag: &'static str,
+    /// Section tag the malformed line belonged to (e.g. `WarningTag::Memory`).
+    pub tag: WarningTag,
     /// Line number within the section body (0 = first line).
     pub line: u32,
     /// Human-readable description of why the line was skipped.
@@ -651,10 +656,11 @@ via `is_truncated()`.
   with hand-crafted minimal dumps (a `MemoryInfo`-only fragment,
   a single-process fragment, etc.). Skip-and-warn discipline is
   covered per soft-failing tag (`memory`, `atoms`, `mod`,
-  `visible_node`, `proc`, `port`): one malformed-line case per
-  tag asserts the section keeps loading the valid lines, the bad
-  line is dropped, and a matching `ParseWarning` lands on
-  `CrashDump::parse_warnings`.
+  `visible_node`, `proc`, `port`, `proc_heap`, `proc_messages`,
+  `proc_dictionary`): one malformed-line case per tag asserts the
+  section keeps loading the valid lines, the bad line is dropped,
+  and a matching `ParseWarning` is returned alongside the decoded
+  value (or accumulates via `load_all_terms`).
 - **Real fixtures.** Three committed crash dumps. Tests assert
   per-fixture: header field values, process count, ETS table
   count, distribution shape.

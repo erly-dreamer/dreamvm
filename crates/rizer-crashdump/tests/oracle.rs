@@ -382,7 +382,7 @@ fn check_entry(entry: &OracleEntry) {
     // path consumers use for big dumps.
     if entry.proc_heap_count >= 0 {
         let mut count: i64 = 0;
-        cd.iter_proc_heaps(|_| count += 1);
+        cd.iter_proc_heaps(|_, _| count += 1);
         assert_eq!(
             count, entry.proc_heap_count,
             "fixture {:?}: proc_heap_count mismatch",
@@ -391,7 +391,7 @@ fn check_entry(entry: &OracleEntry) {
     }
     if entry.proc_messages_count >= 0 {
         let mut count: i64 = 0;
-        cd.iter_proc_messages(|_| count += 1);
+        cd.iter_proc_messages(|_, _| count += 1);
         assert_eq!(
             count, entry.proc_messages_count,
             "fixture {:?}: proc_messages_count mismatch",
@@ -400,7 +400,7 @@ fn check_entry(entry: &OracleEntry) {
     }
     if entry.proc_dictionary_count >= 0 {
         let mut count: i64 = 0;
-        cd.iter_proc_dictionaries(|_| count += 1);
+        cd.iter_proc_dictionaries(|_, _| count += 1);
         assert_eq!(
             count, entry.proc_dictionary_count,
             "fixture {:?}: proc_dictionary_count mismatch",

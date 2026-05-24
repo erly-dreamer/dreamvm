@@ -193,7 +193,7 @@ fn minimal_dump_lazy_proc_heaps_have_entries() {
     );
     let mut total = 0;
     let mut with_entries = 0;
-    cd.iter_proc_heaps(|h| {
+    cd.iter_proc_heaps(|h, _| {
         total += 1;
         if !h.entries.is_empty() {
             with_entries += 1;
