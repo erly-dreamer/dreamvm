@@ -1429,3 +1429,75 @@ fn no_probe_marks_up_directly() {
     assert!(events.iter().any(is_peer_up), "{events:?}");
     assert!(matches!(pool.peers()[0].state, PeerState::Up));
 }
+
+// ---------------------------------------------------------------------------
+// EventsDropped overflow signaling
+// ---------------------------------------------------------------------------
+
+/// Filling the bounded queue past `max_pending_events` no longer silently
+/// loses events: an `EventsDropped { dropped: N, .. }` marker is prepended
+/// to the next drain, signalling the gap so the consumer can reconcile via
+/// `peers()`.
+#[test]
+fn events_dropped_marker_emitted_on_queue_overflow() {
+    // max_pending_events=2 makes the overflow easy to trigger: every event
+    // beyond the second evicts the oldest.
+    let config = PoolConfig {
+        reconnect: ReconnectPolicy::None,
+        tick_interval: SHORT,
+        max_pending_events: 2,
+        fan_out_wait_connecting: false,
+        jitter_rng: None,
+    };
+    let mut pool: Pool<MockAdapter> = Pool::with_connector(config, |_| Ok(healthy_adapter()));
+
+    for s in ["a@host", "b@host", "c@host", "d@host"] {
+        pool.add_peer(node(s));
+    }
+    // Single tick drives all four state machines to Up and drains the
+    // events; with cap=2 and four PeerUps pushed in the same tick, the
+    // first two are evicted before the drain.
+    let drained = pool.tick(SHORT);
+
+    let first_is_dropped = matches!(drained.first(), Some(PoolEvent::EventsDropped { .. }));
+    assert!(
+        first_is_dropped,
+        "expected EventsDropped at head of drain, got: {drained:?}"
+    );
+    if let Some(PoolEvent::EventsDropped { dropped, .. }) = drained.first() {
+        assert!(*dropped >= 2, "expected dropped >= 2, got {dropped}");
+    }
+    assert!(
+        drained[1..].iter().all(is_peer_up),
+        "expected only PeerUp after the marker, got: {:?}",
+        &drained[1..]
+    );
+}
+
+/// EventsDropped marker resets after drain: a subsequent drain with no new
+/// overflows must not emit a stale marker.
+#[test]
+fn events_dropped_marker_resets_after_drain() {
+    let config = PoolConfig {
+        reconnect: ReconnectPolicy::None,
+        tick_interval: SHORT,
+        max_pending_events: 1,
+        fan_out_wait_connecting: false,
+        jitter_rng: None,
+    };
+    let mut pool: Pool<MockAdapter> = Pool::with_connector(config, |_| Ok(healthy_adapter()));
+
+    // Overflow once.
+    for s in ["a@host", "b@host"] {
+        pool.add_peer(node(s));
+    }
+    let _first = pool.tick(SHORT);
+    // Second drain: no new activity, no new drops -> no EventsDropped marker.
+    let second = pool.poll_events();
+    assert!(
+        !second
+            .iter()
+            .any(|e| matches!(e, PoolEvent::EventsDropped { .. })),
+        "expected no EventsDropped marker on the second drain, got: {second:?}"
+    );
+}

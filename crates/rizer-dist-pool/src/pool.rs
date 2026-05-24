@@ -122,6 +122,11 @@ pub struct Pool<A: Adapter> {
     peer_order: Vec<NodeName>,
     peers: HashMap<NodeName, PeerEntry<A>>,
     pending_events: Vec<PoolEvent>,
+    /// Count of events dropped since the last drain because the queue
+    /// was at `max_pending_events`. Surfaced as a
+    /// `PoolEvent::EventsDropped` marker at the head of the next drain
+    /// rather than silently lost.
+    events_dropped_since_drain: usize,
 }
 
 impl<A: Adapter> Pool<A> {
@@ -169,6 +174,7 @@ impl<A: Adapter> Pool<A> {
             peer_order: Vec::new(),
             peers: HashMap::new(),
             pending_events: Vec::new(),
+            events_dropped_since_drain: 0,
         }
     }
 
@@ -890,14 +896,29 @@ impl<A: Adapter> Pool<A> {
 
     fn push_event(&mut self, event: PoolEvent) {
         if self.pending_events.len() >= self.config.max_pending_events {
-            // Oldest-first eviction.
+            // Oldest-first eviction. The dropped event is counted so the
+            // consumer learns about the gap via an `EventsDropped` marker
+            // prepended to the next drain rather than silently losing
+            // lifecycle events (PeerDown is the load-bearing case).
             self.pending_events.remove(0);
+            self.events_dropped_since_drain += 1;
         }
         self.pending_events.push(event);
     }
 
     fn drain_events(&mut self) -> Vec<PoolEvent> {
-        std::mem::take(&mut self.pending_events)
+        let mut out = std::mem::take(&mut self.pending_events);
+        if self.events_dropped_since_drain > 0 {
+            let dropped = std::mem::take(&mut self.events_dropped_since_drain);
+            out.insert(
+                0,
+                PoolEvent::EventsDropped {
+                    dropped,
+                    at: Instant::now(),
+                },
+            );
+        }
+        out
     }
 
     fn peer_state_class(&self, node: &NodeName) -> StateClass {

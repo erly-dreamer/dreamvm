@@ -181,6 +181,25 @@ pub enum PoolEvent {
         /// When the pool gave up.
         at: Instant,
     },
+
+    /// One or more events were dropped from the pool's bounded queue
+    /// because the consumer fell behind `PoolConfig::max_pending_events`.
+    ///
+    /// Emitted at the head of the next event drain so the consumer
+    /// learns about the gap before processing any subsequent events.
+    /// The `dropped` count aggregates everything lost since the last
+    /// `EventsDropped` marker; a consumer maintaining a local mirror
+    /// of peer state should reconcile via [`Pool::peers`] on receipt
+    /// (since lifecycle events -- `PeerUp`, `PeerDown` -- may be
+    /// among the lost ones).
+    ///
+    /// [`Pool::peers`]: crate::Pool::peers
+    EventsDropped {
+        /// Number of events lost since the last `EventsDropped` marker.
+        dropped: usize,
+        /// When the drain that observed the gap was performed.
+        at: Instant,
+    },
 }
 
 // ---------------------------------------------------------------------------

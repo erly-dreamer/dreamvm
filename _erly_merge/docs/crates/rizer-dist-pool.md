@@ -89,6 +89,7 @@ pub enum PoolEvent {
     ReconnectAttempt { node: NodeName, attempt: u32, at: Instant },
     ReconnectFailed { node: NodeName, attempt: u32, error: String, at: Instant },
     ReconnectGaveUp { node: NodeName, attempts: u32, at: Instant },
+    EventsDropped { dropped: usize, at: Instant },
 }
 
 // ReconnectGaveUp.attempts counts every connection attempt made
@@ -736,8 +737,11 @@ trigger for revisiting.
    crate lands and a real consumer pools both.
 5. **Bounded vs unbounded `pending_events`.** `PoolConfig::
    max_pending_events` is a hard cap; events past the cap
-   are dropped (oldest-first). A consumer that wants
-   guaranteed delivery wraps the pool with their own
+   are dropped (oldest-first) and a
+   `PoolEvent::EventsDropped { dropped: N }` marker is
+   prepended to the next drain so the consumer learns about
+   the gap and can reconcile via `peers()`. A consumer that
+   wants guaranteed delivery wraps the pool with their own
    forwarding loop. Trigger: a consumer surfaces a need for
    ordered, lossless event delivery (most likely candidate
    is a remote audit-log target).
