@@ -208,8 +208,12 @@ fn normalise_type_expr(te: TypeExpr) -> TypeExpr {
             value,
             anno: Anno::default(),
         },
-        TypeExpr::Char { value, .. } => TypeExpr::Char {
-            value,
+        // Same collapse as Expr::Char -> Expr::Integer above: erl_pp emits
+        // char literals in type positions as bare integers, so after re-parse
+        // they arrive as TypeExpr::Integer. Both sides must normalise to the
+        // same form for PartialEq to report them as equivalent.
+        TypeExpr::Char { value, .. } => TypeExpr::Integer {
+            value: value as i64,
             anno: Anno::default(),
         },
         TypeExpr::BigInteger { value, .. } => TypeExpr::BigInteger {
@@ -417,8 +421,15 @@ fn normalise_expr(expr: Expr) -> Expr {
             value,
             anno: Anno::default(),
         },
-        Expr::Char { value, .. } => Expr::Char {
-            value,
+        // Collapse Char to Integer so that a round-tripped module compares
+        // equal to the original. erl_pp emits `{char, _, C}` as bare integer
+        // C; OTP re-parses that as `{integer, _, C}`. The by-design entry in
+        // docs/by-design.md ("Why does Char {value: 10} equate to Integer
+        // {value: 10}?") documents that the equivalence relation must flatten
+        // both to the same normalised form. Codepoints are non-negative u32
+        // values that always fit i64 (max Unicode is 0x10FFFF << i64::MAX).
+        Expr::Char { value, .. } => Expr::Integer {
+            value: value as i64,
             anno: Anno::default(),
         },
         Expr::String { value, .. } => Expr::String {
@@ -637,5 +648,129 @@ fn try_cons_to_string(expr: &Expr) -> Option<Vec<u32>> {
             Expr::Nil { .. } => return Some(codepoints),
             _ => return None,
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::form::Module;
+    use rizer_symbols::Atom;
+
+    fn make_module_with_function_body(expr: Expr) -> Module {
+        let module_name: Atom = "m".parse().expect("atom");
+        Module {
+            name: module_name.clone(),
+            forms: vec![
+                Form::Module {
+                    name: module_name,
+                    anno: Anno::default(),
+                },
+                Form::Function {
+                    name: "f".parse().expect("atom"),
+                    arity: 0,
+                    clauses: vec![Clause {
+                        patterns: vec![],
+                        guards: vec![],
+                        body: vec![expr],
+                        anno: Anno::default(),
+                    }],
+                    anno: Anno::default(),
+                },
+            ],
+        }
+    }
+
+    fn extract_body_expr(module: Module) -> Expr {
+        let form = module
+            .forms
+            .into_iter()
+            .find(|f| matches!(f, Form::Function { .. }))
+            .expect("function form");
+        match form {
+            Form::Function { mut clauses, .. } => clauses.remove(0).body.remove(0),
+            _ => unreachable!(),
+        }
+    }
+
+    /// for_equivalence must collapse Expr::Char to Expr::Integer so that
+    /// a round-tripped module (where erl_pp emits the char as a bare integer
+    /// and OTP re-parses it as Expr::Integer) compares equal to the original.
+    #[test]
+    fn char_normalises_to_integer() {
+        let char_mod = make_module_with_function_body(Expr::Char {
+            value: 65,
+            anno: Anno::default(),
+        });
+        let int_mod = make_module_with_function_body(Expr::Integer {
+            value: 65,
+            anno: Anno::default(),
+        });
+
+        let normed_char = extract_body_expr(for_equivalence(char_mod));
+        let normed_int = extract_body_expr(for_equivalence(int_mod));
+        assert_eq!(
+            normed_char, normed_int,
+            "Expr::Char{{65}} and Expr::Integer{{65}} must normalise to the same value"
+        );
+    }
+
+    /// TypeExpr::Char must collapse to TypeExpr::Integer in the same way, for
+    /// the same reason: erl_pp emits char literals in type positions as bare
+    /// integers, so after re-parse they arrive as TypeExpr::Integer.
+    #[test]
+    fn type_char_normalises_to_integer() {
+        use crate::form::TypeKind;
+        use crate::type_expr::TypeExpr;
+
+        let module_name: Atom = "m2".parse().expect("atom");
+        let char_mod = Module {
+            name: module_name.clone(),
+            forms: vec![
+                Form::Module {
+                    name: module_name.clone(),
+                    anno: Anno::default(),
+                },
+                Form::Type {
+                    kind: TypeKind::Type,
+                    name: "t".parse().expect("atom"),
+                    params: vec![],
+                    body: TypeExpr::Char {
+                        value: 65,
+                        anno: Anno::default(),
+                    },
+                    anno: Anno::default(),
+                },
+            ],
+        };
+        let int_mod = Module {
+            name: module_name.clone(),
+            forms: vec![
+                Form::Module {
+                    name: module_name,
+                    anno: Anno::default(),
+                },
+                Form::Type {
+                    kind: TypeKind::Type,
+                    name: "t".parse().expect("atom"),
+                    params: vec![],
+                    body: TypeExpr::Integer {
+                        value: 65,
+                        anno: Anno::default(),
+                    },
+                    anno: Anno::default(),
+                },
+            ],
+        };
+
+        assert_eq!(
+            for_equivalence(char_mod),
+            for_equivalence(int_mod),
+            "TypeExpr::Char{{65}} and TypeExpr::Integer{{65}} must normalise to the same value"
+        );
     }
 }
