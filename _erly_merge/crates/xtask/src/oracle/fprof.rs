@@ -17,7 +17,12 @@ const FPROF_FIXTURE_DIR_REL: &str = "crates/rizer-fprof/tests/fixtures";
 const FPROF_PROBE_REL: &str = "oracles/fprof/probe.erl";
 const FPROF_ORACLE_REL: &str = "../rizer-fprof/tests/fixtures/fprof_oracle.toml";
 
-const FPROF_FIXTURE_NAMES: &[&str] = &["prime-fold-typical", "exception-throw"];
+const FPROF_FIXTURE_NAMES: &[&str] = &[
+    "prime-fold-typical",
+    "exception-throw",
+    "gc-major-collection",
+    "spawn-events",
+];
 
 /// Erlang escript that drives fprof to produce a trace file at
 /// the given destination path.
@@ -46,6 +51,8 @@ pub fn gen_fprof_fixtures() -> Result<(), String> {
     let scenarios: &[(&str, &str)] = &[
         ("prime_fold_typical", "prime-fold-typical"),
         ("exception_throw", "exception-throw"),
+        ("gc_major_collection", "gc-major-collection"),
+        ("spawn_events", "spawn-events"),
     ];
 
     for (scenario, dirname) in scenarios {
@@ -93,7 +100,15 @@ enum FprofOracleEntry {
     #[serde(rename = "profile")]
     Profile {
         fixture: String,
+        /// Total OTP dbg:trace_client record count (includes records our
+        /// parser rejects as structural errors).
         event_count: u32,
+        /// Number of records our streaming parser rejects as structural errors
+        /// (e.g. plain call records without {cp,_}).  Zero for clean fixtures.
+        /// Omitted from TOML when zero via serde's skip_serializing_if.
+        #[serde(skip_serializing_if = "is_zero")]
+        parse_errors: u32,
+        /// Per-tag event counts for decoded events only (not errors).
         tag_counts: Vec<(String, u32)>,
         top_mfa_calls: Vec<(String, u32)>,
     },
@@ -106,6 +121,10 @@ enum FprofOracleEntry {
         /// Each entry: (mfa_string, cnt, acc_us, own_us).
         mfa_timings: Vec<(String, u64, i64, i64)>,
     },
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 pub fn gen_fprof_oracle() -> Result<(), String> {
@@ -147,24 +166,43 @@ pub fn gen_fprof_oracle() -> Result<(), String> {
         })
         .collect::<Result<_, _>>()?;
 
-    // Run the probe; it emits 2 lines per fixture in order:
+    // Run the probe; it emits lines of the form:
     //   <basename>\tprofile\t...
     //   <basename>\tanalysis\t...
-    // For N fixtures the output is exactly 2*N lines.
+    // The analysis line may be absent for a fixture whose fprof:profile/1 or
+    // fprof:analyse/1 call fails (e.g. exception-throw has plain call records
+    // that fprof.erl:2345-2350 rejects with {incorrect_trace_data}).  We match
+    // by fixture basename so that a missing analysis line for fixture N does not
+    // cause the analysis from fixture N+1 to be attributed to fixture N (the
+    // positional-index bug that caused spawn-events analysis to appear under the
+    // gc-major-collection label when exception-throw's analysis was absent).
     let all_lines = run_fprof_probe(&probe, &stdin_lines)?;
 
-    // Separate lines by kind; preserve insertion order per kind.
+    // Separate lines by kind.  The probe emits the fixture directory name
+    // (e.g. "gc-major-collection") as the first column of every line, so
+    // analysis lines are keyed by that name for reliable per-fixture lookup.
+    // An analysis line may be absent for a fixture whose fprof:profile/1 or
+    // fprof:analyse/1 call fails -- name-based matching prevents the
+    // positional-index bug where a missing analysis line shifts all subsequent
+    // entries onto the wrong fixture.
     let mut profile_lines: Vec<&str> = Vec::new();
-    let mut analysis_lines: Vec<&str> = Vec::new();
+    let mut analysis_by_name: std::collections::HashMap<&str, &str> =
+        std::collections::HashMap::new();
     for line in &all_lines {
-        let kind_start = line.find('\t').map(|i| i + 1).unwrap_or(0);
-        let kind_end = line[kind_start..]
-            .find('\t')
-            .map(|i| kind_start + i)
-            .unwrap_or(line.len());
-        match &line[kind_start..kind_end] {
+        let tab1 = line.find('\t').unwrap_or(line.len());
+        let fixture_name = &line[..tab1];
+        let rest = if tab1 < line.len() {
+            &line[tab1 + 1..]
+        } else {
+            ""
+        };
+        let tab2 = rest.find('\t').unwrap_or(rest.len());
+        let kind = &rest[..tab2];
+        match kind {
             "profile" => profile_lines.push(line),
-            "analysis" => analysis_lines.push(line),
+            "analysis" => {
+                analysis_by_name.insert(fixture_name, line);
+            }
             _ => {}
         }
     }
@@ -188,7 +226,11 @@ pub fn gen_fprof_oracle() -> Result<(), String> {
 
         entries.push(parse_fprof_profile_line(fixture_path, profile_lines[i])?);
 
-        if let Some(&al) = analysis_lines.get(i) {
+        // Look up the analysis line by fixture directory name rather than by
+        // position so that a missing analysis entry for one fixture does not
+        // shift all subsequent entries.  The probe now emits the fixture
+        // directory name (e.g. "gc-major-collection") as the first column.
+        if let Some(&al) = analysis_by_name.get(fixture.as_str()) {
             entries.push(parse_fprof_analysis_line(&fixture, al)?);
         } else {
             eprintln!("gen-fprof-oracle: no analysis line for {fixture}, skipping");
@@ -305,6 +347,11 @@ fn parse_fprof_profile_line(fixture_path: &Path, line: &str) -> Result<FprofOrac
     Ok(FprofOracleEntry::Profile {
         fixture,
         event_count,
+        // parse_errors is set to 0 in generated output.  For fixtures that
+        // contain structural-error records (e.g. exception-throw, which has
+        // plain call records from erlang:trace_pattern), update the TOML
+        // manually after generation and add the parse_errors field.
+        parse_errors: 0,
         tag_counts,
         top_mfa_calls,
     })

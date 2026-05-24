@@ -13,7 +13,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use rizer_fprof::{FprofAnalysis, FprofEvent, FprofMfa, GcKind, open};
+use rizer_fprof::{FprofAnalysis, FprofEvent, FprofMfa, GcKind, StreamItem, iter_events};
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
@@ -27,7 +27,18 @@ enum OracleEntry {
     #[serde(rename = "profile")]
     Profile {
         fixture: String,
+        /// Total record count as seen by OTP's `dbg:trace_client`.  This
+        /// includes records that our parser rejects as structural errors (e.g.
+        /// plain call records without `{cp, _}` that appear alongside
+        /// `exception_from` events when `erlang:trace_pattern` with
+        /// `{exception_trace}` is active).
         event_count: u32,
+        /// Expected number of streaming parse errors (records that OTP
+        /// `dbg:trace_client` reads but our parser rejects as structural
+        /// errors).  Absent / zero for fixtures with no structural-error
+        /// records.
+        #[serde(default)]
+        parse_errors: u32,
         tag_counts: Vec<(String, u32)>,
         top_mfa_calls: Vec<(String, u32)>,
     },
@@ -63,10 +74,17 @@ fn oracle_matches_every_fixture() {
             OracleEntry::Profile {
                 fixture,
                 event_count,
+                parse_errors,
                 tag_counts,
                 top_mfa_calls,
             } => {
-                assert_profile(fixture, *event_count, tag_counts, top_mfa_calls);
+                assert_profile(
+                    fixture,
+                    *event_count,
+                    *parse_errors,
+                    tag_counts,
+                    top_mfa_calls,
+                );
             }
             OracleEntry::Analysis {
                 fixture,
@@ -81,22 +99,45 @@ fn oracle_matches_every_fixture() {
 fn assert_profile(
     fixture: &str,
     event_count: u32,
+    parse_errors: u32,
     tag_counts: &[(String, u32)],
     top_mfa_calls: &[(String, u32)],
 ) {
+    // Use streaming (iter_events) rather than open()/parse() so that fixtures
+    // containing mixed content (e.g. plain call records without {cp, _}
+    // alongside exception_from events) are handled correctly.  Structural
+    // errors are counted separately via `parse_errors`.
     let path = fixtures_dir().join(fixture).join("fprof.trace");
-    let profile = open(&path).unwrap_or_else(|e| panic!("opening {fixture}: {e}"));
-    let events = profile.events();
+    let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("reading fixture {fixture}: {e}"));
 
+    let mut events: Vec<FprofEvent> = Vec::new();
+    let mut our_error_count: u32 = 0;
+    for item in iter_events(&bytes) {
+        match item {
+            StreamItem::Event(ev) => events.push(ev),
+            StreamItem::Error(_) => our_error_count += 1,
+            StreamItem::Corruption { .. } => {}
+        }
+    }
+
+    // Total OTP record count = decoded events + structural errors.
+    let our_total = events.len() as u32 + our_error_count;
     assert_eq!(
-        events.len() as u32,
+        our_total,
         event_count,
-        "{fixture}: event count mismatch (ours={} oracle={})",
+        "{fixture}: total record count mismatch (decoded={} errors={} total={} oracle={})",
         events.len(),
+        our_error_count,
+        our_total,
         event_count
     );
 
-    let our_tags = tally_tags(events);
+    assert_eq!(
+        our_error_count, parse_errors,
+        "{fixture}: parse error count mismatch (ours={our_error_count} oracle={parse_errors})"
+    );
+
+    let our_tags = tally_tags(&events);
     for (tag, oracle_count) in tag_counts {
         let our_count = our_tags.get(tag.as_str()).copied().unwrap_or(0);
         assert_eq!(
@@ -105,7 +146,7 @@ fn assert_profile(
         );
     }
 
-    let our_mfa = tally_mfa_calls(events);
+    let our_mfa = tally_mfa_calls(&events);
     for (mfa_str, oracle_count) in top_mfa_calls {
         let our_count = our_mfa.get(mfa_str.as_str()).copied().unwrap_or(0);
         assert_eq!(
@@ -126,8 +167,18 @@ fn assert_profile(
 /// the fprof analysis file); they are not asserted here.
 fn assert_analysis(fixture: &str, mfa_timings: &[(String, u64, i64, i64)]) {
     let path = fixtures_dir().join(fixture).join("fprof.trace");
-    let profile = open(&path).unwrap_or_else(|e| panic!("opening {fixture}: {e}"));
-    let analysis = FprofAnalysis::compute(profile.events());
+    // Use the streaming iterator so that fixtures containing structural errors
+    // (e.g. plain 5-element call records without {cp,_} in exception-throw) are
+    // handled gracefully: successfully-decoded events are collected and errors are
+    // skipped.  For fixtures with no parse errors this is equivalent to open().
+    let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("reading fixture {fixture}: {e}"));
+    let events: Vec<rizer_fprof::FprofEvent> = iter_events(&bytes)
+        .filter_map(|item| match item {
+            StreamItem::Event(ev) => Some(ev),
+            StreamItem::Error(_) | StreamItem::Corruption { .. } => None,
+        })
+        .collect();
+    let analysis = FprofAnalysis::compute(&events);
 
     // Build a sorted list of (mfa_string, (cnt, acc, own)) from our output
     // for error messages.

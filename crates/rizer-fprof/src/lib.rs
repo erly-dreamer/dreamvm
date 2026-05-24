@@ -108,16 +108,17 @@ pub fn probe(bytes: &[u8]) -> bool {
 
 /// Streaming iterator over a fprof trace byte slice.
 ///
-/// Yields [`StreamItem<FprofEvent>`]:
+/// Yields [`StreamItem<FprofEvent, FprofError>`]:
 /// - [`StreamItem::Event`]: a decoded fprof event.
-/// - [`StreamItem::Error`]: a well-framed Op==0 body that failed ETF decode.
-///   The iterator continues from the next frame.
+/// - [`StreamItem::Error`]: a well-framed body that failed ETF decode or whose
+///   fprof-dialect projection failed with a structural error (`FrameShape` /
+///   `FieldShape`).  The iterator continues from the next frame.
 /// - [`StreamItem::Corruption`]: framing was lost; the scanner found the next
 ///   candidate frame header.  Treat the gap as a timing discontinuity.
 ///
-/// Per-frame fprof projection failures for unrecognised shapes surface as
-/// [`FprofEvent::Unknown`] rather than `StreamItem::Error`, consistent with
-/// fprof's existing forward-compatibility design.
+/// Unrecognised `trace_ts` tags (unknown event kinds) still surface as
+/// [`FprofEvent::Unknown`] for forward-compatibility.  Only structural failures
+/// on *known* tag shapes surface as `StreamItem::Error`.
 ///
 /// Use [`parse`] for the eager `Vec<FprofEvent>` convenience path.
 pub fn iter_events(bytes: &[u8]) -> EventStream<'_> {

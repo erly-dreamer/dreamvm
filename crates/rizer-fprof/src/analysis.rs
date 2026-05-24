@@ -358,8 +358,12 @@ impl AnalysisState {
         let stack_snapshot: Stack = self.stacks.get(pid).cloned().unwrap_or_default();
 
         // Decrement init_cnt for this pid on every call (mirrors init_log,
-        // fprof.erl:3004-3005).  The init_cnt=2 arm below consumes the
-        // first decrement; subsequent calls decrement toward 0.
+        // fprof.erl:3004-3005 for Func).  The init_cnt=2 arm below consumes
+        // the first decrement; subsequent calls decrement toward 0.
+        //
+        // Note: the `[_ | _]` multi-level catch-all with CP defined calls
+        // init_log TWICE (once for CP at fprof.erl:2689, once for Func at
+        // fprof.erl:2691); the second decrement happens inline inside that arm.
         if let Some(n) = self.proc_init_cnt.get_mut(pid)
             && *n > 0
         {
@@ -523,7 +527,18 @@ impl AnalysisState {
                         self.call_shove(pid, new_entry, ts, &mut s);
                     } else if let Some(cp_entry) = &cp {
                         // CP not found anywhere; shove CP into current level
-                        // first (fprof.erl:2691-2692), then push callee.
+                        // first (fprof.erl:2689-2692), then push callee.
+                        //
+                        // OTP calls init_log(Table, Proc, CP) at fprof.erl:2689
+                        // BEFORE calling init_log(Table, Proc, Func) at 2691.
+                        // This is the only branch in trace_call that calls init_log
+                        // twice.  Apply the second decrement here to mirror OTP's
+                        // fprof.erl:2688-2696 exactly.
+                        if let Some(n) = self.proc_init_cnt.get_mut(pid)
+                            && *n > 0
+                        {
+                            *n -= 1;
+                        }
                         self.call_shove(pid, cp_entry.clone(), ts, &mut s);
                         self.call_push(pid, new_entry, ts, &mut s);
                     } else {
@@ -897,8 +912,32 @@ impl AnalysisState {
             return; // Inconsistent trace state: ignore.
         }
 
-        // OWN for suspend = 0 (fprof.erl:3036-3037); still need to pop.
-        // Find the function below suspend to return to.
+        // Double-suspend special case (fprof.erl:2932-2934):
+        //   [[{suspend,_}] | [[{suspend,_}] | _]=NewStack] -> put(Pid, NewStack)
+        //
+        // When the stack is [[Suspend] | [[Suspend] | Rest]], OTP pops ONLY the
+        // outer suspend level and retains [[Suspend] | Rest] -- it does NOT call
+        // trace_return_to_int, so no ACC/OWN is charged.  The inner suspend
+        // remains on the stack.
+        //
+        // The `[_ | _]=NewStack` binding means the second element is itself a
+        // non-empty list, i.e. there is at least one more level after the outer
+        // suspend, AND that second level's front entry is also a suspend.
+        let second_is_suspend = stack_snapshot
+            .get(1)
+            .and_then(|level| level.first())
+            .map(|(e, _)| e.is_suspend())
+            .unwrap_or(false);
+
+        if second_is_suspend {
+            // Only pop the outer suspend; keep the inner suspend + the rest.
+            let new_stack = stack_snapshot[1..].to_vec();
+            self.stacks.insert(pid.clone(), new_stack);
+            return;
+        }
+
+        // Single-suspend (common case): OWN for suspend = 0 (fprof.erl:3036-
+        // 3037); pop and return to the function below.
         let below_entry = if stack_snapshot.len() > 1 {
             stack_snapshot[1].first().map(|(e, _)| e.clone())
         } else {

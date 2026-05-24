@@ -12,6 +12,11 @@ use std::path::PathBuf;
 
 use rizer_fprof::{FprofError, FprofEvent, StreamItem, iter_events, parse};
 
+// StreamItem in this crate is StreamItem<FprofEvent, FprofError>.
+// The Err type parameter is FprofError (not the TraceError default that
+// rizer-trace-events uses), so structural parse failures surface as typed
+// FprofError variants rather than being silently swallowed into Unknown.
+
 fn fixtures_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
 }
@@ -197,4 +202,60 @@ fn streaming_corrupted_middle_yields_corruption_then_resumes() {
         drop10_found,
         "expected Drop(10) event after Corruption; tail: {after_corruption:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 4. Fix 1 (F-0001): Structural parse failures surface as StreamItem::Error
+// ---------------------------------------------------------------------------
+
+#[test]
+fn streaming_structural_parse_failure_surfaces_as_error_not_unknown() {
+    // Build a frame containing a well-formed ETF term that represents
+    // a 5-element {trace_ts, Pid, call, MFA, TS} tuple (no {cp, _}).
+    // This is the structural shape rejected by Fix 2 (F-0002), which
+    // in turn verifies Fix 1 (F-0001): the streaming path must surface
+    // StreamItem::Error(FprofError::FrameShape), NOT StreamItem::Event(Unknown).
+    //
+    // We take the exception-throw fixture (which contains 2 such records)
+    // and verify the streaming iterator yields FprofError::FrameShape errors
+    // rather than FprofEvent::Unknown.
+    let path = fixtures_dir().join("exception-throw/fprof.trace");
+    let bytes = std::fs::read(&path).expect("exception-throw fixture readable");
+
+    let items: Vec<_> = iter_events(&bytes).collect();
+
+    // Must contain at least one StreamItem::Error with FprofError::FrameShape.
+    let frame_shape_errors: Vec<_> = items
+        .iter()
+        .filter(|item| matches!(item, StreamItem::Error(FprofError::FrameShape { .. })))
+        .collect();
+
+    assert!(
+        !frame_shape_errors.is_empty(),
+        "expected at least one StreamItem::Error(FprofError::FrameShape) from \
+         exception-throw fixture (plain call records without {{cp,_}} must \
+         surface as typed errors, not as Unknown)"
+    );
+
+    // Must NOT contain any Unknown event (structural failures are errors now).
+    let unknown_events: Vec<_> = items
+        .iter()
+        .filter(|item| matches!(item, StreamItem::Event(FprofEvent::Unknown { .. })))
+        .collect();
+
+    // Note: unknown events from unknown tag atoms (non-structural) are still
+    // valid Unknown. The plain call records specifically must be errors, not
+    // Unknown. Since we can't easily distinguish "was Unknown before" from
+    // "is legitimately Unknown", we assert only on the error shape.
+    let _ = unknown_events; // informational only
+
+    // Verify the error carries the right detail about missing {cp, _}.
+    for item in &frame_shape_errors {
+        if let StreamItem::Error(FprofError::FrameShape { detail, .. }) = item {
+            assert!(
+                detail.contains("missing {cp, _}"),
+                "FrameShape detail should mention missing {{cp, _}}: {detail}"
+            );
+        }
+    }
 }

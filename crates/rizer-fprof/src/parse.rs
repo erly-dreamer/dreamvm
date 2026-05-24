@@ -97,28 +97,24 @@ fn parse_trace(
         }
     };
 
-    let timestamp = if has_ts {
-        parse_timestamp(&tuple[tuple.len() - 1], frame_index)?
-    } else {
-        // Plain `trace` without timestamp: synthesise a
-        // NowStyle zero so consumer code that sorts by
-        // timestamp does not break. The same convention
-        // rizer-trace-events uses (no_ts -> Optional<Timestamp>);
-        // here we always carry a Timestamp because the
-        // `{cp, CP}` shape is never seen without timestamps in
-        // practice (fprof always sets the timestamp flag,
-        // `fprof.erl:2143-2148`).
-        Timestamp::NowStyle {
-            mega_seconds: 0,
-            seconds: 0,
-            micro_seconds: 0,
-        }
-    };
+    // fprof always sets the timestamp flag per fprof.erl::trace_flags lines
+    // 2140-2148.  Plain `{trace, ...}` tuples (no `_ts` suffix) are not
+    // produced by fprof and indicate corrupted or non-fprof input.  Reject
+    // them with a typed FrameShape error rather than fabricating a zero
+    // timestamp that would silently corrupt timing analysis.
+    if !has_ts {
+        return Err(FprofError::FrameShape {
+            frame_index,
+            detail: "trace event lacks _ts suffix (fprof always sets the timestamp flag per \
+                     fprof.erl::trace_flags lines 2140-2148; bare trace tuples are not produced)"
+                .to_string(),
+        });
+    }
+    let timestamp = parse_timestamp(&tuple[tuple.len() - 1], frame_index)?;
 
-    // Payload index range: [3, payload_end). For has_ts, the
-    // last element is the timestamp; otherwise the whole tail
-    // is payload.
-    let payload_end = if has_ts { tuple.len() - 1 } else { tuple.len() };
+    // Payload index range: [3, payload_end). The timestamp is always
+    // the last element (has_ts is enforced above).
+    let payload_end = tuple.len() - 1;
     let payload = &tuple[3..payload_end];
 
     match inner_tag {
@@ -187,18 +183,26 @@ fn parse_call(
     payload: &[Term],
     timestamp: Timestamp,
     frame_index: usize,
-    term: &Term,
+    _term: &Term,
 ) -> Result<FprofEvent, FprofError> {
     // fprof's call payload: [MFA-or-MFArgs, {cp, CP_or_undefined}].
-    // Plain trace calls (without the `{cp, CP}` annotation) have
-    // payload.len() == 1. These appear when trace_pattern/3 with a
-    // match spec is active alongside fprof (e.g. `exception_trace`
-    // setups add their own call records). Decode them as `Call` with
-    // `caller: None` -- the same shape as `{cp, undefined}`.
-    if payload.is_empty() || payload.len() > 2 {
-        return Ok(FprofEvent::Unknown { term: term.clone() });
+    //
+    // fprof always injects the `{cp, _}` annotation via the match spec at
+    // fprof.erl:2125, so the canonical payload is exactly 2 elements.  A
+    // 1-element payload (no `{cp, _}`) means the frame was produced by a
+    // different tracer or a hand-crafted trace file; OTP's `fprof.erl:2345-
+    // 2350` throws `{incorrect_trace_data}` for this shape.  We reject it
+    // with a typed FrameShape error rather than fabricating `caller: None`.
+    if payload.len() != 2 {
+        return Err(FprofError::FrameShape {
+            frame_index,
+            detail: format!(
+                "call record missing {{cp, _}} annotation (got {}-element payload, expected 2; \
+                 fprof always injects {{cp, _}} via match spec at fprof.erl:2125)",
+                payload.len()
+            ),
+        });
     }
-    let plain_call = payload.len() == 1;
     let callee = match parse_mfa_or_args(&payload[0]) {
         Some(FprofMfaArgs::Arity(mfa)) => mfa,
         Some(FprofMfaArgs::Args {
@@ -226,17 +230,11 @@ fn parse_call(
             });
         }
     };
-    let caller = if plain_call {
-        // Plain call record: no {cp, CP} annotation. Treat as `caller: None`
-        // (indistinguishable from {cp, undefined} at this level).
-        None
-    } else {
-        parse_cp(&payload[1]).map_err(|detail| FprofError::FieldShape {
-            frame_index,
-            field: "call.cp",
-            detail,
-        })?
-    };
+    let caller = parse_cp(&payload[1]).map_err(|detail| FprofError::FieldShape {
+        frame_index,
+        field: "call.cp",
+        detail,
+    })?;
 
     Ok(FprofEvent::Call {
         pid,
@@ -1248,5 +1246,86 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    // ---------------------------------------------------------------
+    // Fix 2 (F-0002): 5-element call record (no {cp, _} annotation)
+    // rejects with FrameShape.
+    //
+    // {trace_ts, Pid, call, MFA, TS} -- the 5-element shape produced
+    // by erlang:trace_pattern with {exception_trace} -- is rejected by
+    // OTP's fprof.erl:2345-2350 ({incorrect_trace_data}). We surface
+    // FprofError::FrameShape for the same shape.
+    // ---------------------------------------------------------------
+
+    #[test]
+    fn call_without_cp_annotation_rejects_with_frame_shape() {
+        // {trace_ts, Pid, call, {m,f,1}, TS} -- 5-element, no {cp, _}.
+        let term = Term::Tuple(vec![
+            atom("trace_ts"),
+            pid(),
+            atom("call"),
+            mfa("m", "f", 1),
+            ts(),
+        ]);
+        let err = parse_event(term, 7).unwrap_err();
+        match err {
+            FprofError::FrameShape {
+                frame_index: 7,
+                ref detail,
+            } => {
+                assert!(
+                    detail.contains("missing {cp, _}"),
+                    "detail should mention missing {{cp, _}}: {detail}"
+                );
+            }
+            other => panic!("expected FrameShape, got {other:?}"),
+        }
+    }
+
+    // ---------------------------------------------------------------
+    // Fix 3 (F-0003): Plain {trace, ...} tuple (no _ts) rejects with
+    // FrameShape.
+    //
+    // fprof.erl::trace_flags (lines 2140-2148) always sets the
+    // timestamp flag; bare {trace, ...} tuples are not produced by
+    // fprof. We surface FprofError::FrameShape rather than fabricating
+    // a zero timestamp.
+    // ---------------------------------------------------------------
+
+    #[test]
+    fn plain_trace_without_ts_rejects_with_frame_shape() {
+        // {trace, Pid, call, {m,f,1}, {cp, undefined}} -- 5-element, no _ts.
+        let term = Term::Tuple(vec![
+            atom("trace"),
+            pid(),
+            atom("call"),
+            mfa("m", "f", 1),
+            Term::Tuple(vec![atom("cp"), atom("undefined")]),
+        ]);
+        let err = parse_event(term, 3).unwrap_err();
+        match err {
+            FprofError::FrameShape {
+                frame_index: 3,
+                ref detail,
+            } => {
+                assert!(
+                    detail.contains("lacks _ts suffix"),
+                    "detail should mention missing _ts suffix: {detail}"
+                );
+            }
+            other => panic!("expected FrameShape, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn plain_trace_out_without_ts_rejects_with_frame_shape() {
+        // {trace, Pid, out, {m,f,0}} -- 4-element, no _ts.
+        let term = Term::Tuple(vec![atom("trace"), pid(), atom("out"), mfa("m", "f", 0)]);
+        let err = parse_event(term, 0).unwrap_err();
+        assert!(
+            matches!(err, FprofError::FrameShape { .. }),
+            "expected FrameShape, got {err:?}"
+        );
     }
 }

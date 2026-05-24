@@ -34,19 +34,26 @@ const MAX_FRAME_SIZE: u32 = 16 * 1024 * 1024;
 
 /// An item yielded by the streaming iterators in this crate.
 ///
-/// Generic over the event type `E` so it can be used at both the framing layer
-/// (`StreamItem<Frame<'_>>`) and the event layer (`StreamItem<TraceEvent>`),
-/// and re-exported by downstream crates (`rizer-fprof`) for
-/// `StreamItem<FprofEvent>`.
+/// Generic over the event type `E` and the error type `Err`.  The default
+/// `Err = TraceError` keeps the framing-layer and `rizer-trace-events` event-
+/// layer iterators unchanged.  Downstream crates (`rizer-fprof`) set
+/// `Err = FprofError` so that per-frame fprof projection failures surface as
+/// typed errors rather than being silently swallowed.
+///
+/// # Variance note
+///
+/// Changing `Err` to a type parameter with a default keeps all existing call
+/// sites working: `StreamItem<Frame<'_>>` and `StreamItem<TraceEvent>` still
+/// implicitly use `Err = TraceError`.
 #[derive(Debug, Clone)]
-pub enum StreamItem<E> {
+pub enum StreamItem<E, Err = TraceError> {
     /// A successfully decoded event.
     Event(E),
 
     /// A frame was read and its bytes were valid at the framing layer, but the
     /// payload did not decode into a typed event.  The iterator advances past
     /// the bad frame and continues.
-    Error(TraceError),
+    Error(Err),
 
     /// Framing was lost.  The scanner advanced `bytes_skipped` bytes forward
     /// from the error point to the next candidate frame header.  Any events
@@ -58,7 +65,7 @@ pub enum StreamItem<E> {
         /// was the corruption).
         bytes_skipped: usize,
         /// The framing error that triggered the resync scan.
-        cause: TraceError,
+        cause: Err,
     },
 }
 

@@ -50,13 +50,20 @@ strip_eol(L) -> string:trim(L, trailing, "\r\n").
 
 handle("") -> ok;
 handle(Path) ->
-    Basename = filename:basename(Path),
+    %% Use the parent directory name (e.g. "gc-major-collection") as the
+    %% fixture identifier rather than the file basename ("fprof.trace"), so
+    %% that each line's first column uniquely identifies its fixture.  This
+    %% lets the oracle generator match analysis lines by fixture name and
+    %% correctly handle the case where one fixture's analysis is absent
+    %% (e.g. exception-throw's fprof:profile/1 throws {incorrect_trace_data}
+    %% on plain call records).
+    Dir = filename:basename(filename:dirname(Path)),
     try
-        probe_trace(Path, Basename)
+        probe_trace(Path, Dir)
     catch
         Class:Reason:_Stack ->
             io:format("~s\terror:~999999p:~999999p~n",
-                      [Basename, Class, Reason])
+                      [Dir, Class, Reason])
     end.
 
 probe_trace(Path, Basename) ->
