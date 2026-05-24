@@ -4,12 +4,12 @@ Status: ready (ADR 0017 pair)
 Release: v0.1
 Layer: 4 (depends on `rizer-symbols`, `rizer-etf`, `rizer-rpc`)
 Peer-OTP: 26.0+ (per `docs/stewardship/peer-otp-range.md` default; all
-five BIFs covered here are stable since well before OTP 26.)
+eight BIFs covered here are stable since well before OTP 26.)
 
 ## What this crate is
 
 The sans-io codec half of the ADR-0017 pair for OTP's `code` module BIFs.
-Covers five BIFs across two concerns:
+Covers eight BIFs across two concerns:
 
 Read-only inspection:
 
@@ -19,6 +19,10 @@ Read-only inspection:
   `preloaded`, `cover_compiled`, or not-found).
 - `code:module_status/1` -- check whether a loaded module matches its
   on-disk BEAM file (`loaded`, `modified`, `removed`, `not_loaded`).
+- `code:get_path/0` -- retrieve the current code path as a list of
+  directory strings.
+- `code:get_mode/0` -- retrieve the code-server mode (`interactive` or
+  `embedded`).
 
 Destructive mutation (code-server side-effects):
 
@@ -45,7 +49,7 @@ Reference: `lib/kernel/src/code.erl` and
 
 ### Crate-wide shape
 
-Five public encoders, five public decoders, five typed reply shapes, and
+Eight public encoders, eight public decoders, eight typed reply shapes, and
 one error type. All functions are pure: `Term` in,
 `Result<T, CodeError>` out. No I/O, no `Adapter`, no connection
 management.
@@ -65,6 +69,10 @@ round trip through an `Adapter`, and feeds replies to these decoders.
   `code:purge(Module)` form. Caller understands this is destructive.
 - `encode_soft_purge_call(module: &Atom) -> RpcEnvelope` -- the
   `code:soft_purge(Module)` form. Safe but still destructive.
+- `encode_get_path_call() -> RpcEnvelope` -- the `code:get_path()`
+  call. Args is `Nil` (no arguments).
+- `encode_get_mode_call() -> RpcEnvelope` -- the `code:get_mode()`
+  call. Args is `Nil` (no arguments).
 
 ### Destructive verbs
 
@@ -116,6 +124,14 @@ OTP type: `[{module(), loaded_filename()}]` where
   is NOT an error; it is a semantically distinct success state. Do NOT
   coerce this to an error variant or a boolean `Ok(false)`. Callers must
   handle it explicitly (retry, wait, alert, etc.).
+
+**`get_path`** -- `Vec<String>`. The list of directories on the current
+code path, in search order. Each entry is a charlist decoded to a Rust
+`String`. OTP type: `[file:filename()]`.
+
+**`get_mode`** -- `CodeMode` enum: `Interactive` or `Embedded`. Maps to
+the two OTP atoms `interactive` and `embedded`. Unknown atoms surface as
+`UnknownAtomValue`.
 
 ### Error type
 
@@ -198,8 +214,9 @@ place here.)
 
 - [x] `encode_all_loaded_call`, `encode_which_call`,
   `encode_module_status_call`, `encode_purge_call`,
-  `encode_soft_purge_call` produce correct `RpcEnvelope` values
-  (module, function, args, label).
+  `encode_soft_purge_call`, `encode_module_status_all_call`,
+  `encode_get_path_call`, `encode_get_mode_call` produce correct
+  `RpcEnvelope` values (module, function, args, label).
 - [x] `parse_all_loaded_reply` decodes module/source lists and typed
   errors including the three `ModuleSource` variants.
 - [x] `parse_which_reply` decodes `non_existing` as `None`, file charlists
@@ -210,11 +227,16 @@ place here.)
   with `did_kill` field; both are `Ok`.
 - [x] `parse_soft_purge_reply` decodes `true` as `Purged` and `false` as
   `BlockedByProcess`; `false` is never an error.
+- [x] `parse_module_status_all_reply` decodes the bulk module-status list.
+- [x] `parse_get_path_reply` decodes the code path as `Vec<String>`;
+  each entry is a charlist decoded from OTP's `[file:filename()]`.
+- [x] `parse_get_mode_reply` maps `interactive` and `embedded` to
+  `CodeMode`; unknown atoms surface as `UnknownAtomValue`.
 - [x] `CodeError` covers all codec failure modes with `TermDescription`
   payloads; display strings name the call and shape.
 - [x] `tests/encoding.rs` -- encoder shape tests; no `Adapter`.
 - [x] `tests/decoding.rs` -- decoder happy path + typed-error paths for
-  all five parse functions.
+  all eight parse functions.
 - [x] Layer 4 entry in `crates/xtask/src/main.rs::layer_map`.
 - [x] No `rizer-erldist-blocking` dep in `Cargo.toml`.
 - [x] `just gate` passes (fmt-check + check-layers).
@@ -248,10 +270,10 @@ consumer whose performance profile makes the codec a bottleneck.
 ## Test strategy
 
 **Unit tests in `tests/encoding.rs`.** Verify module, function, args, and
-label for all five encoders. Pure-function; no `Adapter`, no `CodeLive`.
+label for all eight encoders. Pure-function; no `Adapter`, no `CodeLive`.
 
 **Unit tests in `tests/decoding.rs`.** Verify happy paths and typed-error
-paths for all five parse functions. Covers:
+paths for all eight parse functions. Covers:
 - `all_loaded/0`: empty, `File`, `Preloaded`, `CoverCompiled`, multiple
   entries, non-list, non-tuple element, wrong module type, unknown loaded
   atom.
