@@ -184,7 +184,7 @@ Matches the rest of the phase-9.5 live family.
 - **Connection-owning, not borrowing.** Same call as the rest of the
   phase-9.5 live family. v0.1 keeps the connection-owning shape for symmetry.
 - **Error wrapping over flattening.** `PersistentTermLiveError` has its own
-  variants (`UnexpectedReply`, `MissingInfoKey`, `RpcEncode`) that mirror the
+  variants (`UnexpectedReply`, `MissingInfoKey`, `ZeroCreation`) that mirror the
   codec's `PersistentTermError` rather than carrying a
   `Codec(PersistentTermError)` wrapper. `From<PersistentTermError>` flattens
   at the boundary so call sites use `?` naturally.
