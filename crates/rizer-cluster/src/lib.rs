@@ -173,6 +173,7 @@ impl<'a, A: Adapter> Session<'a, A> {
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
+                self.rpc.cancel(pending_id);
                 return Err(SessionError::Timeout);
             }
 
@@ -201,6 +202,7 @@ impl<'a, A: Adapter> Session<'a, A> {
                 }
                 Status::Pending => {
                     if Instant::now() >= deadline {
+                        self.rpc.cancel(pending_id);
                         return Err(SessionError::Timeout);
                     }
                 }
@@ -605,6 +607,7 @@ impl<'a, A: Adapter> Session<'a, A> {
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
+                self.rpc.cancel(id);
                 return Err(SessionError::Timeout);
             }
             let events = self
@@ -662,6 +665,7 @@ impl<'a, A: Adapter> Session<'a, A> {
                 }
                 Status::Pending => {
                     if Instant::now() >= deadline {
+                        self.rpc.cancel(id);
                         return Err(SessionError::Timeout);
                     }
                 }
@@ -701,6 +705,7 @@ impl<'a, A: Adapter> Session<'a, A> {
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
+                self.rpc.cancel(id);
                 return Err(SessionError::Timeout);
             }
             let events = self
@@ -723,6 +728,7 @@ impl<'a, A: Adapter> Session<'a, A> {
                 }
                 Status::Pending => {
                     if Instant::now() >= deadline {
+                        self.rpc.cancel(id);
                         return Err(SessionError::Timeout);
                     }
                 }

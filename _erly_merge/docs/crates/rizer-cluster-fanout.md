@@ -84,7 +84,7 @@ impl<'a, A: rizer_erldist::Adapter> FleetSession<'a, A> {
     pub fn registered_locally(&mut self, timeout: Duration)
         -> FleetResult<Vec<rizer_cluster::RegisteredEntry>>;
     pub fn whereis_locally(&mut self, name: Atom, timeout: Duration)
-        -> FleetResult<Option<Pid>>;
+        -> FleetResult<Option<rizer_cluster::WhereisTarget>>;
     pub fn applications(&mut self, timeout: Duration)
         -> FleetResult<Vec<rizer_cluster::ApplicationEntry>>;
     pub fn system_info(&mut self, key: rizer_cluster::SystemInfoKey, timeout: Duration)
@@ -97,7 +97,7 @@ impl<'a, A: rizer_erldist::Adapter> FleetSession<'a, A> {
     // -- Aggregation helpers built on fan_out --
 
     pub fn whereis_anywhere(&mut self, name: Atom, timeout: Duration)
-        -> Result<Option<(NodeName, Pid)>, FleetError>;
+        -> Result<Option<(NodeName, rizer_cluster::WhereisTarget)>, FleetError>;
     pub fn cluster_topology(&mut self, timeout: Duration)
         -> FleetResult<Vec<NodeName>>;
     pub fn health_fingerprints(&mut self, timeout: Duration)

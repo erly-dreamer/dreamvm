@@ -49,7 +49,7 @@ pub use session::FleetSession;
 // Re-exports from rizer-cluster (types in the public surface).
 pub use rizer_cluster::app::ApplicationEntry;
 pub use rizer_cluster::ets::EtsTableId;
-pub use rizer_cluster::process::RegisteredEntry;
+pub use rizer_cluster::process::{RegisteredEntry, WhereisTarget};
 pub use rizer_cluster::system::{
     MemorySnapshot, StatisticsKey, StatisticsValue, SystemInfoKey, SystemInfoValue,
 };
