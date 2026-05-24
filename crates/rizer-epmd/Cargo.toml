@@ -22,3 +22,5 @@ description = "Erlang Port Mapper Daemon (EPMD) sans-io client for the rizer too
 # tests/epmd_oracle.rs (ADR 0008 differential test).
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
+# proptest for response-side round-trip property tests.
+proptest = "1"

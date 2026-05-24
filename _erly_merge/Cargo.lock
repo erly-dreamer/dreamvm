@@ -1693,6 +1693,7 @@ dependencies = [
 name = "rizer-epmd"
 version = "0.0.0"
 dependencies = [
+ "proptest",
  "serde",
  "toml 0.8.23",
 ]

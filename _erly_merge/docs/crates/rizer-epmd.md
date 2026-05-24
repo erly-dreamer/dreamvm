@@ -311,15 +311,11 @@ registration; `accepted()` must be checked.
   designed alongside the persistent-connection-handle shape in
   the adapter scope doc so the two surfaces compose cleanly.
   See Open question 5.
-- **Round-trip property tests.** The committed oracle plus the
-  38-entry unit-test suite pin the wire shapes; proptest-shaped
-  randomised generation lands when a regression surfaces that
-  hand-curated coverage does not catch. See Open question 7.
 - **Oracle gap: `PORT2_RESP` with non-empty `extra`.** The wire
   field is exercised by the unit tests but no oracle entry pins
   OTP-emitted `extra` bytes. Adding one requires extending the
   probe's pre-register helper; lands at the next regeneration
-  cycle. See Open question 8.
+  cycle. See Open question 7.
 
 ## Definition of done for v0.1
 
@@ -442,11 +438,15 @@ registration; `accepted()` must be checked.
   Our test asserts: our encoder of the input shape produces the
   wire request bytes; our decoder of the wire response bytes
   produces the structural parse.
-- **Round-trip property tests.** Deferred for v0.1. The
-  committed oracle plus the unit tests pin the wire shapes for
-  every in-scope message; proptest-shaped randomised generation
-  lands when a regression surfaces that hand-curated coverage
-  doesn't catch (Open question 7).
+- **Round-trip property tests.** Shipped in
+  `tests/proptest_round_trip.rs`. The EPMD protocol is
+  request-encoder / response-decoder asymmetric at this crate's
+  boundary, so the proptest suite works response-side: local wire
+  assemblers synthesise arbitrary response payloads and assert
+  `decode_*(assemble(x)) == x`. Covers `RegisterResponse` (both
+  modern tag-118 and legacy tag-121 paths), `PortResponse::Found`
+  / `NotFound`, `NamesResponse`, and `KillResponse`. Request
+  encoder output remains pinned by the oracle.
 - **Fuzz target.** Deferred. Same posture as `rizer-etf` and
   `rizer-beam-format`: oracle + per-error unit tests cover the
   wire-shape branches; fuzzing lands when a regression motivates
@@ -493,9 +493,7 @@ choices.
    `EpmdBlockingError::InvalidEnv` rather than silent
    fallback. Out of domain in this crate (sans-io);
    referenced here so the env-var posture is discoverable.
-7. **Round-trip property tests.** Deferred. See Out of scope /
-   Deferred section.
-8. **Oracle gap: `PORT2_RESP` with non-empty `extra`.** Deferred.
+7. **Oracle gap: `PORT2_RESP` with non-empty `extra`.** Deferred.
    See Out of scope / Deferred section.
 
 ## Notes on design choices
