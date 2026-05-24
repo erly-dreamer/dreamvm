@@ -244,7 +244,7 @@ fn compute_module_deltas<'a>(a: &CrashDump<'a>, b: &CrashDump<'a>) -> Vec<Module
                 deltas.push(ModuleDelta {
                     module: a_mod.module.clone(),
                     change: ModuleChange::Removed {
-                        old_code_size: a_mod.current_code_size,
+                        code_size: a_mod.current_code_size,
                     },
                 });
             }

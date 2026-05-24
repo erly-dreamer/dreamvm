@@ -417,14 +417,15 @@ fn parse_string(term: &Term) -> Option<String> {
 
 /// Decode a git ref slot.
 ///
-/// Per `rebar_git_resource.erl` (and `rebar_git_subdir_resource.erl`),
-/// rebar3 always lock-resolves git deps to `{ref, Sha}` regardless of
-/// whether the user wrote `{branch, _}`, `{tag, _}`, or just a SHA. We
-/// accept the resolved tuple form (`{ref|tag|branch, Inner}`) and the
-/// bare-binary form for completeness, returning the inner string in both
-/// cases. The wrapper tag is dropped because the locked artefact is
-/// always a fixed commit; preserving the tag would mislead consumers
-/// about whether re-resolution is needed.
+/// Two accepted shapes:
+/// - **Bare string** (binary). The locked SHA written without a wrapper,
+///   which `rebar_git_resource.erl` produces in some lock-version paths
+///   and which appears in real lockfiles in the wild.
+/// - **Wrapper tuple** `{ref|tag|branch, Inner}`. After lock-resolution
+///   (see `rebar_git_resource.erl` / `rebar_git_subdir_resource.erl`)
+///   the inner value is always a fixed commit SHA; the wrapper tag is
+///   dropped because preserving it would mislead consumers about
+///   whether re-resolution is needed.
 fn parse_git_ref(term: &Term) -> Option<String> {
     if let Some(s) = parse_string(term) {
         return Some(s);

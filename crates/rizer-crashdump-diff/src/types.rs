@@ -180,7 +180,7 @@ pub enum ModuleChange {
     /// Module present only in dump a.
     Removed {
         /// Bytes the code occupied in dump a.
-        old_code_size: u64,
+        code_size: u64,
     },
     /// Current-code size changed between dumps; no old-code retained on
     /// either side (hot-code-load path is classified under `HotCodeLoad`).

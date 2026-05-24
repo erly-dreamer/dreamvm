@@ -172,7 +172,7 @@ pub enum ModuleChange {
     /// Module present only in dump b.
     Added { current_code_size: u64 },
     /// Module present only in dump a.
-    Removed { old_code_size: u64 },
+    Removed { code_size: u64 },
     /// Current-code size changed; no old-code retained on
     /// either side.
     VersionChanged {
