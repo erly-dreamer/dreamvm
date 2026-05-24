@@ -5,18 +5,27 @@
 //   Connection::feed_bytes(...)  -- parses it back to DistEvent::Message
 //
 // Both ends use a Connection::establish'd state with all relevant dflags
-// negotiated so every DistMessage variant is permitted.  DFLAG_DIST_HDR_ATOM_CACHE
-// is intentionally cleared so the encoder uses the 'p' PASS_THROUGH path.
+// negotiated so every DistMessage variant is permitted.  Two paths are
+// covered in parallel:
 //
-// Why PASS_THROUGH (no atom cache) for proptest:
-// This suite tests the control-message encode/decode pair; the 'p' PASS_THROUGH
-// path is the natural test vehicle for that.  It is what OTP uses when the atom
-// cache is not negotiated, and it is what connection_unit.rs uses throughout, so
-// the proptest exercises the same shape as the established unit-test infrastructure.
-// The 'D' (DistHeader / atom-cache) path is covered by its own oracle tests plus
-// the focused intra-batch hash-collision unit test in src/atom_cache.rs; a future
-// proptest target dedicated to the 'D' path would need additional harness work
-// (full_flags_connection() and assert_dist_roundtrip() both assume PASS_THROUGH).
+//   'p' PASS_THROUGH path (DFLAG_DIST_HDR_ATOM_CACHE cleared):
+//     The natural test vehicle for control-message encode/decode.  Used by
+//     OTP when the atom cache is not negotiated.  Matches what
+//     connection_unit.rs uses throughout the unit-test infrastructure.
+//
+//   'D' atom-cache path (DFLAG_DIST_HDR_ATOM_CACHE set):
+//     Exercises the encoder's intra-batch deduplication, new-entry /
+//     cached-ref classification, and the decoder's per-message new-entry
+//     tracking.  The recently-fixed intra-batch collision bug was in this
+//     path; without proptest coverage, future regressions would go
+//     undetected.
+//
+//     Each atom-cache test sends the same message TWICE through the same
+//     Connection pair (Option X from the brief).  The first send teaches
+//     atoms via new-entry records; the second send exercises the
+//     cached-ref path because the encoder finds those atoms in its
+//     outbound table.  Both round-trips must decode to the original
+//     message.
 //
 // Lossless variants (all of them in v0.1): Link, Send (with/without trace
 // token), Exit, Exit2, RegSend, GroupLeader, MonitorP, DemonitorP,
@@ -43,17 +52,32 @@ use rizer_etf::Term;
 use rizer_symbols::{Atom, Pid, Ref};
 
 // ---------------------------------------------------------------------------
-// Connection factory
+// Connection factories
 // ---------------------------------------------------------------------------
 
 /// A Connection with all dflags needed for every DistMessage variant.
 ///
 /// DFLAG_DIST_HDR_ATOM_CACHE is cleared so the encoder uses the 'p'
-/// PASS_THROUGH path rather than the atom-cache path.  See the module
-/// comment for the rationale.
-fn full_flags_connection() -> Connection {
+/// PASS_THROUGH path.  Renamed from full_flags_connection to distinguish
+/// the two paths now that we have parallel coverage.
+fn pass_through_connection() -> Connection {
     let flags = DFlags::default().clear(DFlag::DistHdrAtomCache);
     // Verify all required flags are included.
+    assert!(flags.contains(DFlag::Spawn));
+    assert!(flags.contains(DFlag::AltactSig));
+    assert!(flags.contains(DFlag::SendSender));
+    assert!(flags.contains(DFlag::Alias));
+    assert!(flags.contains(DFlag::ExitPayload));
+    Connection::establish(flags, 1, 1)
+}
+
+/// A Connection with DFLAG_DIST_HDR_ATOM_CACHE set (the default).
+///
+/// The encoder uses the 'D' distribution-header / atom-cache path.
+/// All other relevant dflags from DFlags::default() are included.
+fn atom_cache_connection() -> Connection {
+    let flags = DFlags::default();
+    assert!(flags.contains(DFlag::DistHdrAtomCache));
     assert!(flags.contains(DFlag::Spawn));
     assert!(flags.contains(DFlag::AltactSig));
     assert!(flags.contains(DFlag::SendSender));
@@ -143,15 +167,15 @@ fn arb_spawn_option() -> impl Strategy<Value = SpawnOption> {
 }
 
 // ---------------------------------------------------------------------------
-// Round-trip helper
+// Round-trip helpers
 // ---------------------------------------------------------------------------
 
-/// Encode msg via Connection::send, decode via Connection::feed_bytes,
-/// assert the decoded DistMessage equals the original.
-fn assert_dist_roundtrip(msg: DistMessage) {
-    let mut encoder = full_flags_connection();
-    let mut decoder = full_flags_connection();
-
+/// Encode msg via Connection::send on the given encoder, decode via
+/// Connection::feed_bytes on the given decoder, assert the decoded
+/// DistMessage equals the original.
+///
+/// Both connections must have been established with compatible flag sets.
+fn assert_roundtrip_with(encoder: &mut Connection, decoder: &mut Connection, msg: &DistMessage) {
     let frame = encoder
         .send(msg.clone())
         .unwrap_or_else(|e| panic!("encode failed for {:?}: {e}", msg));
@@ -169,7 +193,34 @@ fn assert_dist_roundtrip(msg: DistMessage) {
         other => panic!("expected Message event, got {:?}", other),
     };
 
-    assert_eq!(decoded, msg, "DistMessage did not round-trip cleanly");
+    assert_eq!(decoded, *msg, "DistMessage did not round-trip cleanly");
+}
+
+/// Round-trip via the 'p' PASS_THROUGH path.
+fn assert_pass_through_roundtrip(msg: DistMessage) {
+    let mut encoder = pass_through_connection();
+    let mut decoder = pass_through_connection();
+    assert_roundtrip_with(&mut encoder, &mut decoder, &msg);
+}
+
+/// Round-trip via the 'D' atom-cache path.
+///
+/// Sends the same message TWICE through the same Connection pair:
+///   - Round 1: teaches atoms as new-entry records; decoder learns them.
+///   - Round 2: encoder finds atoms in its outbound table (cached-ref path);
+///     decoder resolves them from its inbound table.
+///
+/// Both rounds must decode to the original message.
+fn assert_atom_cache_roundtrip(msg: DistMessage) {
+    let mut encoder = atom_cache_connection();
+    let mut decoder = atom_cache_connection();
+
+    // Round 1: new-entry path.
+    assert_roundtrip_with(&mut encoder, &mut decoder, &msg);
+
+    // Round 2: cached-ref path (encoder sees outbound hits; decoder resolves
+    // inbound entries populated by round 1).
+    assert_roundtrip_with(&mut encoder, &mut decoder, &msg);
 }
 
 // ---------------------------------------------------------------------------
@@ -473,7 +524,7 @@ fn arb_altact_sig_send() -> impl Strategy<Value = DistMessage> {
 }
 
 // ---------------------------------------------------------------------------
-// Proptest suite
+// 'p' PASS_THROUGH proptest suite (19 tests)
 // ---------------------------------------------------------------------------
 
 proptest! {
@@ -486,114 +537,286 @@ proptest! {
     // Op 1: LINK
     #[test]
     fn roundtrip_link(msg in arb_link()) {
-        assert_dist_roundtrip(msg);
+        assert_pass_through_roundtrip(msg);
     }
 
     // Op 2 / 12: SEND / SEND_TT
     #[test]
     fn roundtrip_send(msg in arb_send()) {
-        assert_dist_roundtrip(msg);
+        assert_pass_through_roundtrip(msg);
     }
 
     // Op 3 / 13: EXIT / EXIT_TT
     #[test]
     fn roundtrip_exit(msg in arb_exit()) {
-        assert_dist_roundtrip(msg);
+        assert_pass_through_roundtrip(msg);
     }
 
     // Op 8 / 18: EXIT2 / EXIT2_TT
     #[test]
     fn roundtrip_exit2(msg in arb_exit2()) {
-        assert_dist_roundtrip(msg);
+        assert_pass_through_roundtrip(msg);
     }
 
     // Op 6 / 16: REG_SEND / REG_SEND_TT
     #[test]
     fn roundtrip_reg_send(msg in arb_reg_send()) {
-        assert_dist_roundtrip(msg);
+        assert_pass_through_roundtrip(msg);
     }
 
     // Op 7: GROUP_LEADER
     #[test]
     fn roundtrip_group_leader(msg in arb_group_leader()) {
-        assert_dist_roundtrip(msg);
+        assert_pass_through_roundtrip(msg);
     }
 
     // Op 19: MONITOR_P
     #[test]
     fn roundtrip_monitor_p(msg in arb_monitor_p()) {
-        assert_dist_roundtrip(msg);
+        assert_pass_through_roundtrip(msg);
     }
 
     // Op 20: DEMONITOR_P
     #[test]
     fn roundtrip_demonitor_p(msg in arb_demonitor_p()) {
-        assert_dist_roundtrip(msg);
+        assert_pass_through_roundtrip(msg);
     }
 
     // Op 21: MONITOR_P_EXIT
     #[test]
     fn roundtrip_monitor_p_exit(msg in arb_monitor_p_exit()) {
-        assert_dist_roundtrip(msg);
+        assert_pass_through_roundtrip(msg);
     }
 
     // Op 22 / 23: SEND_SENDER / SEND_SENDER_TT
     #[test]
     fn roundtrip_send_sender(msg in arb_send_sender()) {
-        assert_dist_roundtrip(msg);
+        assert_pass_through_roundtrip(msg);
     }
 
     // Op 24 / 25: PAYLOAD_EXIT / PAYLOAD_EXIT_TT
     #[test]
     fn roundtrip_payload_exit(msg in arb_payload_exit()) {
-        assert_dist_roundtrip(msg);
+        assert_pass_through_roundtrip(msg);
     }
 
     // Op 26 / 27: PAYLOAD_EXIT2 / PAYLOAD_EXIT2_TT
     #[test]
     fn roundtrip_payload_exit2(msg in arb_payload_exit2()) {
-        assert_dist_roundtrip(msg);
+        assert_pass_through_roundtrip(msg);
     }
 
     // Op 28: PAYLOAD_MONITOR_P_EXIT
     #[test]
     fn roundtrip_payload_monitor_p_exit(msg in arb_payload_monitor_p_exit()) {
-        assert_dist_roundtrip(msg);
+        assert_pass_through_roundtrip(msg);
     }
 
     // Op 35: UNLINK_ID
     #[test]
     fn roundtrip_unlink_id(msg in arb_unlink_id()) {
-        assert_dist_roundtrip(msg);
+        assert_pass_through_roundtrip(msg);
     }
 
     // Op 36: UNLINK_ID_ACK
     #[test]
     fn roundtrip_unlink_id_ack(msg in arb_unlink_id_ack()) {
-        assert_dist_roundtrip(msg);
+        assert_pass_through_roundtrip(msg);
     }
 
     // Op 33 / 34: ALIAS_SEND / ALIAS_SEND_TT
     #[test]
     fn roundtrip_alias_send(msg in arb_alias_send()) {
-        assert_dist_roundtrip(msg);
+        assert_pass_through_roundtrip(msg);
     }
 
     // Op 29 / 30: SPAWN_REQUEST / SPAWN_REQUEST_TT
     #[test]
     fn roundtrip_spawn_request(msg in arb_spawn_request()) {
-        assert_dist_roundtrip(msg);
+        assert_pass_through_roundtrip(msg);
     }
 
     // Op 31 / 32: SPAWN_REPLY / SPAWN_REPLY_TT
     #[test]
     fn roundtrip_spawn_reply(msg in arb_spawn_reply()) {
-        assert_dist_roundtrip(msg);
+        assert_pass_through_roundtrip(msg);
     }
 
     // Op 37: ALTACT_SIG_SEND
     #[test]
     fn roundtrip_altact_sig_send(msg in arb_altact_sig_send()) {
-        assert_dist_roundtrip(msg);
+        assert_pass_through_roundtrip(msg);
     }
+}
+
+// ---------------------------------------------------------------------------
+// 'D' atom-cache proptest suite (19 tests, parallel to PASS_THROUGH)
+// ---------------------------------------------------------------------------
+//
+// Each test sends the same proptest message twice:
+//   Round 1: atoms taught as new-entry records (encoder outbound miss path).
+//   Round 2: atoms resolved from cache (encoder outbound hit path, decoder
+//            inbound resolve path).
+// Both rounds are asserted to decode to the original message.
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 256,
+        max_shrink_iters: 256,
+        ..Default::default()
+    })]
+
+    // Op 1: LINK
+    #[test]
+    fn roundtrip_link_atom_cache(msg in arb_link()) {
+        assert_atom_cache_roundtrip(msg);
+    }
+
+    // Op 2 / 12: SEND / SEND_TT
+    #[test]
+    fn roundtrip_send_atom_cache(msg in arb_send()) {
+        assert_atom_cache_roundtrip(msg);
+    }
+
+    // Op 3 / 13: EXIT / EXIT_TT
+    #[test]
+    fn roundtrip_exit_atom_cache(msg in arb_exit()) {
+        assert_atom_cache_roundtrip(msg);
+    }
+
+    // Op 8 / 18: EXIT2 / EXIT2_TT
+    #[test]
+    fn roundtrip_exit2_atom_cache(msg in arb_exit2()) {
+        assert_atom_cache_roundtrip(msg);
+    }
+
+    // Op 6 / 16: REG_SEND / REG_SEND_TT
+    #[test]
+    fn roundtrip_reg_send_atom_cache(msg in arb_reg_send()) {
+        assert_atom_cache_roundtrip(msg);
+    }
+
+    // Op 7: GROUP_LEADER
+    #[test]
+    fn roundtrip_group_leader_atom_cache(msg in arb_group_leader()) {
+        assert_atom_cache_roundtrip(msg);
+    }
+
+    // Op 19: MONITOR_P
+    #[test]
+    fn roundtrip_monitor_p_atom_cache(msg in arb_monitor_p()) {
+        assert_atom_cache_roundtrip(msg);
+    }
+
+    // Op 20: DEMONITOR_P
+    #[test]
+    fn roundtrip_demonitor_p_atom_cache(msg in arb_demonitor_p()) {
+        assert_atom_cache_roundtrip(msg);
+    }
+
+    // Op 21: MONITOR_P_EXIT
+    #[test]
+    fn roundtrip_monitor_p_exit_atom_cache(msg in arb_monitor_p_exit()) {
+        assert_atom_cache_roundtrip(msg);
+    }
+
+    // Op 22 / 23: SEND_SENDER / SEND_SENDER_TT
+    #[test]
+    fn roundtrip_send_sender_atom_cache(msg in arb_send_sender()) {
+        assert_atom_cache_roundtrip(msg);
+    }
+
+    // Op 24 / 25: PAYLOAD_EXIT / PAYLOAD_EXIT_TT
+    #[test]
+    fn roundtrip_payload_exit_atom_cache(msg in arb_payload_exit()) {
+        assert_atom_cache_roundtrip(msg);
+    }
+
+    // Op 26 / 27: PAYLOAD_EXIT2 / PAYLOAD_EXIT2_TT
+    #[test]
+    fn roundtrip_payload_exit2_atom_cache(msg in arb_payload_exit2()) {
+        assert_atom_cache_roundtrip(msg);
+    }
+
+    // Op 28: PAYLOAD_MONITOR_P_EXIT
+    #[test]
+    fn roundtrip_payload_monitor_p_exit_atom_cache(msg in arb_payload_monitor_p_exit()) {
+        assert_atom_cache_roundtrip(msg);
+    }
+
+    // Op 35: UNLINK_ID
+    #[test]
+    fn roundtrip_unlink_id_atom_cache(msg in arb_unlink_id()) {
+        assert_atom_cache_roundtrip(msg);
+    }
+
+    // Op 36: UNLINK_ID_ACK
+    #[test]
+    fn roundtrip_unlink_id_ack_atom_cache(msg in arb_unlink_id_ack()) {
+        assert_atom_cache_roundtrip(msg);
+    }
+
+    // Op 33 / 34: ALIAS_SEND / ALIAS_SEND_TT
+    #[test]
+    fn roundtrip_alias_send_atom_cache(msg in arb_alias_send()) {
+        assert_atom_cache_roundtrip(msg);
+    }
+
+    // Op 29 / 30: SPAWN_REQUEST / SPAWN_REQUEST_TT
+    #[test]
+    fn roundtrip_spawn_request_atom_cache(msg in arb_spawn_request()) {
+        assert_atom_cache_roundtrip(msg);
+    }
+
+    // Op 31 / 32: SPAWN_REPLY / SPAWN_REPLY_TT
+    #[test]
+    fn roundtrip_spawn_reply_atom_cache(msg in arb_spawn_reply()) {
+        assert_atom_cache_roundtrip(msg);
+    }
+
+    // Op 37: ALTACT_SIG_SEND
+    #[test]
+    fn roundtrip_altact_sig_send_atom_cache(msg in arb_altact_sig_send()) {
+        assert_atom_cache_roundtrip(msg);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Explicit unit test: intra-batch collision round-trip via the 'D' path
+// ---------------------------------------------------------------------------
+//
+// This verifies the specific SpawnRequest shape that triggered the intra-
+// batch collision bug (y_t_29c774 + a + _ as atoms with overlapping cache
+// slots).  The regression seed in proptest_round_trip.proptest-regressions
+// auto-replays the shrunk form; this explicit test ensures a reader sees
+// the case and that it round-trips correctly via the atom-cache path too.
+
+#[test]
+fn atom_cache_spawn_request_intra_batch_collision_roundtrip() {
+    let module = Atom::from_utf8(b"y_t_29c774").expect("valid atom");
+    let function = Atom::from_utf8(b"a").expect("valid atom");
+    let node_a = Atom::from_utf8(b"a").expect("valid atom");
+    let node_underscore = Atom::from_utf8(b"_").expect("valid atom");
+
+    let request_id = Ref::new(node_a.clone(), 0, &[0]).expect("valid ref");
+    let from = Pid::new(node_a.clone(), 0, 0, 0);
+    let group_leader = Pid::new(node_a.clone(), 0, 0, 0);
+
+    let msg = DistMessage::SpawnRequest {
+        request_id,
+        from,
+        group_leader,
+        module,
+        function,
+        arity: 0,
+        arg_list: Term::Nil,
+        options: vec![SpawnOption::Priority(node_underscore)],
+        trace_token: Some(Term::SmallInteger(48)),
+    };
+
+    // PASS_THROUGH path: baseline.
+    assert_pass_through_roundtrip(msg.clone());
+
+    // Atom-cache path: two rounds (new-entry then cached-ref).
+    assert_atom_cache_roundtrip(msg);
 }
