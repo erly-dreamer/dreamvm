@@ -552,6 +552,109 @@ fn list_dir_improper_charlist_filename_is_error() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// Timestamp field range checks -- narrowing cast correctness
+// ---------------------------------------------------------------------------
+
+/// Build a file_info tuple with a hand-crafted timestamp term.  Used to
+/// inject out-of-range values into the year / month / day / time fields
+/// without going through `make_time_tuple` (which takes already-typed Rust
+/// values).
+fn file_info_with_raw_time(time_term: Term) -> Term {
+    Term::Tuple(vec![
+        atom_term("file_info"),
+        Term::Integer(512),
+        atom_term("regular"),
+        atom_term("read"),
+        time_term.clone(),
+        time_term.clone(),
+        time_term,
+        Term::Integer(0o644),
+        Term::Integer(1),
+        Term::Integer(8),
+        Term::Integer(0),
+        Term::Integer(12345),
+        Term::Integer(1000),
+        Term::Integer(1000),
+    ])
+}
+
+/// Construct a `{{Y, M, D}, {H, Mi, S}}` timestamp term using raw `Term`
+/// elements so tests can inject oversized integers.
+fn raw_time_tuple(
+    year: Term,
+    month: Term,
+    day: Term,
+    hour: Term,
+    minute: Term,
+    second: Term,
+) -> Term {
+    Term::Tuple(vec![
+        Term::Tuple(vec![year, month, day]),
+        Term::Tuple(vec![hour, minute, second]),
+    ])
+}
+
+#[test]
+fn timestamp_year_over_u16_max_is_wrong_field_type() {
+    // Year field carries 65536 (> u16::MAX).  Before the fix this silently
+    // truncated to 0; after the fix it surfaces as WrongFieldType.
+    let time = raw_time_tuple(
+        Term::Integer(65536), // i32 value 65536 > u16::MAX
+        Term::Integer(1),
+        Term::Integer(1),
+        Term::Integer(0),
+        Term::Integer(0),
+        Term::Integer(0),
+    );
+    let reply = ok_reply(file_info_with_raw_time(time));
+    let err = parse_read_file_info_reply(reply).unwrap_err();
+    assert!(
+        matches!(err, FileError::WrongFieldType { .. }),
+        "expected WrongFieldType for year 65536, got {err:?}"
+    );
+}
+
+#[test]
+fn timestamp_month_over_u8_max_is_wrong_field_type() {
+    // Month field carries 256 (> u8::MAX).  Before the fix this silently
+    // truncated to 0; after the fix it surfaces as WrongFieldType.
+    let time = raw_time_tuple(
+        Term::Integer(2024),
+        Term::Integer(256),
+        Term::Integer(1),
+        Term::Integer(0),
+        Term::Integer(0),
+        Term::Integer(0),
+    );
+    let reply = ok_reply(file_info_with_raw_time(time));
+    let err = parse_read_file_info_reply(reply).unwrap_err();
+    assert!(
+        matches!(err, FileError::WrongFieldType { .. }),
+        "expected WrongFieldType for month 256, got {err:?}"
+    );
+}
+
+#[test]
+fn timestamp_second_over_u8_max_is_wrong_field_type() {
+    // Second field carries 256 (> u8::MAX).  Before the fix this silently
+    // truncated to 0; after the fix it surfaces as WrongFieldType.
+    let time = raw_time_tuple(
+        Term::Integer(2024),
+        Term::Integer(3),
+        Term::Integer(15),
+        Term::Integer(10),
+        Term::Integer(30),
+        Term::Integer(256),
+    );
+    let reply = ok_reply(file_info_with_raw_time(time));
+    let err = parse_read_file_info_reply(reply).unwrap_err();
+    assert!(
+        matches!(err, FileError::WrongFieldType { .. }),
+        "expected WrongFieldType for second 256, got {err:?}"
+    );
+}
+
 // Suppress dead-code warning for FileInfo and FileTime in tests.
 #[allow(dead_code)]
 fn _use_types(_: FileInfo, _: FileTime) {}

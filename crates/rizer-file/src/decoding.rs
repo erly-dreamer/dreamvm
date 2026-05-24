@@ -426,12 +426,12 @@ fn decode_file_time(
         }
     };
 
-    let year = require_u64(&date_fields[0], field, call)? as u16;
-    let month = require_u64(&date_fields[1], field, call)? as u8;
-    let day = require_u64(&date_fields[2], field, call)? as u8;
-    let hour = require_u64(&time_fields[0], field, call)? as u8;
-    let minute = require_u64(&time_fields[1], field, call)? as u8;
-    let second = require_u64(&time_fields[2], field, call)? as u8;
+    let year = require_u16(&date_fields[0], field, call)?;
+    let month = require_u8(&date_fields[1], field, call)?;
+    let day = require_u8(&date_fields[2], field, call)?;
+    let hour = require_u8(&time_fields[0], field, call)?;
+    let minute = require_u8(&time_fields[1], field, call)?;
+    let second = require_u8(&time_fields[2], field, call)?;
 
     Ok(FileTime {
         year,
@@ -458,6 +458,32 @@ fn require_u32(t: &Term, field: &'static str, call: &'static str) -> Result<u32,
         got: describe_term(t),
     })?;
     u32::try_from(n).map_err(|_| FileError::WrongFieldType {
+        field,
+        call,
+        got: describe_term(t),
+    })
+}
+
+fn require_u16(t: &Term, field: &'static str, call: &'static str) -> Result<u16, FileError> {
+    let n = term_to_u64(t).ok_or_else(|| FileError::WrongFieldType {
+        field,
+        call,
+        got: describe_term(t),
+    })?;
+    u16::try_from(n).map_err(|_| FileError::WrongFieldType {
+        field,
+        call,
+        got: describe_term(t),
+    })
+}
+
+fn require_u8(t: &Term, field: &'static str, call: &'static str) -> Result<u8, FileError> {
+    let n = term_to_u64(t).ok_or_else(|| FileError::WrongFieldType {
+        field,
+        call,
+        got: describe_term(t),
+    })?;
+    u8::try_from(n).map_err(|_| FileError::WrongFieldType {
         field,
         call,
         got: describe_term(t),
