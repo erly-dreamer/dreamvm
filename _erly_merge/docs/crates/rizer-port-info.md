@@ -187,7 +187,10 @@ synthesised string fallbacks (fabrication). The live error type
   ordering of the `links` list. Tests assert list length, not order.
   A normalisation utility (sort by pid fields) is useful but deferred;
   no consumer has asked for it yet and the tool-builder test does not
-  demand it for v0.1.
+  demand it for v0.1. <!-- allowed-no-consumer --> The `links` surface
+  itself is complete; this would be a sort helper layered on top --
+  speculative ergonomics on a complete surface per
+  `docs/stewardship/scope-and-completeness.md`.
 
 ## Definition of done for v0.1
 
