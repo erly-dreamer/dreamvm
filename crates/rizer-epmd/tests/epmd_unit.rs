@@ -10,9 +10,9 @@
 
 use rizer_epmd::{
     EpmdError, KillResponse, NameLimitKind, NamesEntry, NamesResponse, NodeRegistration, NodeType,
-    PortResponse, Protocol, RegisterRequest, decode_kill_response, decode_names_response,
-    decode_port_response, decode_register_response, encode_kill, encode_names, encode_port_please,
-    encode_register,
+    OUR_DIST_HIGH, OUR_DIST_LOW, PortResponse, Protocol, RegisterRequest, best_version,
+    decode_kill_response, decode_names_response, decode_port_response, decode_register_response,
+    encode_kill, encode_names, encode_port_please, encode_register,
 };
 
 // ---------------------------------------------------------------------------
@@ -899,4 +899,62 @@ fn decode_names_response_bad_utf8() {
         matches!(err, EpmdError::BadUtf8InResponse { .. }),
         "expected BadUtf8InResponse, got {err:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// best_version: OTP erl_epmd.erl:617-629 algorithm
+// ---------------------------------------------------------------------------
+
+/// Full overlap at the current version (6/6): negotiated version is 6.
+/// Covers the common OTP 23+ case where both sides speak exactly version 6.
+#[test]
+fn best_version_full_overlap_at_6() {
+    assert_eq!(best_version(6, 6), 6);
+}
+
+/// Peer supports a wider range that includes ours (e.g. low=5, high=7).
+/// Negotiated result is min(OUR_HIGH, their_high) = min(6, 7) = 6.
+#[test]
+fn best_version_peer_range_wider_than_ours() {
+    assert_eq!(best_version(5, 7), OUR_DIST_HIGH);
+}
+
+/// Peer high is exactly our low: ranges touch at one point (6/6 for us;
+/// peer is 4..=6). Negotiated result is min(6, 6) = 6.
+#[test]
+fn best_version_ranges_touch_at_our_low() {
+    // their_low=4, their_high=6: touching at OUR_DIST_LOW (6).
+    assert_eq!(best_version(4, OUR_DIST_LOW), OUR_DIST_LOW);
+}
+
+/// No overlap: peer only speaks 4-5, we speak 6 only.
+/// Reference: select_best_version/4 clause `L2 > H1 -> 0`.
+#[test]
+fn best_version_no_overlap_peer_below_us() {
+    assert_eq!(best_version(4, 5), 0);
+}
+
+/// No overlap: peer only speaks 7+, we speak up to OUR_DIST_HIGH (6).
+/// Reference: select_best_version/4 clause `L1 > H2 -> 0`.
+#[test]
+fn best_version_no_overlap_peer_above_us() {
+    assert_eq!(best_version(7, 9), 0);
+}
+
+/// Boundary: peer low equals our high and peer high is above ours.
+/// Ranges overlap at exactly OUR_DIST_HIGH; result is OUR_DIST_HIGH.
+#[test]
+fn best_version_peer_low_equals_our_high() {
+    assert_eq!(
+        best_version(OUR_DIST_HIGH, OUR_DIST_HIGH + 1),
+        OUR_DIST_HIGH
+    );
+}
+
+/// OUR_DIST_LOW and OUR_DIST_HIGH constants match the OTP dist.hrl values
+/// (ERL_DIST_VER_6 = 6 for both, as of the pinned OTP version).
+#[test]
+fn dist_version_constants() {
+    assert_eq!(OUR_DIST_LOW, 6);
+    assert_eq!(OUR_DIST_HIGH, 6);
 }

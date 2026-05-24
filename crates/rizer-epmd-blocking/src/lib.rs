@@ -25,11 +25,11 @@ use rizer_epmd::{
     encode_kill, encode_names, encode_port_please, encode_register,
 };
 
-// Re-export wire types so consumers do not need to add rizer-epmd as a direct
-// dependency just to work with the typed responses.
+// Re-export wire types and negotiation helpers so consumers do not need to add
+// rizer-epmd as a direct dependency just to work with the typed responses.
 pub use rizer_epmd::{
-    KillResponse, NamesEntry, NamesResponse, NodeRegistration, NodeType, PortResponse, Protocol,
-    RegisterRequest, RegisterResponse,
+    KillResponse, NamesEntry, NamesResponse, NodeRegistration, NodeType, OUR_DIST_HIGH,
+    OUR_DIST_LOW, PortResponse, Protocol, RegisterRequest, RegisterResponse, best_version,
 };
 
 // ---------------------------------------------------------------------------

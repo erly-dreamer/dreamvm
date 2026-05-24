@@ -16,6 +16,7 @@
 mod decode;
 mod encode;
 mod error;
+mod negotiate;
 mod types;
 
 pub use decode::{
@@ -23,6 +24,7 @@ pub use decode::{
 };
 pub use encode::{encode_kill, encode_names, encode_port_please, encode_register};
 pub use error::{EpmdError, NameLimitKind};
+pub use negotiate::{OUR_DIST_HIGH, OUR_DIST_LOW, best_version};
 pub use types::{
     KillResponse, NamesEntry, NamesResponse, NodeRegistration, NodeType, PortResponse, Protocol,
     RegisterRequest, RegisterResponse,
