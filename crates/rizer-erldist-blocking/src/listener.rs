@@ -446,7 +446,9 @@ impl DistListener {
             .map_err(|source| DistBlockingError::Read { source })?;
 
         // Verify digest: MD5(cookie || challenge_decimal)
-        if reply_body.len() < 17 || reply_body[0] != b'r' {
+        // challenge_reply body: tag(1) + Challenge(4) + Digest(16) = 21 bytes minimum.
+        // dist_util.erl:992 pattern-matches exactly 1+4+16 bytes.
+        if reply_body.len() < 21 || reply_body[0] != b'r' {
             return Err(DistBlockingError::AuthFailed {
                 stage: rizer_erldist::AuthStage::ChallengeReply,
             });

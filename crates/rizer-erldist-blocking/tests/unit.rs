@@ -2084,3 +2084,120 @@ fn alive_resolution_replace_sends_true_and_completes_handshake() {
         "harness must have received 'true' with Replace knob"
     );
 }
+
+// ---------------------------------------------------------------------------
+// F-0003: challenge_reply length check must require >= 21 bytes
+// ---------------------------------------------------------------------------
+
+/// An AllowSimultaneous acceptor receiving an 18-byte challenge_reply body
+/// (tag `r` + 4 challenge bytes + 13 bytes -- short of the 16-byte digest)
+/// must return `AuthFailed`, not panic.
+///
+/// Pre-fix: the length guard at `listener.rs:449` used `< 17`, so a 17..=20
+/// byte body passed the check and the `[5..21]` slice panicked.
+/// Post-fix: the guard uses `< 21`, so bodies shorter than 21 bytes are
+/// rejected with `AuthFailed { stage: ChallengeReply }`.
+///
+/// Fail-when-reverted: restoring `< 17` causes the 18-byte body to pass the
+/// guard and the `reply_body[5..21]` index to panic, aborting the thread.
+#[test]
+fn allow_simultaneous_short_challenge_reply_returns_auth_failed_not_panic() {
+    use std::net::TcpStream;
+
+    // Standard send_name frame body: tag 'N' + flags:8 + creation:4 + namelen:2 + name.
+    fn build_test_send_name(flags: u64, name: &str) -> Vec<u8> {
+        let name_bytes = name.as_bytes();
+        let name_len = name_bytes.len() as u16;
+        let creation: u32 = 1;
+        let mut body = Vec::new();
+        body.push(b'N');
+        body.extend_from_slice(&flags.to_be_bytes());
+        body.extend_from_slice(&creation.to_be_bytes());
+        body.extend_from_slice(&name_len.to_be_bytes());
+        body.extend_from_slice(name_bytes);
+        let mut framed = Vec::new();
+        framed.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        framed.extend_from_slice(&body);
+        framed
+    }
+
+    let local = HandshakeIdentity::new(
+        NodeName::parse("acceptor@127.0.0.1").expect("valid"),
+        HARNESS_CREATION,
+        HandshakeRole::Acceptor,
+        DFlags::default(),
+    );
+    let bind_addr: SocketAddr = "127.0.0.1:0".parse().expect("valid addr");
+    let opts = AcceptOptions {
+        handshake_timeout: Duration::from_secs(5),
+        tick: TickConfig {
+            net_ticktime: Duration::from_millis(200),
+            tick_intensity: 4,
+            poll_interval: Duration::from_millis(10),
+            max_pending_writes_bytes: 16 * 1024 * 1024,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut listener = bind_without_epmd(bind_addr, local, COOKIE.to_owned(), opts).expect("bind");
+    let listen_addr = listener.local_addr();
+    listener.set_accept_predicate(Box::new(|_| AcceptDecision::AllowSimultaneous));
+
+    // Peer flags: full default set so mandatory checks pass.
+    let peer_flags: u64 = DFlags::default().bits();
+    let send_name_frame = build_test_send_name(peer_flags, "initiator@127.0.0.1");
+
+    let _peer = thread::spawn(move || {
+        let mut stream = TcpStream::connect(listen_addr).expect("connect");
+        stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+
+        // Send hand-crafted send_name.
+        stream.write_all(&send_name_frame).expect("write send_name");
+
+        // Drain status frame.
+        let mut status_len = [0u8; 2];
+        stream.read_exact(&mut status_len).expect("read status len");
+        let slen = u16::from_be_bytes(status_len) as usize;
+        let mut sbuf = vec![0u8; slen];
+        stream.read_exact(&mut sbuf).expect("read status body");
+
+        // Drain send_challenge frame.
+        let mut chal_len = [0u8; 2];
+        stream
+            .read_exact(&mut chal_len)
+            .expect("read challenge len");
+        let clen = u16::from_be_bytes(chal_len) as usize;
+        let mut cbuf = vec![0u8; clen];
+        stream.read_exact(&mut cbuf).expect("read challenge body");
+
+        // Send a malformed challenge_reply: 18 bytes ('r' + 4 + 13).
+        // This is >= 17 (old check) but < 21 (correct minimum).
+        let mut short_reply_body = vec![b'r'];
+        short_reply_body.extend_from_slice(&[0u8; 4]); // challenge field
+        short_reply_body.extend_from_slice(&[0u8; 13]); // only 13 digest bytes (not 16)
+        assert_eq!(short_reply_body.len(), 18);
+        let reply_len = (short_reply_body.len() as u16).to_be_bytes();
+        let mut reply_frame = Vec::new();
+        reply_frame.extend_from_slice(&reply_len);
+        reply_frame.extend_from_slice(&short_reply_body);
+        stream.write_all(&reply_frame).expect("write short reply");
+
+        // Hold open so the acceptor can read and respond.
+        thread::sleep(Duration::from_millis(300));
+    });
+
+    let err = listener
+        .accept_with_timeout(Duration::from_secs(5))
+        .expect_err("short challenge_reply must return AuthFailed");
+
+    assert!(
+        matches!(
+            err,
+            DistBlockingError::AuthFailed {
+                stage: AuthStage::ChallengeReply
+            }
+        ),
+        "expected AuthFailed(ChallengeReply) for 18-byte body; got: {err}"
+    );
+}
