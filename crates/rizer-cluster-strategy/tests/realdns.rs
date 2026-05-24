@@ -1,10 +1,10 @@
 //! Real-DNS integration test for `rizer-cluster-strategy`.
 //!
-//! Uses the system resolver against `localhost` -- the loopback resolution
-//! is stable across hosts and exercises the resolver code path without
-//! needing a controlled DNS server.
+//! Uses the system resolver: `localhost` for the happy path (stable across
+//! hosts) and `test.invalid` (reserved per RFC 2606, never resolvable) for
+//! the Resolution error path.
 
-use rizer_cluster_strategy::{DiscoveryStrategy, DnsQuery, DnsStrategy};
+use rizer_cluster_strategy::{DiscoveryError, DiscoveryStrategy, DnsQuery, DnsStrategy};
 
 #[test]
 fn dns_strategy_resolves_localhost() {
@@ -36,4 +36,35 @@ fn dns_strategy_resolves_localhost() {
     // A second poll with no change yields an empty diff.
     let second = s.poll().expect("second poll");
     assert!(second.is_empty(), "second poll diff: {second:?}");
+}
+
+/// Querying a reserved hostname (`test.invalid`, RFC 2606) must surface
+/// `DiscoveryError::Resolution` with an `io::Error` source.
+///
+/// `.invalid` is reserved by the IANA for testing; no conformant resolver
+/// returns addresses for it. The test asserts the error shape rather than
+/// relying on `#[should_panic]` so that a conformant-but-unexpected positive
+/// resolution would surface as a clear assertion failure rather than a pass.
+#[test]
+fn dns_strategy_unresolvable_host_returns_resolution_error() {
+    let mut s = DnsStrategy::new(
+        DnsQuery::AHost {
+            hostname: "test.invalid".into(),
+        },
+        "app",
+        "",
+    );
+    let err = s.poll().expect_err("test.invalid must not resolve");
+    let DiscoveryError::Resolution { target, source } = err else {
+        panic!("expected Resolution error, got {err:?}");
+    };
+    assert_eq!(
+        target, "test.invalid",
+        "target must match the queried hostname"
+    );
+    // The underlying source is an io::Error from the system resolver.
+    assert!(
+        source.downcast_ref::<std::io::Error>().is_some(),
+        "expected io::Error source, got: {source:?}"
+    );
 }
