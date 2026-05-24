@@ -574,10 +574,7 @@ fn error_bad_shape_arity_negative_integer() {
     let c_var = Term::Tuple(vec![
         atom_term("c_var"),
         nil(),
-        Term::Tuple(vec![
-            atom_term("bad_fn"),
-            Term::Integer(-1),
-        ]),
+        Term::Tuple(vec![atom_term("bad_fn"), Term::Integer(-1)]),
     ]);
     let term = module_with_body("m", "f", c_var);
     let err = from_term(&term);

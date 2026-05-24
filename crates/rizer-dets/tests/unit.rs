@@ -74,10 +74,10 @@ fn trailer_truncated_when_no_trailer_bytes() {
         buf[off..off + 4].copy_from_slice(&v.to_be_bytes());
     };
     put_u32(&mut bytes, 4, 0x00ab_cdef); // cookie = MAGIC
-    put_u32(&mut bytes, 8, 1);           // closed_properly = 1
-    put_u32(&mut bytes, 12, 1);          // type = set
-    put_u32(&mut bytes, 16, 9);          // version = 9
-    put_u32(&mut bytes, 48, 1);          // hash_method = phash2
+    put_u32(&mut bytes, 8, 1); // closed_properly = 1
+    put_u32(&mut bytes, 12, 1); // type = set
+    put_u32(&mut bytes, 16, 9); // version = 9
+    put_u32(&mut bytes, 48, 1); // hash_method = phash2
     let err = parse(&bytes).unwrap_err();
     assert!(
         matches!(err, DetsError::TrailerTruncated { needed: 316, .. }),
