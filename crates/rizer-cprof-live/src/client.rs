@@ -7,7 +7,7 @@ use rizer_erldist::HandshakeIdentity;
 use rizer_erldist::PeerInfo;
 use rizer_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use rizer_etf::Term;
-use rizer_rpc::Rpc;
+use rizer_rpc::{Rpc, is_badrpc};
 use rizer_rpc_live::LiveClient;
 use rizer_symbols::NodeName;
 
@@ -244,9 +244,16 @@ impl<A: Adapter> CprofLive<A> {
         // Step 3: analyse only if sleep succeeded; stop is still attempted
         // regardless of analyse outcome.
         let analyse_result = match sleep_result {
-            Ok(_) => {
-                let reply = self.0.run_rpc(encode_analyse0_call());
-                reply.and_then(|r| decode_analyse_reply(r, "cprof:analyse/0"))
+            Ok(sleep_reply) => {
+                if let Some(reason) = is_badrpc(&sleep_reply) {
+                    Err(CprofLiveError::BadRpc {
+                        call: "timer:sleep/1",
+                        reason: Box::new(reason.clone()),
+                    })
+                } else {
+                    let reply = self.0.run_rpc(encode_analyse0_call());
+                    reply.and_then(|r| decode_analyse_reply(r, "cprof:analyse/0"))
+                }
             }
             Err(e) => Err(e),
         };
@@ -270,6 +277,12 @@ impl<A: Adapter> CprofLive<A> {
 /// practical ceiling is the total number of loaded functions, which fits
 /// comfortably in `u64`.
 fn extract_count(reply: Term, call: &'static str) -> Result<u64, CprofLiveError> {
+    if let Some(reason) = is_badrpc(&reply) {
+        return Err(CprofLiveError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
     use rizer_etf::Sign;
     match reply {
         Term::SmallInteger(n) => Ok(n as u64),
@@ -307,6 +320,12 @@ fn extract_count(reply: Term, call: &'static str) -> Result<u64, CprofLiveError>
 /// Both shapes are handled by `parse_term`. Any other term shape is
 /// `UnexpectedReply`; a valid shape that fails parse is `Decode`.
 fn decode_analyse_reply(reply: Term, call: &'static str) -> Result<CprofAnalysis, CprofLiveError> {
+    if let Some(reason) = is_badrpc(&reply) {
+        return Err(CprofLiveError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
     match &reply {
         Term::Tuple(_) => {}
         _ => {

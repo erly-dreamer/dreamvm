@@ -168,6 +168,7 @@ logic does not branch on which constructor was used.
 pub enum CprofLiveError {
     Connect(DistBlockingError),
     Adapter(Box<dyn StdError + Send + Sync>),
+    BadRpc { call: &'static str, reason: Box<Term> },
     UnexpectedReply { call: &'static str, term: Box<Term> },
     Decode { call: &'static str, source: CprofError },
     InvalidWindow(&'static str),

@@ -7,15 +7,18 @@
 //! Per the scope doc DoD:
 //! - `start` returns integer -> `Ok(count)`.
 //! - `start` returns non-integer -> `UnexpectedReply`.
+//! - `start` returns `{badrpc, _}` -> `BadRpc`.
 //! - `stop` returns integer -> `Ok(count)`.
 //! - `restart` returns integer -> `Ok(count)`.
 //! - `analyse` returns valid `{AllCallCount, ModList}` -> `CprofAnalysis`.
 //! - `analyse` returns valid `{Mod, ModCallCount, FuncList}` -> `CprofAnalysis`.
 //! - `analyse` returns non-tuple -> `UnexpectedReply`.
 //! - `analyse` returns malformed tuple -> `Decode(CprofError)`.
+//! - `analyse` returns `{badrpc, _}` -> `BadRpc`.
 //! - `analyse_limit` and `analyse_module` happy paths.
 //! - `sample` happy flow: start(count) + sleep(ok) + analyse + stop(count).
 //! - `sample` with zero duration -> `InvalidWindow` (no RPC sent).
+//! - `sample` sleep returns `{badrpc, _}` -> `BadRpc`.
 //! - Decode error does not invalidate the connection.
 
 use std::cell::RefCell;
@@ -299,5 +302,88 @@ fn decode_error_does_not_prevent_subsequent_call() {
     assert!(
         second.is_ok(),
         "second call on same CprofLive should succeed; got {second:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// {badrpc, _} envelope detection
+// ---------------------------------------------------------------------------
+
+/// Build a `{badrpc, Reason}` envelope -- the shape OTP's `rpc:call/4`
+/// wraps remote crashes and nodedown failures in
+/// (`rpc.erl:306-323`, `rpc.erl:540-563`).
+fn badrpc(reason: Term) -> Term {
+    Term::Tuple(vec![atom_term("badrpc"), reason])
+}
+
+#[test]
+fn start_badrpc_surfaces_typed_error() {
+    // {badrpc, nodedown} injected as the reply to cprof:start/0.
+    // Before this fix the reply would fall through to extract_count and
+    // surface as UnexpectedReply; now it must be BadRpc.
+    let reply = badrpc(atom_term("nodedown"));
+    let (mut live, _sent) = build_live(vec![reply]);
+    let err = live.start(&CprofScope::All).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CprofLiveError::BadRpc {
+                call: "cprof:start/0",
+                ..
+            }
+        ),
+        "expected BadRpc for cprof:start/0, got {err:?}"
+    );
+}
+
+#[test]
+fn analyse_badrpc_surfaces_typed_error() {
+    // {badrpc, {'EXIT', {system_limit, _}}} injected as the reply to
+    // cprof:analyse/0.  Before this fix the 2-element tuple matched
+    // Term::Tuple and was forwarded to parse_term, which would surface
+    // Decode or UnexpectedReply rather than BadRpc.
+    let reason = Term::Tuple(vec![
+        atom_term("EXIT"),
+        Term::Tuple(vec![atom_term("system_limit"), Term::Nil]),
+    ]);
+    let reply = badrpc(reason);
+    let (mut live, _sent) = build_live(vec![reply]);
+    let err = live.analyse().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CprofLiveError::BadRpc {
+                call: "cprof:analyse/0",
+                ..
+            }
+        ),
+        "expected BadRpc for cprof:analyse/0, got {err:?}"
+    );
+}
+
+#[test]
+fn sample_sleep_badrpc_surfaces_typed_error() {
+    // sample() sequence: start -> Ok(1), timer:sleep -> {badrpc, nodedown}.
+    // Before this fix the Ok(_) arm swallowed the badrpc reply and
+    // proceeded to the analyse step with a stale connection; now it must
+    // short-circuit as BadRpc.
+    let replies = vec![
+        Term::SmallInteger(1),         // start count
+        badrpc(atom_term("nodedown")), // timer:sleep badrpc
+        Term::SmallInteger(1),         // stop count (cleanup still attempted)
+    ];
+    let (mut live, _sent) = build_live(replies);
+    let err = live
+        .sample(&CprofScope::All, Duration::from_millis(1))
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CprofLiveError::BadRpc {
+                call: "timer:sleep/1",
+                ..
+            }
+        ),
+        "expected BadRpc for timer:sleep/1, got {err:?}"
     );
 }
