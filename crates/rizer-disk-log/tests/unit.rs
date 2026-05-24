@@ -312,3 +312,73 @@ fn small_entry_verify_returns_none() {
         "small entry must return None from verify_entry_md5"
     );
 }
+
+// ---------------------------------------------------------------------------
+// MAX_FILES enforcement on v1 / v2 .idx (OTP disk_log_1.erl:1248-1269)
+// ---------------------------------------------------------------------------
+
+/// Helper: build a minimal v2 .idx with the given cur_file value.
+/// Layout: `<<0:8, 0:32, 2:8, CurF:32>>` (no counters needed).
+fn v2_idx_bytes(cur_file: u32) -> Vec<u8> {
+    let mut bytes: Vec<u8> = vec![0, 0, 0, 0, 0, 2];
+    bytes.extend_from_slice(&cur_file.to_be_bytes());
+    bytes
+}
+
+/// Helper: build a minimal v1 .idx with the given cur_file value.
+/// Layout: `<<0:8, CurF:32>>` (no counters needed).
+fn v1_idx_bytes(cur_file: u32) -> Vec<u8> {
+    let mut bytes: Vec<u8> = vec![0];
+    bytes.extend_from_slice(&cur_file.to_be_bytes());
+    bytes
+}
+
+/// v2 with `cur_file == 65000` (== MAX_FILES) is rejected.
+#[test]
+fn idx_v2_cur_file_at_max_files_errors() {
+    let err = parse_index(&v2_idx_bytes(65000)).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            DiskLogError::CurFileExceedsMax {
+                cur_file: 65000,
+                max: 65000,
+                version: 2
+            }
+        ),
+        "expected CurFileExceedsMax, got: {err:?}"
+    );
+}
+
+/// v2 with `cur_file == 64999` (== MAX_FILES - 1) is accepted.
+#[test]
+fn idx_v2_cur_file_below_max_files_parses() {
+    let idx = parse_index(&v2_idx_bytes(64999)).expect("should parse");
+    assert_eq!(idx.version, 2);
+    assert_eq!(idx.cur_file, 64999);
+}
+
+/// v1 with `cur_file == 65000` (== MAX_FILES) is rejected.
+#[test]
+fn idx_v1_cur_file_at_max_files_errors() {
+    let err = parse_index(&v1_idx_bytes(65000)).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            DiskLogError::CurFileExceedsMax {
+                cur_file: 65000,
+                max: 65000,
+                version: 1
+            }
+        ),
+        "expected CurFileExceedsMax, got: {err:?}"
+    );
+}
+
+/// v1 with `cur_file == 64999` (== MAX_FILES - 1) is accepted.
+#[test]
+fn idx_v1_cur_file_below_max_files_parses() {
+    let idx = parse_index(&v1_idx_bytes(64999)).expect("should parse");
+    assert_eq!(idx.version, 1);
+    assert_eq!(idx.cur_file, 64999);
+}

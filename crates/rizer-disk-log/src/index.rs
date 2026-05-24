@@ -9,6 +9,12 @@ use crate::error::DiskLogError;
 /// `?VERSION = 2` (`disk_log.hrl:27`). The current `.idx` shape.
 const VERSION_TWO: u8 = 2;
 
+/// OTP's per-instance file cap, per
+/// `lib/kernel/src/disk_log.hrl:41` (`?MAX_FILES = 65000`).
+/// Applies to v1 and v2 `.idx` formats; v0 has no such bound
+/// (per `disk_log_1.erl:1248-1269`).
+const MAX_FILES: u32 = 65000;
+
 /// Parsed `.idx` content. The `cur_file` field names the currently
 /// being-written segment; the oldest segment to read from is
 /// `(cur_file mod max_files) + 1` per
@@ -36,6 +42,13 @@ pub fn parse_index(bytes: &[u8]) -> Result<DiskLogIndex, DiskLogError> {
     if bytes.len() >= 10 && bytes[0] == 0 && bytes[1..5] == [0, 0, 0, 0] && bytes[5] == VERSION_TWO
     {
         let cur_file = read_u32(bytes, 6);
+        if cur_file >= MAX_FILES {
+            return Err(DiskLogError::CurFileExceedsMax {
+                cur_file,
+                max: MAX_FILES,
+                version: 2,
+            });
+        }
         if cur_file > 0 {
             let mut file_counters = Vec::new();
             let mut cursor = 10usize;
@@ -58,6 +71,13 @@ pub fn parse_index(bytes: &[u8]) -> Result<DiskLogIndex, DiskLogError> {
     // (`disk_log_1.erl:1257-1258`); a zero CurF falls to the fallback.
     if bytes.len() >= 5 && bytes[0] == 0 {
         let cur_file = read_u32(bytes, 1);
+        if cur_file >= MAX_FILES {
+            return Err(DiskLogError::CurFileExceedsMax {
+                cur_file,
+                max: MAX_FILES,
+                version: 1,
+            });
+        }
         if cur_file > 0 {
             let mut file_counters = Vec::new();
             let mut cursor = 5usize;
