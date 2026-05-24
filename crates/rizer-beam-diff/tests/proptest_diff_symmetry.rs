@@ -5,94 +5,16 @@
 //! behaviours, compile_info, and the absform sub-diffs.
 //!
 //! Per scope-doc Test strategy "symmetry-inversion property."
-//! The generator reuses the small synthetic strategy from the idempotence
-//! proptest; real BEAM bytes are exercised in `tests/realfixture.rs`.
+//! The generator reuses the shared `compiled_module_strategy` from
+//! `tests/common.rs`, which now produces non-trivial values for
+//! behaviours, compiler_version, source, and abstract_form so the
+//! symmetry properties are exercised across all diff axes.
+
+mod common;
 
 use proptest::prelude::*;
 
-use rizer_beam_diff::{CompiledModule, diff_modules};
-use rizer_beam_format::{Export, Import};
-use rizer_etf::Term;
-use rizer_symbols::{Atom, ModuleRef};
-
-fn small_atom_strategy() -> impl Strategy<Value = Atom> {
-    prop_oneof![
-        Just("a".parse().unwrap()),
-        Just("b".parse().unwrap()),
-        Just("c".parse().unwrap()),
-        Just("foo".parse().unwrap()),
-        Just("bar".parse().unwrap()),
-        Just("vsn".parse().unwrap()),
-        Just("behaviour".parse().unwrap()),
-        Just("gen_server".parse().unwrap()),
-    ]
-}
-
-fn module_strategy() -> impl Strategy<Value = ModuleRef> {
-    small_atom_strategy().prop_map(ModuleRef::Erlang)
-}
-
-fn term_strategy() -> impl Strategy<Value = Term> {
-    prop_oneof![
-        any::<u8>().prop_map(Term::SmallInteger),
-        small_atom_strategy().prop_map(Term::Atom),
-        Just(Term::Nil),
-        prop::collection::vec(small_atom_strategy().prop_map(Term::Atom), 0..=3).prop_map(
-            |elems| {
-                if elems.is_empty() {
-                    Term::Nil
-                } else {
-                    Term::List {
-                        elements: elems,
-                        tail: Box::new(Term::Nil),
-                    }
-                }
-            }
-        ),
-    ]
-}
-
-fn export_strategy() -> impl Strategy<Value = Export> {
-    (small_atom_strategy(), 0u32..=10, 0u32..=255).prop_map(|(name, arity, label)| Export {
-        name,
-        arity,
-        label,
-    })
-}
-
-fn import_strategy() -> impl Strategy<Value = Import> {
-    (small_atom_strategy(), small_atom_strategy(), 0u32..=10).prop_map(|(module, name, arity)| {
-        Import {
-            module,
-            name,
-            arity,
-        }
-    })
-}
-
-fn compiled_module_strategy() -> impl Strategy<Value = CompiledModule> {
-    (
-        module_strategy(),
-        prop::collection::vec(export_strategy(), 0..6),
-        prop::collection::vec(import_strategy(), 0..6),
-        prop::collection::vec((small_atom_strategy(), term_strategy()), 0..6),
-        prop::collection::vec((small_atom_strategy(), term_strategy()), 0..6),
-        prop_oneof![Just(None), Just(Some(vec![]))],
-    )
-        .prop_map(
-            |(module, exports, imports, attributes, compile_info, abstract_form)| CompiledModule {
-                module,
-                exports,
-                imports,
-                attributes,
-                compile_info,
-                behaviours: std::collections::BTreeSet::new(),
-                otp_release: None,
-                source: None,
-                abstract_form,
-            },
-        )
-}
+use rizer_beam_diff::diff_modules;
 
 proptest! {
     #![proptest_config(ProptestConfig {
@@ -101,7 +23,7 @@ proptest! {
     })]
 
     #[test]
-    fn diff_symmetry_exports(a in compiled_module_strategy(), b in compiled_module_strategy()) {
+    fn diff_symmetry_exports(a in common::compiled_module_strategy(), b in common::compiled_module_strategy()) {
         let ab = diff_modules(&a, &b);
         let ba = diff_modules(&b, &a);
         prop_assert_eq!(
@@ -115,7 +37,7 @@ proptest! {
     }
 
     #[test]
-    fn diff_symmetry_imports(a in compiled_module_strategy(), b in compiled_module_strategy()) {
+    fn diff_symmetry_imports(a in common::compiled_module_strategy(), b in common::compiled_module_strategy()) {
         let ab = diff_modules(&a, &b);
         let ba = diff_modules(&b, &a);
         prop_assert_eq!(
@@ -129,7 +51,7 @@ proptest! {
     }
 
     #[test]
-    fn diff_symmetry_behaviours(a in compiled_module_strategy(), b in compiled_module_strategy()) {
+    fn diff_symmetry_behaviours(a in common::compiled_module_strategy(), b in common::compiled_module_strategy()) {
         let ab = diff_modules(&a, &b);
         let ba = diff_modules(&b, &a);
         prop_assert_eq!(
@@ -143,7 +65,7 @@ proptest! {
     }
 
     #[test]
-    fn diff_symmetry_attributes(a in compiled_module_strategy(), b in compiled_module_strategy()) {
+    fn diff_symmetry_attributes(a in common::compiled_module_strategy(), b in common::compiled_module_strategy()) {
         let ab = diff_modules(&a, &b);
         let ba = diff_modules(&b, &a);
         // Keys unique to one side: what a has and b lacks is "removed" in ab
@@ -180,7 +102,7 @@ proptest! {
     }
 
     #[test]
-    fn diff_symmetry_compile_info(a in compiled_module_strategy(), b in compiled_module_strategy()) {
+    fn diff_symmetry_compile_info(a in common::compiled_module_strategy(), b in common::compiled_module_strategy()) {
         let ab = diff_modules(&a, &b);
         let ba = diff_modules(&b, &a);
         // `other` follows the same BTreeMap pattern as attributes.
@@ -195,6 +117,80 @@ proptest! {
                 &ab_diff.left, &ba_diff.right,
                 "compile_info.other[{}].left(a,b) must equal .right(b,a)",
                 k.as_str()
+            );
+        }
+        // compiler_version_changed: when both sides differ the pair is
+        // symmetric (left, right) vs (right, left).
+        if let (Some((l_cv, r_cv)), Some((bl_cv, br_cv))) = (
+            &ab.compile_info.compiler_version_changed,
+            &ba.compile_info.compiler_version_changed,
+        ) {
+            prop_assert_eq!(l_cv, br_cv, "compiler_version_changed left(a,b) == right(b,a)");
+            prop_assert_eq!(r_cv, bl_cv, "compiler_version_changed right(a,b) == left(b,a)");
+        }
+        // source_changed follows the same symmetry.
+        if let (Some((l_s, r_s)), Some((bl_s, br_s))) = (
+            &ab.compile_info.source_changed,
+            &ba.compile_info.source_changed,
+        ) {
+            prop_assert_eq!(l_s, br_s, "source_changed left(a,b) == right(b,a)");
+            prop_assert_eq!(r_s, bl_s, "source_changed right(a,b) == left(b,a)");
+        }
+    }
+
+    #[test]
+    fn diff_symmetry_absform_records(
+        a in common::compiled_module_strategy(),
+        b in common::compiled_module_strategy()
+    ) {
+        let ab = diff_modules(&a, &b);
+        let ba = diff_modules(&b, &a);
+        if let (Some(ab_abs), Some(ba_abs)) = (&ab.absform, &ba.absform) {
+            prop_assert_eq!(
+                &ab_abs.records.added, &ba_abs.records.removed,
+                "records.added(a,b) must equal records.removed(b,a)"
+            );
+            prop_assert_eq!(
+                &ab_abs.records.removed, &ba_abs.records.added,
+                "records.removed(a,b) must equal records.added(b,a)"
+            );
+        }
+    }
+
+    #[test]
+    fn diff_symmetry_absform_callbacks(
+        a in common::compiled_module_strategy(),
+        b in common::compiled_module_strategy()
+    ) {
+        let ab = diff_modules(&a, &b);
+        let ba = diff_modules(&b, &a);
+        if let (Some(ab_abs), Some(ba_abs)) = (&ab.absform, &ba.absform) {
+            prop_assert_eq!(
+                &ab_abs.callbacks_present.added, &ba_abs.callbacks_present.removed,
+                "callbacks_present.added(a,b) must equal callbacks_present.removed(b,a)"
+            );
+            prop_assert_eq!(
+                &ab_abs.callbacks_present.removed, &ba_abs.callbacks_present.added,
+                "callbacks_present.removed(a,b) must equal callbacks_present.added(b,a)"
+            );
+        }
+    }
+
+    #[test]
+    fn diff_symmetry_absform_functions(
+        a in common::compiled_module_strategy(),
+        b in common::compiled_module_strategy()
+    ) {
+        let ab = diff_modules(&a, &b);
+        let ba = diff_modules(&b, &a);
+        if let (Some(ab_abs), Some(ba_abs)) = (&ab.absform, &ba.absform) {
+            prop_assert_eq!(
+                &ab_abs.functions_present.added, &ba_abs.functions_present.removed,
+                "functions_present.added(a,b) must equal functions_present.removed(b,a)"
+            );
+            prop_assert_eq!(
+                &ab_abs.functions_present.removed, &ba_abs.functions_present.added,
+                "functions_present.removed(a,b) must equal functions_present.added(b,a)"
             );
         }
     }

@@ -322,14 +322,15 @@ pub enum FindingKind {
     /// from.
     UnchangedVsnWithDiff,
 
-    /// Compile-options or OTP-release changed between the two sides.
-    /// Informational unless the OTP-release skip is wider than one major
-    /// version, which is `Risky`.
+    /// Compile-options or compiler version changed between the two sides.
+    /// Informational unless the compiler-version major skip is wide
+    /// (different leading component), which is `Risky`.
     CompileEnvironmentChanged {
-        /// OTP release string from the old side, if present.
-        old_otp_release: Option<String>,
-        /// OTP release string from the new side, if present.
-        new_otp_release: Option<String>,
+        /// Compiler version string from the old side, if present.
+        /// Sourced from the `{version, ?COMPILER_VSN}` `CInf` entry.
+        old_compiler_version: Option<String>,
+        /// Compiler version string from the new side, if present.
+        new_compiler_version: Option<String>,
     },
 
     // ----- Application / app-resource -------------------------------------

@@ -48,7 +48,7 @@ pub(crate) fn from_parsed_beam(parsed: &ParsedBeam<'_>) -> Result<CompiledModule
     };
 
     let behaviours = extract_behaviours(&attributes)?;
-    let otp_release = extract_compile_info_string(&compile_info, "otp_release")?;
+    let compiler_version = extract_compile_info_string(&compile_info, "version")?;
     let source = extract_compile_info_string(&compile_info, "source")?;
 
     // Dbgi: only the Erlang variant carries a parseable absform.
@@ -76,7 +76,7 @@ pub(crate) fn from_parsed_beam(parsed: &ParsedBeam<'_>) -> Result<CompiledModule
         attributes,
         compile_info,
         behaviours,
-        otp_release,
+        compiler_version,
         source,
         abstract_form,
     })
@@ -127,7 +127,7 @@ fn extract_behaviours(attributes: &[(Atom, Term)]) -> Result<BTreeSet<Atom>, Bea
 }
 
 /// Extract a charlist-encoded compile-info string for `key` (currently
-/// `otp_release` or `source`).
+/// `version` or `source`).
 ///
 /// Returns `Ok(None)` when the key is absent from the proplist (some
 /// BEAMs legitimately do not carry these keys). When present, the
@@ -459,16 +459,16 @@ mod tests {
 
     #[test]
     fn extract_compile_info_string_absent_key_is_none() {
-        let info = vec![(known_atom("version"), Term::SmallInteger(1))];
-        let v = extract_compile_info_string(&info, "otp_release").unwrap();
+        let info = vec![(known_atom("source"), Term::SmallInteger(1))];
+        let v = extract_compile_info_string(&info, "version").unwrap();
         assert_eq!(v, None);
     }
 
     #[test]
     fn extract_compile_info_string_decodes_charlist() {
-        let info = vec![(known_atom("otp_release"), charlist_term("28"))];
-        let v = extract_compile_info_string(&info, "otp_release").unwrap();
-        assert_eq!(v.as_deref(), Some("28"));
+        let info = vec![(known_atom("version"), charlist_term("8.5"))];
+        let v = extract_compile_info_string(&info, "version").unwrap();
+        assert_eq!(v.as_deref(), Some("8.5"));
     }
 
     #[test]
@@ -485,13 +485,13 @@ mod tests {
         // from any other key whose values just happen to differ. Now
         // a malformed value at a present key is a typed build-time
         // error.
-        let info = vec![(known_atom("otp_release"), Term::SmallInteger(28))];
-        let err = extract_compile_info_string(&info, "otp_release").unwrap_err();
+        let info = vec![(known_atom("version"), Term::SmallInteger(8))];
+        let err = extract_compile_info_string(&info, "version").unwrap_err();
         assert!(matches!(
             err,
             BeamDiffError::MalformedCompileInfoString {
-                key: "otp_release",
-                got: TermDescription::Integer(28),
+                key: "version",
+                got: TermDescription::Integer(8),
             }
         ));
     }
@@ -515,11 +515,11 @@ mod tests {
     #[test]
     fn extract_compile_info_string_returns_first_occurrence() {
         let info = vec![
-            (known_atom("otp_release"), charlist_term("27")),
-            (known_atom("otp_release"), charlist_term("28")),
+            (known_atom("version"), charlist_term("8.4")),
+            (known_atom("version"), charlist_term("8.5")),
         ];
-        let v = extract_compile_info_string(&info, "otp_release").unwrap();
-        assert_eq!(v.as_deref(), Some("27"));
+        let v = extract_compile_info_string(&info, "version").unwrap();
+        assert_eq!(v.as_deref(), Some("8.4"));
     }
 
     #[test]
@@ -527,14 +527,14 @@ mod tests {
         // Duplicate entry where the second is malformed -- still fails
         // loud rather than passing because the first decoded.
         let info = vec![
-            (known_atom("otp_release"), charlist_term("28")),
-            (known_atom("otp_release"), Term::SmallInteger(99)),
+            (known_atom("version"), charlist_term("8.5")),
+            (known_atom("version"), Term::SmallInteger(99)),
         ];
-        let err = extract_compile_info_string(&info, "otp_release").unwrap_err();
+        let err = extract_compile_info_string(&info, "version").unwrap_err();
         assert!(matches!(
             err,
             BeamDiffError::MalformedCompileInfoString {
-                key: "otp_release",
+                key: "version",
                 got: TermDescription::Integer(99),
             }
         ));

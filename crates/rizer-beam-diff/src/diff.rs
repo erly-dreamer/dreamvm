@@ -197,10 +197,10 @@ fn diff_compile_info(left: &CompiledModule, right: &CompiledModule) -> CompileIn
     // *_changed slot. A one-sided presence falls through the raw walk
     // below into `other`, preserving the "key disappeared / appeared"
     // signal consumers already rely on.
-    if let (Some(ls), Some(rs)) = (&left.otp_release, &right.otp_release)
+    if let (Some(ls), Some(rs)) = (&left.compiler_version, &right.compiler_version)
         && ls != rs
     {
-        diff.otp_release_changed = Some((ls.clone(), rs.clone()));
+        diff.compiler_version_changed = Some((ls.clone(), rs.clone()));
     }
     if let (Some(ls), Some(rs)) = (&left.source, &right.source)
         && ls != rs
@@ -214,9 +214,9 @@ fn diff_compile_info(left: &CompiledModule, right: &CompiledModule) -> CompileIn
             Some(rv) if rv == lv => {}
             Some(rv) => match key_str {
                 // Both sides present + differ: typed-field comparison
-                // above already populated `otp_release_changed` /
+                // above already populated `compiler_version_changed` /
                 // `source_changed` for the string keys.
-                "otp_release" | "source" => {}
+                "version" | "source" => {}
                 "options" => {
                     diff.options_changed = Some((lv.clone(), rv.clone()));
                 }
@@ -275,18 +275,26 @@ fn diff_absform(
 }
 
 /// Extract `(record_name -> field-name list)` in source order.
+///
+/// Handles both `Form::Record` (user `-record` declarations) and
+/// `Form::NativeRecord` (EEP-79 native-implemented records, OTP 29+).
+/// Both carry the same `name: Atom, fields: Vec<RecordFieldDecl>` shape;
+/// the parser already emits both, so the diff must handle them too.
 fn records_map(forms: &[Form]) -> BTreeMap<Atom, Vec<Atom>> {
     let mut out: BTreeMap<Atom, Vec<Atom>> = BTreeMap::new();
     for form in forms {
-        if let Form::Record { name, fields, .. } = form {
-            out.insert(
-                name.clone(),
-                fields
-                    .iter()
-                    .map(|f: &RecordFieldDecl| f.name.clone())
-                    .collect(),
-            );
-        }
+        let (name, fields) = match form {
+            Form::Record { name, fields, .. } => (name, fields),
+            Form::NativeRecord { name, fields, .. } => (name, fields),
+            _ => continue,
+        };
+        out.insert(
+            name.clone(),
+            fields
+                .iter()
+                .map(|f: &RecordFieldDecl| f.name.clone())
+                .collect(),
+        );
     }
     out
 }
@@ -423,7 +431,7 @@ mod tests {
             attributes: Vec::new(),
             compile_info: Vec::new(),
             behaviours: BTreeSet::new(),
-            otp_release: None,
+            compiler_version: None,
             source: None,
             abstract_form: None,
         }
@@ -688,17 +696,17 @@ mod tests {
     }
 
     #[test]
-    fn compile_info_otp_release_changed() {
+    fn compile_info_compiler_version_changed() {
         let mut left = empty_module();
-        left.compile_info = vec![(atom("otp_release"), charlist("27"))];
-        left.otp_release = Some("27".to_string());
+        left.compile_info = vec![(atom("version"), charlist("8.4"))];
+        left.compiler_version = Some("8.4".to_string());
         let mut right = empty_module();
-        right.compile_info = vec![(atom("otp_release"), charlist("28"))];
-        right.otp_release = Some("28".to_string());
+        right.compile_info = vec![(atom("version"), charlist("8.5"))];
+        right.compiler_version = Some("8.5".to_string());
         let d = diff_modules(&left, &right);
         assert_eq!(
-            d.compile_info.otp_release_changed,
-            Some(("27".to_string(), "28".to_string()))
+            d.compile_info.compiler_version_changed,
+            Some(("8.4".to_string(), "8.5".to_string()))
         );
         assert!(d.compile_info.source_changed.is_none());
         assert!(d.compile_info.options_changed.is_none());
@@ -708,11 +716,11 @@ mod tests {
     #[test]
     fn compile_info_other_collects_unknown_keys() {
         let mut left = empty_module();
-        left.compile_info = vec![(atom("version"), Term::SmallInteger(1))];
+        left.compile_info = vec![(atom("debug_info"), Term::SmallInteger(1))];
         let mut right = empty_module();
-        right.compile_info = vec![(atom("version"), Term::SmallInteger(2))];
+        right.compile_info = vec![(atom("debug_info"), Term::SmallInteger(2))];
         let d = diff_modules(&left, &right);
-        assert!(d.compile_info.other.contains_key(&atom("version")));
+        assert!(d.compile_info.other.contains_key(&atom("debug_info")));
     }
 
     #[test]
@@ -728,7 +736,7 @@ mod tests {
     #[test]
     fn compile_info_source_changed() {
         // Pin source_changed independently of fixture bytes: dedicated unit
-        // test paralleling otp_release_changed.
+        // test paralleling compiler_version_changed.
         let mut left = empty_module();
         left.compile_info = vec![(atom("source"), charlist("/old/path.erl"))];
         left.source = Some("/old/path.erl".to_string());
@@ -740,27 +748,27 @@ mod tests {
             d.compile_info.source_changed,
             Some(("/old/path.erl".to_string(), "/new/path.erl".to_string()))
         );
-        assert!(d.compile_info.otp_release_changed.is_none());
+        assert!(d.compile_info.compiler_version_changed.is_none());
         assert!(d.compile_info.options_changed.is_none());
     }
 
     #[test]
     fn compile_info_named_key_one_sided_lands_in_other() {
-        // When a named key (`otp_release`) is present on the left but not on
+        // When a named key (`version`) is present on the left but not on
         // the right, it must land in `other` with `right: Vec::new()` so the
         // disappearance is visible. The typed `*_changed` slot stays None
         // because only one side carries the named value.
         let mut left = empty_module();
-        left.compile_info = vec![(atom("otp_release"), charlist("27"))];
-        left.otp_release = Some("27".to_string());
+        left.compile_info = vec![(atom("version"), charlist("8.4"))];
+        left.compiler_version = Some("8.4".to_string());
         let right = empty_module();
         let d = diff_modules(&left, &right);
-        assert!(d.compile_info.otp_release_changed.is_none());
+        assert!(d.compile_info.compiler_version_changed.is_none());
         let other = d
             .compile_info
             .other
-            .get(&atom("otp_release"))
-            .expect("otp_release should appear in other when one-sided");
+            .get(&atom("version"))
+            .expect("version should appear in other when one-sided");
         assert!(
             !other.left.is_empty(),
             "left side must carry the disappearing value"
@@ -778,19 +786,19 @@ mod tests {
         // multiset, not just the first entry.
         let mut left = empty_module();
         left.compile_info = vec![
-            (atom("version"), Term::SmallInteger(1)),
-            (atom("version"), Term::SmallInteger(2)),
+            (atom("debug_info"), Term::SmallInteger(1)),
+            (atom("debug_info"), Term::SmallInteger(2)),
         ];
         let mut right = empty_module();
         right.compile_info = vec![
-            (atom("version"), Term::SmallInteger(1)),
-            (atom("version"), Term::SmallInteger(3)),
+            (atom("debug_info"), Term::SmallInteger(1)),
+            (atom("debug_info"), Term::SmallInteger(3)),
         ];
         let d = diff_modules(&left, &right);
         let entry = d
             .compile_info
             .other
-            .get(&atom("version"))
+            .get(&atom("debug_info"))
             .expect("multi-value key should appear in other");
         assert_eq!(entry.left.len(), 2, "all left values preserved");
         assert_eq!(entry.right.len(), 2, "all right values preserved");
@@ -843,6 +851,63 @@ mod tests {
         assert!(p_diff.reordered);
         assert!(p_diff.added.is_empty());
         assert!(p_diff.removed.is_empty());
+    }
+
+    fn native_rec_form(name: &str, fields: &[&str]) -> Form {
+        Form::NativeRecord {
+            name: atom(name),
+            fields: fields
+                .iter()
+                .map(|f| RecordFieldDecl {
+                    name: atom(f),
+                    default: None,
+                    field_type: None,
+                    anno: Anno::default(),
+                })
+                .collect(),
+            anno: Anno::default(),
+        }
+    }
+
+    #[test]
+    fn native_records_detected_by_records_map() {
+        // Form::NativeRecord (EEP-79) must be diffed alongside Form::Record.
+        // This test exercises the records_map NativeRecord arm: a module
+        // with only NativeRecord forms on the right side must show the record
+        // as added, not silently dropped.
+        let mut left = empty_module();
+        left.abstract_form = Some(Vec::new());
+        let mut right = empty_module();
+        right.abstract_form = Some(vec![native_rec_form("coords", &["x", "y"])]);
+        let d = diff_modules(&left, &right);
+        let abs = d.absform.as_ref().expect("absform diff present");
+        assert!(
+            abs.records.added.contains(&atom("coords")),
+            "NativeRecord must appear in records.added"
+        );
+        assert!(abs.records.removed.is_empty());
+        assert!(abs.records.changed.is_empty());
+    }
+
+    #[test]
+    fn native_record_field_change_detected() {
+        // A NativeRecord whose field list changes between sides must land
+        // in records.changed, not be silently ignored.
+        let mut left = empty_module();
+        left.abstract_form = Some(vec![native_rec_form("coords", &["x", "y"])]);
+        let mut right = empty_module();
+        right.abstract_form = Some(vec![native_rec_form("coords", &["x", "y", "z"])]);
+        let d = diff_modules(&left, &right);
+        let abs = d.absform.as_ref().expect("absform diff present");
+        assert!(abs.records.added.is_empty());
+        assert!(abs.records.removed.is_empty());
+        let diff = abs
+            .records
+            .changed
+            .get(&atom("coords"))
+            .expect("coords must be in changed");
+        assert!(diff.added.contains(&atom("z")));
+        assert!(diff.removed.is_empty());
     }
 
     // -----------------------------------------------------------------

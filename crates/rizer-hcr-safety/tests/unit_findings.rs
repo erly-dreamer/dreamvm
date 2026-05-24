@@ -588,8 +588,8 @@ fn compile_environment_changed_severity_info_for_same_major() {
     let f = Finding {
         severity: Severity::Info,
         kind: FindingKind::CompileEnvironmentChanged {
-            old_otp_release: Some("28.0".to_string()),
-            new_otp_release: Some("28.1".to_string()),
+            old_compiler_version: Some("8.4".to_string()),
+            new_compiler_version: Some("8.5".to_string()),
         },
         message: "test".to_string(),
     };
@@ -601,8 +601,8 @@ fn compile_environment_changed_severity_risky_for_different_major() {
     let f = Finding {
         severity: Severity::Risky,
         kind: FindingKind::CompileEnvironmentChanged {
-            old_otp_release: Some("27.0".to_string()),
-            new_otp_release: Some("28.0".to_string()),
+            old_compiler_version: Some("7.0".to_string()),
+            new_compiler_version: Some("8.0".to_string()),
         },
         message: "test".to_string(),
     };

@@ -65,6 +65,9 @@ pub struct CompiledModule {
     pub imports: Vec<rizer_beam_format::Import>,
     pub attributes: Vec<(Atom, rizer_etf::Term)>,
     pub compile_info: Vec<(Atom, rizer_etf::Term)>,
+    pub behaviours: BTreeSet<Atom>,
+    pub compiler_version: Option<String>,
+    pub source: Option<String>,
     pub abstract_form: Option<Vec<rizer_erl_ast::Form>>,
 }
 
@@ -83,9 +86,15 @@ then degrades gracefully to chunk-only comparison.
 `attributes` and `compile_info` are decoded from their `Attr` /
 `CInf` ETF lists into `Vec<(Atom, Term)>` form: the OTP
 representation is a proplist, but consumers downstream prefer
-keyed access. Duplicate keys preserve their source order under
-the same key in the vec; comparison is multiset-aware (see
-`AttributesDiff`).
+keyed access. Order is the compiler-emitted order from the `Attr`
+chunk (OTP allows duplicate keys, e.g. multiple `-vsn` attributes;
+the diff is multiset-aware). This differs from source order in
+ways the OTP compiler controls: `beam_asm.erl::set_vsn_attribute/2`
+prepends `{vsn, [<md5>]}` when no vsn was declared; parse
+transforms can reorder or rewrite attributes;
+`beam_asm.erl::on_load/2` deletes the `on_load` key.
+`beam_lib:attributes/1` additionally `keysort/2`s the result,
+which this crate does not.
 
 ### Entry point
 
@@ -147,7 +156,7 @@ pub struct BehavioursDiff {
 }
 
 pub struct CompileInfoDiff {
-    pub otp_release_changed: Option<(String, String)>,
+    pub compiler_version_changed: Option<(String, String)>,
     pub source_changed: Option<(String, String)>,
     pub options_changed: Option<(Vec<rizer_etf::Term>, Vec<rizer_etf::Term>)>,
     pub other: BTreeMap<Atom, AttributeValueDiff>,
@@ -193,14 +202,25 @@ pub enum BeamDiffError {
     BeamFormat(rizer_beam_format::BeamError),
     ErlAst(rizer_erl_ast::ParseError),
     MissingModuleAtom { anno: Box<rizer_erl_ast::Anno> },
+    MalformedProplist { chunk: &'static str, got: TermDescription },
+    MalformedBehaviour { got: TermDescription },
+    MalformedCompileInfoString { key: &'static str, got: TermDescription },
 }
 ```
 
 `BeamFormat` and `ErlAst` propagate errors from the upstream
 crates verbatim (no re-wrapping noise). `MissingModuleAtom`
 fires when `from_parsed_beam` cannot determine the module name
-(no `-module` form in absform, no `Atom` chunk entry); rare in
+(no `-module` form in absform, no atom-table entry); rare in
 practice but typed instead of panicked.
+`MalformedProplist` fires when an `Attr` or `CInf` chunk
+contains a non-conforming entry (non-2-tuple element, non-atom
+key, or non-list outer term). `MalformedBehaviour` fires when
+a `behaviour` / `behavior` attribute value is neither an atom
+nor a proper list of atoms. `MalformedCompileInfoString` fires
+when a compile-info string key (`version` or `source`) carries
+a value that is not a charlist of valid codepoints; `key`
+identifies which proplist atom failed.
 
 ### Diff semantics
 
@@ -219,9 +239,19 @@ practice but typed instead of panicked.
   but the value lists differ; `added` / `removed` cover keys
   unique to one side. `-behaviour(M).` is *both* an attribute
   and routed separately into `BehavioursDiff` for ergonomics.
+  The `on_load` attribute key is never seen here: the compiler
+  removes it from the `Attr` proplist before serialising and
+  encodes the function identity as an `on_load` instruction in
+  the `Code` chunk instead (`beam_asm.erl::on_load/2`, lines
+  102-115). Consumers needing on_load visibility should use the
+  Dbgi/absform-derived axis, where the source
+  `-on_load(Name/0)` declaration appears as a wild-attribute
+  form.
 - **Compile info.** Three first-class fields named because
-  consumers care about them ubiquitously: `otp_release`,
-  `source`, `options`. Everything else falls into `other`.
+  consumers care about them ubiquitously: `compiler_version`
+  (the `{version, ?COMPILER_VSN}` entry from `CInf` per
+  `beam_asm.erl::build_attributes`), `source`, `options`.
+  Everything else falls into `other`.
 - **Absform diff.** Only computed when both sides have
   `Some(abstract_form)`. Surfaces what's *present*, not what
   changed in the body -- the body-level work belongs in
@@ -297,9 +327,9 @@ practice but typed instead of panicked.
   presence-only, so cross-version anno noise does not affect
   the diff; structural anno-ignoring comparison is for
   `rizer-spec-diff`. Not a v0.1 concern here.
-- **OTP-version-bump real-fixture pair.** Tool-builder test:
+- **Compiler-version-bump real-fixture pair.** Tool-builder test:
   the same module compiled across two OTP minor versions
-  exercises `compile_info.otp_release_changed`. Engineering
+  exercises `compile_info.compiler_version_changed`. Engineering
   reason: the workspace pins a single OTP toolchain in
   `mise.toml` today; multi-version fixture regeneration would
   require either committing pre-built BEAMs (drift risk) or a
@@ -307,7 +337,7 @@ practice but typed instead of panicked.
   multi-toolchain question is resolved (likely a
   `mise.toml`-companion file naming the secondary OTP
   release). Until then, the
-  `compile_info.otp_release_changed` axis is exercised by
+  `compile_info.compiler_version_changed` axis is exercised by
   hand-constructed `CompiledModule` unit tests, not by a real
   fixture.
 ## Definition of done for v0.1

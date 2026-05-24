@@ -203,7 +203,7 @@ mod tests {
             attributes: vec![],
             compile_info: vec![],
             behaviours: BTreeSet::new(),
-            otp_release: None,
+            compiler_version: None,
             source: None,
             abstract_form: None,
         }

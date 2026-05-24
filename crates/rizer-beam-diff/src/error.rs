@@ -67,7 +67,7 @@ pub enum BeamDiffError {
         /// Description of the offending term shape.
         got: TermDescription,
     },
-    /// A compile-info string entry (`otp_release` or `source`) carries
+    /// A compile-info string entry (`version` or `source`) carries
     /// a value that is not a charlist of valid codepoints.
     ///
     /// OTP encodes both keys as `string()` (a charlist). The previous
@@ -75,7 +75,7 @@ pub enum BeamDiffError {
     /// catch-all when the helper returned `None`) collapsed two
     /// distinct cases -- key absent vs. key present but malformed --
     /// into one indistinguishable diff output. `key` is the proplist
-    /// atom whose value failed (`"otp_release"` or `"source"`);
+    /// atom whose value failed (`"version"` or `"source"`);
     /// `got` carries a description of the offending term shape.
     MalformedCompileInfoString {
         /// The compile-info key whose value is malformed.

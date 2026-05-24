@@ -3,7 +3,7 @@
 //! Two checks:
 //! - `UnchangedVsnWithDiff`: the `-vsn` attribute didn't change despite
 //!   other observable changes.
-//! - `CompileEnvironmentChanged`: OTP release or compile options differ.
+//! - `CompileEnvironmentChanged`: compiler version or compile options differ.
 
 use rizer_beam_diff::{AttributesDiff, CompileInfoDiff, ModuleDiff};
 use rizer_symbols::Atom;
@@ -54,23 +54,23 @@ pub(crate) fn check_vsn(
     }
 }
 
-/// Check whether the compile-info changed (OTP release or options).
+/// Check whether the compile-info changed (compiler version or options).
 pub(crate) fn check_compile_env(compile_info_diff: &CompileInfoDiff) -> Option<Finding> {
-    let otp_changed = compile_info_diff.otp_release_changed.is_some();
+    let compiler_version_changed = compile_info_diff.compiler_version_changed.is_some();
     let opts_changed = compile_info_diff.options_changed.is_some();
 
-    if !otp_changed && !opts_changed {
+    if !compiler_version_changed && !opts_changed {
         return None;
     }
 
-    let (old_otp, new_otp) = if let Some((old, new)) = &compile_info_diff.otp_release_changed {
+    let (old_cv, new_cv) = if let Some((old, new)) = &compile_info_diff.compiler_version_changed {
         (Some(old.clone()), Some(new.clone()))
     } else {
         (None, None)
     };
 
-    // A wide OTP-release skip (different major version) is Risky.
-    let severity = if let (Some(old), Some(new)) = (&old_otp, &new_otp) {
+    // A wide compiler-version skip (different major component) is Risky.
+    let severity = if let (Some(old), Some(new)) = (&old_cv, &new_cv) {
         if otp_major_version_differs(old, new) {
             Severity::Risky
         } else {
@@ -83,8 +83,8 @@ pub(crate) fn check_compile_env(compile_info_diff: &CompileInfoDiff) -> Option<F
     Some(Finding {
         severity,
         kind: FindingKind::CompileEnvironmentChanged {
-            old_otp_release: old_otp,
-            new_otp_release: new_otp,
+            old_compiler_version: old_cv,
+            new_compiler_version: new_cv,
         },
         message: "compile environment changed between old and new BEAM".to_string(),
     })
