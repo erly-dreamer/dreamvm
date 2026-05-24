@@ -601,7 +601,6 @@ impl NodeCore {
     /// manager (create its slot), so it lives on `NodeCore` rather than on
     /// `ProcessRegistry` alone. Used by the ADR 0025 `Node::start_X`
     /// constructors; the returned `Mailbox` is the consumer's `recv` handle.
-    #[allow(dead_code)]
     pub(crate) fn allocate_client_pid(&mut self) -> (Pid, Mailbox) {
         let pid = self.process_registry.allocate_pid();
         let options = MailboxOptions {
@@ -951,6 +950,23 @@ impl NodeCore {
                         connection: conn,
                     };
                     let node_name = peer_info.name.clone();
+                    // If the registry already has an entry for this peer name,
+                    // clean it up before inserting the new one. Without this,
+                    // the old PeerEntry is silently dropped (TCP closes), no
+                    // PeerDisconnected event fires, and any monitors targeting
+                    // pids on that peer are abandoned.
+                    //
+                    // OTP's ordered-cleanup guarantee: net_kernel.erl:1544-1549
+                    // and dist_util.erl:237-240, 373-381 ensure the old
+                    // connection is fully torn down before the new one becomes
+                    // active. We replicate the observable effect here.
+                    if self.peer_registry.contains(&node_name) {
+                        self.pending_events.push_back(NodeEvent::PeerDisconnected {
+                            node: node_name.clone(),
+                            reason: NodeDownReason::Closed,
+                        });
+                        self.on_peer_disconnect(&node_name);
+                    }
                     self.peer_registry.insert(node_name.clone(), entry);
                     self.pending_events.push_back(NodeEvent::PeerConnected {
                         node: node_name,
@@ -1460,6 +1476,14 @@ impl NodeCore {
                     node: peer.clone(),
                     reason: NodeDownReason::Closed,
                 });
+                // Clean up links and monitors targeting pids on the disconnected
+                // peer so EXIT / DOWN noconnection signals fire, matching every
+                // other disconnect path (poll_peer, peer_down_cleanup,
+                // dispatch_global GlobalAction::Disconnect).
+                // Reference: OTP net_kernel.erl:2125-2147 (`do_disconnect` ->
+                // `exit(Ctrlr, disconnect)` triggers `handle_exit` ->
+                // `nodedown` -> `up_nodedown`).
+                self.on_peer_disconnect(peer);
                 Ok(())
             }
             None => Err(NodeError::PeerNotConnected { node: peer.clone() }),

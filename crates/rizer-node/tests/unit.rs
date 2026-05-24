@@ -1323,6 +1323,7 @@ fn server_tls_accept_opts(certs: &TestCerts) -> TlsAcceptOptions {
             allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
             ocsp_response: None,
         },
+        check_ip: false,
     }
 }
 
@@ -1788,6 +1789,197 @@ fn explicit_exit_normal_kills_non_trapping_process() {
     assert!(
         matches!(result, Err(MailboxError::Killed { .. })),
         "explicit exit(Pid, normal) must kill a non-trapping process; got {result:?}"
+    );
+
+    node.shutdown().unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// disconnect() must trigger on_peer_disconnect (link/monitor cleanup)
+// ---------------------------------------------------------------------------
+
+/// `Node::disconnect` must call `on_peer_disconnect` so that monitors
+/// targeting pids on the disconnected peer fire `DOWN noconnection`.
+///
+/// Before the fix: `NodeCore::disconnect` removed the peer and pushed
+/// `PeerDisconnected` but never called `on_peer_disconnect`, so any
+/// outstanding monitors to remote pids were silently abandoned.
+#[test]
+fn disconnect_fires_monitor_down_for_remote_pid() {
+    use rizer_erldist::MonitorTarget;
+
+    let cookie = "disc_mon_cookie";
+    let node_name_str = "mon_node@127.0.0.1";
+    let peer_name_str = "mon_peer@127.0.0.1";
+
+    let mut node = Node::start_no_epmd(make_config_named(node_name_str, 1, cookie)).expect("start");
+    let mut peer_conn = connect_peer_to_node(&mut node, peer_name_str, node_name_str, cookie);
+
+    // Wait for PeerConnected.
+    let _ = drain_until_or_timeout(
+        &mut node,
+        &mut peer_conn,
+        |e| matches!(e, NodeEvent::PeerConnected { .. }),
+        500,
+    );
+
+    let local_pid = node.local_pid();
+    let mut mailbox = node
+        .subscribe(local_pid.clone())
+        .expect("subscribe local pid");
+
+    // Monitor a pid on the peer node.
+    let remote_pid = make_pid_for_peer(peer_name_str, 42);
+    let _ref_ = node
+        .monitor(local_pid.clone(), MonitorTarget::Pid(remote_pid))
+        .expect("monitor should succeed");
+
+    // Disconnect the peer via Node::disconnect.
+    let peer = node_name(peer_name_str);
+    node.disconnect(&peer).expect("disconnect should succeed");
+
+    // Poll once so pending_events are drained.
+    let events = node.poll(Duration::from_millis(1));
+
+    // PeerDisconnected must be in the events.
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, NodeEvent::PeerDisconnected { .. })),
+        "expected PeerDisconnected event"
+    );
+
+    // The monitor must have fired a DOWN noconnection into the mailbox.
+    let got = mailbox.try_recv().expect("try_recv should not error");
+    assert!(
+        matches!(got, Some(MailboxEvent::MonitorDown { .. })),
+        "expected MonitorDown in mailbox after disconnect; got {got:?}"
+    );
+
+    node.shutdown().unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// accept_pending overwrite must clean up displaced peer
+// ---------------------------------------------------------------------------
+
+/// A second inbound handshake for the same peer name must:
+/// 1. Emit `PeerDisconnected` for the displaced peer (before or alongside
+///    the new `PeerConnected`).
+/// 2. Call `on_peer_disconnect` so monitors to that peer fire `noconnection`.
+///
+/// Before the fix: the old `PeerEntry` was silently overwritten; no
+/// `PeerDisconnected` event was emitted and monitors were never cleaned up.
+#[test]
+fn accept_pending_overwrite_fires_peer_disconnected_and_cleans_monitors() {
+    use rizer_erldist::MonitorTarget;
+
+    let cookie = "overwrite_cookie";
+    let node_name_str = "ow_node@127.0.0.1";
+    let peer_name_str = "ow_peer@127.0.0.1";
+    let creation = 7u32;
+
+    let mut node =
+        Node::start_no_epmd(make_config_named(node_name_str, creation, cookie)).expect("start");
+    let listen_addr = node.listen_addr();
+
+    // Helper: drive one real inbound handshake from peer_name_str and wait
+    // for PeerConnected.
+    let drive_inbound = |node: &mut Node, peer_name: &str, node_str: &str, ck: &str| {
+        let la = node.listen_addr();
+        let peer_node = NodeName::parse(peer_name).unwrap();
+        let acceptor_node = NodeName::parse(node_str).unwrap();
+        let ck2 = ck.to_string();
+        let t = std::thread::spawn(move || {
+            let identity = HandshakeIdentity::new(
+                peer_node,
+                creation,
+                HandshakeRole::Initiator,
+                DFlags::default().clear(DFlag::Published),
+            );
+            connect_at(
+                la,
+                &identity,
+                &acceptor_node,
+                &ck2,
+                &ConnectOptions::default(),
+            )
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            let events = node.poll(Duration::from_millis(10));
+            if events
+                .iter()
+                .any(|e| matches!(e, NodeEvent::PeerConnected { .. }))
+            {
+                break;
+            }
+        }
+        t.join().expect("initiator thread").expect("connect_at")
+    };
+
+    // First connection: establish peer.
+    let _conn1 = drive_inbound(&mut node, peer_name_str, node_name_str, cookie);
+    assert_eq!(node.peer_count(), 1);
+
+    // Subscribe a local pid and set a monitor on a remote pid from the peer.
+    let local_pid = node.local_pid();
+    let mut mailbox = node.subscribe(local_pid.clone()).expect("subscribe");
+    let remote_pid = make_pid_for_peer(peer_name_str, 77);
+    let _ = node
+        .monitor(local_pid.clone(), MonitorTarget::Pid(remote_pid))
+        .expect("monitor");
+
+    // Second connection from same peer: this should displace the first entry.
+    let peer_node2 = NodeName::parse(peer_name_str).unwrap();
+    let acceptor_node2 = NodeName::parse(node_name_str).unwrap();
+    let ck3 = cookie.to_string();
+    let t2 = std::thread::spawn(move || {
+        let identity = HandshakeIdentity::new(
+            peer_node2,
+            creation,
+            HandshakeRole::Initiator,
+            DFlags::default().clear(DFlag::Published),
+        );
+        connect_at(
+            listen_addr,
+            &identity,
+            &acceptor_node2,
+            &ck3,
+            &ConnectOptions::default(),
+        )
+    });
+
+    // Collect events while the second handshake completes.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut all_events = Vec::new();
+    while std::time::Instant::now() < deadline {
+        let mut evs = node.poll(Duration::from_millis(10));
+        let done = evs
+            .iter()
+            .any(|e| matches!(e, NodeEvent::PeerConnected { .. }));
+        all_events.append(&mut evs);
+        if done {
+            break;
+        }
+    }
+    let _ = t2.join().expect("second initiator thread");
+
+    // A PeerDisconnected event must have been emitted for the displaced peer.
+    let disconnected = all_events
+        .iter()
+        .any(|e| matches!(e, NodeEvent::PeerDisconnected { .. }));
+    assert!(
+        disconnected,
+        "expected PeerDisconnected for displaced peer; events: {:?}",
+        all_events.len()
+    );
+
+    // The monitor must have fired DOWN noconnection.
+    let got = mailbox.try_recv().expect("try_recv should not error");
+    assert!(
+        matches!(got, Some(MailboxEvent::MonitorDown { .. })),
+        "expected MonitorDown after peer overwrite; got {got:?}"
     );
 
     node.shutdown().unwrap();
