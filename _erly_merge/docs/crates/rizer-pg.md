@@ -306,6 +306,11 @@ panics. No DoS hardening, no adversarial-input expectations.
   (`start_pg` setting); the realotp test joins a transient
   pid into a known group, queries it, and leaves. Per ADR
   0016, no separate codec oracle.
+- **Round-trip property tests** (`tests/proptest_round_trip.rs`):
+  proptest generators for arbitrary group-term lists
+  (`which_groups`) and arbitrary `Vec<Pid>` values
+  (`get_members`, `get_local_members`); assert that
+  `build_term(x) |> parse_*_reply` recovers `x` unchanged.
 
 ## Runtime stance
 
