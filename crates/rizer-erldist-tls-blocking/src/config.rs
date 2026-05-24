@@ -49,12 +49,11 @@ pub trait ServerCertVerifier: Send + Sync {
 
 /// Additional client cert verification hook for the acceptor side.
 ///
-/// Called *after* rustls's built-in X.509 chain validation passes (chain
-/// validation is performed by `rizer`'s `WebPkiClientVerifier` layer before
-/// this hook fires). An `Err` return or a `panic!` inside the implementation
-/// both surface as [`TlsDistBlockingError::TlsCertVerification`]; the accept
-/// attempt fails cleanly and the listener continues serving subsequent
-/// connections.
+/// Invoked by the rustls `WebPkiClientVerifier` shim during the TLS
+/// handshake, after rustls's built-in X.509 chain validation passes. An
+/// `Err` return or a `panic!` inside the implementation both surface as
+/// [`TlsDistBlockingError::TlsCertVerification`]; the accept attempt fails
+/// cleanly and the listener continues serving subsequent connections.
 ///
 /// Mirrors OTP's `verify_client/3` in `inet_tls_dist.erl:482-499`, which
 /// performs `public_key:pkix_verify_hostname/2` against allowed host names.
@@ -63,19 +62,11 @@ pub trait ServerCertVerifier: Send + Sync {
 pub trait ClientCertVerifier: Send + Sync {
     /// Verify the client's leaf certificate and intermediate chain.
     ///
-    /// `peer_node` is the node name extracted from the dist handshake,
-    /// available only *after* the TLS handshake completes (because the node
-    /// name is in the dist-handshake `send_name` frame, not the TLS cert).
-    /// For the TLS verifier shim the node name is not available yet (TLS
-    /// completes first), so the adapter passes `None` during TLS verification;
-    /// the hook is called again with `Some(NodeName)` after the dist handshake
-    /// produces a name.
-    ///
-    /// In v0.1, the adapter calls this hook once with `peer_node = None`
-    /// immediately after rustls's chain validation (at TLS time) and does
-    /// not make a second call after the dist handshake. Operators that need
-    /// node-name-vs-cert checks can do so after `accept` returns by
-    /// inspecting `conn.peer().name`.
+    /// `peer_node` is always `None` in v0.1: the node name lives in the
+    /// dist-handshake `send_name` frame, which arrives only after TLS
+    /// completes. The hook fires inside the TLS handshake, so no node name
+    /// is available yet. Operators needing node-name-vs-cert checks can
+    /// inspect `conn.peer().name` after `accept` returns.
     fn verify(
         &self,
         peer_cert: &CertificateDer<'_>,

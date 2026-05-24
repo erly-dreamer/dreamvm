@@ -25,7 +25,7 @@ rather than collapsing into a feature flag: the dependency tree
 diverges (`rustls` is heavy) but the contract above the
 transport is bit-for-bit the same.
 
-Reference: `lib/kernel/src/inet_tls_dist.erl` (the OTP TLS-dist
+Reference: `lib/ssl/src/inet_tls_dist.erl` (the OTP TLS-dist
 driver; the layering pattern is "TLS first, then dist over the
 encrypted stream"), `lib/ssl/src/ssl.erl` (the OTP TLS surface,
 including `verify_fun` -- the operator-supplied verification
@@ -195,13 +195,17 @@ A single call performs the full setup. Verified against
    *after* that succeeds builds the dist `HSData` against
    the resulting `SslSocket` for `dist_util:handshake_we_started`
    (lines 686-694). The adapter mirrors that order.
-4. **Additional verification.** After rustls's default X.509
-   chain validation passes, if `options.tls.additional_verifier`
-   is set, the adapter invokes it with the peer's leaf cert,
-   the intermediate chain, and the expected peer `NodeName`.
-   The callback's `Err(VerifyError)` surfaces as
+4. **Additional verification (during TLS handshake).** If
+   `options.tls.additional_verifier` is set, the adapter
+   installs a custom `rustls::client::ServerCertVerifier` shim
+   that rustls invokes during its TLS handshake cert-verification
+   pipeline. The shim chains rustls's built-in X.509 validation
+   first, then calls the consumer's hook with the peer's leaf
+   cert, the intermediate chain, and the expected peer `NodeName`.
+   The hook fires inside the TLS handshake, not after it completes.
+   An `Err(VerifyError)` or panic surfaces as
    `TlsDistBlockingError::TlsCertVerification { source }` and
-   the connection is dropped before the dist handshake starts.
+   the handshake fails before the dist handshake starts.
    This is the equivalent of OTP's `verify_fun` hook in
    `lib/ssl/src/ssl.erl`: rustls validates the chain, the
    operator's callback gets to do anything else (extra pinning,
@@ -273,7 +277,7 @@ pub trait ClientCertVerifier: Send + Sync {
         &self,
         peer_cert: &rustls::pki_types::CertificateDer<'_>,
         intermediates: &[rustls::pki_types::CertificateDer<'_>],
-        peer_node: &NodeName,
+        peer_node: Option<&NodeName>,
     ) -> Result<(), VerifyError>;
 }
 
@@ -292,9 +296,14 @@ impl TlsListener {
 
 `accept` blocks on the underlying `TcpListener::accept`, drives
 the inbound TLS handshake to completion against the configured
-`TlsServerConfig`, runs the operator's `client_cert_verifier`,
-then drives `rizer_erldist::Handshake::accept` over the encrypted
-stream to complete the dist handshake. Successfully-accepted
+`TlsServerConfig`. For `TlsServerMode::MutualAuth`, the operator's
+`client_cert_verifier` hook is invoked during the TLS handshake
+via a rustls `WebPkiClientVerifier` shim -- not as a separate
+post-TLS step. The shim runs rustls's built-in client-cert chain
+validation first, then calls the consumer's hook. Only after the
+full TLS handshake (including any cert verification) succeeds does
+the adapter drive `rizer_erldist::Handshake::accept` over the
+encrypted stream to complete the dist handshake. Successfully-accepted
 connections are returned as `TlsDistConnection` -- the same type
 as `connect` produces; the consumer cannot tell whether a given
 `TlsDistConnection` is inbound or outbound, and does not need to.
@@ -536,9 +545,11 @@ impossible by construction.
 
 ```text
 pub enum TlsDistBlockingError {
-    // Wraps the underlying dist + EPMD errors.
-    Dist(rizer_erldist::DistError),
-    EpmdLookup(rizer_epmd_blocking::EpmdBlockingError),
+    // EPMD + address resolution.
+    EpmdLookup { source: rizer_epmd_blocking::EpmdBlockingError },
+    PeerNotRegistered { name: String },
+    Resolve { host: String, source: io::Error },
+    NoAddress { host: String, family: rizer_epmd_blocking::AddressFamily },
 
     // TLS-specific failures. TlsHandshakeIo carries the io::Error
     // typed source separately from TlsHandshake (rustls::Error)
@@ -549,9 +560,12 @@ pub enum TlsDistBlockingError {
     TlsCertVerification { source: VerifyError },
     TlsConfiguration { source: ConfigError },
 
-    // Lifecycle + I/O, same shape as the plaintext sibling.
-    PeerNotRegistered { name: String },
+    // TCP / acceptor lifecycle.
     Connect { addr: SocketAddr, source: io::Error },
+    Bind { addr: SocketAddr, source: io::Error },
+    Accept { source: io::Error },
+
+    // Dist handshake + I/O, same shape as the plaintext sibling.
     Write { source: io::Error },
     Read { source: io::Error },
     Timeout { stage: TimeoutStage },
@@ -559,10 +573,12 @@ pub enum TlsDistBlockingError {
     AuthFailed { stage: rizer_erldist::AuthStage },
     PeerVersionTooOld { peer_supports: Option<u16> },
     MissingMandatoryFlag { flag: rizer_erldist::DFlag },
+    EncodeOnSend { source: rizer_erldist::DistError },
     DecodeAfterHandshake { source: rizer_erldist::DistError },
     WriteBufferFull { pending_bytes: usize },
     PeerNotResponding,
     InvalidTickConfig { reason: &'static str },
+    HealthCheckMismatch,
     Closed,
 }
 ```
