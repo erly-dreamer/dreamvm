@@ -37,4 +37,4 @@ pub use envelope::RpcEnvelope;
 pub use error::SpawnNotNegotiated;
 pub use helpers::is_badrpc;
 pub use identity::{LocalCaller, ZeroCreation};
-pub use state::{ErpcOptions, ErpcReply, GenServerTarget, PendingId, Rpc, Status};
+pub use state::{ErpcOptions, ErpcReply, GenServerTarget, GleaderSlot, PendingId, Rpc, Status};

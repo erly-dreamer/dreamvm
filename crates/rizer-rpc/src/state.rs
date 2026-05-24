@@ -142,6 +142,44 @@ pub enum GenServerTarget {
     Pid(Pid),
 }
 
+/// The group-leader slot for an `rpc:call` / `rpc:block_call` request.
+///
+/// Mirrors the two shapes OTP's `rpc.erl` accepts for the fifth element of the
+/// `{call, M, F, A, Gleader}` tuple: a plain process pid for the group leader,
+/// or the `{send_stdout_to_caller, CallerPid}` tuple used by hidden C-nodes to
+/// route stdout through a dedicated group-leader process.
+///
+/// Reference: `lib/kernel/src/rpc.erl` -- `handle_call/3` (rex path,
+/// lines 179-189) and `set_group_leader/1` (lines 327-328).
+#[derive(Debug, Clone, PartialEq)]
+pub enum GleaderSlot {
+    /// Plain process pid for the group leader. OTP's rex worker calls
+    /// `group_leader(Pid, self())` directly.
+    Pid(Pid),
+    /// `{send_stdout_to_caller, CallerPid}` -- OTP's rex worker spawns a
+    /// dedicated `cnode_call_group_leader` process and sets it as the group
+    /// leader, routing stdout to `CallerPid` before sending the reply.
+    SendStdoutToCaller(Pid),
+}
+
+impl GleaderSlot {
+    /// Encode the slot as the wire `Term` placed in position 4 of the
+    /// `{call, M, F, A, Gleader}` request tuple.
+    ///
+    /// - `Pid(p)` encodes as a bare `Term::Pid(p)`.
+    /// - `SendStdoutToCaller(p)` encodes as the 2-tuple
+    ///   `Term::Tuple([Atom("send_stdout_to_caller"), Pid(p)])`.
+    pub(crate) fn into_term(self) -> Term {
+        match self {
+            GleaderSlot::Pid(p) => Term::Pid(p),
+            GleaderSlot::SendStdoutToCaller(p) => Term::Tuple(vec![
+                Term::Atom(known_atom("send_stdout_to_caller")),
+                Term::Pid(p),
+            ]),
+        }
+    }
+}
+
 /// Options for [`Rpc::erpc_call_with_options`].
 ///
 /// All fields default to `false` / `None`. `timeout_hint` is for observability
@@ -506,7 +544,7 @@ impl Rpc {
     /// Returns `(PendingId, DistMessage)` like [`Rpc::call`].
     pub fn call_with_gleader(
         &mut self,
-        gleader: Pid,
+        gleader: GleaderSlot,
         module: Atom,
         function: Atom,
         args: Term,
@@ -589,7 +627,7 @@ impl Rpc {
     /// Returns `(PendingId, DistMessage)` like [`Rpc::block_call`].
     pub fn block_call_with_gleader(
         &mut self,
-        gleader: Pid,
+        gleader: GleaderSlot,
         module: Atom,
         function: Atom,
         args: Term,
@@ -1161,7 +1199,7 @@ impl Rpc {
         module: Atom,
         function: Atom,
         args: Term,
-        gleader: Option<Pid>,
+        gleader: Option<GleaderSlot>,
     ) -> (PendingId, DistMessage) {
         let alias = self.fresh_ref();
         let pending_id = PendingId(self.next_pending_id);
@@ -1175,15 +1213,16 @@ impl Rpc {
             tail: Box::new(Term::Reference(alias)),
         };
         let from_with_alias = Term::Tuple(vec![Term::Pid(self.self_pid.clone()), alias_tag]);
-        let gl_pid = gleader
-            .or_else(|| self.default_gleader.clone())
-            .unwrap_or_else(|| self.self_pid.clone());
+        let gl_term = gleader
+            .or_else(|| self.default_gleader.clone().map(GleaderSlot::Pid))
+            .map(GleaderSlot::into_term)
+            .unwrap_or_else(|| Term::Pid(self.self_pid.clone()));
         let request = Term::Tuple(vec![
             Term::Atom(self.call_atom.clone()),
             Term::Atom(module),
             Term::Atom(function),
             args,
-            Term::Pid(gl_pid),
+            gl_term,
         ]);
         let envelope = Term::Tuple(vec![
             Term::Atom(self.gen_call_atom.clone()),
@@ -1206,7 +1245,7 @@ impl Rpc {
         module: Atom,
         function: Atom,
         args: Term,
-        gleader: Option<Pid>,
+        gleader: Option<GleaderSlot>,
     ) -> (PendingId, DistMessage) {
         let alias = self.fresh_ref();
         let pending_id = PendingId(self.next_pending_id);
@@ -1220,15 +1259,16 @@ impl Rpc {
             tail: Box::new(Term::Reference(alias)),
         };
         let from_with_alias = Term::Tuple(vec![Term::Pid(self.self_pid.clone()), alias_tag]);
-        let gl_pid = gleader
-            .or_else(|| self.default_gleader.clone())
-            .unwrap_or_else(|| self.self_pid.clone());
+        let gl_term = gleader
+            .or_else(|| self.default_gleader.clone().map(GleaderSlot::Pid))
+            .map(GleaderSlot::into_term)
+            .unwrap_or_else(|| Term::Pid(self.self_pid.clone()));
         let request = Term::Tuple(vec![
             Term::Atom(self.block_call_atom.clone()),
             Term::Atom(module),
             Term::Atom(function),
             args,
-            Term::Pid(gl_pid),
+            gl_term,
         ]);
         let envelope = Term::Tuple(vec![
             Term::Atom(self.gen_call_atom.clone()),

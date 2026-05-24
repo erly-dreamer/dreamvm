@@ -700,8 +700,8 @@ construction boundary via `TryFrom<&HandshakeIdentity>`.
   `gen_server_call`, `erpc_call`, `erpc_call_with_options`,
   `erpc_cast`, `cancel`, `on_event`, `poll`, `on_disconnect`)
   and every type in Identity types / Pending-state shape
-  (including `GenServerTarget`, `ErpcOptions`, `ErpcReply`)
-  exists with the documented signature. No `panic!` on user
+  (including `GenServerTarget`, `GleaderSlot`, `ErpcOptions`,
+  `ErpcReply`) exists with the documented signature. No `panic!` on user
   input; no `unwrap` outside tests.
 - Wire-shape parity with what OTP's `rpc:call` / `rpc:cast`
   emit:
@@ -711,7 +711,9 @@ construction boundary via `TryFrom<&HandshakeIdentity>`.
   - Outbound `block_call`: same envelope as `call` with
     `block_call` as the request tag.
   - Outbound `call_with_gleader`: same envelope as `call`
-    with the caller-supplied `gleader` pid in the Gleader slot.
+    with the Gleader slot encoded from the `GleaderSlot` arg:
+    `Pid(p)` -> bare pid; `SendStdoutToCaller(p)` ->
+    `{send_stdout_to_caller, p}` (`rpc.erl:179-189`).
   - Outbound `cast`: `RegSend { from: self_pid, to_name:
     atom("rex"), message: {'$gen_cast', {cast, M, F, A,
     self_pid}} }`.

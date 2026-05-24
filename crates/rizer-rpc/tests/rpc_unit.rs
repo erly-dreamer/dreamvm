@@ -10,7 +10,9 @@ use rizer_erldist::{
     AltactTarget, DistEvent, DistMessage, MonitorTarget, NodeDownReason, SpawnResult,
 };
 use rizer_etf::Term;
-use rizer_rpc::{ErpcReply, GenServerTarget, LocalCaller, Rpc, SpawnNotNegotiated, Status};
+use rizer_rpc::{
+    ErpcReply, GenServerTarget, GleaderSlot, LocalCaller, Rpc, SpawnNotNegotiated, Status,
+};
 use rizer_symbols::{Atom, NodeName, Pid, Ref};
 
 // ---------------------------------------------------------------------------
@@ -307,7 +309,7 @@ fn call_with_gleader_overrides_the_default_gleader() {
     let per_call_override = Pid::new(atom("peer@host"), 99, 0, 1);
     r.set_default_gleader(Some(session_default.clone()));
     let (_id, msg) = r.call_with_gleader(
-        per_call_override.clone(),
+        GleaderSlot::Pid(per_call_override.clone()),
         atom("erlang"),
         atom("node"),
         Term::Nil,
@@ -862,8 +864,12 @@ fn block_call_registers_pending_state_and_polls_correctly() {
 fn call_with_gleader_places_supplied_pid_in_gleader_slot() {
     let mut r = rpc();
     let gleader = Pid::new(atom("io@host"), 42, 0, 3);
-    let (_id, msg) =
-        r.call_with_gleader(gleader.clone(), atom("lists"), atom("reverse"), Term::Nil);
+    let (_id, msg) = r.call_with_gleader(
+        GleaderSlot::Pid(gleader.clone()),
+        atom("lists"),
+        atom("reverse"),
+        Term::Nil,
+    );
     let DistMessage::RegSend { message, .. } = msg else {
         panic!("expected RegSend");
     };
@@ -890,7 +896,12 @@ fn call_with_gleader_places_supplied_pid_in_gleader_slot() {
 fn call_with_gleader_registers_pending_and_polls_correctly() {
     let mut r = rpc();
     let gleader = Pid::new(atom("io@host"), 1, 0, 1);
-    let (id, msg) = r.call_with_gleader(gleader, atom("erlang"), atom("now"), Term::Nil);
+    let (id, msg) = r.call_with_gleader(
+        GleaderSlot::Pid(gleader),
+        atom("erlang"),
+        atom("now"),
+        Term::Nil,
+    );
     assert_eq!(r.poll(id), Status::Pending);
 
     let alias = extract_alias(&msg).clone();
@@ -911,8 +922,12 @@ fn call_with_gleader_registers_pending_and_polls_correctly() {
 fn block_call_with_gleader_places_supplied_pid_in_gleader_slot() {
     let mut r = rpc();
     let gleader = Pid::new(atom("io@host"), 42, 0, 3);
-    let (_id, msg) =
-        r.block_call_with_gleader(gleader.clone(), atom("lists"), atom("reverse"), Term::Nil);
+    let (_id, msg) = r.block_call_with_gleader(
+        GleaderSlot::Pid(gleader.clone()),
+        atom("lists"),
+        atom("reverse"),
+        Term::Nil,
+    );
     let DistMessage::RegSend { message, .. } = msg else {
         panic!("expected RegSend");
     };
@@ -939,7 +954,12 @@ fn block_call_with_gleader_places_supplied_pid_in_gleader_slot() {
 fn block_call_with_gleader_registers_pending_and_polls_correctly() {
     let mut r = rpc();
     let gleader = Pid::new(atom("io@host"), 1, 0, 1);
-    let (id, msg) = r.block_call_with_gleader(gleader, atom("erlang"), atom("now"), Term::Nil);
+    let (id, msg) = r.block_call_with_gleader(
+        GleaderSlot::Pid(gleader),
+        atom("erlang"),
+        atom("now"),
+        Term::Nil,
+    );
     assert_eq!(r.poll(id), Status::Pending);
 
     let alias = extract_alias(&msg).clone();
@@ -950,6 +970,124 @@ fn block_call_with_gleader_registers_pending_and_polls_correctly() {
         Status::Ready(t) => assert_eq!(t, reply),
         other => panic!("expected Ready, got {other:?}"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// GleaderSlot::SendStdoutToCaller -- wire encoding
+// ---------------------------------------------------------------------------
+
+#[test]
+fn call_with_gleader_send_stdout_to_caller_encodes_two_tuple_in_gleader_slot() {
+    // OTP rpc.erl:179-189 (handle_call): when Gleader is
+    // {send_stdout_to_caller, CallerPid}, rex passes the 2-tuple to
+    // set_group_leader/1 (rpc.erl:327) which spawns a dedicated
+    // cnode_call_group_leader process that routes stdout to CallerPid.
+    // We must put the 2-tuple on the wire, not the bare pid.
+    let mut r = rpc();
+    let caller_pid = Pid::new(atom("caller@host"), 99, 0, 2);
+    let (_id, msg) = r.call_with_gleader(
+        GleaderSlot::SendStdoutToCaller(caller_pid.clone()),
+        atom("io"),
+        atom("format"),
+        Term::Nil,
+    );
+    let DistMessage::RegSend { message, .. } = msg else {
+        panic!("expected RegSend");
+    };
+    let Term::Tuple(top) = message else {
+        panic!("envelope must be a tuple");
+    };
+    let Term::Tuple(request) = &top[2] else {
+        panic!("third element must be request tuple");
+    };
+    assert_eq!(request.len(), 5);
+    // Gleader slot is {send_stdout_to_caller, CallerPid} -- a 2-tuple, not a bare Pid.
+    let Term::Tuple(gl_tuple) = &request[4] else {
+        panic!(
+            "Gleader slot must be a 2-tuple for SendStdoutToCaller, got {:?}",
+            &request[4]
+        );
+    };
+    assert_eq!(gl_tuple.len(), 2, "gleader tuple is a 2-tuple");
+    let Term::Atom(tag) = &gl_tuple[0] else {
+        panic!("gleader tuple head must be an atom");
+    };
+    assert_eq!(tag.as_str(), "send_stdout_to_caller");
+    let Term::Pid(embedded_pid) = &gl_tuple[1] else {
+        panic!("gleader tuple second element must be a Pid");
+    };
+    assert_eq!(embedded_pid, &caller_pid);
+}
+
+#[test]
+fn block_call_with_gleader_send_stdout_to_caller_encodes_two_tuple_in_gleader_slot() {
+    // Same shape validation as above but for block_call.
+    let mut r = rpc();
+    let caller_pid = Pid::new(atom("caller@host"), 77, 0, 1);
+    let (_id, msg) = r.block_call_with_gleader(
+        GleaderSlot::SendStdoutToCaller(caller_pid.clone()),
+        atom("io"),
+        atom("format"),
+        Term::Nil,
+    );
+    let DistMessage::RegSend { message, .. } = msg else {
+        panic!("expected RegSend");
+    };
+    let Term::Tuple(top) = message else {
+        panic!("envelope must be a tuple");
+    };
+    let Term::Tuple(request) = &top[2] else {
+        panic!("third element must be request tuple");
+    };
+    assert_eq!(request.len(), 5);
+    let Term::Atom(req_tag) = &request[0] else {
+        panic!("request tag must be atom");
+    };
+    assert_eq!(req_tag.as_str(), "block_call");
+    let Term::Tuple(gl_tuple) = &request[4] else {
+        panic!(
+            "Gleader slot must be a 2-tuple for SendStdoutToCaller, got {:?}",
+            &request[4]
+        );
+    };
+    assert_eq!(gl_tuple.len(), 2);
+    let Term::Atom(tag) = &gl_tuple[0] else {
+        panic!("gleader tuple head must be an atom");
+    };
+    assert_eq!(tag.as_str(), "send_stdout_to_caller");
+    let Term::Pid(embedded_pid) = &gl_tuple[1] else {
+        panic!("gleader tuple second element must be a Pid");
+    };
+    assert_eq!(embedded_pid, &caller_pid);
+}
+
+#[test]
+fn call_with_gleader_pid_variant_still_encodes_bare_pid() {
+    // GleaderSlot::Pid must encode identically to the pre-enum plain-Pid behaviour.
+    let mut r = rpc();
+    let gl_pid = Pid::new(atom("io@host"), 42, 0, 3);
+    let (_id, msg) = r.call_with_gleader(
+        GleaderSlot::Pid(gl_pid.clone()),
+        atom("lists"),
+        atom("reverse"),
+        Term::Nil,
+    );
+    let DistMessage::RegSend { message, .. } = msg else {
+        panic!("expected RegSend");
+    };
+    let Term::Tuple(top) = message else {
+        panic!("envelope must be a tuple");
+    };
+    let Term::Tuple(request) = &top[2] else {
+        panic!("third element must be request tuple");
+    };
+    let Term::Pid(gleader_in_msg) = &request[4] else {
+        panic!(
+            "GleaderSlot::Pid must encode as a bare Pid, got {:?}",
+            &request[4]
+        );
+    };
+    assert_eq!(gleader_in_msg, &gl_pid);
 }
 
 // ---------------------------------------------------------------------------
