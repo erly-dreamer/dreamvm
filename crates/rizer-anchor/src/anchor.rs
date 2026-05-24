@@ -51,6 +51,11 @@ pub struct Anchor<'a, A: Adapter> {
     rpc: &'a mut Rpc,
     adapter: &'a mut A,
     anchor_pid: Pid,
+    // Number of cleanup actions currently registered on the peer-side anchor.
+    // Starts at the install-time action count; updated by `update`. Used to
+    // compute the scaled reply timeout in `cleanup_now` so that a large
+    // action list does not false-timeout while the peer is still running.
+    action_count: usize,
     // Retained so callers can inspect or for future discover-and-adopt.
     #[allow(dead_code)]
     local_node: NodeName,
@@ -80,6 +85,7 @@ impl<'a, A: Adapter> Anchor<'a, A> {
         actions: Vec<CleanupAction>,
         timeout: Duration,
     ) -> Result<Self, AnchorError<A::Error>> {
+        let action_count = actions.len();
         // Step 1: query OTP major version.
         let (pending_id, msg) = rpc.call(
             atom("erlang"),
@@ -142,6 +148,7 @@ impl<'a, A: Adapter> Anchor<'a, A> {
             rpc,
             adapter,
             anchor_pid,
+            action_count,
             local_node,
         })
     }
@@ -152,6 +159,7 @@ impl<'a, A: Adapter> Anchor<'a, A> {
         actions: Vec<CleanupAction>,
         timeout: Duration,
     ) -> Result<(), AnchorError<A::Error>> {
+        let new_count = actions.len();
         let (pending_id, msg) = self.rpc.call(
             atom("rizer_companion"),
             atom("update_anchor"),
@@ -159,7 +167,10 @@ impl<'a, A: Adapter> Anchor<'a, A> {
         );
         send_msg(self.adapter, msg)?;
         let reply = drive_pending(self.adapter, self.rpc, pending_id, timeout)?;
-        decode_update_anchor(reply)
+        decode_update_anchor(reply)?;
+        // Update the tracked count only after the peer acknowledges the new list.
+        self.action_count = new_count;
+        Ok(())
     }
 
     /// Verify the peer-side anchor process is alive.
@@ -178,16 +189,26 @@ impl<'a, A: Adapter> Anchor<'a, A> {
     ///
     /// Consumes `self`; the synchronous reply confirms the actions
     /// completed (or surfaces the typed error).
+    ///
+    /// On success (`Ok(())`) all actions ran. On
+    /// [`CompanionError::CleanupFailed`] the peer ran all actions but one or
+    /// more raised exceptions -- the caller should escalate. On
+    /// [`CompanionError::CleanupTimeoutStillRunning`] the reply window expired
+    /// before the anchor responded; the anchor may still be running actions on
+    /// the peer and the caller should poll or retry.
     pub fn cleanup_now(self, timeout: Duration) -> Result<(), AnchorError<A::Error>> {
         let anchor_pid = self.anchor_pid.clone();
+        let action_count = self.action_count;
         let (pending_id, msg) = self.rpc.call(
             atom("rizer_companion"),
             atom("cleanup_anchor"),
-            args_cleanup_anchor(&anchor_pid),
+            args_cleanup_anchor(&anchor_pid, action_count),
         );
         send_msg(self.adapter, msg)?;
+        let start = Instant::now();
         let reply = drive_pending(self.adapter, self.rpc, pending_id, timeout)?;
-        decode_cleanup_anchor(reply)
+        let elapsed = start.elapsed();
+        decode_cleanup_anchor(reply, elapsed)
     }
 
     /// Terminate the peer-side anchor WITHOUT running its actions.

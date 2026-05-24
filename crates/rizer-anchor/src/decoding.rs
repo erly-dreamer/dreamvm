@@ -5,10 +5,12 @@
 //! carrying a [`TermDescription`] -- never a debug-stringified or
 //! fabricated value.
 
+use std::time::Duration;
+
 use rizer_etf::{Term, describe_term};
 use rizer_symbols::Pid;
 
-use crate::error::{AnchorError, CompanionError};
+use crate::error::{ActionFailure, AnchorError, CompanionError};
 
 // ---------------------------------------------------------------------------
 // version/0 reply
@@ -176,22 +178,29 @@ pub fn decode_ping_anchor<E: std::error::Error + 'static>(
 }
 
 // ---------------------------------------------------------------------------
-// cleanup_anchor/1 reply
+// cleanup_anchor/2 reply
 // ---------------------------------------------------------------------------
 
-/// Decode the reply from `rizer_companion:cleanup_anchor/1`.
+/// Decode the reply from `rizer_companion:cleanup_anchor/2`.
 ///
-/// Expected shapes:
+/// Expected shapes (companion protocol vsn 5+):
 /// - `ok` (atom) -> `Ok(())`
-/// - `{error, Reason}` -> companion error
+/// - `{error, {action_failures, Failures}}` -> `CompanionError::CleanupFailed`
+/// - `{error, timeout}` -> `CompanionError::CleanupTimeoutStillRunning`
+/// - `{error, noproc}` -> `CompanionError::PeerError { reason: noproc }`
+/// - `{error, Reason}` -> `CompanionError::PeerError` (other reasons)
 /// - anything else -> `UnexpectedReply`
+///
+/// The `elapsed` parameter is used to populate `CleanupTimeoutStillRunning`;
+/// it should be the wall-clock time spent waiting for the cleanup reply.
 pub fn decode_cleanup_anchor<E: std::error::Error + 'static>(
     reply: Term,
+    elapsed: Duration,
 ) -> Result<(), AnchorError<E>> {
     match &reply {
         Term::Atom(a) if a.as_str() == "ok" => return Ok(()),
         Term::Tuple(elems) if elems.len() == 2 && atom_eq(&elems[0], "error") => {
-            return Err(map_companion_error(elems[1].clone()));
+            return Err(map_cleanup_error(elems[1].clone(), elapsed));
         }
         _ => {}
     }
@@ -199,6 +208,65 @@ pub fn decode_cleanup_anchor<E: std::error::Error + 'static>(
         context: "rizer_companion:cleanup_anchor",
         term: describe_term(&reply),
     })
+}
+
+/// Map a `{error, Reason}` reason term from `cleanup_anchor/2` to a typed
+/// [`AnchorError`].
+///
+/// Dispatches on cleanup-specific shapes before falling through to the
+/// generic companion-error mapper:
+/// - `timeout` atom -> `CompanionError::CleanupTimeoutStillRunning`
+/// - `{action_failures, Fs}` -> `CompanionError::CleanupFailed`
+/// - anything else -> generic companion error (noproc, bad_action, ...)
+fn map_cleanup_error<E: std::error::Error + 'static>(
+    reason: Term,
+    elapsed: Duration,
+) -> AnchorError<E> {
+    // {error, timeout} -> the receive window expired; peer still running.
+    if let Term::Atom(a) = &reason
+        && a.as_str() == "timeout"
+    {
+        return AnchorError::Companion(CompanionError::CleanupTimeoutStillRunning { elapsed });
+    }
+
+    // {error, {action_failures, [{Action, Reason}, ...]}} -> failures reported.
+    if let Term::Tuple(elems) = &reason
+        && elems.len() == 2
+        && atom_eq(&elems[0], "action_failures")
+    {
+        let failures = decode_action_failures(&elems[1]);
+        return AnchorError::Companion(CompanionError::CleanupFailed { failures });
+    }
+
+    // Fall through to the generic mapper for noproc, bad_action, etc.
+    map_companion_error(reason)
+}
+
+/// Decode a list of `{Action, Reason}` pairs from the peer into a
+/// `Vec<ActionFailure>`. Tolerates malformed entries by skipping them --
+/// preserving as much diagnostic information as possible is more important
+/// than a strict decode failure here.
+fn decode_action_failures(term: &Term) -> Vec<ActionFailure> {
+    let elements = match term {
+        Term::List { elements, tail } if matches!(**tail, Term::Nil) => elements,
+        Term::Nil => return vec![],
+        _ => return vec![],
+    };
+    elements
+        .iter()
+        .filter_map(|entry| {
+            if let Term::Tuple(pair) = entry
+                && pair.len() == 2
+            {
+                Some(ActionFailure {
+                    action: pair[0].clone(),
+                    reason: pair[1].clone(),
+                })
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -470,18 +538,80 @@ mod tests {
     #[test]
     fn decode_cleanup_ok() {
         let result: Result<(), AnchorError<std::io::Error>> =
-            decode_cleanup_anchor(atom_term("ok"));
+            decode_cleanup_anchor(atom_term("ok"), std::time::Duration::ZERO);
         assert!(result.is_ok());
     }
 
     #[test]
-    fn decode_cleanup_peer_error() {
+    fn decode_cleanup_peer_error_noproc() {
         let reply = error_tuple(atom_term("noproc"));
-        let result: Result<(), AnchorError<std::io::Error>> = decode_cleanup_anchor(reply);
+        let result: Result<(), AnchorError<std::io::Error>> =
+            decode_cleanup_anchor(reply, std::time::Duration::ZERO);
         assert!(matches!(
             result.unwrap_err(),
             AnchorError::Companion(CompanionError::PeerError { .. })
         ));
+    }
+
+    /// `{error, timeout}` from the companion surfaces as
+    /// `CleanupTimeoutStillRunning`, not the generic `PeerError`.
+    /// The peer is still running actions; the caller should retry.
+    #[test]
+    fn decode_cleanup_timeout_surfaces_still_running() {
+        let reply = error_tuple(atom_term("timeout"));
+        let elapsed = std::time::Duration::from_secs(31);
+        let result: Result<(), AnchorError<std::io::Error>> = decode_cleanup_anchor(reply, elapsed);
+        assert!(
+            matches!(
+                result.unwrap_err(),
+                AnchorError::Companion(CompanionError::CleanupTimeoutStillRunning {
+                    elapsed: e,
+                }) if e == elapsed
+            ),
+            "expected CleanupTimeoutStillRunning"
+        );
+    }
+
+    /// `{error, {action_failures, [...]}}` surfaces as `CleanupFailed`
+    /// with the decoded failure list. The caller should escalate.
+    #[test]
+    fn decode_cleanup_action_failures_surfaces_cleanup_failed() {
+        let failure = Term::Tuple(vec![atom_term("stop_tracer"), atom_term("notsup")]);
+        let failures_list = Term::List {
+            elements: vec![failure],
+            tail: Box::new(Term::Nil),
+        };
+        let reason = Term::Tuple(vec![atom_term("action_failures"), failures_list]);
+        let reply = error_tuple(reason);
+        let result: Result<(), AnchorError<std::io::Error>> =
+            decode_cleanup_anchor(reply, std::time::Duration::ZERO);
+        match result.unwrap_err() {
+            AnchorError::Companion(CompanionError::CleanupFailed { failures }) => {
+                assert_eq!(failures.len(), 1);
+                assert!(
+                    matches!(&failures[0].action, Term::Atom(a) if a.as_str() == "stop_tracer")
+                );
+                assert!(matches!(&failures[0].reason, Term::Atom(a) if a.as_str() == "notsup"));
+            }
+            other => panic!("expected CleanupFailed, got {other:?}"),
+        }
+    }
+
+    /// Empty `{error, {action_failures, []}}` surfaces as `CleanupFailed`
+    /// with an empty failure list. This is an edge case (the companion would
+    /// have sent `ok` for an empty failure list); still handled gracefully.
+    #[test]
+    fn decode_cleanup_empty_action_failures_surfaces_cleanup_failed_empty() {
+        let reason = Term::Tuple(vec![atom_term("action_failures"), Term::Nil]);
+        let reply = error_tuple(reason);
+        let result: Result<(), AnchorError<std::io::Error>> =
+            decode_cleanup_anchor(reply, std::time::Duration::ZERO);
+        match result.unwrap_err() {
+            AnchorError::Companion(CompanionError::CleanupFailed { failures }) => {
+                assert!(failures.is_empty());
+            }
+            other => panic!("expected CleanupFailed(empty), got {other:?}"),
+        }
     }
 
     // --- dismiss_anchor ---

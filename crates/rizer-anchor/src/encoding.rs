@@ -104,11 +104,17 @@ pub fn args_ping_anchor(anchor_pid: &Pid) -> Term {
     proper_list(vec![Term::Pid(anchor_pid.clone())])
 }
 
-/// Build the `args` term for `rizer_companion:cleanup_anchor/1`.
+/// Build the `args` term for `rizer_companion:cleanup_anchor/2`.
 ///
-/// `cleanup_anchor(AnchorPid)`.
-pub fn args_cleanup_anchor(anchor_pid: &Pid) -> Term {
-    proper_list(vec![Term::Pid(anchor_pid.clone())])
+/// `cleanup_anchor(AnchorPid, ActionCount)`.
+///
+/// `action_count` is the number of cleanup actions registered at the
+/// time of the call. The companion uses this to compute a scaled reply
+/// timeout (`reply_timeout_for(ActionCount)`) so that large action lists
+/// do not false-timeout while the peer is still running cleanup.
+pub fn args_cleanup_anchor(anchor_pid: &Pid, action_count: usize) -> Term {
+    let count_term = Term::Integer(action_count as i32);
+    proper_list(vec![Term::Pid(anchor_pid.clone()), count_term])
 }
 
 /// Build the `args` term for `rizer_companion:dismiss_anchor/1`.

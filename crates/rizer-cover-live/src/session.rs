@@ -143,22 +143,23 @@ fn resolve_module_filter(filter: &ModuleFilter, loaded: &[Atom]) -> Vec<Atom> {
     }
 }
 
-/// Build the `args` term for `rizer_companion:cleanup_anchor/1`.
+/// Build the `args` term for `rizer_companion:cleanup_anchor/2`.
 ///
-/// Used by `CoverSession::end` to manually reconstruct the cleanup_now RPC
-/// from the stashed `anchor_pid`. Cross-crate use of
-/// `rizer_anchor::args_cleanup_anchor` is intentional: stashing only the pid
-/// (not the `Anchor` handle) avoids lifetime co-ownership between the anchor
-/// and the session, while still allowing a proper cleanup_now call.
-fn args_cleanup_anchor_term(pid: &Pid) -> Term {
-    rizer_anchor::args_cleanup_anchor(pid)
+/// Used by `CoverSession::end` (and `Drop`) to manually reconstruct the
+/// cleanup_now RPC from the stashed `(anchor_pid, action_count)`. Cross-crate
+/// use of `rizer_anchor::args_cleanup_anchor` is intentional: stashing only
+/// the pid + count (not the `Anchor` handle) avoids lifetime co-ownership
+/// between the anchor and the session, while still allowing a proper
+/// cleanup_now call with the scaled reply timeout.
+fn args_cleanup_anchor_term(pid: &Pid, action_count: usize) -> Term {
+    rizer_anchor::args_cleanup_anchor(pid, action_count)
 }
 
 fn decode_cleanup_now_reply(reply: Term) -> Result<(), CoverLiveError> {
     match &reply {
         Term::Atom(a) if a.as_str() == "ok" => Ok(()),
         _ => Err(CoverLiveError::UnexpectedReply {
-            context: "rizer_companion:cleanup_anchor/1",
+            context: "rizer_companion:cleanup_anchor/2",
             term: rizer_etf::describe_term(&reply),
         }),
     }
@@ -227,10 +228,12 @@ pub struct CoverSession<'a, A: Adapter> {
     instrumented: Vec<Atom>,
     /// Per-module state for the form-patch path. Empty on the native path.
     form_patch_states: Vec<FormPatchModuleState>,
-    /// Stashed anchor pid for `end()` cleanup (see module-level anchor
-    /// composition note). `None` when `AnchorPolicy::NoAnchor` or when the
-    /// session already ended.
-    anchor_pid: Option<Pid>,
+    /// Stashed anchor pid and registered action count for `end()` cleanup
+    /// (see module-level anchor composition note). `None` when
+    /// `AnchorPolicy::NoAnchor` or when the session already ended.
+    /// The action count is required by `cleanup_anchor/2` to compute a
+    /// scaled reply timeout.
+    anchor_pid: Option<(Pid, usize)>,
     /// Whether `end()` has been called; suppresses best-effort `Drop` cleanup.
     ended: bool,
 }
@@ -285,15 +288,16 @@ impl<'a, A: Adapter> CoverSession<'a, A> {
 
         // Anchor installation: install and stash only the pid, then drop the
         // Anchor handle (its Drop does not issue an RPC).
-        let anchor_pid: Option<Pid> = match config.anchor_policy {
+        let anchor_pid: Option<(Pid, usize)> = match config.anchor_policy {
             AnchorPolicy::RequireAnchor => {
                 let anchor = Anchor::install(rpc, adapter, local_node, vec![], timeout)
                     .map_err(anchor_err_to_cover)?;
                 let pid = anchor.anchor_pid().clone();
                 // Drop the Anchor handle. Its Drop is fire-and-forget;
-                // our stashed pid takes over the cleanup_now responsibility.
+                // our stashed (pid, action_count) takes over the cleanup_now
+                // responsibility. Action count starts at 0 (install with vec![]).
                 drop(anchor);
-                Some(pid)
+                Some((pid, 0))
             }
             AnchorPolicy::OptionalAnchor => {
                 // Try to install; skip on companion absence.
@@ -301,7 +305,7 @@ impl<'a, A: Adapter> CoverSession<'a, A> {
                     Ok(anchor) => {
                         let pid = anchor.anchor_pid().clone();
                         drop(anchor);
-                        Some(pid)
+                        Some((pid, 0))
                     }
                     Err(AnchorError::Companion(_)) => None,
                     Err(e) => return Err(anchor_err_to_cover(e)),
@@ -341,13 +345,14 @@ impl<'a, A: Adapter> CoverSession<'a, A> {
         // Update the anchor with the actual CleanupActions (one UncoverModule
         // per instrumented module). If we stashed a pid, we update via
         // rizer_companion:update_anchor/2.
-        let anchor_pid = if let Some(ref pid) = anchor_pid {
+        let anchor_pid = if let Some((ref pid, _)) = anchor_pid {
             let actions: Vec<CleanupAction> = modules
                 .iter()
                 .map(|m| CleanupAction::UncoverModule(m.clone()))
                 .collect();
+            let new_count = actions.len();
             update_anchor_actions(rpc, adapter, pid, actions, timeout)?;
-            anchor_pid
+            Some((pid.clone(), new_count))
         } else {
             None
         };
@@ -462,8 +467,8 @@ impl<'a, A: Adapter> CoverSession<'a, A> {
         };
 
         // Run anchor cleanup_now if we have a stashed pid.
-        if let Some(ref pid) = self.anchor_pid {
-            cleanup_anchor_now(self.rpc, self.adapter, pid, timeout)?;
+        if let Some((ref pid, action_count)) = self.anchor_pid {
+            cleanup_anchor_now(self.rpc, self.adapter, pid, action_count, timeout)?;
         }
 
         Ok(snap)
@@ -488,8 +493,8 @@ impl<A: Adapter> Drop for CoverSession<'_, A> {
         }
         // Best-effort: send cleanup_anchor without waiting for the reply.
         // We cannot block in Drop; the peer-side anchor handles the rest.
-        if let Some(ref pid) = self.anchor_pid {
-            let args = args_cleanup_anchor_term(pid);
+        if let Some((ref pid, action_count)) = self.anchor_pid {
+            let args = args_cleanup_anchor_term(pid, action_count);
             let (_pending_id, msg) = self.rpc.call(
                 known_atom("rizer_companion"),
                 known_atom("cleanup_anchor"),
@@ -614,9 +619,10 @@ fn cleanup_anchor_now<A: Adapter>(
     rpc: &mut Rpc,
     adapter: &mut A,
     pid: &Pid,
+    action_count: usize,
     timeout: Duration,
 ) -> Result<(), CoverLiveError> {
-    let args = args_cleanup_anchor_term(pid);
+    let args = args_cleanup_anchor_term(pid, action_count);
     let (pending_id, msg) = rpc.call(
         known_atom("rizer_companion"),
         known_atom("cleanup_anchor"),
@@ -628,7 +634,7 @@ fn cleanup_anchor_now<A: Adapter>(
         rpc,
         pending_id,
         timeout,
-        "rizer_companion:cleanup_anchor/1",
+        "rizer_companion:cleanup_anchor/2",
     )?;
     decode_cleanup_now_reply(reply)
 }

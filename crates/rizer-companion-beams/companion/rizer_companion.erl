@@ -17,13 +17,13 @@
 %% the bundled .beams agree.
 -module(rizer_companion).
 
--vsn(4).
+-vsn(5).
 
 -export([version/0,
          install_anchor/2,
          update_anchor/2,
          ping_anchor/1,
-         cleanup_anchor/1,
+         cleanup_anchor/2,
          dismiss_anchor/1,
          ets_first_keys/2,
          cover_instrument/3,
@@ -34,7 +34,7 @@
 %% `rizer_companion_beams::COMPANION_PROTOCOL_VSN` on the Rust
 %% side; `check-companion-beams` asserts the bundled .beams all
 %% carry the same value.
--define(PROTOCOL_VSN, 4).
+-define(PROTOCOL_VSN, 5).
 
 %% Per-action cap, applied inside the anchor process when
 %% running the cleanup list. An action that hangs longer is
@@ -43,9 +43,15 @@
 %% skip on failure, no short-circuit).
 -define(ACTION_TIMEOUT_MS, 5000).
 
-%% Cap on `update_anchor` / `cleanup_anchor` waiting for the
-%% anchor process to acknowledge. Bounded by the action cap
-%% above plus a small margin for the dispatch loop itself.
+%% Small overhead budget added on top of the per-action budget in
+%% `reply_timeout_for/1` to cover dispatch-loop bookkeeping between
+%% actions. Not a hard guarantee -- just keeps the reply window from
+%% being unreasonably tight for lists with many fast actions.
+-define(DISPATCH_MARGIN_MS, 1000).
+
+%% Fixed cap for RPCs whose reply time is independent of action count
+%% (`update_anchor`, `dismiss_anchor`). The anchor process acknowledges
+%% these immediately without running the cleanup list.
 -define(REPLY_TIMEOUT_MS, 30000).
 
 %% Wire-protocol version. Probed once by the Rust side on
@@ -94,10 +100,40 @@ ping_anchor(_) ->
 %% Run the registered actions immediately and terminate the
 %% anchor. The synchronous reply lands after the actions have
 %% finished (or timed out per the per-action cap).
-cleanup_anchor(AnchorPid) when is_pid(AnchorPid) ->
-    request_reply(AnchorPid, {cleanup, self()});
-cleanup_anchor(_) ->
+%%
+%% `ActionCount` is the number of actions registered at the time of
+%% the call (supplied by the Rust side, which tracks the count from
+%% `install_anchor` and `update_anchor`). The reply timeout scales
+%% with the action count so that a large action list does not falsely
+%% time out while the peer is still running cleanup.
+%%
+%% Reply shapes:
+%%   `ok`                         -- all actions completed (some may
+%%                                   have errored; errors are non-fatal
+%%                                   per the "skip on failure" contract).
+%%   `{error, {action_failures, Fs}}` -- one or more actions failed;
+%%                                   `Fs` is a list of `{Action, Reason}`
+%%                                   pairs. The anchor has completed its
+%%                                   run; consumers should escalate.
+%%   `{error, timeout}`           -- the reply window expired before the
+%%                                   anchor responded. The anchor process
+%%                                   may still be running actions on the
+%%                                   peer; consumers should poll / retry.
+%%   `{error, noproc}`            -- the anchor process was not alive.
+cleanup_anchor(AnchorPid, ActionCount)
+        when is_pid(AnchorPid), is_integer(ActionCount), ActionCount >= 0 ->
+    Timeout = reply_timeout_for(ActionCount),
+    request_reply_cleanup(AnchorPid, {cleanup, self()}, Timeout);
+cleanup_anchor(_, _) ->
     {error, badarg}.
+
+%% Compute the reply-wait timeout for a cleanup of `ActionCount` actions.
+%% Each action has a hard per-action cap of `ACTION_TIMEOUT_MS`; the
+%% dispatch loop between actions adds at most `DISPATCH_MARGIN_MS` of
+%% overhead total. The result is always at least `DISPATCH_MARGIN_MS`
+%% (so the zero-action case still waits long enough for the round-trip).
+reply_timeout_for(ActionCount) ->
+    ActionCount * ?ACTION_TIMEOUT_MS + ?DISPATCH_MARGIN_MS.
 
 %% Terminate the anchor process WITHOUT running its actions.
 %% The synchronous reply lands once the anchor has acknowledged
@@ -242,6 +278,8 @@ cover_uncover(_, _) ->
 
 %% -- internals --
 
+%% Generic fixed-timeout request/reply for RPCs whose turnaround
+%% does not depend on action count (update_anchor, dismiss_anchor).
 request_reply(AnchorPid, Msg) ->
     %% Monitor before sending so an already-dead (or concurrently
     %% dying) anchor surfaces as `{error, noproc}` immediately rather
@@ -261,6 +299,33 @@ request_reply(AnchorPid, Msg) ->
         {error, timeout}
     end.
 
+%% Cleanup-specific request/reply with a caller-supplied timeout.
+%%
+%% Handles the richer anchor_reply shapes that the cleanup path sends:
+%%   `{anchor_reply, ok}`                     -- all actions completed.
+%%   `{anchor_reply, {error, {action_failures, Fs}}}` -- actions ran but
+%%       one or more failed; forwarded verbatim so the Rust side can
+%%       surface a typed error.
+%%
+%% On receive-timeout the anchor process may still be running actions
+%% on the peer; the caller receives `{error, timeout}`.
+request_reply_cleanup(AnchorPid, Msg, Timeout) ->
+    MRef = erlang:monitor(process, AnchorPid),
+    AnchorPid ! Msg,
+    receive
+        {anchor_reply, ok} ->
+            erlang:demonitor(MRef, [flush]),
+            ok;
+        {anchor_reply, {error, _} = Err} ->
+            erlang:demonitor(MRef, [flush]),
+            Err;
+        {'DOWN', MRef, process, AnchorPid, _Reason} ->
+            {error, noproc}
+    after Timeout ->
+        erlang:demonitor(MRef, [flush]),
+        {error, timeout}
+    end.
+
 anchor_init(LocalNodeName, Actions) ->
     erlang:monitor_node(LocalNodeName, true),
     anchor_loop(LocalNodeName, Actions).
@@ -271,13 +336,23 @@ anchor_init(LocalNodeName, Actions) ->
 anchor_loop(LocalNodeName, Actions) ->
     receive
         {nodedown, LocalNodeName} ->
+            %% Fire-and-forget path: run all actions, swallow failures.
+            %% There is no reply recipient -- the anchor exits silently.
             run_actions(Actions);
         {update, NewActions, From} ->
             From ! {anchor_reply, ok},
             anchor_loop(LocalNodeName, NewActions);
         {cleanup, From} ->
-            run_actions(Actions),
-            From ! {anchor_reply, ok};
+            %% Synchronous cleanup: collect failures and report them.
+            %% Consumers receive `ok` when all actions succeed, or
+            %% `{error, {action_failures, Failures}}` when one or more
+            %% actions fail. Either way the anchor has run to completion.
+            Failures = run_actions_collecting(Actions),
+            Reply = case Failures of
+                [] -> {anchor_reply, ok};
+                _  -> {anchor_reply, {error, {action_failures, Failures}}}
+            end,
+            From ! Reply;
         {dismiss, From} ->
             From ! {anchor_reply, ok};
         _Other ->
@@ -288,32 +363,71 @@ anchor_loop(LocalNodeName, Actions) ->
             anchor_loop(LocalNodeName, Actions)
     end.
 
+%% Run all actions sequentially; return a list of `{Action, Reason}` pairs
+%% for every action that failed. An empty list means all actions completed
+%% without error. The "skip on failure" contract holds: one action
+%% failing does not prevent the rest from running.
+run_actions_collecting(Actions) ->
+    lists:foldl(fun(Action, Acc) ->
+        case run_one_result(Action) of
+            ok         -> Acc;
+            {error, R} -> [{Action, R} | Acc]
+        end
+    end, [], Actions).
+
+%% Fire-and-forget variant used by the `{nodedown, _}` path.
 run_actions(Actions) ->
-    lists:foreach(fun run_one/1, Actions).
+    lists:foreach(fun(Action) -> _ = run_one_result(Action) end, Actions).
 
 %% Each action runs in a throwaway worker process with a hard
 %% timeout. An action that hangs past the cap is killed and the
-%% next action runs; an action that throws is swallowed (the
-%% worker exits, the parent observes the `'DOWN'` and moves on).
-%% No retry, no short-circuit -- "name already gone" / "table
-%% already gone" is the success state for a cleanup action.
-run_one(Action) ->
+%% next action runs.
+%%
+%% Returns `ok` when the action completed without throwing, or
+%% `{error, Reason}` when:
+%%   - the worker process raised an exception (`Reason` is the
+%%     exception term from `catch`), or
+%%   - the action exceeded the per-action cap (`Reason` is
+%%     `timeout`).
+%%
+%% "Name already gone" / "table already gone" is the success state
+%% for a cleanup action; the Erlang standard library does not throw
+%% for missing-but-expected-absent resources in our action set, so
+%% those show up as `ok`. Genuine failures (wrong type, bad module
+%% name, unanticipated exits) surface as `{error, Reason}`.
+run_one_result(Action) ->
     Self = self(),
     Ref = make_ref(),
     {Pid, MRef} = spawn_monitor(fun() ->
-        _ = (catch do_action(Action)),
-        Self ! {Ref, done}
+        Result = try
+            _ = do_action(Action),
+            done_ok
+        catch
+            _:Reason -> {done_err, Reason}
+        end,
+        Self ! {Ref, Result}
     end),
     receive
-        {Ref, done} ->
+        {Ref, done_ok} ->
             erlang:demonitor(MRef, [flush]),
             ok;
-        {'DOWN', MRef, process, Pid, _Reason} ->
-            ok
+        {Ref, {done_err, Reason}} ->
+            erlang:demonitor(MRef, [flush]),
+            {error, Reason};
+        {'DOWN', MRef, process, Pid, normal} ->
+            %% Worker exited normally without sending a result -- treat
+            %% as success (do_action returned, worker just exited before
+            %% the Ref message arrived; flush the Ref if present).
+            receive {Ref, _} -> ok after 0 -> ok end,
+            ok;
+        {'DOWN', MRef, process, Pid, Reason} ->
+            receive {Ref, _} -> ok after 0 -> ok end,
+            {error, Reason}
     after ?ACTION_TIMEOUT_MS ->
         exit(Pid, kill),
         receive {'DOWN', MRef, process, Pid, _} -> ok after 0 -> ok end,
-        ok
+        receive {Ref, _} -> ok after 0 -> ok end,
+        {error, timeout}
     end.
 
 do_action({uncover, Module}) when is_atom(Module) ->

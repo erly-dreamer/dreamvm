@@ -7,6 +7,26 @@ use rizer_etf::Term;
 use rizer_rpc::SpawnNotNegotiated;
 use rizer_symbols::Pid;
 
+// ---------------------------------------------------------------------------
+// ActionFailure
+// ---------------------------------------------------------------------------
+
+/// One action that failed during a synchronous `cleanup_now` call.
+///
+/// The anchor process runs all actions regardless of individual failures
+/// ("skip on failure, no short-circuit"). Each action that raises an
+/// exception or times out produces one `ActionFailure` entry in
+/// [`CompanionError::CleanupFailed`].
+#[derive(Debug, Clone)]
+pub struct ActionFailure {
+    /// The action term as returned by the peer. The peer echoes the
+    /// original action term so the caller can correlate with the
+    /// registered action list.
+    pub action: Term,
+    /// The error reason the peer reported for this action.
+    pub reason: Term,
+}
+
 pub use rizer_etf::TermDescription;
 
 // ---------------------------------------------------------------------------
@@ -149,11 +169,44 @@ pub enum CompanionError {
     },
 
     /// Companion returned `{error, Reason}` with a reason term we
-    /// forward verbatim. Covers `noproc`, `timeout`, `badarg`, and any
-    /// other peer-side error.
+    /// forward verbatim. Covers `noproc`, `badarg`, and any
+    /// other peer-side error not modelled by a more specific variant.
     #[error("peer-side companion error: {reason:?}")]
     PeerError {
         /// The `Reason` term from the `{error, Reason}` reply.
         reason: Term,
+    },
+
+    /// The peer's cleanup reply did not arrive within the budgeted window,
+    /// but the cleanup may still be running on the peer.
+    ///
+    /// The companion's `request_reply_cleanup` timeout fired before the
+    /// anchor process sent its reply. The anchor process continues executing
+    /// actions after the timeout fires; it will complete and exit normally
+    /// once all actions have run or hit their per-action cap.
+    ///
+    /// **Recovery**: poll / retry after a delay rather than treating this
+    /// as a permanent failure. The peer-side state is not corrupted; the
+    /// cleanup is in progress.
+    #[error("cleanup reply timeout: peer may still be running actions (elapsed: {elapsed:?})")]
+    CleanupTimeoutStillRunning {
+        /// Approximate elapsed time at the point the timeout fired.
+        elapsed: std::time::Duration,
+    },
+
+    /// The peer's cleanup reply arrived and reported that one or more
+    /// actions failed.
+    ///
+    /// All registered actions were attempted ("skip on failure, no
+    /// short-circuit"); each failure is reported as an [`ActionFailure`]
+    /// pair. The anchor process has exited.
+    ///
+    /// **Recovery**: escalate. The cleanup will not succeed on a retry
+    /// without intervention (e.g. the resource does not exist or the
+    /// action target is misconfigured).
+    #[error("cleanup completed with {count} action failure(s)", count = failures.len())]
+    CleanupFailed {
+        /// Each action that raised an exception or timed out on the peer.
+        failures: Vec<ActionFailure>,
     },
 }

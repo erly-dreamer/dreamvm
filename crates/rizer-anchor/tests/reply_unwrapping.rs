@@ -19,7 +19,7 @@ use rizer_etf::Term;
 use rizer_otp_harness::mock::{MockAdapter, atom_term, charlist, mock_rpc, ok_reply};
 use rizer_symbols::{Atom, NodeName, Pid};
 
-use rizer_anchor::{Anchor, AnchorError, CompanionError, OrphanState};
+use rizer_anchor::{Anchor, AnchorError, CleanupAction, CompanionError, OrphanState};
 use rizer_companion_beams::COMPANION_PROTOCOL_VSN;
 
 const TIMEOUT: Duration = Duration::from_millis(100);
@@ -310,6 +310,10 @@ fn ping_noproc_surfaces_peer_error() {
 }
 
 /// update returns `{error, timeout}` -> CompanionError::PeerError.
+/// (`update_anchor` does not run the action list, so its timeout does
+/// not scale with action count; `{error, timeout}` from the
+/// companion surfaces as the generic `PeerError`, not
+/// `CleanupTimeoutStillRunning`.)
 #[test]
 fn update_timeout_surfaces_peer_error() {
     let pid = make_pid();
@@ -335,4 +339,92 @@ fn update_timeout_surfaces_peer_error() {
         ),
         "expected PeerError from update timeout"
     );
+}
+
+// ---------------------------------------------------------------------------
+// cleanup_now typed error variants
+// ---------------------------------------------------------------------------
+
+/// `cleanup_now` when the companion replies `{error, timeout}` surfaces as
+/// `CompanionError::CleanupTimeoutStillRunning`. The peer may still be
+/// running cleanup actions; the caller should poll/retry, not escalate.
+#[test]
+fn cleanup_now_timeout_surfaces_still_running() {
+    let pid = make_pid();
+    let replies = vec![
+        charlist("27"),
+        Term::Tuple(vec![atom_term("module"), atom_term("rizer_companion")]),
+        Term::SmallInteger(COMPANION_PROTOCOL_VSN as u8),
+        ok_reply(Term::Pid(pid)),
+        // cleanup_anchor -> {error, timeout}
+        Term::Tuple(vec![atom_term("error"), atom_term("timeout")]),
+    ];
+    let (adapter, _sent) = MockAdapter::new(replies);
+    let mut rpc = mock_rpc();
+    let mut adapter = adapter;
+
+    let anchor =
+        Anchor::install(&mut rpc, &mut adapter, local_node(), vec![], TIMEOUT).expect("install");
+
+    let result = anchor.cleanup_now(TIMEOUT);
+    assert!(
+        matches!(
+            result,
+            Err(AnchorError::Companion(
+                CompanionError::CleanupTimeoutStillRunning { .. }
+            ))
+        ),
+        "expected CleanupTimeoutStillRunning from cleanup_now timeout reply"
+    );
+}
+
+/// `cleanup_now` when the companion replies
+/// `{error, {action_failures, [...]}}` surfaces as
+/// `CompanionError::CleanupFailed`. The peer has completed the run but
+/// one or more actions raised exceptions; the caller should escalate.
+#[test]
+fn cleanup_now_action_failures_surfaces_cleanup_failed() {
+    let pid = make_pid();
+    // Simulate one action failure: stop_tracer raised 'notsup'.
+    let failure = Term::Tuple(vec![atom_term("stop_tracer"), atom_term("notsup")]);
+    let failures_list = Term::List {
+        elements: vec![failure],
+        tail: Box::new(Term::Nil),
+    };
+    let failures_reason = Term::Tuple(vec![atom_term("action_failures"), failures_list]);
+    let replies = vec![
+        charlist("27"),
+        Term::Tuple(vec![atom_term("module"), atom_term("rizer_companion")]),
+        Term::SmallInteger(COMPANION_PROTOCOL_VSN as u8),
+        ok_reply(Term::Pid(pid)),
+        // cleanup_anchor -> {error, {action_failures, [{stop_tracer, notsup}]}}
+        Term::Tuple(vec![atom_term("error"), failures_reason]),
+    ];
+    let (adapter, _sent) = MockAdapter::new(replies);
+    let mut rpc = mock_rpc();
+    let mut adapter = adapter;
+
+    // Install with one action so action_count = 1.
+    let known_atom = |s: &str| rizer_symbols::Atom::from_utf8(s.as_bytes()).unwrap();
+    let anchor = Anchor::install(
+        &mut rpc,
+        &mut adapter,
+        local_node(),
+        vec![CleanupAction::StopTracer],
+        TIMEOUT,
+    )
+    .expect("install");
+
+    let result = anchor.cleanup_now(TIMEOUT);
+    match result.unwrap_err() {
+        AnchorError::Companion(CompanionError::CleanupFailed { failures }) => {
+            assert_eq!(failures.len(), 1, "expected one failure entry");
+            assert!(
+                matches!(&failures[0].action, Term::Atom(a) if a.as_str() == "stop_tracer"),
+                "expected stop_tracer as the failing action"
+            );
+        }
+        other => panic!("expected CleanupFailed, got {other:?}"),
+    }
+    let _ = known_atom; // silence unused-import lint
 }
