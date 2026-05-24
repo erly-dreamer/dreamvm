@@ -1683,6 +1683,42 @@ impl NodeCore {
                 self.pending_events
                     .push_back(NodeEvent::IncomingGroupLeader { from, to });
             }
+            DistMessage::AliasSend { .. } => {
+                // Inbound DOP_ALIAS_SEND (op 33, pre-OTP-28 alias path).
+                // rizer-node has no outbound alias-minting API (no analogue of
+                // erlang:alias/0,1 on the Rust side) so no alias->pid registry
+                // exists to route against. The rpc-reply carrier sub-case is
+                // intercepted earlier by is_rpc_reply in poll_peer_for_client
+                // and never reaches this arm. General-purpose inbound alias
+                // routing is deferred: scope doc OQ-8 (lines 2360-2371) and
+                // the opcode-coverage bullet (lines 247-257). Trigger:
+                // consumer surfaces who needs to mint outbound aliases for use
+                // as reply-to targets.
+            }
+            DistMessage::SpawnReply { .. } => {
+                // Inbound DOP_SPAWN_REPLY (ops 31/32).
+                // rizer-node is a spawn *receiver* only via poll_peer; it
+                // never sends a DOP_SPAWN_REQUEST outbound on this path, so a
+                // SpawnReply arriving here is unsolicited. The intended path
+                // (reply to a spawn request that rizer-node initiated) is
+                // intercepted by is_rpc_reply in poll_peer_for_client and
+                // never reaches route_dist_event.
+            }
+            DistMessage::AltactSigSend { .. } => {
+                // Inbound DOP_ALTACT_SIG_SEND (op 37, OTP 28+ unified signal).
+                // The alias-targeted non-exit sub-case (rpc reply) is
+                // intercepted by is_rpc_reply in poll_peer_for_client and
+                // never reaches this arm. All other sub-cases
+                // (Pid/Name-targeted messages and exit signals) are deferred:
+                // scope doc opcode-coverage bullet (line 258, OQ-12 reference)
+                // records this as a deliberate deferral. Trigger: a consumer
+                // surfaces a use case that requires inbound priority sends or
+                // exit-signal routing via op 37 (OTP 28+ peers with
+                // DFLAG_ALTACT_SIG negotiated).
+            }
+            // DistMessage is #[non_exhaustive]: future OTP opcodes decoded by
+            // rizer-erldist will surface here. Until explicit arms are added
+            // they are silently dropped, matching the historic behaviour.
             _ => {}
         }
     }
