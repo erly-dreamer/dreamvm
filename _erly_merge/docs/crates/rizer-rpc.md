@@ -204,24 +204,37 @@ on which constructor was used.
                           {block_call, M, F, A, SelfPid}} }`
   - Returns `(PendingId, DistMessage)` and is polled the same way
     as `call`.
-- `pub fn Rpc::call_with_gleader(&mut self, gleader: Pid, module: Atom, function: Atom, args: Term) -> (PendingId, DistMessage)`
+- `pub enum GleaderSlot { Pid(Pid), SendStdoutToCaller(Pid) }`
+  -- the two group-leader shapes OTP's `rpc.erl` accepts for the
+  fifth element of a `{call, M, F, A, Gleader}` request tuple.
+  `Pid(p)` encodes as a bare pid (the standard case: rex calls
+  `group_leader(p, self())`). `SendStdoutToCaller(p)` encodes as
+  the 2-tuple `{send_stdout_to_caller, p}`, which OTP uses for
+  hidden C-nodes: rex spawns a `cnode_call_group_leader` process
+  that forwards stdout to `p` before sending the reply, ensuring
+  all output is delivered before the response arrives
+  (`rpc.erl:179-189`, `set_group_leader/1` at `rpc.erl:327-328`).
+- `pub fn Rpc::call_with_gleader(&mut self, gleader: GleaderSlot, module: Atom, function: Atom, args: Term) -> (PendingId, DistMessage)`
   -- same envelope as `call` but the fifth element (`Gleader`
-  in OTP) is the caller-supplied `gleader` pid rather than
-  `self_pid` (`rpc.erl:180-189`). The remote rex worker sets its
-  group leader to this pid, routing `io:format` and similar IO
-  back to a process the caller controls. Returns
-  `(PendingId, DistMessage)` and is polled the same way as
-  `call`.
-- `pub fn Rpc::block_call_with_gleader(&mut self, gleader: Pid, module: Atom, function: Atom, args: Term) -> (PendingId, DistMessage)`
+  in OTP) is encoded from the caller-supplied `gleader` slot.
+  `GleaderSlot::Pid(p)` produces a bare pid; `GleaderSlot::
+  SendStdoutToCaller(p)` produces `{send_stdout_to_caller, p}`
+  (`rpc.erl:179-189`). The remote rex worker sets its group
+  leader accordingly, routing IO to a process the caller
+  controls. Returns `(PendingId, DistMessage)` and is polled
+  the same way as `call`.
+- `pub fn Rpc::block_call_with_gleader(&mut self, gleader: GleaderSlot, module: Atom, function: Atom, args: Term) -> (PendingId, DistMessage)`
   -- same as `block_call` but with the caller-supplied `gleader`
-  pid in the Gleader slot rather than `self_pid`. Mirrors the
-  `call` / `call_with_gleader` split for the blocking variant:
-  the remote rex worker sets its group leader to `gleader`, so
-  IO produced during the synchronous call is routed to a process
-  the caller controls. Wire shape (`rpc.erl:201`):
+  slot in the Gleader position rather than `self_pid`. Mirrors
+  the `call` / `call_with_gleader` split for the blocking
+  variant: the remote rex worker sets its group leader from the
+  encoded slot, so IO produced during the synchronous call is
+  routed as the caller directs. Wire shape (`rpc.erl:201`):
   - `RegSend { from: self_pid, to_name: atom("rex"),
     message: {'$gen_call', {self_pid, [alias | Mref]},
-                          {block_call, M, F, A, gleader}} }`
+                          {block_call, M, F, A, gleader_term}} }`
+    where `gleader_term` is `Pid` or `{send_stdout_to_caller, Pid}`
+    per the `GleaderSlot` variant.
   - Returns `(PendingId, DistMessage)` and is polled the same
     way as `block_call`.
 - `pub fn Rpc::cast(&self, module: Atom, function: Atom, args: Term) -> DistMessage`
@@ -491,6 +504,10 @@ Rpc {
 enum PendingEntry {
     // Legacy gen_server / rex path.
     Awaiting,
+    // rpc:server_call path: awaiting a {reply_wrapper, Node, Reply}
+    // 3-tuple delivered as Send { to: self_pid, .. }. The stored
+    // reply_wrapper is matched against message[0] to authenticate the reply.
+    ServerCallAwaiting { reply_wrapper: Term },
     // erpc path. Two-state lifecycle: SpawnRequest goes out, peer
     // emits a SpawnReply::Spawned that advances the entry to
     // AwaitingExecute (carrying the worker pid for diagnostic

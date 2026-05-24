@@ -38,8 +38,11 @@ pub enum Status {
     /// For the legacy rex path the term is the reply from the remote
     /// gen_server. For `erpc_call`, the term is the raw reason from the
     /// `MonitorPExit` / `PayloadMonitorPExit` event -- a tuple of the form
-    /// `{result_ref, Tag, Value}` or `{result_ref, error, Reason, Stack}`.
-    /// Use [`ErpcReply::parse`] to destructure it into the typed enum.
+    /// `{result_ref, Tag, Value}` or `{result_ref, error, Reason, Stack}`,
+    /// or a non-tuple atom like `noconnection` when the dist channel breaks;
+    /// non-tuple shapes surface via [`ErpcReply::Down(reason)`](ErpcReply::Down)
+    /// from [`ErpcReply::parse`].
+    /// Use [`ErpcReply::parse`] to destructure the raw term into the typed enum.
     ///
     /// A failed remote call surfaces here as `{badrpc, _}` (OTP's
     /// `rpcify_exception` at `rpc.erl:540-563`). The discrimination
