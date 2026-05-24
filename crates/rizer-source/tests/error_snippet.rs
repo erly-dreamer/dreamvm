@@ -21,8 +21,8 @@ fn non_ascii_near_truncation_boundary_does_not_panic() {
     // a multi-byte character at byte 39.
     //
     // We use a 38-ASCII-char prefix followed by the 2-byte UTF-8 encoding of
-    // U+00E9 (é), giving bytes 0-38 as ASCII and bytes 38-39 as the two-byte
-    // sequence. Byte 40 would be the character after, so slicing at byte 40
+    // U+00E9 (é), giving bytes 0-37 as ASCII and bytes 38-39 as the two-byte
+    // sequence. Byte 40 is the first byte of suffix, so slicing at byte 40
     // cuts through the multi-byte pair — which the old code did, causing a panic.
     //
     // We wrap it in a broken Erlang expression so tree-sitter produces an ERROR

@@ -7,7 +7,7 @@ Layer: 2 (no workspace dependencies; tree-sitter + rowan)
 ## What this crate is
 
 Tree-sitter-backed source parsing for Erlang, Elixir, and Gleam,
-producing rowan green/red trees plus byte-range and line-column
+producing rowan green trees plus byte-range and line-column
 projections. The rowan tree is the lossless concrete syntax tree
 (CST) representation that's been adopted by IDE-shaped consumers
 (rust-analyzer is the canonical example); tree-sitter is the
