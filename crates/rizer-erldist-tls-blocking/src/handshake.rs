@@ -308,7 +308,10 @@ fn run_initiator_dist_handshake(
                 | HandshakeEvent::FlagNegotiationFailed { .. }
                 // AcceptorUpPending: only emitted on the acceptor path; not
                 // expected in the initiator loop.
-                | HandshakeEvent::AcceptorUpPending { .. } => {}
+                | HandshakeEvent::AcceptorUpPending { .. }
+                // WaitPending: only emitted on the acceptor up_pending path;
+                // not expected in the initiator loop.
+                | HandshakeEvent::WaitPending { .. } => {}
             }
         }
     };
@@ -587,7 +590,10 @@ fn run_acceptor_dist_handshake(
                 | HandshakeEvent::FlagNegotiationFailed { .. }
                 // AcceptorUpPending: only emitted on the acceptor path; not
                 // expected in the initiator loop.
-                | HandshakeEvent::AcceptorUpPending { .. } => {}
+                | HandshakeEvent::AcceptorUpPending { .. }
+                // WaitPending: only emitted on the up_pending path; not
+                // expected in the TLS acceptor loop (no mark_up_pending called).
+                | HandshakeEvent::WaitPending { .. } => {}
             }
         }
     };

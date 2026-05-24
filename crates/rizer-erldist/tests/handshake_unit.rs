@@ -2731,19 +2731,34 @@ fn up_pending_full_handshake_round_trip_true_reply() {
         .expect("initiator must emit WriteBytes(challenge_reply)");
     assert_eq!(reply_bytes[2], b'r', "reply tag");
 
-    // Acceptor receives challenge_reply -> emits WriteBytes(ack) + HandshakeComplete.
+    // Acceptor receives challenge_reply -> emits WaitPending (up_pending path),
+    // transitions to AwaitingPendingResolution.
     let acc_events3 = acc_hs.feed_bytes(&reply_bytes);
+    assert!(
+        matches!(acc_hs.state(), HandshakeState::AwaitingPendingResolution),
+        "up_pending path must pause at AwaitingPendingResolution; got {:?}",
+        acc_hs.state()
+    );
+    assert!(
+        acc_events3
+            .iter()
+            .any(|e| matches!(e, HandshakeEvent::WaitPending { .. })),
+        "up_pending path must emit WaitPending; got {acc_events3:?}"
+    );
+
+    // Consumer calls resolve_pending() after coordinating old-connection teardown.
+    let acc_events4 = acc_hs.resolve_pending();
     assert!(matches!(acc_hs.state(), HandshakeState::Complete));
-    let ack_bytes = acc_events3
+    let ack_bytes = acc_events4
         .iter()
         .find_map(|e| match e {
             HandshakeEvent::WriteBytes(b) => Some(b.clone()),
             _ => None,
         })
-        .expect("acceptor must emit WriteBytes(ack)");
+        .expect("resolve_pending must emit WriteBytes(ack)");
     assert_eq!(ack_bytes[2], b'a', "ack tag");
     assert!(
-        acc_events3
+        acc_events4
             .iter()
             .any(|e| matches!(e, HandshakeEvent::HandshakeComplete { .. }))
     );
@@ -2841,4 +2856,209 @@ fn up_pending_packet4_framing_sends_alive() {
     assert_eq!(&write[5..], b"alive", "status body");
 
     assert!(matches!(hs.state(), HandshakeState::AwaitingAliveReply));
+}
+
+// ---------------------------------------------------------------------------
+// Acceptor up_pending wait_pending coordination hook
+// Reference: dist_util.erl:237-240 (up_pending branch before send_challenge_ack),
+//            dist_util.erl:371-381 (wait_pending/1 sends {wait_pending, Node} to
+//            kernel and blocks on {Kernel, pending} before returning).
+// ---------------------------------------------------------------------------
+
+/// After challenge_reply validation on the up_pending path, the state machine
+/// must emit `WaitPending { peer_name }` instead of immediately writing the ack.
+///
+/// Fail-when-reverted: without the WaitPending hook, the state machine emits
+/// WriteBytes(ack) + HandshakeComplete directly, skipping kernel coordination.
+#[test]
+fn acceptor_up_pending_emits_wait_pending_before_ack() {
+    let cookie = "testcookie";
+    let acceptor_challenge: u32 = 77;
+    let initiator_challenge: u32 = 42;
+    let local = local_identity("acceptor@host", 3, HandshakeRole::Acceptor);
+
+    let mut hs = Handshake::with_accept_challenge(local, cookie, acceptor_challenge);
+    hs.mark_up_pending();
+
+    // Drive recv_name -> AwaitingAliveReply.
+    hs.feed_bytes(&build_send_name(
+        DFlags::default().bits(),
+        9,
+        "initiator@host",
+    ));
+    assert!(matches!(hs.state(), HandshakeState::AwaitingAliveReply));
+
+    // Feed "strue" -> AwaitingChallengeReply (challenge emitted).
+    let challenge_events = hs.feed_bytes(&build_status(b"true"));
+    let _challenge_write = challenge_events
+        .iter()
+        .find_map(|e| match e {
+            HandshakeEvent::WriteBytes(b) => Some(b.clone()),
+            _ => None,
+        })
+        .expect("'strue' reply must emit WriteBytes(challenge)");
+    assert!(matches!(hs.state(), HandshakeState::AwaitingChallengeReply));
+
+    // Feed challenge_reply with the correct digest.
+    let digest = test_digest(cookie, acceptor_challenge);
+    let reply_frame = build_challenge_reply(initiator_challenge, &digest);
+    let events = hs.feed_bytes(&reply_frame);
+
+    // Must emit WaitPending, NOT WriteBytes(ack), NOT HandshakeComplete.
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            HandshakeEvent::WaitPending { peer_name }
+            if peer_name.to_string().contains("initiator")
+        )),
+        "up_pending path must emit WaitPending after challenge_reply; got {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, HandshakeEvent::HandshakeComplete { .. })),
+        "HandshakeComplete must not be emitted before resolve_pending; got {events:?}"
+    );
+    // The ack WriteBytes must not be present yet.
+    let ack_writes: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            HandshakeEvent::WriteBytes(b) if b.get(2) == Some(&b'a') => Some(b.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        ack_writes.is_empty(),
+        "WriteBytes(ack) must not be emitted before resolve_pending; got {ack_writes:?}"
+    );
+
+    // State must be AwaitingPendingResolution.
+    assert!(
+        matches!(hs.state(), HandshakeState::AwaitingPendingResolution),
+        "state must be AwaitingPendingResolution; got {:?}",
+        hs.state()
+    );
+}
+
+/// After `WaitPending`, calling `resolve_pending()` must emit `WriteBytes(ack)`
+/// and `HandshakeComplete`, then transition to `Complete`.
+///
+/// Fail-when-reverted: without resolve_pending, consumers have no way to resume
+/// after kernel coordination.
+#[test]
+fn acceptor_resolve_pending_emits_ack_and_complete() {
+    let cookie = "testcookie";
+    let acceptor_challenge: u32 = 77;
+    let initiator_challenge: u32 = 42;
+    let local = local_identity("acceptor@host", 3, HandshakeRole::Acceptor);
+
+    let mut hs = Handshake::with_accept_challenge(local, cookie, acceptor_challenge);
+    hs.mark_up_pending();
+
+    // Drive to AwaitingPendingResolution.
+    hs.feed_bytes(&build_send_name(
+        DFlags::default().bits(),
+        9,
+        "initiator@host",
+    ));
+    hs.feed_bytes(&build_status(b"true"));
+    let digest = test_digest(cookie, acceptor_challenge);
+    hs.feed_bytes(&build_challenge_reply(initiator_challenge, &digest));
+    assert!(matches!(
+        hs.state(),
+        HandshakeState::AwaitingPendingResolution
+    ));
+
+    // Resolve: must emit WriteBytes(ack) + HandshakeComplete.
+    let events = hs.resolve_pending();
+
+    let ack_write = events
+        .iter()
+        .find_map(|e| match e {
+            HandshakeEvent::WriteBytes(b) => Some(b.clone()),
+            _ => None,
+        })
+        .expect("resolve_pending must emit WriteBytes(ack)");
+
+    // Ack frame: [len:u16][a][digest:16]
+    assert_eq!(ack_write[2], b'a', "ack frame tag must be 'a'");
+    assert_eq!(ack_write.len(), 2 + 1 + 16, "ack frame length must be 19");
+
+    let complete = events
+        .iter()
+        .find_map(|e| match e {
+            HandshakeEvent::HandshakeComplete {
+                peer,
+                negotiated_flags,
+            } => Some((peer.clone(), *negotiated_flags)),
+            _ => None,
+        })
+        .expect("resolve_pending must emit HandshakeComplete");
+
+    assert!(
+        complete.0.name.to_string().contains("initiator"),
+        "HandshakeComplete peer name must be the initiator"
+    );
+
+    assert!(
+        matches!(hs.state(), HandshakeState::Complete),
+        "state must be Complete after resolve_pending; got {:?}",
+        hs.state()
+    );
+}
+
+/// `resolve_pending()` called outside `AwaitingPendingResolution` is a no-op.
+///
+/// Fail-when-reverted: without the guard, resolve_pending on a fresh handshake
+/// would panic or produce garbage.
+#[test]
+fn resolve_pending_is_noop_outside_awaiting_pending_resolution() {
+    let local = local_identity("acceptor@host", 3, HandshakeRole::Acceptor);
+    let mut hs = Handshake::with_accept_challenge(local, "c", 1);
+    // Fresh state: AwaitingName.
+    let events = hs.resolve_pending();
+    assert!(
+        events.is_empty(),
+        "resolve_pending on wrong state must return empty vec"
+    );
+    assert!(
+        matches!(hs.state(), HandshakeState::AwaitingName),
+        "state must be unchanged; got {:?}",
+        hs.state()
+    );
+}
+
+/// Normal (non-up_pending) acceptor path must never emit `WaitPending`.
+///
+/// Fail-when-reverted: if WaitPending were emitted unconditionally, normal
+/// acceptor paths would stall waiting for a resolve_pending call.
+#[test]
+fn acceptor_normal_path_does_not_emit_wait_pending() {
+    let cookie = "testcookie";
+    let acceptor_challenge: u32 = 99;
+    let initiator_challenge: u32 = 11;
+    let local = local_identity("acceptor@host", 3, HandshakeRole::Acceptor);
+
+    let mut hs = Handshake::with_accept_challenge(local, cookie, acceptor_challenge);
+    // No mark_up_pending: normal path.
+
+    let events1 = hs.feed_bytes(&build_send_name(DFlags::default().bits(), 5, "init@host"));
+    let digest = test_digest(cookie, acceptor_challenge);
+    let events2 = hs.feed_bytes(&build_challenge_reply(initiator_challenge, &digest));
+
+    for events in [&events1, &events2] {
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, HandshakeEvent::WaitPending { .. })),
+            "WaitPending must not appear on the normal acceptor path; got {events:?}"
+        );
+    }
+
+    // Normal path completes immediately.
+    assert!(
+        matches!(hs.state(), HandshakeState::Complete),
+        "normal path must reach Complete; got {:?}",
+        hs.state()
+    );
 }

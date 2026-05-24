@@ -273,6 +273,9 @@ fn run_handshake(
                 // AcceptorUpPending: only emitted on the acceptor path; not
                 // expected in the initiator loop.
                 HandshakeEvent::AcceptorUpPending { .. } => {}
+                // WaitPending: only emitted on the acceptor up_pending path;
+                // not expected in the initiator loop.
+                HandshakeEvent::WaitPending { .. } => {}
             }
         }
     };
@@ -538,6 +541,9 @@ pub(crate) fn run_acceptor_state_machine_inner(
                 HandshakeEvent::FlagNegotiationFailed { .. } => {}
                 // AcceptorUpPending: not expected on the normal acceptor path.
                 HandshakeEvent::AcceptorUpPending { .. } => {}
+                // WaitPending: only emitted on the up_pending path; not
+                // expected on the normal acceptor path.
+                HandshakeEvent::WaitPending { .. } => {}
             }
         }
     };
@@ -741,6 +747,38 @@ fn run_up_pending_state_machine_inner(
                 HandshakeEvent::EarlyStatus { .. } => {}
                 HandshakeEvent::ChallengeReplyMismatch { .. } => {}
                 HandshakeEvent::FlagNegotiationFailed { .. } => {}
+                // WaitPending: the sans-io machine paused after validating
+                // challenge_reply on the up_pending path. The blocking adapter
+                // has no kernel to coordinate with; auto-resolve immediately so
+                // the ack is sent and HandshakeComplete is emitted in the next
+                // iteration. Sans-io consumers building visible-node cluster
+                // coordination call resolve_pending() themselves after killing
+                // the old connection.
+                HandshakeEvent::WaitPending { .. } => {
+                    let resolve_events = handshake.resolve_pending();
+                    for rev in resolve_events {
+                        match rev {
+                            HandshakeEvent::WriteBytes(bytes) => {
+                                stream.write_all(&bytes).map_err(|e| {
+                                    if is_timeout_error(&e) {
+                                        DistBlockingError::Timeout {
+                                            stage: TimeoutStage::AcceptHandshakeWrite,
+                                        }
+                                    } else {
+                                        DistBlockingError::Write { source: e }
+                                    }
+                                })?;
+                            }
+                            HandshakeEvent::HandshakeComplete {
+                                peer,
+                                negotiated_flags,
+                            } => {
+                                break 'hs (peer, negotiated_flags);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
             }
         }
     };

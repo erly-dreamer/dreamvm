@@ -219,6 +219,23 @@ pub enum HandshakeState {
     /// Reference: `dist_util.erl` `do_alive/1` ~line 385-388 and
     /// `recv_status_reply/1` ~line 1092.
     AwaitingAliveReply,
+    /// Challenge_reply validated on the up_pending path; awaiting a
+    /// [`Handshake::resolve_pending`] call.
+    ///
+    /// The state machine is paused: OTP's `wait_pending/1` (~line 371-381 in
+    /// `dist_util.erl`) sends `{wait_pending, Node}` to the kernel and blocks
+    /// until the kernel confirms the old connection is dead before the ack is
+    /// sent. In the sans-io model, the ack bytes and peer identity are stashed
+    /// in the `Handshake` struct; the consumer drives whatever coordination is
+    /// needed, then calls `resolve_pending()` to emit `WriteBytes(ack)` +
+    /// `HandshakeComplete`.
+    ///
+    /// Entered after [`AwaitingChallengeReply`] processes a valid
+    /// `recv_challenge_reply` when `up_pending` is set.
+    ///
+    /// Reference: `dist_util.erl:237-240` (up_pending branch before
+    /// `send_challenge_ack`) and `dist_util.erl:371-381` (`wait_pending/1`).
+    AwaitingPendingResolution,
 
     // ---- Terminal states ----
     /// The handshake completed successfully.
@@ -234,9 +251,12 @@ impl HandshakeState {
 
     /// Returns `true` if the state machine is paused awaiting a consumer
     /// decision via [`Handshake::resolve_alive`] or
-    /// [`Handshake::resolve_up_pending`].
+    /// [`Handshake::resolve_pending`].
     fn is_paused(&self) -> bool {
-        matches!(self, Self::AwaitingAliveDecision)
+        matches!(
+            self,
+            Self::AwaitingAliveDecision | Self::AwaitingPendingResolution
+        )
     }
 
     /// Returns `true` if the state machine is in [`HandshakeState::AwaitingAliveReply`]
@@ -351,6 +371,33 @@ pub enum HandshakeEvent {
         peer: PeerInfo,
     },
 
+    /// The acceptor has validated `recv_challenge_reply` on the up_pending
+    /// path and is waiting for the consumer to coordinate the death of the
+    /// old connection before the wire-level ack is sent.
+    ///
+    /// The state machine transitions to
+    /// [`HandshakeState::AwaitingPendingResolution`] and pauses. The
+    /// consumer must perform whatever coordination is needed (e.g. signal
+    /// the old connection's teardown, wait for a kernel acknowledgment),
+    /// then call [`Handshake::resolve_pending`] to emit `WriteBytes(ack)` +
+    /// [`HandshakeEvent::HandshakeComplete`] and transition to
+    /// [`HandshakeState::Complete`].
+    ///
+    /// Mirrors OTP's `wait_pending/1` (~line 371-381 in `dist_util.erl`),
+    /// which sends `{wait_pending, Node}` to the kernel and blocks on
+    /// `{Kernel, pending}` before calling `send_challenge_ack`. In the
+    /// sans-io model, the consumer drives this coordination; the state
+    /// machine holds the stashed ack bytes until `resolve_pending` is called.
+    ///
+    /// Reference: `dist_util.erl:237-240` (the up_pending branch before
+    /// `send_challenge_ack`) and `dist_util.erl:371-381` (`wait_pending/1`).
+    WaitPending {
+        /// The peer node name; passed so the consumer knows which node's old
+        /// connection to coordinate teardown for (mirrors the `Node` argument
+        /// in OTP's `{wait_pending, Node}` kernel message).
+        peer_name: NodeName,
+    },
+
     /// The peer closed the connection mid-handshake.
     Closed {
         /// The reason the connection closed.
@@ -430,8 +477,18 @@ pub enum HandshakeEvent {
 /// - `"sfalse"` -> fail with [`DistError::PeerAbortedAlive`].
 /// - Anything else -> fail with [`DistError::BadAliveReply`].
 ///
+/// After the initiator's `"strue"` reply the handshake continues until
+/// `recv_challenge_reply` is validated. At that point, instead of immediately
+/// emitting `WriteBytes(ack)` + `HandshakeComplete`, the state machine emits
+/// [`HandshakeEvent::WaitPending`] and transitions to
+/// [`HandshakeState::AwaitingPendingResolution`]. The consumer calls
+/// [`Handshake::resolve_pending`] once it has coordinated teardown of the old
+/// connection; `resolve_pending` emits the stashed `WriteBytes(ack)` +
+/// `HandshakeComplete` and transitions to [`HandshakeState::Complete`].
+///
 /// Reference: `dist_util.erl` `mark_pending/1` ~326-368, `do_alive/1`
-/// ~385-388, and `recv_status_reply/1` ~1092-1110.
+/// ~385-388, `recv_status_reply/1` ~1092-1110, `wait_pending/1` ~371-381,
+/// and the up_pending branch at ~237-240.
 #[derive(Debug)]
 pub struct Handshake {
     /// Initiator or acceptor. Stored for inspection / debugging; the state
@@ -466,6 +523,23 @@ pub struct Handshake {
     /// Set via [`Handshake::mark_up_pending`] before feeding any bytes.
     /// Has no effect on the initiator path.
     up_pending: bool,
+    /// Stashed ack bytes and peer identity waiting for [`Handshake::resolve_pending`].
+    ///
+    /// Set when `handle_challenge_reply` validates the digest on the up_pending
+    /// path and transitions to [`HandshakeState::AwaitingPendingResolution`].
+    /// Consumed and cleared by `resolve_pending`.
+    pending_resolution: Option<PendingResolution>,
+}
+
+/// Data stashed when the up_pending path reaches `AwaitingPendingResolution`.
+///
+/// Holds everything needed to emit `WriteBytes(ack)` + `HandshakeComplete`
+/// once the consumer calls [`Handshake::resolve_pending`].
+#[derive(Debug)]
+struct PendingResolution {
+    ack_bytes: Vec<u8>,
+    peer: PeerInfo,
+    negotiated_flags: DFlags,
 }
 
 impl Handshake {
@@ -693,6 +767,54 @@ impl Handshake {
         }
     }
 
+    /// Returns `true` if the state machine is in
+    /// [`HandshakeState::AwaitingPendingResolution`].
+    ///
+    /// Useful for adapters that need to detect the paused state and drive
+    /// their own kernel-coordination logic before calling
+    /// [`Handshake::resolve_pending`].
+    pub fn is_awaiting_pending_resolution(&self) -> bool {
+        matches!(self.state, HandshakeState::AwaitingPendingResolution)
+    }
+
+    /// Resume after the `WaitPending` coordination pause on the up_pending path.
+    ///
+    /// Must only be called after [`HandshakeEvent::WaitPending`] is emitted and
+    /// the state machine is in
+    /// [`HandshakeState::AwaitingPendingResolution`]. Calling it in any other
+    /// state is a no-op (returns an empty event list and leaves state unchanged).
+    ///
+    /// Emits `WriteBytes(ack)` followed by `HandshakeComplete { peer, negotiated_flags }`,
+    /// then transitions the state machine to [`HandshakeState::Complete`].
+    ///
+    /// Mirrors OTP's `wait_pending/1` return (~line 381 in `dist_util.erl`),
+    /// which unblocks after the kernel sends `{Kernel, pending}` and then falls
+    /// through to `send_challenge_ack`. In the sans-io model, `resolve_pending`
+    /// is called by the consumer once its own coordination is complete.
+    ///
+    /// Reference: `dist_util.erl:237-240` and `dist_util.erl:371-381`.
+    pub fn resolve_pending(&mut self) -> Vec<HandshakeEvent> {
+        if !matches!(self.state, HandshakeState::AwaitingPendingResolution) {
+            return vec![];
+        }
+        let PendingResolution {
+            ack_bytes,
+            peer,
+            negotiated_flags,
+        } = self
+            .pending_resolution
+            .take()
+            .expect("pending_resolution set when entering AwaitingPendingResolution");
+        self.state = HandshakeState::Complete;
+        vec![
+            HandshakeEvent::WriteBytes(ack_bytes),
+            HandshakeEvent::HandshakeComplete {
+                peer,
+                negotiated_flags,
+            },
+        ]
+    }
+
     /// Signal that this acceptor handshake should enter the up_pending
     /// simultaneous-connect path.
     ///
@@ -765,6 +887,7 @@ impl Handshake {
             framing,
             buffer: Vec::new(),
             up_pending: false,
+            pending_resolution: None,
         };
         (hs, send_name_bytes)
     }
@@ -788,6 +911,7 @@ impl Handshake {
             framing,
             buffer: Vec::new(),
             up_pending: false,
+            pending_resolution: None,
         }
     }
 
@@ -859,6 +983,7 @@ impl Handshake {
             HandshakeState::AwaitingName => self.handle_recv_name(tag, body),
             HandshakeState::AwaitingChallengeReply => self.handle_challenge_reply(tag, body),
             HandshakeState::AwaitingAliveDecision
+            | HandshakeState::AwaitingPendingResolution
             | HandshakeState::AwaitingAliveReply
             | HandshakeState::Complete
             | HandshakeState::Failed(_) => {
@@ -1341,17 +1466,38 @@ impl Handshake {
         let peer_creation = self.peer_creation.expect("filled during recv_name");
         let negotiated_flags = self.negotiated_flags();
 
-        self.state = HandshakeState::Complete;
-        vec![
-            HandshakeEvent::WriteBytes(ack_bytes),
-            HandshakeEvent::HandshakeComplete {
-                peer: PeerInfo {
-                    name: peer_name,
-                    creation: peer_creation,
-                },
+        if self.up_pending {
+            // OTP's dist_util.erl:237-240: when accepted_pending == up_pending,
+            // call wait_pending/1 before send_challenge_ack. wait_pending/1
+            // (~line 371-381) sends {wait_pending, Node} to the kernel and blocks
+            // on {Kernel, pending} until the old connection is dead. In the sans-io
+            // model, we stash the ack and peer info, transition to the
+            // AwaitingPendingResolution pause, and emit WaitPending so the consumer
+            // can drive the coordination before calling resolve_pending().
+            let peer = PeerInfo {
+                name: peer_name.clone(),
+                creation: peer_creation,
+            };
+            self.pending_resolution = Some(PendingResolution {
+                ack_bytes,
+                peer,
                 negotiated_flags,
-            },
-        ]
+            });
+            self.state = HandshakeState::AwaitingPendingResolution;
+            vec![HandshakeEvent::WaitPending { peer_name }]
+        } else {
+            self.state = HandshakeState::Complete;
+            vec![
+                HandshakeEvent::WriteBytes(ack_bytes),
+                HandshakeEvent::HandshakeComplete {
+                    peer: PeerInfo {
+                        name: peer_name,
+                        creation: peer_creation,
+                    },
+                    negotiated_flags,
+                },
+            ]
+        }
     }
 
     /// Handle the initiator's reply to the acceptor's `"alive"` status in the

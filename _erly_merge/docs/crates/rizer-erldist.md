@@ -107,23 +107,37 @@ today.
   `NewFunTags`) surface as `MissingMandatoryFlag` events; the
   terminal error is `DistError::MandatoryFlagsMissing { missing:
   DFlags }` (replaced the old single-flag `RequiredFlagMissing`).
-- **Acceptor-side up_pending simultaneous-connect path.** When two
-  visible cluster members connect simultaneously, OTP's
-  `dist_util.erl` resolves the tiebreak by putting the acceptor
-  in `up_pending`: it sends `send_status("alive")` to ask the
-  initiator whether to proceed, then waits for the initiator's
-  reply before continuing with `send_challenge`.
-  `Handshake::mark_up_pending` signals this intent; `handle_recv_name`
-  then emits `WriteBytes("salive")` and transitions to
-  `HandshakeState::AwaitingAliveReply`. The state machine handles
-  the reply frame automatically: `"strue"` emits `WriteBytes(challenge)`
-  and continues; `"sfalse"` surfaces `DistError::PeerAbortedAlive`;
-  unexpected bytes surface `DistError::BadAliveReply`. The new
-  `HandshakeEvent::AcceptorUpPending` notifies the adapter that the
-  up_pending branch was taken. The blocking `AcceptDecision::UpPending`
-  variant routes through this path in `rizer-erldist-blocking`.
-  Reference: `dist_util.erl` `mark_pending/1` ~326-368 (`up_pending`
-  branch), `do_alive/1` ~385-388, `recv_status_reply/1` ~1092-1110.
+- **Acceptor-side up_pending simultaneous-connect path with
+  wait_pending hook.** When two visible cluster members connect
+  simultaneously, OTP's `dist_util.erl` resolves the tiebreak by
+  putting the acceptor in `up_pending`: it sends
+  `send_status("alive")` to ask the initiator whether to proceed,
+  then waits for the initiator's reply before continuing with
+  `send_challenge`. After `recv_challenge_reply` is validated, OTP
+  calls `wait_pending/1` (`dist_util.erl:237-240`,
+  `dist_util.erl:371-381`), which sends `{wait_pending, Node}` to
+  the kernel and blocks on `{Kernel, pending}` until the old
+  connection is confirmed dead before `send_challenge_ack` is
+  written. `Handshake::mark_up_pending` signals the up_pending
+  intent; `handle_recv_name` emits `WriteBytes("salive")` and
+  transitions to `HandshakeState::AwaitingAliveReply`. The state
+  machine handles the reply frame automatically: `"strue"` emits
+  `WriteBytes(challenge)` and continues; `"sfalse"` surfaces
+  `DistError::PeerAbortedAlive`; unexpected bytes surface
+  `DistError::BadAliveReply`. After `recv_challenge_reply` validates
+  successfully, the machine emits
+  `HandshakeEvent::WaitPending { peer_name }` and pauses at
+  `HandshakeState::AwaitingPendingResolution` instead of sending the
+  ack immediately. The consumer calls
+  `Handshake::resolve_pending()` once coordination is complete;
+  `resolve_pending` emits `WriteBytes(ack)` + `HandshakeComplete`
+  and transitions to `Complete`. The blocking adapter
+  (`AcceptDecision::UpPending` in `rizer-erldist-blocking`)
+  auto-resolves immediately since it has no kernel to coordinate
+  with. Reference: `dist_util.erl` `mark_pending/1` ~326-368
+  (`up_pending` branch), `do_alive/1` ~385-388,
+  `recv_status_reply/1` ~1092-1110, `wait_pending/1` ~371-381,
+  and the up_pending branch at ~237-240.
 
 **Deferred (with engineering reason):**
 
@@ -195,6 +209,20 @@ post-handshake state machine.
   machine is not yet complete. The adapter polls events
   before calling this; the method is a programmer-error
   guard.
+- `pub fn Handshake::resolve_pending(&mut self) -> Vec<HandshakeEvent>`
+  -- resumes the up_pending path after the consumer finishes
+  coordinating teardown of the old connection. Must be called
+  after `HandshakeEvent::WaitPending` is emitted and the state
+  machine is in `HandshakeState::AwaitingPendingResolution`;
+  calling it in any other state is a no-op. Emits
+  `WriteBytes(ack)` + `HandshakeComplete` and transitions to
+  `Complete`. Reference: `dist_util.erl:371-381`
+  (`wait_pending/1` return path).
+- `pub fn Handshake::is_awaiting_pending_resolution(&self) -> bool`
+  -- returns `true` when the state machine is in
+  `HandshakeState::AwaitingPendingResolution`. Useful for
+  adapters that inspect state before deciding whether to call
+  `resolve_pending`.
 - `pub fn Connection::feed_bytes(&mut self, bytes: &[u8]) -> Vec<DistEvent>`
   -- post-handshake byte input. Consumes one or more
   4-byte-prefixed dist messages per call
@@ -295,6 +323,7 @@ enum HandshakeState {
     AwaitingName,                         // start; awaiting recv_name
     AwaitingAliveReply,                   // sent "alive" (up_pending); awaiting reply
     AwaitingChallengeReply,               // sent send_challenge, awaiting reply
+    AwaitingPendingResolution,            // up_pending: challenge_reply valid; await resolve_pending()
     // Terminal
     Complete,
     Failed(DistError),
@@ -365,6 +394,19 @@ enum HandshakeState {
   `HandshakeState::AwaitingAliveReply`; the state machine handles
   the reply automatically. The adapter uses this event for
   observability. Reference: `dist_util.erl` `do_alive/1` ~385-388.
+- `WaitPending { peer_name: NodeName }` -- challenge_reply has
+  been validated on the up_pending path; the state machine is
+  paused at `HandshakeState::AwaitingPendingResolution` waiting
+  for the consumer to coordinate teardown of the old connection
+  before the wire-level ack is sent. The adapter must call
+  `Handshake::resolve_pending()` once coordination is complete;
+  `resolve_pending` emits `WriteBytes(ack)` +
+  `HandshakeComplete` and transitions to `Complete`.
+  `peer_name` mirrors the `Node` argument in OTP's
+  `{wait_pending, Node}` kernel message.
+  Reference: `dist_util.erl:237-240` (up_pending branch before
+  `send_challenge_ack`) and `dist_util.erl:371-381`
+  (`wait_pending/1`).
 - `Closed { reason: CloseReason }` -- the peer closed the
   connection mid-handshake. `CloseReason` is `Eof`,
   `Truncated`, or `ProtocolError(DistError)`.

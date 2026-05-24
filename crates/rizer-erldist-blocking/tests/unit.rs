@@ -3041,3 +3041,119 @@ fn up_pending_false_reply_returns_peer_aborted_alive() {
         "expected PeerAbortedAlive, got: {err}"
     );
 }
+
+/// `AcceptDecision::UpPending` with a `"true"` reply auto-resolves the
+/// `WaitPending` pause in the blocking adapter and completes the handshake.
+///
+/// The blocking adapter has no kernel to coordinate with, so it calls
+/// `resolve_pending()` immediately when `WaitPending` is emitted. This test
+/// verifies the full up_pending path completes end-to-end without stalling.
+///
+/// Fail-when-reverted: without the `WaitPending` auto-resolve arm, the
+/// blocking adapter would stall in `AwaitingPendingResolution` without sending
+/// the ack, causing the peer to time out waiting for `challenge_ack`.
+#[test]
+fn up_pending_blocking_adapter_auto_resolves_wait_pending() {
+    use std::net::TcpStream;
+
+    let local = HandshakeIdentity::new(
+        NodeName::parse("acceptor@127.0.0.1").expect("valid"),
+        HARNESS_CREATION,
+        HandshakeRole::Acceptor,
+        DFlags::default(),
+    );
+    let bind_addr: SocketAddr = "127.0.0.1:0".parse().expect("valid addr");
+    let opts = AcceptOptions {
+        handshake_timeout: Duration::from_secs(5),
+        tick: TickConfig {
+            net_ticktime: Duration::from_millis(200),
+            tick_intensity: 4,
+            poll_interval: Duration::from_millis(10),
+            max_pending_writes_bytes: 16 * 1024 * 1024,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let mut listener = bind_without_epmd(bind_addr, local, COOKIE.to_owned(), opts).expect("bind");
+    let listen_addr = listener.local_addr();
+    listener.set_accept_predicate(Box::new(|_| AcceptDecision::UpPending));
+
+    // Spawn a raw peer that drives the full up_pending exchange including the
+    // wait_pending hook: after receiving the ack, the handshake is complete.
+    let raw_peer = thread::spawn(move || {
+        let mut stream = TcpStream::connect(listen_addr).expect("connect");
+        stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
+
+        // 1. Send send_name.
+        let send_name = build_send_name_raw(DFlags::default().bits(), 1, "init@127.0.0.1");
+        stream.write_all(&send_name).expect("write send_name");
+
+        // 2. Read status -- must be "alive" (up_pending path).
+        let mut len_buf = [0u8; 2];
+        stream.read_exact(&mut len_buf).expect("read status len");
+        let status_len = u16::from_be_bytes(len_buf) as usize;
+        let mut status_body = vec![0u8; status_len];
+        stream.read_exact(&mut status_body).expect("read status");
+        assert_eq!(status_body[0], b's', "status tag");
+        assert_eq!(
+            &status_body[1..],
+            b"alive",
+            "expected 'alive' in up_pending path; auto-resolve test"
+        );
+
+        // 3. Reply "strue".
+        stream
+            .write_all(&build_status(b"true"))
+            .expect("write true");
+
+        // 4. Read send_challenge.
+        let mut len_buf2 = [0u8; 2];
+        stream
+            .read_exact(&mut len_buf2)
+            .expect("read challenge len");
+        let ch_len = u16::from_be_bytes(len_buf2) as usize;
+        let mut ch_body = vec![0u8; ch_len];
+        stream.read_exact(&mut ch_body).expect("read challenge");
+        assert_eq!(ch_body[0], b'N', "challenge tag");
+        let acc_challenge = u32::from_be_bytes(ch_body[9..13].try_into().expect("4 bytes"));
+
+        // 5. Reply with challenge_reply.
+        let our_challenge: u32 = 0xABCD_1234;
+        let digest = test_digest(COOKIE, acc_challenge);
+        let mut reply = vec![b'r'];
+        reply.extend_from_slice(&our_challenge.to_be_bytes());
+        reply.extend_from_slice(&digest);
+        let mut reply_frame = (reply.len() as u16).to_be_bytes().to_vec();
+        reply_frame.extend_from_slice(&reply);
+        stream
+            .write_all(&reply_frame)
+            .expect("write challenge_reply");
+
+        // 6. Read challenge_ack. The blocking adapter must auto-resolve
+        //    WaitPending and send the ack without stalling.
+        let mut len_buf3 = [0u8; 2];
+        stream.read_exact(&mut len_buf3).expect("read ack len");
+        let ack_len = u16::from_be_bytes(len_buf3) as usize;
+        let mut ack_body = vec![0u8; ack_len];
+        stream
+            .read_exact(&mut ack_body)
+            .expect("read challenge_ack");
+        assert_eq!(ack_body[0], b'a', "ack tag");
+        ack_body
+    });
+
+    // Acceptor must complete successfully.
+    let accepted = listener
+        .accept_with_timeout(Duration::from_secs(5))
+        .expect("accept must succeed; auto-resolve of WaitPending must not stall");
+
+    let _ = raw_peer.join().expect("peer thread");
+
+    assert_eq!(
+        accepted.peer().name,
+        NodeName::parse("init@127.0.0.1").expect("valid"),
+        "acceptor must see initiator's node name after auto-resolved wait_pending"
+    );
+}

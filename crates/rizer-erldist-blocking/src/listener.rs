@@ -297,6 +297,9 @@ impl DistListener {
                     HandshakeEvent::ChallengeReplyMismatch { .. } => {}
                     HandshakeEvent::FlagNegotiationFailed { .. } => {}
                     HandshakeEvent::AcceptorUpPending { .. } => {}
+                    // WaitPending: only emitted on the up_pending path; not
+                    // expected in the DistListener acceptor loop.
+                    HandshakeEvent::WaitPending { .. } => {}
                 }
             }
         };
