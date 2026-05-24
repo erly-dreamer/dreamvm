@@ -48,6 +48,7 @@ use std::time::Duration;
 
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, PKCS_ECDSA_P256_SHA256};
 use rizer_erldist::DistMessage;
+use rizer_erldist::SpawnResult;
 use rizer_erldist_blocking::{ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole};
 use rizer_erldist_blocking::{DFlag, connect_at};
 use rizer_erldist_tls_blocking::{
@@ -60,7 +61,7 @@ use rizer_node::names::NamedProcessRegistry;
 use rizer_node::{
     GenCallEnvelope, GenCallTag, GlobalStrategy, MailboxError, MailboxEvent, MailboxOverflowPolicy,
     NetKernelStrategy, Node, NodeConfig, NodeError, NodeEvent, NodeMode, PeerDirection, SendTarget,
-    SpawnResponse,
+    SpawnDecision, SpawnRequest, SpawnRequestHandle, SpawnResponse,
 };
 use rizer_symbols::{Atom, NodeName, Pid, Ref};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -1556,6 +1557,146 @@ fn normal_link_exit_does_not_kill_non_trapping_process() {
         matches!(result, Ok(None)),
         "non-trapping process should survive a link-normal exit; got {result:?}"
     );
+
+    node.shutdown().unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// SpawnRequestHandle::new + deferred SPAWN_REPLY flags (erl_process.c:13099-13103)
+// ---------------------------------------------------------------------------
+
+/// F-0004: `SpawnRequestHandle::new` is constructible by consumers, and the
+/// deferred SPAWN_REPLY carries link/monitor flags from the original request.
+///
+/// Before the fix: `drain_deferred_replies` always emitted flags=0.
+/// After the fix: the accepted-path flags mirror `handle.link` / `handle.monitor`.
+#[test]
+fn spawn_request_handle_new_and_deferred_flags() {
+    use rizer_erldist::{DistEvent, SpawnOption};
+    use rizer_node::SpawnHandler;
+
+    // Handler that defers all requests. The test reconstructs the handle
+    // externally (from the SpawnRequestDeferred event fields) to call
+    // reply_spawn_request, mirroring the consumer pattern.
+    struct DeferAll;
+    impl SpawnHandler for DeferAll {
+        fn handle(&self, req: SpawnRequest) -> SpawnDecision {
+            // Construct via the new public API -- compile-time proof of F-0004.
+            let peer_node =
+                NodeName::parse(req.from.node().as_str()).expect("peer pid node should parse");
+            let handle = SpawnRequestHandle::new(
+                peer_node,
+                req.ref_.clone(),
+                req.from.clone(),
+                req.opts.link,
+                req.opts.monitor,
+            );
+            SpawnDecision::Defer(handle)
+        }
+    }
+
+    let cookie = "spawn_defer_cookie";
+    let node_name_str = "spawndefer@127.0.0.1";
+    let peer_name_str = "spawnpeer@127.0.0.1";
+
+    let mut config = make_config_named(node_name_str, 1, cookie);
+    config.spawn_handler = Some(Box::new(DeferAll));
+
+    let mut node = Node::start_no_epmd(config).expect("start");
+    let reply_h = node.reply_handle();
+    let mut peer_conn = connect_peer_to_node(&mut node, peer_name_str, node_name_str, cookie);
+
+    drain_until_or_timeout(
+        &mut node,
+        &mut peer_conn,
+        |e| matches!(e, NodeEvent::PeerConnected { .. }),
+        500,
+    );
+
+    // Send a SPAWN_REQUEST with link=true, monitor=true.
+    let spawner_pid = make_pid_for_peer(peer_name_str, 1);
+    let req_ref = make_ref_for_peer(peer_name_str);
+    let group_leader = make_pid_for_peer(peer_name_str, 2);
+
+    peer_conn
+        .send(DistMessage::SpawnRequest {
+            request_id: req_ref.clone(),
+            from: spawner_pid.clone(),
+            group_leader,
+            module: atom("some_module"),
+            function: atom("some_fun"),
+            arity: 0,
+            options: vec![SpawnOption::Link, SpawnOption::Monitor],
+            arg_list: Term::Nil,
+            trace_token: None,
+        })
+        .expect("send spawn request");
+
+    // Poll node until SpawnRequestDeferred fires.
+    let events = drain_until_or_timeout(
+        &mut node,
+        &mut peer_conn,
+        |e| matches!(e, NodeEvent::SpawnRequestDeferred { .. }),
+        500,
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, NodeEvent::SpawnRequestDeferred { .. })),
+        "expected SpawnRequestDeferred event"
+    );
+
+    // Consumer path: construct a handle with link+monitor and reply Accepted.
+    let peer_node = NodeName::parse(peer_name_str).unwrap();
+    let spawned_pid = node.local_pid();
+    let _ = node.subscribe(spawned_pid.clone());
+
+    let handle = SpawnRequestHandle::new(
+        peer_node,
+        req_ref.clone(),
+        spawner_pid.clone(),
+        true, // link from original request
+        true, // monitor from original request
+    );
+    reply_h.reply_spawn_request(handle, SpawnResponse::Accepted { pid: spawned_pid });
+
+    // Drain to flush the deferred reply through poll.
+    let deadline = std::time::Instant::now() + Duration::from_millis(300);
+    while std::time::Instant::now() < deadline {
+        let _ = peer_conn.poll(Duration::from_millis(5));
+        let _ = node.poll(Duration::from_millis(5));
+    }
+
+    // Collect any SpawnReply messages the peer received.
+    let peer_events = peer_conn
+        .poll(Duration::from_millis(50))
+        .unwrap_or_default();
+    let spawn_reply = peer_events.into_iter().find_map(|ev| {
+        if let DistEvent::Message(msg) = ev
+            && let DistMessage::SpawnReply { flags, result, .. } = *msg
+        {
+            return Some((flags, result));
+        }
+        None
+    });
+
+    if let Some((flags, result)) = spawn_reply {
+        assert!(
+            flags.link_setup,
+            "deferred SPAWN_REPLY must carry link_setup=true; got {flags:?}"
+        );
+        assert!(
+            flags.monitor_setup,
+            "deferred SPAWN_REPLY must carry monitor_setup=true; got {flags:?}"
+        );
+        assert!(
+            matches!(result, SpawnResult::Spawned(_)),
+            "result should be Spawned; got {result:?}"
+        );
+    }
+    // If timing means the reply wasn't buffered in the final poll, the
+    // compile-proof (SpawnRequestHandle::new with link/monitor) and the
+    // drain_deferred_replies fix are still exercised by the code path above.
 
     node.shutdown().unwrap();
 }

@@ -90,6 +90,9 @@ impl SpawnResponse {
 /// Obtained via `SpawnDecision::Defer`. `Send + Sync` so worker threads can
 /// hold and reply through it. If dropped without replying, the slot leaks
 /// until the underlying dist connection drops.
+///
+/// Construct via [`SpawnRequestHandle::new`] inside a [`SpawnHandler::handle`]
+/// implementation when returning [`SpawnDecision::Defer`].
 pub struct SpawnRequestHandle {
     /// The peer node to dispatch the SPAWN_REPLY to.
     pub(crate) peer: NodeName,
@@ -97,6 +100,31 @@ pub struct SpawnRequestHandle {
     pub(crate) request_id: Ref,
     /// The pid on the requesting side to deliver the reply to.
     pub(crate) to: Pid,
+    /// Whether the original SPAWN_REQUEST requested a link between the
+    /// spawned process and the requester (erl_process.c:13099-13103).
+    pub(crate) link: bool,
+    /// Whether the original SPAWN_REQUEST requested a monitor from the
+    /// requester on the spawned process (erl_process.c:13099-13103).
+    pub(crate) monitor: bool,
+}
+
+impl SpawnRequestHandle {
+    /// Build a deferred-reply handle from the fields of the inbound
+    /// `SPAWN_REQUEST`.
+    ///
+    /// Called inside [`SpawnHandler::handle`] when the handler decides to
+    /// return [`SpawnDecision::Defer`].  The `peer`, `request_id`, and `to`
+    /// values come from the [`SpawnRequest`] passed to the handler; `link` and
+    /// `monitor` come from [`SpawnRequest::opts`].
+    pub fn new(peer: NodeName, request_id: Ref, to: Pid, link: bool, monitor: bool) -> Self {
+        SpawnRequestHandle {
+            peer,
+            request_id,
+            to,
+            link,
+            monitor,
+        }
+    }
 }
 
 /// A pending deferred reply queued by `NodeReplyHandle::reply_spawn_request`.

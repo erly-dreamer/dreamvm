@@ -2506,7 +2506,11 @@ impl NodeCore {
                         let (result, flags) = match &response {
                             SpawnResponse::Accepted { pid } => (
                                 SpawnResult::Spawned(pid.clone()),
-                                SpawnReplyFlags::from_raw(0),
+                                // Mirror the immediate-reply path: carry link and monitor
+                                // flags from the original SPAWN_REQUEST (erl_process.c:13099-13103).
+                                SpawnReplyFlags::from_raw(
+                                    (handle.link as u64) | ((handle.monitor as u64) << 1),
+                                ),
                             ),
                             SpawnResponse::Refused { reason } => (
                                 SpawnResult::Error(reason.clone()),
