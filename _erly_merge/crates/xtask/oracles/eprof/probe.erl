@@ -28,6 +28,13 @@
 main([]) ->
     logger:set_primary_config(level, error),
     logger:set_handler_config(default, level, error),
+    %% Set stdout to unicode so that ~ts emits raw UTF-8 for MFA strings
+    %% containing non-latin1 codepoints (e.g. the unicode_module scenario
+    %% where the module atom's name is a Cyrillic word stored in oracle.term
+    %% as a list of Unicode code points). Without this, ~ts on a latin1 fd
+    %% renders codepoints > 127 as \x{HEX} escape sequences, which would
+    %% not match rizer's mfa.to_string() output (raw UTF-8 in single quotes).
+    io:setopts([{encoding, unicode}]),
     each_line().
 
 each_line() ->
@@ -56,7 +63,11 @@ emit_oracle(OracleTermPath, FixtureName) ->
     {Mode, Processes} = OracleTerm,
     ModeStr = atom_to_list(Mode),
     ProcStr = encode_processes(Processes),
-    io:format("~s\tanalysis\t~s\t~s~n",
+    %% ~ts (not ~s) for ProcStr: MFA strings may contain Unicode codepoints
+    %% above 127 when the module atom name is non-latin1 (the unicode_module
+    %% scenario). ~ts writes the list as UTF-8 so the Rust oracle reader
+    %% receives a valid UTF-8 string to match against mfa.to_string().
+    io:format("~s\tanalysis\t~s\t~ts~n",
               [FixtureName, ModeStr, ProcStr]).
 
 encode_processes([]) ->
@@ -67,12 +78,17 @@ encode_processes(Processes) ->
 
 encode_process({PidStr, TotalCalls, TotalUs, TopMfas}) ->
     MfaStr = encode_mfas(TopMfas),
-    io_lib:format("~s|~b|~b|~s",
+    %% ~ts for the MFA block: individual MFA strings may contain Unicode.
+    io_lib:format("~s|~b|~b|~ts",
                   [PidStr, TotalCalls, TotalUs, MfaStr]).
 
 encode_mfas([]) ->
     "";
 encode_mfas(TopMfas) ->
-    Parts = [io_lib:format("~s=~b:~b", [MfaStr, Calls, Us])
+    %% ~ts (not ~s): MFA strings for Unicode module atoms are stored in
+    %% oracle.term as lists of Unicode codepoints (> 127). ~ts treats them
+    %% as Unicode character lists and emits UTF-8 bytes; ~s would crash on
+    %% codepoints > 255.
+    Parts = [io_lib:format("~ts=~b:~b", [MfaStr, Calls, Us])
              || {MfaStr, Calls, Us} <- TopMfas],
     string:join([lists:flatten(P) || P <- Parts], ",").

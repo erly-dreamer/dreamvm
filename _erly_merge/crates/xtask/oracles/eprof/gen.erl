@@ -127,6 +127,37 @@ run(empty, DestDir) ->
     %% Empty file: oracle has no processes.
     write_oracle_term(DestDir, {procs, []});
 
+%% ---- unicode_module: module with Cyrillic atom name (\x{HEX} in eprof log) ----
+%%
+%% eprof's format string is `~w:~tw/~w` (eprof.erl:779). The module slot
+%% uses `~w` which routes through io_lib's `unicode_as_latin1` emitter
+%% (io_lib.erl:1175-1178): codepoints > $\377 (255) are written as
+%% `\x{HEX}`. So a module atom whose name contains codepoints >= 256
+%% appears in the eprof log as `'\x{43F}\x{440}...'`, not as raw UTF-8.
+%%
+%% erl_lint rejects non-latin1 module names, so the module is built via
+%% Core Erlang (bypassing erl_lint) and loaded with code:load_binary/3.
+%% This is the only standard OTP mechanism for creating a loadable module
+%% with a non-latin1 atom name.
+%%
+%% The Cyrillic word chosen is "\x{43F}\x{440}\x{438}\x{432}\x{435}\x{442}"
+%% (приvet, "hello" in Russian). All six codepoints are > 255, so every
+%% character in the module atom triggers the `\x{HEX}` emitter path.
+run(unicode_module, DestDir) ->
+    LogFile = filename:join(DestDir, "eprof.log"),
+    %% Build and load the Unicode-named module via Core Erlang.
+    UMod = list_to_atom([16#043F, 16#0440, 16#0438, 16#0432, 16#0435, 16#0442]),
+    ensure_unicode_worker(UMod),
+    eprof:start(),
+    eprof:log(LogFile),
+    eprof:start_profiling([self()]),
+    UMod:greet(),
+    eprof:stop_profiling(),
+    eprof:analyze(procs, []),
+    Bpd = eprof:dump_data(),
+    eprof:stop(),
+    write_oracle(DestDir, procs, Bpd);
+
 %% ---- filtered_empty: filter removes all rows ----
 %%
 %% The filter hides ALL data rows from the text output; the bpd still
@@ -218,8 +249,56 @@ top_mfas(Pairs, N) ->
     Top = lists:sublist(Sorted, N),
     lists:sort(fun({K1, _, _}, {K2, _, _}) -> K1 =< K2 end, Top).
 
+%% ---------------------------------------------------------------------------
+%% Unicode worker: module with a non-latin1 atom name.
+%%
+%% The module exports greet/0, module_info/0, and module_info/1.
+%% module_info is required because eprof calls UMod:module_info(functions)
+%% during stop_profiling to enumerate profiled MFAs.
+%%
+%% erl_lint rejects non-latin1 module names, so the module is constructed
+%% via Core Erlang (bypassing erl_lint) and loaded with code:load_binary/3.
+%% `compile:forms/2` with `[from_core]` accepts Core Erlang directly.
+ensure_unicode_worker(UMod) ->
+    case code:is_loaded(UMod) of
+        false ->
+            M = cerl:c_atom(UMod),
+            %% greet/0 -> 42
+            GrFun = cerl:c_fun([], cerl:c_int(42)),
+            %% module_info/0 -> erlang:get_module_info(UMod)
+            ModInfo0Fun = cerl:c_fun([],
+                cerl:c_call(cerl:c_atom(erlang), cerl:c_atom(get_module_info),
+                            [cerl:c_atom(UMod)])),
+            %% module_info/1 Key -> erlang:get_module_info(UMod, Key)
+            KeyVar = cerl:c_var('Key'),
+            ModInfo1Fun = cerl:c_fun([KeyVar],
+                cerl:c_call(cerl:c_atom(erlang), cerl:c_atom(get_module_info),
+                            [cerl:c_atom(UMod), KeyVar])),
+            Defs = [
+                {cerl:c_var({greet, 0}),       GrFun},
+                {cerl:c_var({module_info, 0}), ModInfo0Fun},
+                {cerl:c_var({module_info, 1}), ModInfo1Fun}
+            ],
+            Exps = [
+                cerl:c_var({greet, 0}),
+                cerl:c_var({module_info, 0}),
+                cerl:c_var({module_info, 1})
+            ],
+            CoreMod = cerl:c_module(M, Exps, [], Defs),
+            {ok, UMod, Bin, _Warnings} = compile:forms(CoreMod, [from_core, return]),
+            {module, UMod} = code:load_binary(UMod, "privet.beam", Bin),
+            ok;
+        _ -> ok
+    end.
+
 mfa_to_string({M, F, A}) ->
-    lists:flatten(io_lib:format("~w:~tw/~w", [M, F, A])).
+    %% Use ~tw for both module and function so that Unicode codepoints are
+    %% emitted as raw characters (single-quoted when needed), matching
+    %% what rizer's push_atom_name produces. This ensures the oracle MFA
+    %% strings round-trip through the Rust parser's mfa.to_string() without
+    %% the \x{HEX}-vs-raw-Unicode mismatch that ~w would introduce for
+    %% module atoms with codepoints > 255.
+    lists:flatten(io_lib:format("~tw:~tw/~w", [M, F, A])).
 
 pid_to_string(Pid) ->
     lists:flatten(io_lib:format("~w", [Pid])).

@@ -22,6 +22,7 @@ const EPROF_FIXTURE_NAMES: &[&str] = &[
     "multi-process",
     "empty",
     "filtered-empty",
+    "unicode-module",
 ];
 
 /// Erlang escript that drives eprof to produce a log file and a
@@ -68,6 +69,7 @@ pub fn gen_eprof_fixtures() -> Result<(), String> {
         ("multi_process", "multi-process"),
         ("empty", "empty"),
         ("filtered_empty", "filtered-empty"),
+        ("unicode_module", "unicode-module"),
     ];
 
     for (scenario, dirname) in scenarios {
