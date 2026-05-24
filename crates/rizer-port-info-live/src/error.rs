@@ -163,7 +163,6 @@ mod tests {
 
     #[test]
     fn from_port_info_error_badrpc_becomes_codec_badrpc() {
-        use rizer_etf::Term;
         use rizer_otp_harness::mock::atom_term;
         let codec_err = PortInfoError::BadRpc {
             call: "erlang:ports",

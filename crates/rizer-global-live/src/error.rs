@@ -158,7 +158,6 @@ mod tests {
 
     #[test]
     fn from_global_error_lifts_bad_rpc() {
-        use rizer_etf::Term;
         use rizer_otp_harness::mock::atom_term;
         let reason = Box::new(atom_term("nodedown"));
         let codec_err = GlobalError::BadRpc {
@@ -180,7 +179,6 @@ mod tests {
 
     #[test]
     fn from_global_error_non_badrpc_goes_to_unexpected_reply() {
-        use rizer_etf::Term;
         use rizer_otp_harness::mock::atom_term;
         let codec_err = GlobalError::UnexpectedReply {
             call: "global:whereis_name",

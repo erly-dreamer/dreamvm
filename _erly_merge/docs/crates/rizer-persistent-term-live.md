@@ -32,10 +32,11 @@ codec, layer 4); this crate owns the connection-driving wrapper:
   `info`), each of which encodes its arguments via the sans-io sibling's
   encoder, drives the RPC round trip, and decodes the reply via the
   sibling's decoder.
-- `PersistentTermLiveError` -- the live error type, with seven variants
+- `PersistentTermLiveError` -- the live error type, with eight variants
   covering both codec-side failures (re-surfaced via
   `From<PersistentTermError>`) and live-only failures (`Connect`, `Adapter`,
-  `RpcTimeout`, `NodeDown`).
+  `RpcTimeout`, `NodeDown`). Includes `BadRpc` lifted from the codec for
+  top-level visibility.
 
 Per ADR 0017, the sans-io codec is `rizer-persistent-term`. Tool builders
 that want only the encoders / decoders without the I/O stack compose against
@@ -92,7 +93,8 @@ What this crate adds on top of the codec:
 - The `PersistentTermLive` type and its `connect` constructor.
 - The four live methods that drive each BIF round trip through an `Adapter`.
 - The four live-only `PersistentTermLiveError` variants (`Connect`, `Adapter`,
-  `RpcTimeout`, `NodeDown`).
+  `RpcTimeout`, `NodeDown`) plus `BadRpc` lifted from the codec for top-level
+  visibility.
 - `From<PersistentTermError>` so codec errors flatten naturally into the live
   error during `?` propagation.
 
