@@ -143,8 +143,12 @@ fn drop_does_not_send_any_envelope() {
 /// A decode error leaves the connection usable.
 #[test]
 fn decode_error_connection_remains_usable() {
-    // First reply: a tuple -- triggers UnexpectedReply for which_children.
-    let bad = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
+    // First reply: a non-list atom -- triggers UnexpectedReply for
+    // which_children. Avoid the `{badrpc, _}` shape so the upstream
+    // `rizer_rpc::is_badrpc` detection does not intercept this as a
+    // remote crash; the contract under test is "decoder rejects wrong
+    // shape and connection survives," not "BadRpc envelope routing."
+    let bad = atom_term("not_a_list");
     // Second reply: valid empty children list.
     let good = Term::Nil;
     let (mut live, sent) = build_live_with_replies(vec![bad, good]);

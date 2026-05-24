@@ -193,10 +193,18 @@ fn multi_dictionary_key_items_accumulate_all_entries() {
     let val_b = atom_term("vb");
 
     // Synthesise the reply OTP would return for two dictionary-key items.
+    // Per `rizer-process-info`'s `{{dictionary, Key}, Value}` wire shape
+    // for `DictionaryKey` items, the outer tag carries the requested key.
     let reply = Term::List {
         elements: vec![
-            Term::Tuple(vec![atom_term("dictionary"), val_a.clone()]),
-            Term::Tuple(vec![atom_term("dictionary"), val_b.clone()]),
+            Term::Tuple(vec![
+                Term::Tuple(vec![atom_term("dictionary"), key_a.clone()]),
+                val_a.clone(),
+            ]),
+            Term::Tuple(vec![
+                Term::Tuple(vec![atom_term("dictionary"), key_b.clone()]),
+                val_b.clone(),
+            ]),
         ],
         tail: Box::new(Term::Nil),
     };

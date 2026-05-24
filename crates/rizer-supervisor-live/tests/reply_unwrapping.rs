@@ -137,7 +137,11 @@ fn get_childspec_not_found_returns_none() {
 /// `which_children` with a non-list reply surfaces as `UnexpectedReply`.
 #[test]
 fn which_children_non_list_reply_is_unexpected_reply() {
-    let reply = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
+    // Use a bare atom (not a `{badrpc, _}` tuple) so `rizer_rpc::is_badrpc`
+    // upstream of the codec does not intercept it as a remote crash. The
+    // contract under test is "supervisor returned a wrong shape," not
+    // "the RPC envelope reports a peer-side failure."
+    let reply = atom_term("not_a_list");
     let mut live = build_live(vec![reply]);
     let err = live.which_children(atom_term("sup")).unwrap_err();
     assert!(
