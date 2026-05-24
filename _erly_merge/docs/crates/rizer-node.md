@@ -255,7 +255,10 @@ ecosystem follows their lead):
   consumer can emit `ALIAS_SEND_TT` outbound when a token
   is in flight; inbound `ALIAS_SEND_TT` is refused for the
   same reason as inbound `ALIAS_SEND` (no alias registry).
-  `DOP_ALTACT_SIG_SEND` is deferred fully (Open question 12).
+  `DOP_ALTACT_SIG_SEND` (op 37, OTP 28+) is handled for
+  Pid-targeted and Name-targeted sub-cases (both send-style
+  and exit-signal style); alias-targeted sub-cases remain
+  deferred (no alias registry on the Rust side).
 - Pid / Reference wire format
   (`~/github/erlang/otp/erts/emulator/beam/external.h`):
   `NEW_PID_EXT = 'X' = 88`, `NEWER_REFERENCE_EXT = 'Z' = 90`,
@@ -1499,10 +1502,17 @@ surfaces as `PeerDisconnected { reason: Error(_) }`):
   v0.1's surface does not have. The `_TT` form inherits
   this rejection; the trace token would arrive attached to
   a message we cannot route.
-- `DOP_ALTACT_SIG_SEND` (37) -- alternative-action signal
-  receive path. Deferred per the existing Deferred section;
-  the priority / alias / flag-driven shape is OTP 28+ and
-  needs its own design pass.
+- `DOP_ALTACT_SIG_SEND` (37) -- alias-targeted non-exit
+  sub-case only (the RPC-reply carrier). No alias registry
+  exists on the Rust side, so an alias-targeted AltactSigSend
+  that is not an RPC reply is silently dropped (same stance as
+  inbound `DOP_ALIAS_SEND`). Pid-targeted and Name-targeted
+  sub-cases (both `is_exit=false` message delivery and
+  `is_exit=true` exit-signal delivery) are handled in
+  `route_dist_event` via the existing `dispatch_send_message`,
+  `dispatch_reg_send`, and `dispatch_exit2_to_local` paths.
+  OTP encode side: `erts/emulator/beam/dist.c:1646`; flag
+  bits defined in `dist.h:188-192`.
 
 For the outbound side, the `SendTarget::AliasRef` variant is
 the consumer-facing entry point: when rizer-node holds an
@@ -1926,10 +1936,9 @@ deferred for concrete engineering reasons.
   recognised in `recv_status` (`dist_util.erl:1041-1050`).
   Adds non-trivial state-machine complexity to the acceptor
   without an articulated workload at v0.1.
-- **Inbound `DOP_ALIAS_SEND` / `DOP_ALTACT_SIG_SEND`.**
+- **Inbound `DOP_ALIAS_SEND` / alias-targeted `DOP_ALTACT_SIG_SEND`.**
   *Tool-builder test:* a peer using `erlang:alias/1` to
-  hand us a route that survives a monitor timeout, or
-  using the OTP 27+ alternative-action signal API. v0.1
+  hand us a route that survives a monitor timeout. v0.1
   *emits* `DOP_ALIAS_SEND` outbound (via
   `SendTarget::AliasRef`, used internally by
   `reply_gen_call` for the `[alias | Mref]` reply path);
@@ -1942,7 +1951,10 @@ deferred for concrete engineering reasons.
   asymmetric handling -- emit yes, decode no -- exists
   because reply-to-gen_call is the load-bearing flow at
   v0.1 and forces the emit path; nothing in v0.1 needs
-  the decode path.
+  the decode path. `DOP_ALTACT_SIG_SEND` alias-targeted
+  sub-cases share this deferral reason; Pid-targeted and
+  Name-targeted sub-cases of op 37 are now handled (they
+  do not require an alias registry).
 - **Payload-vs-control exit framing.** v0.1 emits the
   payload exit variants (`DOP_PAYLOAD_EXIT` /
   `DOP_PAYLOAD_EXIT2`) when `DFLAG_EXIT_PAYLOAD` was

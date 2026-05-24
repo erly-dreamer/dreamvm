@@ -43,14 +43,17 @@
 //!   - explicit `exit(Pid, normal)` kills a non-trapping process [F-0003 regression guard]
 //! - `NodeError::DispatchFailed` preserves typed `PeerConnError` source chain.
 //! - `DistMessage::GroupLeader` (DOP op 7) surfaces as `NodeEvent::IncomingGroupLeader` [F-0010]
+//! - `DistMessage::AltactSigSend` (DOP op 37) pid-targeted send delivers to mailbox [F-0011]
+//! - `DistMessage::AltactSigSend` (DOP op 37) name-targeted send delivers via named registry [F-0012]
+//! - `DistMessage::AltactSigSend` (DOP op 37) pid-targeted exit delivers as exit signal [F-0013]
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, PKCS_ECDSA_P256_SHA256};
-use rizer_erldist::DistMessage;
 use rizer_erldist::SpawnResult;
+use rizer_erldist::{AltactTarget, DistMessage};
 use rizer_erldist_blocking::{ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole};
 use rizer_erldist_blocking::{DFlag, connect_at};
 use rizer_erldist_tls_blocking::{
@@ -2230,6 +2233,223 @@ fn group_leader_message_surfaces_as_incoming_group_leader_event() {
     {
         assert_eq!(got_from, &from_pid, "from pid must match");
         assert_eq!(got_to, &to_pid, "to pid must match");
+    }
+
+    node.shutdown().unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// AltactSigSend (DOP op 37, OTP 28+) delivery [F-0011, F-0012, F-0013]
+// ---------------------------------------------------------------------------
+
+/// F-0011: `DOP_ALTACT_SIG_SEND` (op 37) with `AltactTarget::Pid` and
+/// `is_exit: false` must deliver the payload to the target pid's mailbox,
+/// matching the `DOP_SEND` / `DOP_SEND_SENDER` delivery path.
+///
+/// Before the fix: the `AltactSigSend { .. }` arm was an explicit no-op;
+/// the message was silently dropped and never appeared in the mailbox.
+/// With OTP 28+ peers negotiating `DFLAG_ALTACT_SIG` by default, this
+/// silent drop is a production gap.
+///
+/// OTP encode side: `erts/emulator/beam/dist.c:1646` (emit);
+/// flag bits: `dist.h:188-192`.
+#[test]
+fn altact_sig_send_pid_target_message_arrives_in_mailbox() {
+    let cookie = "altact_pid2_cookie";
+    let node_name_str = "altpid2node@127.0.0.1";
+    let peer_name_str = "altpid2peer@127.0.0.1";
+
+    let mut node = Node::start_no_epmd(make_config_named(node_name_str, 1, cookie)).expect("start");
+    let mut peer_conn = connect_peer_to_node(&mut node, peer_name_str, node_name_str, cookie);
+
+    let _ = drain_until_or_timeout(
+        &mut node,
+        &mut peer_conn,
+        |e| matches!(e, NodeEvent::PeerConnected { .. }),
+        500,
+    );
+
+    let local_pid = node.local_pid();
+    let mut mailbox = node
+        .subscribe(local_pid.clone())
+        .expect("subscribe local pid");
+
+    let from_pid = make_pid_for_peer(peer_name_str, 1);
+    let msg = Term::SmallInteger(99);
+
+    peer_conn
+        .send(DistMessage::AltactSigSend {
+            from: from_pid,
+            to: AltactTarget::Pid(local_pid),
+            is_exit: false,
+            prio: false,
+            payload: msg.clone(),
+            trace_token: None,
+        })
+        .expect("send AltactSigSend pid");
+
+    // Drive both sides until the message is in the mailbox or we time out.
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    let mut received: Option<MailboxEvent> = None;
+    while std::time::Instant::now() < deadline {
+        let _ = peer_conn.poll(Duration::from_millis(5));
+        let _ = node.poll(Duration::from_millis(5));
+        if let Ok(Some(event)) = mailbox.try_recv() {
+            received = Some(event);
+            break;
+        }
+    }
+
+    assert!(
+        matches!(&received, Some(MailboxEvent::Message(t)) if *t == msg),
+        "AltactSigSend Pid is_exit=false must deliver payload to mailbox; got {received:?}"
+    );
+
+    node.shutdown().unwrap();
+}
+
+/// F-0012: `DOP_ALTACT_SIG_SEND` (op 37) with `AltactTarget::Name` and
+/// `is_exit: false` must deliver the payload to the named process's mailbox,
+/// matching the `DOP_REG_SEND` delivery path via `named_processes`.
+///
+/// Before the fix: the no-op arm silently dropped name-targeted messages.
+///
+/// OTP encode side: `erts/emulator/beam/dist.c:1646`; NAME flag:
+/// `dist.h:190` (`ERTS_DOP_ALTACT_SIG_FLG_NAME`).
+#[test]
+fn altact_sig_send_name_target_delivers_to_named_process() {
+    let cookie = "altact_name_cookie";
+    let node_name_str = "altnamenode@127.0.0.1";
+    let peer_name_str = "altnamepeer@127.0.0.1";
+
+    let mut node = Node::start_no_epmd(make_config_named(node_name_str, 1, cookie)).expect("start");
+    let mut peer_conn = connect_peer_to_node(&mut node, peer_name_str, node_name_str, cookie);
+
+    let _ = drain_until_or_timeout(
+        &mut node,
+        &mut peer_conn,
+        |e| matches!(e, NodeEvent::PeerConnected { .. }),
+        500,
+    );
+
+    let local_pid = node.local_pid();
+    let service_name = atom("my_altact_service");
+    node.register_name(service_name.clone(), local_pid.clone())
+        .expect("register name");
+    let mut mailbox = node.subscribe(local_pid).expect("subscribe local pid");
+
+    let from_pid = make_pid_for_peer(peer_name_str, 1);
+    let msg = Term::SmallInteger(77);
+
+    peer_conn
+        .send(DistMessage::AltactSigSend {
+            from: from_pid,
+            to: AltactTarget::Name(service_name),
+            is_exit: false,
+            prio: false,
+            payload: msg.clone(),
+            trace_token: None,
+        })
+        .expect("send AltactSigSend name");
+
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    let mut received: Option<MailboxEvent> = None;
+    while std::time::Instant::now() < deadline {
+        let _ = peer_conn.poll(Duration::from_millis(5));
+        let _ = node.poll(Duration::from_millis(5));
+        if let Ok(Some(event)) = mailbox.try_recv() {
+            received = Some(event);
+            break;
+        }
+    }
+
+    assert!(
+        matches!(&received, Some(MailboxEvent::Message(t)) if *t == msg),
+        "AltactSigSend Name is_exit=false must deliver payload to named process mailbox; got {received:?}"
+    );
+
+    node.shutdown().unwrap();
+}
+
+/// F-0013: `DOP_ALTACT_SIG_SEND` (op 37) with `AltactTarget::Pid` and
+/// `is_exit: true` must deliver the payload as a trappable exit signal to the
+/// target pid, matching the `DOP_EXIT2` / `DOP_PAYLOAD_EXIT2` delivery path.
+///
+/// A process with `trap_exit = true` receives the exit as `MailboxEvent::Exit`;
+/// a process without `trap_exit` dies (mailbox returns `Killed`).
+///
+/// Before the fix: the no-op arm silently dropped exit-style signals from
+/// OTP 28+ peers, causing missed exit propagation on cluster topologies that
+/// negotiate `DFLAG_ALTACT_SIG`.
+///
+/// OTP encode side: `erts/emulator/beam/dist.c:1646`; EXIT flag:
+/// `dist.h:192` (`ERTS_DOP_ALTACT_SIG_FLG_EXIT`).
+#[test]
+fn altact_sig_send_pid_target_exit_delivers_exit_signal() {
+    let cookie = "altact_exit_cookie";
+    let node_name_str = "altexitnode@127.0.0.1";
+    let peer_name_str = "altexitpeer@127.0.0.1";
+
+    let mut node = Node::start_no_epmd(make_config_named(node_name_str, 1, cookie)).expect("start");
+    let mut peer_conn = connect_peer_to_node(&mut node, peer_name_str, node_name_str, cookie);
+
+    let _ = drain_until_or_timeout(
+        &mut node,
+        &mut peer_conn,
+        |e| matches!(e, NodeEvent::PeerConnected { .. }),
+        500,
+    );
+
+    let local_pid = node.local_pid();
+    let mut mailbox = node
+        .subscribe(local_pid.clone())
+        .expect("subscribe local pid");
+    // Enable trap_exit so the exit arrives as a MailboxEvent::Exit message
+    // rather than killing the slot (which would surface as Killed).
+    mailbox.set_trap_exit(true);
+
+    let from_pid = make_pid_for_peer(peer_name_str, 1);
+    let reason = Term::Atom(atom("remote_crash"));
+
+    peer_conn
+        .send(DistMessage::AltactSigSend {
+            from: from_pid.clone(),
+            to: AltactTarget::Pid(local_pid),
+            is_exit: true,
+            prio: false,
+            payload: reason.clone(),
+            trace_token: None,
+        })
+        .expect("send AltactSigSend exit");
+
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    let mut received: Option<MailboxEvent> = None;
+    while std::time::Instant::now() < deadline {
+        let _ = peer_conn.poll(Duration::from_millis(5));
+        let _ = node.poll(Duration::from_millis(5));
+        if let Ok(Some(event)) = mailbox.try_recv() {
+            received = Some(event);
+            break;
+        }
+    }
+
+    match &received {
+        Some(MailboxEvent::Exit {
+            from,
+            reason: got_reason,
+        }) => {
+            assert_eq!(
+                from, &from_pid,
+                "exit from-pid must match the sender; got {from:?}"
+            );
+            assert_eq!(
+                got_reason, &reason,
+                "exit reason must match the payload; got {got_reason:?}"
+            );
+        }
+        other => panic!(
+            "AltactSigSend Pid is_exit=true with trap_exit must deliver MailboxEvent::Exit; got {other:?}"
+        ),
     }
 
     node.shutdown().unwrap();

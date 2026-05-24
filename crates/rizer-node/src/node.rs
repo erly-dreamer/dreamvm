@@ -1704,17 +1704,54 @@ impl NodeCore {
                 // intercepted by is_rpc_reply in poll_peer_for_client and
                 // never reaches route_dist_event.
             }
-            DistMessage::AltactSigSend { .. } => {
-                // Inbound DOP_ALTACT_SIG_SEND (op 37, OTP 28+ unified signal).
-                // The alias-targeted non-exit sub-case (rpc reply) is
-                // intercepted by is_rpc_reply in poll_peer_for_client and
-                // never reaches this arm. All other sub-cases
-                // (Pid/Name-targeted messages and exit signals) are deferred:
-                // scope doc opcode-coverage bullet (line 258, OQ-12 reference)
-                // records this as a deliberate deferral. Trigger: a consumer
-                // surfaces a use case that requires inbound priority sends or
-                // exit-signal routing via op 37 (OTP 28+ peers with
-                // DFLAG_ALTACT_SIG negotiated).
+            DistMessage::AltactSigSend {
+                from,
+                to,
+                is_exit,
+                payload,
+                ..
+            } => {
+                // Inbound DOP_ALTACT_SIG_SEND (op 37, OTP 28+).
+                //
+                // is_rpc_reply intercepts the alias-targeted non-exit sub-case
+                // (RPC reply carrier) before this arm is reached.  What
+                // arrives here is one of:
+                //   - is_exit=false, Pid    -> deliver as message (Send path)
+                //   - is_exit=false, Name   -> deliver as message (RegSend path)
+                //   - is_exit=false, Alias  -> non-rpc alias; no alias registry
+                //                             on the Rust side; silently drop
+                //                             (same stance as inbound AliasSend)
+                //   - is_exit=true,  Pid    -> deliver as exit signal (Exit2 path)
+                //   - is_exit=true,  Name   -> look up pid, deliver exit if found
+                //   - is_exit=true,  Alias  -> exit via alias; no alias registry;
+                //                             silently drop
+                //
+                // OTP encode side: dist.c:1646 (emit), dist.h:182 (op 37),
+                // dist.h:188-192 (flag bits PRIO/TOKEN/ALIAS/NAME/EXIT).
+                match (is_exit, to) {
+                    (false, AltactTarget::Pid(pid)) => {
+                        self.dispatch_send_message(from_peer, pid, payload);
+                    }
+                    (false, AltactTarget::Name(name)) => {
+                        self.dispatch_reg_send(from_peer, from, name, payload);
+                    }
+                    (true, AltactTarget::Pid(pid)) => {
+                        self.dispatch_exit2_to_local(&pid, from, payload);
+                    }
+                    (true, AltactTarget::Name(name)) => {
+                        // Look up the registered pid, then deliver the exit.
+                        if let Some(pid) = self.named_processes.whereis(&name) {
+                            self.dispatch_exit2_to_local(&pid, from, payload);
+                        }
+                    }
+                    // Alias targets (is_exit=true or the non-rpc is_exit=false
+                    // that slipped past is_rpc_reply): no alias registry exists
+                    // on the Rust side; silently drop matching the AliasSend arm.
+                    // The catch-all also covers future AltactTarget variants that
+                    // AltactTarget's #[non_exhaustive] attribute permits without a
+                    // breaking change; they are dropped until explicit arms exist.
+                    _ => {}
+                }
             }
             // DistMessage is #[non_exhaustive]: future OTP opcodes decoded by
             // rizer-erldist will surface here. Until explicit arms are added
