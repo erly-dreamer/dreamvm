@@ -145,8 +145,9 @@ consolidation discipline.
   `tests/decoding.rs::soft_purge_false_is_blocked_by_process_not_error`.
 - Unknown `module_status` atoms surface as `UnknownAtomValue`, not
   silently mapped to a default variant.
-- Paths from `all_loaded` and `which` arrive as charlists over dist; the
-  decoder handles both charlist and binary-string paths defensively.
+- Paths from `all_loaded` and `which` arrive as charlists over dist
+  (OTP sends only charlists for `file:filename()` paths over the
+  distribution protocol); the decoder handles charlists exclusively.
 
 ## Out of scope
 
