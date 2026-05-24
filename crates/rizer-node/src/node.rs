@@ -914,7 +914,7 @@ impl NodeCore {
 
     pub(crate) fn exit(&mut self, to: Pid, reason: Term) -> Result<(), NodeError> {
         if self.is_local_pid(&to) {
-            self.dispatch_exit_to_local(&to, None, reason);
+            self.dispatch_exit_to_local(&to, None, reason, false);
         } else if let Some(node) = to.node_as_node_name()
             && let Some(entry) = self.peer_registry.get_mut(&node)
         {
@@ -1547,8 +1547,8 @@ impl NodeCore {
             DistMessage::Exit {
                 from, to, reason, ..
             } => {
-                // Link-broken path (non-trappable).
-                self.dispatch_exit_to_local(&to, Some(from), reason);
+                // Link-broken path: from_link=true (erl_proc_sig_queue.c:4758-4762).
+                self.dispatch_exit_to_local(&to, Some(from), reason, true);
             }
             DistMessage::Exit2 {
                 from, to, reason, ..
@@ -1559,7 +1559,8 @@ impl NodeCore {
             DistMessage::PayloadExit {
                 from, to, reason, ..
             } => {
-                self.dispatch_exit_to_local(&to, Some(from), reason);
+                // Payload variant of the link-broken path: from_link=true.
+                self.dispatch_exit_to_local(&to, Some(from), reason, true);
             }
             DistMessage::PayloadExit2 {
                 from, to, reason, ..
@@ -2284,11 +2285,30 @@ impl NodeCore {
         }
     }
 
-    /// Dispatch a non-trappable EXIT signal to a local pid (link-broken path).
-    fn dispatch_exit_to_local(&mut self, to: &Pid, from: Option<Pid>, reason: Term) {
+    /// Dispatch an EXIT signal to a local pid.
+    ///
+    /// `from_link` distinguishes two callers:
+    /// - `true`: signal originates from a broken link (DOP_EXIT, PayloadExit,
+    ///   or link-propagation from `propagate_exit_from_kill`). OTP applies
+    ///   the NORMAL_KILLS rule: `normal` to a non-trapping process is silently
+    ///   ignored (erl_proc_sig_queue.c:4758-4762).
+    /// - `false`: signal is an explicit `exit(Pid, Reason)` call (`Node::exit`
+    ///   or the peer-disconnect path). Explicit `normal` still kills.
+    ///
+    /// `kill` is unconditionally untrappable regardless of `from_link`
+    /// (erl_proc_sig_queue.c:4740).
+    fn dispatch_exit_to_local(
+        &mut self,
+        to: &Pid,
+        from: Option<Pid>,
+        reason: Term,
+        from_link: bool,
+    ) {
         if !self.mailbox_manager.is_subscribed(to) {
             return;
         }
+
+        let is_kill = matches!(&reason, Term::Atom(a) if a.as_str() == "kill");
 
         // Check trap_exit.
         let trap = if let Some(arc) = self.mailbox_manager.slot_arc(to) {
@@ -2298,7 +2318,8 @@ impl NodeCore {
             return;
         };
 
-        if trap {
+        // `kill` bypasses trap_exit unconditionally (erl_proc_sig_queue.c:4740).
+        if !is_kill && trap {
             // Deliver as a message.
             let from_pid = from.clone().unwrap_or_else(|| to.clone());
             let event = MailboxEvent::Exit {
@@ -2307,8 +2328,19 @@ impl NodeCore {
             };
             let _ = self.mailbox_manager.enqueue(to, event, None);
         } else {
-            // Dead-letter the subscription.
-            let kill_reason = reason.clone();
+            // Non-trapping path (or kill overriding trap_exit).
+            let is_normal = matches!(&reason, Term::Atom(a) if a.as_str() == "normal");
+            if from_link && is_normal {
+                // `normal` from a link to a non-trapping process: silently ignore
+                // (erl_proc_sig_queue.c:4758-4762, ERTS_SIG_LNK_X_FLAG_NORMAL_KILLS not set).
+                return;
+            }
+            // Translate `kill` -> `killed` before propagating (erl_proc_sig_queue.c:4768-4769).
+            let kill_reason = if is_kill {
+                Term::Atom(Atom::from_utf8(b"killed").expect("static atom"))
+            } else {
+                reason
+            };
             self.mailbox_manager.kill_slot(to, kill_reason.clone());
             self.pending_events
                 .push_back(NodeEvent::SubscriptionKilled {
@@ -2319,11 +2351,17 @@ impl NodeCore {
         }
     }
 
-    /// Dispatch a trappable EXIT2 signal to a local pid.
+    /// Dispatch a trappable EXIT2 signal to a local pid (explicit exit/2 path).
+    ///
+    /// `kill` is unconditionally untrappable (erl_proc_sig_queue.c:4740).
+    /// `normal` always kills on this path -- there is no NORMAL_KILLS flag
+    /// distinction for explicit exit/2 (unlike the link-broken path).
     fn dispatch_exit2_to_local(&mut self, to: &Pid, from: Pid, reason: Term) {
         if !self.mailbox_manager.is_subscribed(to) {
             return;
         }
+
+        let is_kill = matches!(&reason, Term::Atom(a) if a.as_str() == "kill");
 
         let trap = if let Some(arc) = self.mailbox_manager.slot_arc(to) {
             let slot = arc.lock().expect("mailbox slot lock poisoned");
@@ -2332,11 +2370,17 @@ impl NodeCore {
             return;
         };
 
-        if trap {
+        // `kill` bypasses trap_exit unconditionally (erl_proc_sig_queue.c:4740).
+        if !is_kill && trap {
             let event = MailboxEvent::Exit { from, reason };
             let _ = self.mailbox_manager.enqueue(to, event, None);
         } else {
-            let kill_reason = reason.clone();
+            // Translate `kill` -> `killed` before propagating (erl_proc_sig_queue.c:4768-4769).
+            let kill_reason = if is_kill {
+                Term::Atom(Atom::from_utf8(b"killed").expect("static atom"))
+            } else {
+                reason
+            };
             self.mailbox_manager.kill_slot(to, kill_reason.clone());
             self.pending_events
                 .push_back(NodeEvent::SubscriptionKilled {
@@ -2354,7 +2398,8 @@ impl NodeCore {
         let linked = self.link_registry.remove_pid(killed_pid);
         for other in &linked {
             if self.is_local_pid(other) {
-                self.dispatch_exit_to_local(other, Some(killed_pid.clone()), reason.clone());
+                // from_link=true: this propagation is the link-broken path.
+                self.dispatch_exit_to_local(other, Some(killed_pid.clone()), reason.clone(), true);
             } else if let Some(node) = other.node_as_node_name()
                 && let Some(entry) = self.peer_registry.get_mut(&node)
             {
@@ -2405,10 +2450,12 @@ impl NodeCore {
                 if let Some(node) = linked_pid.node_as_node_name()
                     && node == *peer
                 {
+                    // Peer disconnect is treated as a link-broken signal (from_link=true).
                     self.dispatch_exit_to_local(
                         local_pid,
                         Some(linked_pid.clone()),
                         down_term.clone(),
+                        true,
                     );
                     self.link_registry.remove(local_pid, &linked_pid);
                 }

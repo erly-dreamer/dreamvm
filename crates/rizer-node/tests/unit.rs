@@ -36,6 +36,11 @@
 //! - `KillSubscription` policy: mailbox beyond max is dead-lettered;
 //!   subsequent try_recv returns Killed.
 //! - `SystemMessageHandler`: None handler drops silently; no HandlerPanicked event.
+//! - Exit-signal semantics (erl_proc_sig_queue.c):
+//!   - `kill` signal to trap_exit=true process dies unconditionally [F-0001]
+//!   - `kill` to trap_exit=false propagates as `killed` to linked process [F-0002]
+//!   - `normal` exit from link to non-trapping process is ignored [F-0003]
+//!   - explicit `exit(Pid, normal)` kills a non-trapping process [F-0003 regression guard]
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -1449,5 +1454,131 @@ fn plaintext_peer_conn_plain_unregressed() {
     let mut node = Node::start_no_epmd(config).expect("start_no_epmd");
     let _ = connect_peer_to_node(&mut node, "peer@127.0.0.1", "test@127.0.0.1", "test_cookie");
     assert_eq!(node.peer_count(), 1, "plaintext peer should be registered");
+    node.shutdown().unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Exit signal semantics: kill, killed, link-normal-ignore
+// (erl_proc_sig_queue.c:4740,4758-4762,4768-4769)
+// ---------------------------------------------------------------------------
+
+/// F-0001: `kill` is unconditionally untrappable (erl_proc_sig_queue.c:4740).
+/// A process with trap_exit=true must still die when sent `kill` --
+/// the signal must NOT be converted to a mailbox message.
+#[test]
+fn kill_signal_is_not_trappable() {
+    let mut node = Node::start_no_epmd(make_config(1)).expect("start");
+    let pid = node.local_pid();
+    let mut mailbox = node.subscribe(pid.clone()).expect("local pid");
+
+    // Enable trap_exit so a normal EXIT would be delivered as a message.
+    mailbox.set_trap_exit(true);
+
+    // Send kill -- must not appear in the mailbox; subscription must die.
+    let kill = Term::Atom(atom("kill"));
+    node.exit(pid, kill).expect("exit should not error");
+
+    // Subscription must be dead after kill.
+    let result = mailbox.try_recv();
+    assert!(
+        matches!(result, Err(MailboxError::Killed { .. })),
+        "trap_exit=true process should die on kill, not receive an Exit message; got {result:?}"
+    );
+
+    node.shutdown().unwrap();
+}
+
+/// F-0002: When a process is killed via `kill`, linked processes observe
+/// `killed` as the exit reason (erl_proc_sig_queue.c:4768-4769), not `kill`.
+/// Observer uses trap_exit=true so the EXIT signal arrives as a mailbox
+/// message rather than also killing the observer.
+#[test]
+fn kill_reason_is_translated_to_killed_for_linked_processes() {
+    use rizer_node::LinkTarget;
+
+    let mut node = Node::start_no_epmd(make_config(1)).expect("start");
+    let victim = node.local_pid();
+    let _ = node.subscribe(victim.clone()).expect("local pid");
+
+    let observer = node.local_pid();
+    let mut observer_mb = node.subscribe(observer.clone()).expect("local pid");
+    // trap_exit=true so the linked EXIT arrives as a MailboxEvent::Exit message.
+    observer_mb.set_trap_exit(true);
+
+    // Link observer -> victim so observer receives the EXIT.
+    node.link(observer.clone(), LinkTarget::LocalPid(victim.clone()))
+        .expect("link");
+
+    // Kill victim with reason `kill`.
+    let kill = Term::Atom(atom("kill"));
+    node.exit(victim, kill).expect("exit should not error");
+
+    // Observer should receive EXIT with reason `killed`, not `kill`.
+    let event = observer_mb.try_recv().expect("try_recv should not error");
+    match event {
+        Some(MailboxEvent::Exit { reason, .. }) => {
+            assert_eq!(
+                reason,
+                Term::Atom(atom("killed")),
+                "linked process must see reason `killed`, not `kill`; got {reason:?}"
+            );
+        }
+        other => panic!("expected MailboxEvent::Exit with reason killed, got {other:?}"),
+    }
+
+    node.shutdown().unwrap();
+}
+
+/// F-0003: A `normal` exit signal arriving via a broken link must be ignored
+/// by a non-trapping process (erl_proc_sig_queue.c:4758-4762).
+#[test]
+fn normal_link_exit_does_not_kill_non_trapping_process() {
+    use rizer_node::LinkTarget;
+
+    let mut node = Node::start_no_epmd(make_config(1)).expect("start");
+    let survivor = node.local_pid();
+    let mut survivor_mb = node.subscribe(survivor.clone()).expect("local pid");
+
+    let exiter = node.local_pid();
+    let _ = node.subscribe(exiter.clone()).expect("local pid");
+
+    // Link survivor -> exiter.
+    node.link(survivor.clone(), LinkTarget::LocalPid(exiter.clone()))
+        .expect("link");
+
+    // `exiter` exits with `normal` -- survivor should survive (ignore).
+    let normal = Term::Atom(atom("normal"));
+    node.exit(exiter, normal).expect("exit should not error");
+
+    // Survivor mailbox should be alive and empty.
+    let result = survivor_mb.try_recv();
+    assert!(
+        matches!(result, Ok(None)),
+        "non-trapping process should survive a link-normal exit; got {result:?}"
+    );
+
+    node.shutdown().unwrap();
+}
+
+/// F-0003 regression guard: explicit `exit(Pid, normal)` via `Node::exit`
+/// must still kill a non-trapping process.  The `from_link=false` path
+/// must NOT apply the normal-ignore rule.
+#[test]
+fn explicit_exit_normal_kills_non_trapping_process() {
+    let mut node = Node::start_no_epmd(make_config(1)).expect("start");
+    let pid = node.local_pid();
+    let mut mailbox = node.subscribe(pid.clone()).expect("local pid");
+
+    // No link involved -- Node::exit is the explicit-exit path.
+    let normal = Term::Atom(atom("normal"));
+    node.exit(pid, normal).expect("exit should not error");
+
+    // Subscription must be dead.
+    let result = mailbox.try_recv();
+    assert!(
+        matches!(result, Err(MailboxError::Killed { .. })),
+        "explicit exit(Pid, normal) must kill a non-trapping process; got {result:?}"
+    );
+
     node.shutdown().unwrap();
 }
