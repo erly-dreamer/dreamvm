@@ -137,12 +137,13 @@ pub enum LoadOutcome {
     /// case (see "Model simplifications" below).
     AlreadyCurrent,
 
-    /// New version loaded into `current` while the module was in the
-    /// deleted state (`current=None, old=Some(old_label)`), and the new
-    /// label differs from the old label. The snapshot now has
-    /// `current=Some(new_version)`, `old=Some(old_label)`, and
-    /// `holders_of_old` preserved.
-    LoadedAlongsideOld { old_label: ModuleVersion },
+    /// Load attempted while the module is in the deleted state
+    /// (`current=None, old=Some(_)`) with `holders_of_old` non-empty.
+    /// `erlang:finish_loading/1` returns `{not_purged, [Mod]}` because the
+    /// BEAM-level refcount on old code is non-zero (`code_server.erl:1348-1356`).
+    /// The load fails; snapshot unchanged. When `holders_of_old` is empty the
+    /// BEAM has cleaned up old code and the load proceeds as `InitialLoad`.
+    NotPurged { holders: BTreeSet<Pid> },
 }
 
 /// Predict the outcome of `code:purge/1`.
@@ -231,6 +232,29 @@ violate the `CurrentEqualsOld` invariant). Under the label-as-
 identity contract, loading "the same label" when it already
 occupies the old slot is a no-op. Consumers that must distinguish
 same-label reloads should soft-purge the old slot first, then load.
+
+**Deleted-state load semantics.** When a module is in the deleted
+state (`current=None, old=Some(_)`) and a new load arrives with a
+*different* label, OTP's behaviour depends on the BEAM-level refcount
+on old code (`code_server.erl:323-329`, `1348-1356`):
+
+- `erlang:module_loaded(Mod)` returns false in the deleted state, so
+  no auto-purge is triggered regardless of the purge flag. Both
+  `code:load_binary/3` (Purge=true) and `code:load_file/1`
+  (Purge=false) behave identically here.
+- `erlang:finish_loading/1` then checks the BEAM-level refcount. If
+  old code is still referenced (refcount > 0), it returns
+  `{not_purged, [Mod]}` and the load fails. The model uses
+  `holders_of_old` as the proxy for this refcount.
+
+Consequently: `NotPurged` when `holders_of_old` is non-empty (load
+fails, snapshot unchanged); `InitialLoad` when `holders_of_old` is
+empty (BEAM has cleaned up old code, fresh load succeeds with
+`current=Some(new), old=None`). The previously-modelled
+`LoadedAlongsideOld` outcome (current=Some(new), old=Some(old) from
+a delete+load sequence) is unreachable in real OTP: no code path in
+`code_server.erl` produces that state from a delete followed by a
+load.
 
 ### Predicate queries
 
@@ -388,8 +412,10 @@ the same boundary `would_load` already draws.
     old purged; holders killed).
   - Load when new == current (no-op).
   - Load in deleted state, same label (`AlreadyCurrent`).
-  - Load in deleted state, different label
-    (`LoadedAlongsideOld`; holders preserved).
+  - Load in deleted state, different label, holders non-empty
+    (`NotPurged`; snapshot unchanged; `finish_loading` fails).
+  - Load in deleted state, different label, holders empty
+    (`InitialLoad`; fresh load, old cleared).
   - Purge with old + holders.
   - Purge with old + no holders.
   - Purge with no old.

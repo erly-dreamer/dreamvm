@@ -170,34 +170,63 @@ fn load_deleted_state_same_label_is_already_current() {
 }
 
 #[test]
-fn load_deleted_state_different_label_is_loaded_alongside_old() {
-    // current=None, old=Some("1.0.0"), load "2.0.0".
-    // Expected: LoadedAlongsideOld; new snapshot has current=Some("2.0.0"),
-    // old=Some("1.0.0"), holders preserved.
+fn would_load_in_deleted_state_with_holders_returns_not_purged() {
+    // current=None, old=Some("1.0.0"), holders={pid_a}, load "2.0.0".
+    //
+    // OTP: erlang:finish_loading/1 returns {not_purged, [Mod]} because the
+    // BEAM-level refcount on old code is non-zero (code_server.erl:1348-1356).
+    // holders_of_old is the model's proxy for that refcount.
+    // Expected: NotPurged { holders: {pid_a} }, snapshot unchanged.
     let module = atom("myapp");
-    let holder = pid("node@host", 7, 0);
+    let pid_a = pid("node@host", 7, 0);
     let mut holders = BTreeSet::new();
-    holders.insert(holder.clone());
+    holders.insert(pid_a.clone());
     let state = ModuleState {
         current: None,
         old: Some(ver("1.0.0")),
         holders_of_old: holders.clone(),
     };
-    let snap = snap_with(module.clone(), state);
-    let (new_snap, outcome) = would_load(&snap, &module, ver("2.0.0"));
+    let original = snap_with(module.clone(), state);
+    let (new_snap, outcome) = would_load(&original, &module, ver("2.0.0"));
     assert_eq!(
         outcome,
-        LoadOutcome::LoadedAlongsideOld {
-            old_label: ver("1.0.0")
+        LoadOutcome::NotPurged {
+            holders: holders.clone()
         }
     );
-    let state = new_snap.modules.get(&module).unwrap();
-    assert_eq!(state.current, Some(ver("2.0.0")));
-    assert_eq!(state.old, Some(ver("1.0.0")));
-    assert_eq!(state.holders_of_old, holders);
+    assert_eq!(
+        new_snap, original,
+        "snapshot must be unchanged on not_purged"
+    );
+}
+
+#[test]
+fn would_load_in_deleted_state_without_holders_returns_initial_load() {
+    // current=None, old=Some("1.0.0"), holders={}, load "2.0.0".
+    //
+    // OTP: with no holders, the BEAM has cleaned up old code and
+    // erlang:finish_loading/1 proceeds as a fresh load (code_server.erl:1348-1356).
+    // Expected: InitialLoad, new snapshot: current=Some("2.0.0"), old=None,
+    // holders empty.
+    let module = atom("myapp");
+    let state = ModuleState {
+        current: None,
+        old: Some(ver("1.0.0")),
+        holders_of_old: BTreeSet::new(),
+    };
+    let snap = snap_with(module.clone(), state);
+    let (new_snap, outcome) = would_load(&snap, &module, ver("2.0.0"));
+    assert_eq!(outcome, LoadOutcome::InitialLoad);
+    let s = new_snap.modules.get(&module).unwrap();
+    assert_eq!(s.current, Some(ver("2.0.0")));
+    assert!(
+        s.old.is_none(),
+        "old must be cleared after fresh load from deleted state"
+    );
+    assert!(s.holders_of_old.is_empty());
     new_snap
         .validate()
-        .expect("valid after loaded alongside old");
+        .expect("valid after fresh load from deleted-no-holders state");
 }
 
 // ---------------------------------------------------------------------------
@@ -553,7 +582,10 @@ fn already_current_snapshot_unchanged_with_old_present() {
 fn is_safe_to_load_deleted_state_with_holders_is_safe() {
     // current=None, old=Some("1.0.0"), holders={p1}.
     // Module is in deleted state: erlang:module_loaded returns false,
-    // so no auto-purge can occur on load. is_safe_to_load must return true.
+    // so no auto-purge can occur on load. is_safe_to_load returns true because
+    // its contract is "would this load kill running processes via auto-purge?"
+    // -- the answer is no. The load would instead fail with NotPurged (no
+    // processes are killed), but that is a distinct concern from safety.
     let module = atom("myapp");
     let holder = pid("node@host", 7, 0);
     let mut holders = BTreeSet::new();
@@ -566,7 +598,8 @@ fn is_safe_to_load_deleted_state_with_holders_is_safe() {
     let snap = snap_with(module.clone(), state);
     assert!(
         is_safe_to_load(&snap, &module),
-        "deleted state with holders must be safe: no auto-purge can occur"
+        "deleted state with holders: no auto-purge, so is_safe_to_load is true \
+         (load would fail with NotPurged, not kill processes)"
     );
 }
 

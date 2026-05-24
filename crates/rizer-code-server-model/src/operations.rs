@@ -43,13 +43,15 @@ pub enum LoadOutcome {
     /// the scope doc.
     AlreadyCurrent,
 
-    /// New version loaded into current while the module was in the deleted
-    /// state (`current=None, old=Some(old_label)`), and the new label differs
-    /// from the old label. The snapshot now has `current=Some(new_version)` and
-    /// `old=Some(old_label)`, with `holders_of_old` preserved.
-    LoadedAlongsideOld {
-        /// The label that was (and remains) in the `old` slot.
-        old_label: ModuleVersion,
+    /// Load was attempted while the module was in the deleted state
+    /// (`current=None, old=Some(_)`) and `holders_of_old` was non-empty.
+    /// `erlang:finish_loading/1` returns `{not_purged, [Mod]}` in this case
+    /// (`code_server.erl:1348-1356`) because the BEAM-level refcount on old
+    /// code is non-zero; the load fails. Snapshot unchanged.
+    NotPurged {
+        /// The processes that hold a reference to the old version and prevent
+        /// the load from completing.
+        holders: BTreeSet<Pid>,
     },
 }
 
@@ -72,9 +74,15 @@ pub enum LoadOutcome {
 ///   new version becomes current.
 /// - Deleted state (`current=None, old=Some(v_old)`), new label equals v_old
 ///   -> [`LoadOutcome::AlreadyCurrent`] (model simplification; see scope doc).
-/// - Deleted state, new label differs from v_old
-///   -> [`LoadOutcome::LoadedAlongsideOld`]; current becomes `Some(new_version)`,
-///   old slot and its holders are preserved.
+/// - Deleted state, new label differs, `holders_of_old` non-empty
+///   -> [`LoadOutcome::NotPurged`]; `erlang:finish_loading/1` returns
+///   `{not_purged, [Mod]}` because the BEAM-level refcount on old code is
+///   non-zero (`code_server.erl:1348-1356`). Snapshot unchanged.
+/// - Deleted state, new label differs, `holders_of_old` empty
+///   -> [`LoadOutcome::InitialLoad`]; with no holders the BEAM has cleaned up
+///   old code and `finish_loading` succeeds as a fresh load
+///   (`code_server.erl:1348-1356`). New snapshot has `current=Some(new_version)`,
+///   `old=None`, `holders_of_old` empty.
 pub fn would_load(
     snap: &Snapshot,
     module: &Atom,
@@ -117,14 +125,35 @@ pub fn would_load(
                 if v_old == &new_version {
                     return (snap.clone(), LoadOutcome::AlreadyCurrent);
                 }
-                let old_label = v_old.clone();
+                // Different-label case. OTP's code_server.erl:323-329 checks
+                // `erlang:module_loaded(Mod)` before deciding whether to
+                // do_purge; in the deleted state that returns false, so no
+                // auto-purge occurs for either load_binary (Purge=true) or
+                // load_file (Purge=false). The load then calls
+                // erlang:finish_loading/1, which checks the BEAM-level
+                // refcount on old code (code_server.erl:1348-1356). We use
+                // holders_of_old as the proxy for that refcount:
+                //
+                // - holders non-empty: BEAM refcount > 0, finish_loading
+                //   returns {not_purged, [Mod]}, load fails. Snapshot unchanged.
+                // - holders empty: BEAM has cleaned up old code, finish_loading
+                //   proceeds as a fresh load. New snapshot: current=Some(new),
+                //   old=None, holders empty.
+                if !s.holders_of_old.is_empty() {
+                    return (
+                        snap.clone(),
+                        LoadOutcome::NotPurged {
+                            holders: s.holders_of_old.clone(),
+                        },
+                    );
+                }
                 let new_state = ModuleState {
                     current: Some(new_version),
-                    old: Some(old_label.clone()),
-                    holders_of_old: s.holders_of_old.clone(),
+                    old: None,
+                    holders_of_old: BTreeSet::new(),
                 };
                 let new_snap = with_module(snap, module.clone(), new_state);
-                (new_snap, LoadOutcome::LoadedAlongsideOld { old_label })
+                (new_snap, LoadOutcome::InitialLoad)
             }
             (Some(current_ver), old_slot) => {
                 if current_ver == &new_version {
@@ -344,14 +373,21 @@ pub enum AtomicLoadOutcome {
         outcomes: Vec<(Atom, LoadOutcome)>,
     },
 
-    /// Aborted: at least one module already has old code, so loading it would
-    /// require purging a still-occupied old slot. Unlike `code:load_binary/3`,
-    /// `code:atomic_load/1` does **not** auto-purge -- the underlying
-    /// `erlang:finish_loading/1` BIF returns `{not_purged, Ms}`
-    /// (`code_server.erl:do_finish_loading/2`). The whole batch is rejected
-    /// and the snapshot is unchanged. Lists the offending modules.
+    /// Aborted: at least one module cannot be loaded by `erlang:finish_loading/1`
+    /// because old code is still referenced. This covers two cases:
+    ///
+    /// - Both version slots occupied (`LoadedWithAutoPurge` sub-outcome):
+    ///   the prior `old` is still held and atomic_load refuses to purge it.
+    /// - Deleted state with live holders (`NotPurged` sub-outcome):
+    ///   the module has no current but old code is still held; the BEAM-level
+    ///   refcount is non-zero so `finish_loading` returns `{not_purged, [Mod]}`
+    ///   (`code_server.erl:1348-1356`).
+    ///
+    /// Unlike `code:load_binary/3`, `code:atomic_load/1` does **not** auto-purge.
+    /// The whole batch is rejected and the snapshot is unchanged.
+    /// Lists the offending modules.
     NotPurged {
-        /// Modules that would have required a purge to load.
+        /// Modules that could not be loaded because old code is still referenced.
         modules: BTreeSet<Atom>,
     },
 }
@@ -389,10 +425,15 @@ pub fn would_atomic_load(
 
     for (module, version) in modules {
         let (next, outcome) = would_load(&acc, module, version.clone());
-        if matches!(outcome, LoadOutcome::LoadedWithAutoPurge { .. }) {
-            // This module has old code that atomic_load will not purge.
-            // Record it and do not advance the accumulator for it; the whole
-            // batch is rejected once the scan completes.
+        if matches!(
+            outcome,
+            LoadOutcome::LoadedWithAutoPurge { .. } | LoadOutcome::NotPurged { .. }
+        ) {
+            // This module cannot be loaded atomically: either both slots are
+            // full and would need an auto-purge (LoadedWithAutoPurge), or the
+            // module is in the deleted state with live holders and
+            // finish_loading returns {not_purged, [Mod]} (NotPurged). In both
+            // cases atomic_load rejects the whole batch.
             not_purged.insert(module.clone());
         } else {
             acc = next;
