@@ -33,8 +33,21 @@ pub enum AppRuntimeLiveError {
     #[error("control-plane adapter failed: {0}")]
     Adapter(#[source] Box<dyn StdError + Send + Sync>),
 
-    /// RPC reply was an unexpected shape (e.g. `{badrpc, {EXIT, _}}` from
-    /// a `badarg` for an unknown or unsupported key).
+    /// The remote node wrapped the reply in a `{badrpc, Reason}` envelope.
+    ///
+    /// OTP's `rpc:call/4` wraps remote crashes and nodedown failures in this
+    /// shape (`rpc.erl::execute_call/3` lines 306-323). Propagated from
+    /// `rizer_app_runtime::AppRuntimeError::BadRpc`.
+    #[error("remote RPC error in {call}: {{badrpc, {reason:?}}}")]
+    BadRpc {
+        /// The remote call that returned the badrpc envelope.
+        call: &'static str,
+        /// The reason term from `{badrpc, Reason}`. Boxed to keep size even.
+        reason: Box<Term>,
+    },
+
+    /// RPC reply was an unexpected shape (not a badrpc envelope and not the
+    /// structure this decoder expected).
     #[error("unexpected reply to {call}: {term:?}")]
     UnexpectedReply {
         /// The remote call whose reply was malformed.
@@ -109,9 +122,7 @@ impl From<SpawnNotNegotiated> for AppRuntimeLiveError {
 impl From<AppRuntimeError> for AppRuntimeLiveError {
     fn from(e: AppRuntimeError) -> Self {
         match e {
-            AppRuntimeError::BadRpc { call, reason } => {
-                Self::UnexpectedReply { call, term: reason }
-            }
+            AppRuntimeError::BadRpc { call, reason } => Self::BadRpc { call, reason },
             AppRuntimeError::UnexpectedReply { call, term } => Self::UnexpectedReply { call, term },
             AppRuntimeError::DecodeKey { call, key, got } => Self::DecodeKey { call, key, got },
         }
@@ -126,6 +137,7 @@ impl From<AppRuntimeError> for AppRuntimeLiveError {
 mod tests {
     use super::*;
     use rizer_app_runtime::ApplicationKey;
+    use rizer_otp_harness::mock::atom_term;
 
     #[test]
     fn rpc_timeout_displays_call_name() {
@@ -156,6 +168,21 @@ mod tests {
 
         let err = AppRuntimeLiveError::Adapter(Box::new(MockErr));
         assert!(err.to_string().contains("mock adapter failure"));
+    }
+
+    #[test]
+    fn from_app_runtime_error_flattens_bad_rpc() {
+        let codec_err = AppRuntimeError::BadRpc {
+            call: "application:which_applications",
+            reason: Box::new(atom_term("nodedown")),
+        };
+        let live_err: AppRuntimeLiveError = codec_err.into();
+        match live_err {
+            AppRuntimeLiveError::BadRpc { call, .. } => {
+                assert_eq!(call, "application:which_applications");
+            }
+            other => panic!("expected BadRpc, got {other:?}"),
+        }
     }
 
     #[test]

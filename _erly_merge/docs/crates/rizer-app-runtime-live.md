@@ -33,10 +33,11 @@ connection-driving wrapper:
   each of which encodes its arguments via the sans-io
   sibling's encoder, drives the RPC round trip, and decodes
   the reply via the sibling's decoder.
-- `AppRuntimeLiveError` -- the live error type, with eight
+- `AppRuntimeLiveError` -- the live error type, with nine
   variants covering both codec-side failures (re-surfaced via
-  `From<AppRuntimeError>`) and live-only failures (`Connect`,
-  `Adapter`, `SpawnNotNegotiated`, `RpcTimeout`, `NodeDown`,
+  `From<AppRuntimeError>`: `BadRpc`, `UnexpectedReply`,
+  `DecodeKey`) and live-only failures (`Connect`, `Adapter`,
+  `SpawnNotNegotiated`, `RpcTimeout`, `NodeDown`,
   `ZeroCreation`). `SpawnNotNegotiated` originates from
   `rizer-rpc`; the others come from the `rizer-rpc-live::LiveError`
   trait surface shared with the other phase-9.5 `-live` wrappers.
@@ -203,14 +204,16 @@ the rest of the phase-9.5 live family.
   consumer profile; the two shapes are first-class and
   coexist.
 - **Error wrapping over flattening.** `AppRuntimeLiveError`
-  has its own `UnexpectedReply` and `DecodeKey` variants
-  (preserving the codec's diagnostic types `TermDescription`
-  and `ErrorKey`) rather than carrying a `Codec(AppRuntimeError)`
-  wrapper. `From<AppRuntimeError>` flattens at the boundary:
-  `BadRpc` and `UnexpectedReply` from the codec both land in
-  the live `UnexpectedReply`; `DecodeKey` maps 1:1. Call sites
-  use `?` naturally without explicit conversion.
-  `SpawnNotNegotiated` originates from
+  has its own `BadRpc`, `UnexpectedReply`, and `DecodeKey`
+  variants (preserving the codec's diagnostic types
+  `TermDescription` and `ErrorKey`) rather than carrying a
+  `Codec(AppRuntimeError)` wrapper. `From<AppRuntimeError>`
+  flattens at the boundary: `BadRpc`, `UnexpectedReply`, and
+  `DecodeKey` each map 1:1 from the codec, preserving the
+  signal distinction between a transient remote failure
+  (`BadRpc`) and a genuine protocol violation
+  (`UnexpectedReply`). Call sites use `?` naturally without
+  explicit conversion. `SpawnNotNegotiated` originates from
   `rizer-rpc::SpawnNotNegotiated`. `Connect`, `Adapter`,
   `RpcTimeout`, `NodeDown`, and `ZeroCreation` come from the
   `rizer-rpc-live::LiveError` trait surface shared with the
