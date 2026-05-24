@@ -253,6 +253,12 @@ expectations.
   node. The realotp test registers a known name globally,
   queries `whereis_name` and `registered_names`, and asserts
   the expected shape. Per ADR 0016, no separate codec oracle.
+- **Round-trip property tests** (`tests/proptest_round_trip.rs`):
+  proptest generators for arbitrary name-term lists
+  (`registered_names`) and arbitrary `Pid`/`undefined` values
+  (`whereis_name`); assert that `build_term(x) |> parse_*_reply`
+  recovers `x` unchanged. Covers the full legal input space, not
+  just the hand-curated unit-test cases.
 
 ## Runtime stance
 
