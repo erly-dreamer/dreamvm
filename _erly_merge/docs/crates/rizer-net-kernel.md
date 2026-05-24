@@ -354,6 +354,13 @@ not panics. No DoS hardening, no adversarial-input expectations.
 - **Real-OTP integration** (in `rizer-net-kernel-live::tests::realotp`):
   end-to-end against an `OtpFixture` ephemeral node, covering all four
   BIFs. Per ADR 0016, no separate codec oracle.
+- **Round-trip property tests** (`tests/proptest_round_trip.rs`): 4
+  proptest cases (256 each) covering all four BIF decoders:
+  `nodename` (Named/Ignored), `get_net_ticktime` (Seconds/ChangingTo/
+  Ignored), `allowed` (Open/Restricted/Ignored), and `get_state`
+  (both the `#{started => no}` single-key path and the full four-key
+  started map path). Exercises the map-key dispatch in `get_state` and
+  the `ongoing_change_to` tuple path in `get_net_ticktime`.
 
 ## Runtime stance
 
