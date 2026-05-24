@@ -14,12 +14,15 @@ shapes and decoders; this crate owns the connection-driving client.
 
 A tool builder calls `CodeLive::connect` and gets typed code-server
 information back without hand-assembling RPC envelopes or per-reply term
-decoding. The five methods cover all five BIFs in `rizer-code`:
+decoding. The eight methods cover all eight BIFs in `rizer-code`:
 
 Read-only:
 - `all_loaded()` -- list all loaded modules with source locations.
 - `which(module)` -- locate a module's object code.
 - `module_status(module)` -- check module / on-disk file consistency.
+- `module_status_all()` -- bulk status for all tracked modules.
+- `get_path()` -- the code server's current load path.
+- `get_mode()` -- `Interactive` or `Embedded` boot mode.
 
 Destructive:
 - `purge(module)` -- remove old code. See *Destructive verbs* note.
@@ -38,7 +41,7 @@ Reference: `docs/crates/rizer-code.md` (codec scope);
 
 ### Crate-wide shape
 
-One struct (`CodeLive<A: Adapter>`), three entry-point constructors, five
+One struct (`CodeLive<A: Adapter>`), three entry-point constructors, eight
 BIF-wrapper methods, one error type (`CodeLiveError`), and re-exports of
 the codec's public surface.
 
@@ -92,14 +95,15 @@ the codec, not errors at this layer.
 ## Out of scope
 
 See `docs/crates/rizer-code.md` *Out of scope*; all entries there apply
-here. The live client does not add new verbs beyond the codec's five.
+here. The live client does not add new verbs beyond the codec's eight.
 
 ## Definition of done for v0.1
 
 - [x] `CodeLive::connect`, `with_adapter` present; `connect` uses
   fabricated `LocalCaller` per ADR 0022.
-- [x] `all_loaded`, `which`, `module_status`, `purge`, `soft_purge`
-  methods implemented and tested.
+- [x] `all_loaded`, `which`, `module_status`, `module_status_all`,
+  `get_path`, `get_mode`, `purge`, `soft_purge` methods implemented
+  and tested.
 - [x] `purge` and `soft_purge` have doc-comments marking them destructive.
 - [x] `soft_purge` returns `Ok(BlockedByProcess)` for a `false` wire
   reply; `BlockedByProcess` is not an error variant in `CodeLiveError`.
@@ -134,11 +138,11 @@ per-call. Benchmarks deferred-with-trigger per ADR 0015.
 ## Test strategy
 
 **`tests/lifecycle.rs`** (MockAdapter). Reentrant-in-sequence invariant
-for five sequential calls, drop-does-not-send, codec-error recovery,
+for sequential calls, drop-does-not-send, codec-error recovery,
 adapter failure, peer accessor, NodeDown routing.
 
 **`tests/reply_unwrapping.rs`** (MockAdapter). Happy-path drive-loop
-sanity tests for each of the five BIFs. Includes the critical
+sanity tests for each of the eight BIFs. Includes the critical
 `soft_purge false -> BlockedByProcess` test: a `false` wire reply must
 produce `Ok(SoftPurgeResult::BlockedByProcess)`, not an error.
 

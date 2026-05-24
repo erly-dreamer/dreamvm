@@ -1,5 +1,7 @@
 //! Live client for `code:all_loaded/0`, `code:which/1`,
-//! `code:module_status/1`, `code:purge/1`, and `code:soft_purge/1`.
+//! `code:module_status/1`, `code:module_status_all/0`,
+//! `code:get_path/0`, `code:get_mode/0`, `code:purge/1`, and
+//! `code:soft_purge/1`.
 //!
 //! Pairs with the sans-io codec in `rizer-code` per ADR 0017: the
 //! codec owns the wire shapes and decoders; this crate owns the
@@ -7,7 +9,7 @@
 //! [`CodeLive::connect`] and gets typed code-server information back
 //! without hand-assembling RPC envelopes or per-reply term decoding.
 //!
-//! The five BIFs span read-only inspection and destructive mutation.
+//! The eight BIFs span read-only inspection and destructive mutation.
 //! `purge` and `soft_purge` are clearly labelled destructive in their
 //! method doc-comments. `soft_purge` returns `SoftPurgeResult::BlockedByProcess`
 //! (NOT an error) when a process is still using the old version.

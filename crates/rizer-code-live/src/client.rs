@@ -22,6 +22,7 @@ use crate::error::CodeLiveError;
 /// code server.
 ///
 /// Wraps `code:all_loaded/0`, `code:which/1`, `code:module_status/1`,
+/// `code:module_status_all/0`, `code:get_path/0`, `code:get_mode/0`,
 /// `code:purge/1`, and `code:soft_purge/1` via the BEAM distribution
 /// protocol.
 ///
@@ -182,7 +183,7 @@ impl<A: Adapter> CodeLive<A> {
     /// non-empty in practice -- preloaded modules alone produce dozens of
     /// entries. Order is unspecified.
     ///
-    /// Reference: `lib/kernel/src/code.erl:2074-2080`.
+    /// Reference: `lib/kernel/src/code.erl` `code:module_status/1` (bulk form).
     pub fn module_status_all(&mut self) -> Result<Vec<(Atom, ModuleStatus)>, CodeLiveError> {
         let reply = self.0.run_rpc(encode_module_status_all_call())?;
         parse_module_status_all_reply(reply).map_err(Into::into)
@@ -197,7 +198,7 @@ impl<A: Adapter> CodeLive<A> {
     /// always non-empty (the live BEAM has at least `kernel` and `stdlib`
     /// paths).
     ///
-    /// Reference: `lib/kernel/src/code.erl:1015-1017`.
+    /// Reference: `lib/kernel/src/code.erl` `code:get_path/0`.
     pub fn get_path(&mut self) -> Result<Vec<String>, CodeLiveError> {
         let reply = self.0.run_rpc(encode_get_path_call())?;
         parse_get_path_reply(reply).map_err(Into::into)
@@ -211,7 +212,7 @@ impl<A: Adapter> CodeLive<A> {
     /// fixed at boot via the `-mode` argument; this BIF is informational
     /// and never mutates code-server state.
     ///
-    /// Reference: `lib/kernel/src/code.erl:1023-1025`.
+    /// Reference: `lib/kernel/src/code.erl` `code:get_mode/0`.
     pub fn get_mode(&mut self) -> Result<CodeMode, CodeLiveError> {
         let reply = self.0.run_rpc(encode_get_mode_call())?;
         parse_get_mode_reply(reply).map_err(Into::into)
