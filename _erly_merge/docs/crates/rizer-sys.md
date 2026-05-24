@@ -28,9 +28,10 @@ The sans-io codec for the query-only surface of the OTP `sys` module:
   message + reduction counters the target's system-msg loop
   maintains. The `get` flag returns the typed statistics tuple.
 
-This crate owns the wire encoders, the reply decoders, the typed
-reply shapes, and the codec error type. Pure functions over
-`rizer_etf::Term`; no I/O, no connection management, no `Adapter`.
+This crate owns the wire encoders (including `name_local` and
+`name_pid` name helpers), the reply decoders, the typed reply shapes,
+and the codec error type. Pure functions over `rizer_etf::Term`; no
+I/O, no connection management, no `Adapter`.
 
 Two consumer profiles compose against this surface:
 

@@ -63,7 +63,7 @@ pub struct SysStatus {
 /// The running / suspended state of an OTP-behaviour process.
 ///
 /// Decoded from the `SysState` atom in the `get_status` items list.
-/// Reference: `sys.erl` `get_status/5` line 1007 (`SysState` is one of
+/// Reference: `sys.erl` `get_status/5` (`SysState` is one of
 /// `running | suspended`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SysState {
@@ -155,10 +155,7 @@ pub enum LogFlag {
     On,
     /// Enable logging with a custom buffer size N (`{true, N}` tuple on the
     /// wire). `N` must be a positive integer per the OTP spec
-    /// (`pos_integer()`); `NonZeroU32` rules out 0 at the type level. The
-    /// encoder selects the narrowest ETF integer shape that fits the value
-    /// (`SmallInteger`, `Integer`, or `BigInt`); OTP's practical N is
-    /// single/double-digit so the BigInt path rarely fires.
+    /// (`pos_integer()`); `NonZeroU32` rules out 0 at the type level.
     OnLast(NonZeroU32),
     /// Disable logging (`false` atom on the wire).
     Off,

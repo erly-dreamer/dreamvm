@@ -6,6 +6,8 @@
 //! - [`encode_get_state_call`] -- `sys:get_state(Name)`
 //! - [`encode_log_call`] -- `sys:log(Name, Flag)`
 //! - [`encode_statistics_call`] -- `sys:statistics(Name, Flag)`
+//! - [`encode_suspend_call`] -- `sys:suspend(Name)` (destructive)
+//! - [`encode_resume_call`] -- `sys:resume(Name)` (destructive)
 //!
 //! Helper constructors:
 //!
@@ -180,7 +182,8 @@ fn statistics_flag_term(flag: StatisticsFlag) -> Term {
 /// range round-trip without panicking. (We do not bias towards
 /// `SmallInteger` for `0..=255`: OTP's own `term_to_binary` does that
 /// during the wire encode; the rizer-etf encoder picks the narrowest
-/// wire tag.)
+/// wire tag.) OTP's practical N is single/double-digit so the BigInt
+/// path rarely fires.
 fn pos_u32_term(n: u32) -> Term {
     if let Ok(i) = i32::try_from(n) {
         Term::Integer(i)
