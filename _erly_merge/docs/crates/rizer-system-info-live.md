@@ -32,8 +32,11 @@ connection-driving wrapper:
   `statistics`, `memory`, `memory_one`, `nodes`,
   `nodes_filtered`, `nodes_with_info`, `system_flag`,
   `schedulers_online`.
-- `SystemInfoLiveError` -- seven variants (three codec-side
-  re-surfaced via `From<SystemInfoError>`, four live-only).
+- `SystemInfoLiveError` -- nine variants (four codec-side
+  re-surfaced via `From<SystemInfoError>`: `UnexpectedReply`,
+  `DecodeKey`, `FlagValueOverflow`, `NestedMultiFilter`; five
+  live-only: `Connect`, `Adapter`, `RpcTimeout`, `NodeDown`,
+  `ZeroCreation`).
 
 Tool builders that want only the encoders / decoders without
 the I/O stack compose against `rizer-system-info` directly.

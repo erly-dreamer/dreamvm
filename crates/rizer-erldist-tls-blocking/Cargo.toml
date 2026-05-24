@@ -17,7 +17,6 @@ rizer-symbols = { path = "../rizer-symbols" }
 rizer-erldist = { path = "../rizer-erldist" }
 rizer-erldist-blocking = { path = "../rizer-erldist-blocking" }
 rizer-epmd-blocking = { path = "../rizer-epmd-blocking" }
-rizer-etf = { path = "../rizer-etf" }
 md-5 = "0.10"
 # Pure-Rust TLS. `ring` feature chosen over the default `aws-lc-rs` to avoid
 # the C compile step; simpler and sufficient for the distribution use case.

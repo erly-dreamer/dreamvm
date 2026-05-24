@@ -12,7 +12,6 @@ description = "Erlang abstract-format AST rewriter framework for the rizer toolb
 
 [dependencies]
 rizer-symbols = { path = "../rizer-symbols" }
-rizer-etf = { path = "../rizer-etf" }
 rizer-erl-ast = { path = "../rizer-erl-ast" }
 
 [dev-dependencies]

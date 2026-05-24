@@ -740,7 +740,7 @@ conversion is needed at this layer.
 - `frames`, `parse_event`, and `events` implemented; total over
   input shape; never panic on user input; return `Result` for
   recoverable errors.
-- `TraceError` with all eight variants reachable via unit tests.
+- `TraceError` with all nine variants reachable via unit tests.
 - `TraceEventKind` covers all emitter-side trace tags: the 25 tag
   atoms enumerated in `erl_tracer:trace_tag()` (lines 207-232 of
   `erl_tracer.erl`) plus `gc_max_heap_size` (documented in

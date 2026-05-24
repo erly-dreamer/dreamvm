@@ -34,10 +34,11 @@ layer 4); this crate owns the connection-driving wrapper:
   `restart_child`, `terminate_child`, `delete_child`, and `start_child`.
   Each encodes its arguments via the sans-io sibling's encoder, drives the
   RPC round trip, and decodes the reply via the sibling's decoder.
-- `SupervisorLiveError` -- the live error type, with eight variants
+- `SupervisorLiveError` -- the live error type, with ten variants
   covering both codec-side failures (re-surfaced via
   `From<SupervisorError>`) and live-only failures (`Connect`, `Adapter`,
-  `RpcTimeout`, `NodeDown`).
+  `BadRpc`, `RpcTimeout`, `NodeDown`, `ChildMutationFailed`,
+  `ZeroCreation`).
 
 Per ADR 0017, the sans-io codec is `rizer-supervisor`. Tool builders
 that want only the encoders / decoders without the I/O stack compose
