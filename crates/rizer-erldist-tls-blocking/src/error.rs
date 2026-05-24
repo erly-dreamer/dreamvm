@@ -5,7 +5,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
-pub use rizer_erldist::{DFlag, DistError};
+pub use rizer_erldist::{DFlags, DistError};
 pub use rizer_erldist_blocking::{AuthStage, CloseReason, TimeoutStage};
 
 // ---------------------------------------------------------------------------
@@ -235,10 +235,16 @@ pub enum TlsDistBlockingError {
         /// The version the peer reported, if it could be parsed.
         peer_supports: Option<u16>,
     },
-    /// The peer did not set a flag that v0.1 requires.
-    MissingMandatoryFlag {
-        /// The flag that was absent.
-        flag: DFlag,
+    /// The peer did not set one or more flags that v0.1 requires.
+    ///
+    /// `missing` is the bitwise AND of `DFLAG_DIST_MANDATORY` with the
+    /// complement of the peer's expanded flag set -- i.e. every mandatory bit
+    /// the peer failed to set after `expand_mandatory_25_flag` normalisation.
+    /// Check individual bits against [`rizer_erldist::DFlag`] variants or inspect
+    /// the raw bitmask for unnamed legacy bits.
+    MissingMandatoryFlags {
+        /// The full set of absent mandatory bits (named and legacy).
+        missing: DFlags,
     },
     /// `Connection::send` failed to encode the outbound message.
     EncodeOnSend {
@@ -335,8 +341,32 @@ impl fmt::Display for TlsDistBlockingError {
                     "peer sent legacy 'n' packet (OTP 22 or earlier); requires OTP 23+"
                 ),
             },
-            Self::MissingMandatoryFlag { flag } => {
-                write!(f, "peer is missing required capability flag {flag:?}")
+            Self::MissingMandatoryFlags { missing } => {
+                use rizer_erldist::NAMED_MANDATORY_FLAGS;
+                write!(f, "peer is missing required capability flags (")?;
+                let mut first = true;
+                for &flag in NAMED_MANDATORY_FLAGS {
+                    if missing.contains(flag) {
+                        if !first {
+                            write!(f, ", ")?;
+                        }
+                        write!(f, "{flag:?}")?;
+                        first = false;
+                    }
+                }
+                // Unnamed bits not covered by NAMED_MANDATORY_FLAGS.
+                let named_bits: u64 = NAMED_MANDATORY_FLAGS
+                    .iter()
+                    .map(|f| f.bits())
+                    .fold(0, |a, b| a | b);
+                let unnamed = missing.bits() & !named_bits;
+                if unnamed != 0 {
+                    if !first {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "unnamed bits {unnamed:#x}")?;
+                }
+                write!(f, ")")
             }
             Self::EncodeOnSend { source } => {
                 write!(f, "message encode failed on send: {source}")

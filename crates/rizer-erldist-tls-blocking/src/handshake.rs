@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use rustls::pki_types::ServerName;
 
 use rizer_epmd_blocking::{AddressFamily, PortResponse};
-use rizer_erldist::{Framing, Handshake, HandshakeEvent};
+use rizer_erldist::{DFlags, Framing, Handshake, HandshakeEvent};
 use rizer_erldist_blocking::{TickConfig, is_timeout_error};
 use rizer_symbols::NodeName;
 
@@ -300,7 +300,9 @@ fn run_initiator_dist_handshake(
                     return Err(TlsDistBlockingError::PeerVersionTooOld { peer_supports });
                 }
                 HandshakeEvent::MissingMandatoryFlag { flag } => {
-                    return Err(TlsDistBlockingError::MissingMandatoryFlag { flag });
+                    return Err(TlsDistBlockingError::MissingMandatoryFlags {
+                        missing: DFlags::from_bits(flag.bits()),
+                    });
                 }
                 HandshakeEvent::Closed { reason } => {
                     return Err(TlsDistBlockingError::ClosedDuringHandshake { reason });
@@ -559,7 +561,9 @@ fn run_acceptor_dist_handshake(
                 return Err(TlsDistBlockingError::AuthFailed { stage });
             }
             HandshakeEvent::MissingMandatoryFlag { flag } => {
-                return Err(TlsDistBlockingError::MissingMandatoryFlag { flag });
+                return Err(TlsDistBlockingError::MissingMandatoryFlags {
+                    missing: DFlags::from_bits(flag.bits()),
+                });
             }
             _ => {}
         }
@@ -604,7 +608,9 @@ fn run_acceptor_dist_handshake(
                     return Err(TlsDistBlockingError::PeerVersionTooOld { peer_supports });
                 }
                 HandshakeEvent::MissingMandatoryFlag { flag } => {
-                    return Err(TlsDistBlockingError::MissingMandatoryFlag { flag });
+                    return Err(TlsDistBlockingError::MissingMandatoryFlags {
+                        missing: DFlags::from_bits(flag.bits()),
+                    });
                 }
                 HandshakeEvent::Closed { reason } => {
                     return Err(TlsDistBlockingError::ClosedDuringHandshake { reason });

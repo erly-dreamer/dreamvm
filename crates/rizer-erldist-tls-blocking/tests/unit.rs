@@ -877,12 +877,19 @@ fn error_display_peer_version_too_old() {
 }
 
 #[test]
-fn error_display_missing_mandatory_flag() {
-    use rizer_erldist_tls_blocking::DFlag;
-    let err = TlsDistBlockingError::MissingMandatoryFlag {
-        flag: DFlag::Published,
+fn error_display_missing_mandatory_flags() {
+    use rizer_erldist_tls_blocking::DFlags;
+    // Simulate a peer missing DFLAG_HANDSHAKE_23 (0x0100_0000) -- a named mandatory flag.
+    let err = TlsDistBlockingError::MissingMandatoryFlags {
+        missing: DFlags::from_bits(0x0100_0000),
     };
-    assert!(err.to_string().contains("required capability flag"));
+    let s = err.to_string();
+    assert!(s.contains("required capability flags"), "display: {s}");
+    // The named flag Handshake23 must appear by name.
+    assert!(
+        s.contains("Handshake23"),
+        "expected Handshake23 in display: {s}"
+    );
 }
 
 #[test]
