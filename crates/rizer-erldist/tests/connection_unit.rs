@@ -1630,10 +1630,21 @@ fn passthrough_tag_accepted() {
 
 #[test]
 fn connection_negotiated_flags() {
+    use rizer_erldist::expand_mandatory_25_flag;
     let conn = make_connection_via_handshake();
-    // Both sides use DFlags::default() so negotiated flags == default.
+    // Both sides use DFlags::default(), which sets Mandatory25Digest.
+    // negotiated_flags() expands both sides before AND, so the negotiated set
+    // includes the individual mandatory-25 bits (e.g. DFLAG_EXTENDED_REFERENCES
+    // = 0x04) that are implied by the digest shorthand even though they are
+    // absent from the raw DFlags::default() word.
     let flags = conn.negotiated_flags();
-    assert_eq!(flags, DFlags::default());
+    let expected_bits = expand_mandatory_25_flag(DFlags::default().bits())
+        & expand_mandatory_25_flag(DFlags::default().bits());
+    assert_eq!(
+        flags.bits(),
+        expected_bits,
+        "negotiated flags must equal expand(default) AND expand(default)"
+    );
 }
 
 #[test]

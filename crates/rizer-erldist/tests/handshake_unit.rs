@@ -11,7 +11,7 @@
 
 use rizer_erldist::{
     AuthStage, CloseReason, DFlag, DFlags, DistError, Handshake, HandshakeEvent, HandshakeIdentity,
-    HandshakeRole, HandshakeState,
+    HandshakeRole, HandshakeState, expand_mandatory_25_flag,
 };
 use rizer_symbols::NodeName;
 
@@ -512,8 +512,12 @@ fn initiator_full_handshake_happy_path() {
         } => {
             assert_eq!(peer.name, peer_name);
             assert_eq!(peer.creation, acceptor_creation);
-            // Negotiated flags = local AND peer (both default)
-            assert_eq!(negotiated_flags.bits(), DFlags::default().bits());
+            // Negotiated flags = expand(local) AND expand(peer).  Both sides
+            // use DFlags::default() which sets Mandatory25Digest; expanding
+            // both sides includes the individual mandatory-25 bits (e.g.
+            // DFLAG_EXTENDED_REFERENCES = 0x04) implied by the digest shorthand.
+            let expected = expand_mandatory_25_flag(DFlags::default().bits());
+            assert_eq!(negotiated_flags.bits(), expected);
         }
         other => panic!("expected HandshakeComplete, got {other:?}"),
     }
@@ -803,7 +807,11 @@ fn acceptor_full_handshake_happy_path() {
         } => {
             assert_eq!(peer.name, node("initiator@host"));
             assert_eq!(peer.creation, initiator_creation);
-            assert_eq!(negotiated_flags.bits(), DFlags::default().bits());
+            // Both sides use DFlags::default() with Mandatory25Digest; after
+            // expand_mandatory_25_flag on both sides the individual bits are
+            // present in the negotiated set.
+            let expected = expand_mandatory_25_flag(DFlags::default().bits());
+            assert_eq!(negotiated_flags.bits(), expected);
         }
         other => panic!("expected HandshakeComplete, got {other:?}"),
     }
@@ -2238,6 +2246,99 @@ fn into_connection_with_remainder_returns_err_when_incomplete() {
 // Finding 3: expand_mandatory_25_flag applied before intersection
 // (manual acceptor path -- unit test at the rizer-erldist level)
 // ---------------------------------------------------------------------------
+
+/// The local side also requires expand_mandatory_25_flag before the AND.
+///
+/// When the local side advertises DFLAG_MANDATORY_25_DIGEST but not the
+/// individual mandatory-25 flags (e.g. DFLAG_EXTENDED_REFERENCES = 0x04),
+/// AND the peer sends those individual bits explicitly (without the digest
+/// shorthand), the AND drops the individual bits from the negotiated set
+/// because they are absent from the un-expanded local word.
+///
+/// OTP's DFLAG_DIST_DEFAULT includes the individual bits directly so the
+/// asymmetry never appears there. rizer's DFlags::default() sets the digest
+/// shorthand but not all individual flags (e.g. DFLAG_EXTENDED_REFERENCES
+/// = 0x04), so the expansion must be applied to the local side too.
+///
+/// Fail-when-reverted: if only peer bits are expanded in negotiated_flags(),
+/// the individual bits sent by the peer that are absent from the local raw word
+/// are AND-ed away. This test detects that by checking DFLAG_EXTENDED_REFERENCES
+/// (0x04) is present -- it is NOT in DFlags::default() but IS in the expansion
+/// of Mandatory25Digest (dist.h:DFLAG_DIST_MANDATORY_25 includes 0x04).
+#[test]
+fn expand_mandatory_25_applied_to_local_side_before_intersection() {
+    let cookie = "localexpandcookie";
+
+    // Local (initiator) uses DFlags::default() which sets Mandatory25Digest
+    // but does NOT explicitly set DFLAG_EXTENDED_REFERENCES (0x04) or
+    // DFLAG_FUN_TAGS (0x10).
+    let local_id = local_identity("local@host", 1, HandshakeRole::Initiator);
+
+    // Peer (acceptor) sends the individual mandatory-25 flags explicitly,
+    // without the digest shorthand.  This simulates an OTP-23/24 peer that
+    // has the individual bits in DFLAG_DIST_DEFAULT rather than the digest.
+    // The peer does NOT set DFLAG_MANDATORY_25_DIGEST so expand_mandatory_25_flag
+    // on the peer side has no effect -- the individual bits must survive via
+    // local-side expansion.
+    const EXTENDED_REFERENCES: u64 = 0x04; // DFLAG_EXTENDED_REFERENCES
+    const FUN_TAGS: u64 = 0x10; // DFLAG_FUN_TAGS
+    const EXTENDED_PIDS_PORTS: u64 = 0x100; // DFLAG_EXTENDED_PIDS_PORTS
+    const EXPORT_PTR_TAG: u64 = 0x200; // DFLAG_EXPORT_PTR_TAG
+    const BIT_BINARIES: u64 = 0x400; // DFLAG_BIT_BINARIES
+    const NEW_FLOATS: u64 = 0x800; // DFLAG_NEW_FLOATS
+    const UTF8_ATOMS: u64 = 0x10000; // DFLAG_UTF8_ATOMS
+    const MAP_TAG: u64 = 0x20000; // DFLAG_MAP_TAG
+
+    let peer_flags_with_individual_bits: u64 = EXTENDED_REFERENCES
+        | FUN_TAGS
+        | DFlag::NewFunTags.bits()
+        | EXTENDED_PIDS_PORTS
+        | EXPORT_PTR_TAG
+        | BIT_BINARIES
+        | NEW_FLOATS
+        | UTF8_ATOMS
+        | MAP_TAG
+        | DFlag::BigCreation.bits()
+        | DFlag::Handshake23.bits()
+        | DFlag::UnlinkId.bits()
+        | DFlag::V4Nc.bits()
+        | DFlag::DistHdrAtomCache.bits();
+
+    let peer_name = node("peer@host");
+    let (mut hs, _) = Handshake::with_initiate_challenge(local_id, peer_name, cookie, 1, 0x4321);
+
+    hs.feed_bytes(&build_status(b"ok"));
+
+    let challenge_frame =
+        build_send_challenge(peer_flags_with_individual_bits, 0x9999, 3, "peer@host");
+    let _events = hs.feed_bytes(&challenge_frame);
+
+    let ack_digest = test_digest(cookie, 0x4321);
+    let ack_frame = build_challenge_ack(&ack_digest);
+    let events = hs.feed_bytes(&ack_frame);
+
+    let negotiated = events
+        .iter()
+        .find_map(|e| match e {
+            HandshakeEvent::HandshakeComplete {
+                negotiated_flags, ..
+            } => Some(*negotiated_flags),
+            _ => None,
+        })
+        .expect("HandshakeComplete should fire");
+
+    assert!(
+        negotiated.bits() & EXTENDED_REFERENCES != 0,
+        "DFLAG_EXTENDED_REFERENCES (0x04) must be in the negotiated set: \
+         local has Mandatory25Digest (which implies it), peer sends it explicitly; \
+         negotiated = {negotiated:?}"
+    );
+    assert!(
+        negotiated.bits() & FUN_TAGS != 0,
+        "DFLAG_FUN_TAGS (0x10) must be in the negotiated set; \
+         negotiated = {negotiated:?}"
+    );
+}
 
 /// A peer that sends only `DFLAG_MANDATORY_25_DIGEST` (without the individual
 /// flags) must have those flags expanded before the local & peer AND is applied.

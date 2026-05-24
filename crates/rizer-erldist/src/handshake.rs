@@ -720,7 +720,7 @@ impl Handshake {
     /// | DFLAG_BIG_CREATION       | 0x40000    |
     /// | DFLAG_HANDSHAKE_23       | 0x1000000  |
     fn negotiated_flags(&self) -> DFlags {
-        let local_bits = self.local.dflags.bits();
+        let local_bits = expand_mandatory_25_flag(self.local.dflags.bits());
         let raw_peer_bits = self.peer_flags.map(|f| f.bits()).unwrap_or(0);
         let peer_bits = expand_mandatory_25_flag(raw_peer_bits);
         DFlags::from_bits(local_bits & peer_bits)

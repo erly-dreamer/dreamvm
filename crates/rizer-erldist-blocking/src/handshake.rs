@@ -581,7 +581,8 @@ pub(crate) fn run_manual_acceptor_handshake_inner(
     // is asserting they are all set; skipping expansion silently drops them.
     let expanded_peer_flags_bits = expand_mandatory_25_flag(peer_flags_bits);
     let peer_flags = DFlags::from_bits(expanded_peer_flags_bits);
-    let negotiated_flags = DFlags::from_bits(local.dflags.bits() & peer_flags.bits());
+    let expanded_local_bits = expand_mandatory_25_flag(local.dflags.bits());
+    let negotiated_flags = DFlags::from_bits(expanded_local_bits & peer_flags.bits());
 
     // Use the canonical challenge generator, matching the main state-machine path.
     let challenge: u32 = gen_challenge();

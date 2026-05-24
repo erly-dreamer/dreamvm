@@ -1795,6 +1795,158 @@ fn allow_simultaneous_expands_mandatory_25_before_intersection() {
     );
 }
 
+/// The local side also requires expand_mandatory_25_flag on the AllowSimultaneous path.
+///
+/// When the local (acceptor) has DFLAG_MANDATORY_25_DIGEST but not the individual
+/// mandatory-25 flags, AND the raw initiator sends individual bits explicitly
+/// (without the digest shorthand), the AND at line 584 of handshake.rs drops the
+/// individual bits that are absent from the unexpanded local word.
+///
+/// This is the mirror of `allow_simultaneous_expands_mandatory_25_before_intersection`,
+/// which tests peer-side expansion. This test targets local-side expansion.
+///
+/// Fail-when-reverted: if only peer bits are expanded in
+/// run_manual_acceptor_handshake_inner, the individual bits that the peer
+/// sends (e.g. DFLAG_EXTENDED_REFERENCES = 0x04) but that are absent from the
+/// local raw word are AND-ed away. The assertion on DFLAG_EXTENDED_REFERENCES
+/// catches the regression.
+#[test]
+fn allow_simultaneous_expands_mandatory_25_on_local_side() {
+    use std::net::TcpStream;
+
+    const EXTENDED_REFERENCES: u64 = 0x04; // DFLAG_EXTENDED_REFERENCES (not in DFlags::default())
+    const FUN_TAGS: u64 = 0x10; // DFLAG_FUN_TAGS (not in DFlags::default())
+
+    // Peer sends the individual mandatory-25 flags explicitly, without the digest.
+    // This simulates OTP-23/24 which has them individually in DFLAG_DIST_DEFAULT.
+    let raw_peer_flags: u64 = EXTENDED_REFERENCES
+        | FUN_TAGS
+        | DFlag::NewFunTags.bits()
+        | 0x100  // DFLAG_EXTENDED_PIDS_PORTS
+        | 0x200  // DFLAG_EXPORT_PTR_TAG
+        | 0x400  // DFLAG_BIT_BINARIES
+        | 0x800  // DFLAG_NEW_FLOATS
+        | 0x10000 // DFLAG_UTF8_ATOMS
+        | 0x20000 // DFLAG_MAP_TAG
+        | DFlag::BigCreation.bits()
+        | DFlag::Handshake23.bits()
+        | DFlag::UnlinkId.bits()
+        | DFlag::V4Nc.bits()
+        | DFlag::DistHdrAtomCache.bits();
+
+    fn build_test_send_name(flags: u64, name: &str) -> Vec<u8> {
+        let name_bytes = name.as_bytes();
+        let name_len = name_bytes.len() as u16;
+        let creation: u32 = 1;
+        let mut body = Vec::new();
+        body.push(b'N');
+        body.extend_from_slice(&flags.to_be_bytes());
+        body.extend_from_slice(&creation.to_be_bytes());
+        body.extend_from_slice(&name_len.to_be_bytes());
+        body.extend_from_slice(name_bytes);
+        let mut framed = Vec::new();
+        framed.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        framed.extend_from_slice(&body);
+        framed
+    }
+
+    // Local acceptor uses DFlags::default() which sets Mandatory25Digest but
+    // does NOT include EXTENDED_REFERENCES (0x04) or FUN_TAGS (0x10).
+    let local = HandshakeIdentity::new(
+        NodeName::parse("acceptor@127.0.0.1").expect("valid"),
+        HARNESS_CREATION,
+        HandshakeRole::Acceptor,
+        DFlags::default(),
+    );
+    let bind_addr: SocketAddr = "127.0.0.1:0".parse().expect("valid addr");
+    let opts = AcceptOptions {
+        handshake_timeout: Duration::from_secs(5),
+        tick: TickConfig {
+            net_ticktime: Duration::from_millis(200),
+            tick_intensity: 4,
+            poll_interval: Duration::from_millis(10),
+            max_pending_writes_bytes: 16 * 1024 * 1024,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut listener =
+        bind_without_epmd(bind_addr, local.clone(), COOKIE.to_owned(), opts).expect("bind");
+    let real_listen_addr = listener.local_addr();
+    listener.set_accept_predicate(Box::new(|_| AcceptDecision::AllowSimultaneous));
+
+    let send_name_frame = build_test_send_name(raw_peer_flags, "initiator@127.0.0.1");
+
+    let _initiator_thread = thread::spawn(move || {
+        let mut stream = TcpStream::connect(real_listen_addr).expect("connect");
+        stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+
+        stream.write_all(&send_name_frame).expect("write send_name");
+
+        let mut status_len_buf = [0u8; 2];
+        stream
+            .read_exact(&mut status_len_buf)
+            .expect("read status len");
+        let slen = u16::from_be_bytes(status_len_buf) as usize;
+        let mut sbuf = vec![0u8; slen];
+        stream.read_exact(&mut sbuf).expect("read status body");
+
+        let mut chal_len_buf = [0u8; 2];
+        stream
+            .read_exact(&mut chal_len_buf)
+            .expect("read challenge len");
+        let clen = u16::from_be_bytes(chal_len_buf) as usize;
+        let mut cbuf = vec![0u8; clen];
+        stream.read_exact(&mut cbuf).expect("read challenge body");
+
+        if cbuf.len() < 13 || cbuf[0] != b'N' {
+            return;
+        }
+        let acceptor_challenge = u32::from_be_bytes([cbuf[9], cbuf[10], cbuf[11], cbuf[12]]);
+
+        use md5::{Digest as _, Md5};
+        let mut h = Md5::new();
+        h.update(COOKIE.as_bytes());
+        h.update(acceptor_challenge.to_string().as_bytes());
+        let digest: [u8; 16] = h.finalize().into();
+
+        let initiator_challenge: u32 = 0xFEDC_BA98;
+        let mut reply_body = vec![b'r'];
+        reply_body.extend_from_slice(&initiator_challenge.to_be_bytes());
+        reply_body.extend_from_slice(&digest);
+        let reply_len = reply_body.len() as u16;
+        let mut reply_frame = Vec::new();
+        reply_frame.extend_from_slice(&reply_len.to_be_bytes());
+        reply_frame.extend_from_slice(&reply_body);
+        stream.write_all(&reply_frame).expect("write reply");
+
+        let mut ack_len_buf = [0u8; 2];
+        let _ = stream.read_exact(&mut ack_len_buf);
+        let ack_len = u16::from_be_bytes(ack_len_buf) as usize;
+        let mut ack_buf = vec![0u8; ack_len];
+        let _ = stream.read_exact(&mut ack_buf);
+
+        thread::sleep(Duration::from_millis(200));
+    });
+
+    let accepted = listener
+        .accept_with_timeout(Duration::from_secs(5))
+        .expect("AllowSimultaneous accept must succeed");
+
+    let neg = accepted.negotiated_flags();
+    assert!(
+        neg.bits() & EXTENDED_REFERENCES != 0,
+        "DFLAG_EXTENDED_REFERENCES (0x04) must survive negotiation: local has \
+         Mandatory25Digest (which implies it), peer sends it explicitly; \
+         negotiated = {neg:?}"
+    );
+    assert!(
+        neg.bits() & FUN_TAGS != 0,
+        "DFLAG_FUN_TAGS (0x10) must survive negotiation; negotiated = {neg:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // AliveResolution knob: decline (default) and replace
 // ---------------------------------------------------------------------------
