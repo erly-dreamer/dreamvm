@@ -887,6 +887,44 @@ fn acceptor_legacy_n_send_name_rejected() {
     assert!(matches!(hs.state(), HandshakeState::Failed(_)));
 }
 
+#[test]
+fn acceptor_legacy_n_send_name_emits_terminal_closed() {
+    // Every handshake-rejection path emits a terminal Closed event so that
+    // adapters relying on Closed for tear-down receive a terminal signal.
+    // The legacy 'n' path was the lone exception -- this test locks in the fix.
+    let local = local_identity("acceptor@host", 3, HandshakeRole::Acceptor);
+    let mut hs = Handshake::with_accept_challenge(local, "cookie", 1);
+
+    // Legacy 'n' frame: tag='n', version=5 (2 bytes), flags=0 (4 bytes), name
+    let mut body = vec![b'n'];
+    body.extend_from_slice(&5u16.to_be_bytes()); // version
+    body.extend_from_slice(&0u32.to_be_bytes()); // flags
+    body.extend_from_slice(b"old@node");
+    let legacy_frame = frame(&body);
+
+    let events = hs.feed_bytes(&legacy_frame);
+
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            HandshakeEvent::UnsupportedVersion {
+                peer_supports: Some(5)
+            }
+        )),
+        "legacy 'n' must emit UnsupportedVersion"
+    );
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            HandshakeEvent::Closed {
+                reason: CloseReason::ProtocolError(_)
+            }
+        )),
+        "legacy 'n' must also emit terminal Closed(ProtocolError); got {events:?}"
+    );
+    assert!(matches!(hs.state(), HandshakeState::Failed(_)));
+}
+
 // ---------------------------------------------------------------------------
 // Partial-frame buffering
 // ---------------------------------------------------------------------------

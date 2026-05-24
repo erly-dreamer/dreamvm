@@ -1160,9 +1160,23 @@ impl Handshake {
                 tag: TAG_LEGACY_SEND_NAME,
                 expected: &[TAG_SEND_NAME],
             });
-            return vec![HandshakeEvent::UnsupportedVersion {
-                peer_supports: peer_version,
-            }];
+            // Emit the diagnostic event first (carries peer version info), then
+            // the terminal Closed so adapters relying on Closed for tear-down
+            // receive their signal. All other rejection paths use fail_closed
+            // which always emits Closed; this path was the lone exception.
+            // DistError is not Clone, so we construct two identical copies
+            // (tag: u8 and expected: &'static [u8] are both Copy).
+            return vec![
+                HandshakeEvent::UnsupportedVersion {
+                    peer_supports: peer_version,
+                },
+                HandshakeEvent::Closed {
+                    reason: CloseReason::ProtocolError(Box::new(DistError::BadHandshakeMessage {
+                        tag: TAG_LEGACY_SEND_NAME,
+                        expected: &[TAG_SEND_NAME],
+                    })),
+                },
+            ];
         }
 
         if tag != TAG_SEND_NAME {
