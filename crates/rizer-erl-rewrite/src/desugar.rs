@@ -123,9 +123,11 @@ fn desugar_bool_op(
         value: "false".parse().expect("static atom"),
         anno: a.clone(),
     };
+    // The aux variable node itself is not generated; only the clause anno
+    // carries generated=true (per sys_coverage.erl:207).
     let var_expr = || Expr::Var {
         name: var.clone(),
-        anno: a.clone().with_generated(true),
+        anno: a.clone(),
     };
 
     // True-arm and false-arm bodies depend on the operator.
@@ -156,40 +158,45 @@ fn desugar_bool_op(
 
     if error_on_non_boolean {
         // Clause 3: X -> erlang:error({badarg, X})
-        // The annotation carries generated=true per sys_coverage.erl:207.
-        let gen_anno = a.clone().with_generated(true);
+        //
+        // Per sys_coverage.erl:207, `generated=true` is set only on the
+        // clause annotation itself, not on the body sub-expressions.  The
+        // sub-nodes use the original anno `a` (without generated=true) so
+        // that diagnostic tools see the source position but do not treat the
+        // individual sub-expressions as compiler-synthesised.
+        let clause_anno = a.clone().with_generated(true);
 
         let badarg_tuple = Expr::Tuple {
             elements: vec![
                 Expr::Atom {
                     value: "badarg".parse().expect("static atom"),
-                    anno: gen_anno.clone(),
+                    anno: a.clone(),
                 },
                 var_expr(),
             ],
-            anno: gen_anno.clone(),
+            anno: a.clone(),
         };
         let erlang_error_call = Expr::Call {
             callee: Box::new(Expr::Remote {
                 module: Box::new(Expr::Atom {
                     value: "erlang".parse().expect("static atom"),
-                    anno: gen_anno.clone(),
+                    anno: a.clone(),
                 }),
                 function: Box::new(Expr::Atom {
                     value: "error".parse().expect("static atom"),
-                    anno: gen_anno.clone(),
+                    anno: a.clone(),
                 }),
-                anno: gen_anno.clone(),
+                anno: a.clone(),
             }),
             args: vec![badarg_tuple],
-            anno: gen_anno.clone(),
+            anno: a.clone(),
         };
 
         clauses.push(Clause {
             patterns: vec![var_expr()],
             guards: vec![],
             body: vec![erlang_error_call],
-            anno: gen_anno,
+            anno: clause_anno,
         });
     }
 

@@ -10,6 +10,35 @@ use rizer_erl_rewrite::{DesugarBooleanOps, Pass};
 use rizer_symbols::Atom;
 
 // ---------------------------------------------------------------------------
+// Helpers for anno introspection
+// ---------------------------------------------------------------------------
+
+fn expr_anno(e: &Expr) -> &Anno {
+    e.anno()
+}
+
+/// Recursively collect every Anno from all sub-expressions inside `exprs`.
+fn all_sub_expr_annos<'a>(exprs: &'a [Expr], out: &mut Vec<&'a Anno>) {
+    for e in exprs {
+        out.push(expr_anno(e));
+        match e {
+            Expr::Call { callee, args, .. } => {
+                all_sub_expr_annos(std::slice::from_ref(callee.as_ref()), out);
+                all_sub_expr_annos(args, out);
+            }
+            Expr::Remote {
+                module, function, ..
+            } => {
+                all_sub_expr_annos(std::slice::from_ref(module.as_ref()), out);
+                all_sub_expr_annos(std::slice::from_ref(function.as_ref()), out);
+            }
+            Expr::Tuple { elements, .. } => all_sub_expr_annos(elements, out),
+            _ => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
@@ -274,6 +303,55 @@ fn guards_are_not_desugared() {
             );
         }
         _ => panic!("expected Function"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// F-0008: generated=true only on clause anno, not sub-expression nodes
+// ---------------------------------------------------------------------------
+
+/// OTP's sys_coverage.erl:207 applies `erl_anno:set_generated(true, Anno)`
+/// only to the CLAUSE annotation of the badarg arm, not to the body
+/// sub-expressions inside it.
+///
+/// Pre-fix: `gen_anno` (with generated=true) is used for every node inside
+/// the badarg clause body (the badarg atom, the Var, the Tuple, the erlang
+/// atom, the error atom, the Remote, the Call, the Clause itself).
+/// Post-fix: only the Clause's own anno carries generated=true; all
+/// sub-expressions inside the clause body use a non-generated anno.
+#[test]
+fn badarg_clause_anno_generated_but_sub_exprs_not() {
+    let module = simple_module(vec![binop(BinOpKind::AndAlso, atom("true"), atom("false"))]);
+    let result = DesugarBooleanOps::default().run(module).unwrap();
+    let body = first_body(&result);
+
+    let case_clauses = match &body[0] {
+        Expr::Case { clauses, .. } => clauses,
+        other => panic!("expected Case, got {other:?}"),
+    };
+
+    // The badarg clause is the third (index 2).
+    assert_eq!(case_clauses.len(), 3);
+    let badarg_clause = &case_clauses[2];
+
+    // The clause-level anno must be generated=true.
+    assert!(
+        badarg_clause.anno.generated,
+        "badarg clause anno must have generated=true (sys_coverage.erl:207)"
+    );
+
+    // Every sub-expression node inside the clause body must NOT be generated.
+    let mut sub_annos: Vec<&Anno> = Vec::new();
+    all_sub_expr_annos(&badarg_clause.body, &mut sub_annos);
+    // Also check the pattern (the Var node).
+    all_sub_expr_annos(&badarg_clause.patterns, &mut sub_annos);
+
+    for a in &sub_annos {
+        assert!(
+            !a.generated,
+            "sub-expression nodes in the badarg clause body must have generated=false; \
+             only the clause anno itself gets generated=true"
+        );
     }
 }
 
