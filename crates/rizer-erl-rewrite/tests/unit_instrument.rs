@@ -518,12 +518,100 @@ fn counter_add_embeds_persistent_term_get_not_free_cref_var() {
     }
 }
 
-/// `EveryLine` does not affect a module when combined with no other sites;
-/// existing `EveryClauseBody` and `EveryBranch` tests still pass (see other
-/// tests above).  This test verifies the two modes can coexist on the same
-/// `Instrument` without panicking and without double-instrumenting the outer
-/// clause head (EveryLine runs first and owns the function body; EveryBranch
-/// is only reached when EveryLine is NOT active).
+// ---------------------------------------------------------------------------
+// F-0003: EveryLine and EveryBranch compose instead of short-circuit
+// ---------------------------------------------------------------------------
+
+/// When both `EveryLine` and `EveryBranch` are active, instrumentation must
+/// compose: the outer body gets per-line bumps AND each case arm body gets
+/// an EveryBranch per-arm bump IN ADDITION to the EveryLine bump already
+/// inserted by the line-dedup recursion into the arm body.
+///
+/// Pre-fix: the early `return` in the EveryLine branch skips EveryBranch
+/// entirely, so each case arm body has exactly ONE bump (the EveryLine line
+/// bump).  Post-fix: both passes compose, so each arm body has at least TWO
+/// bumps (EveryBranch arm-bump + EveryLine line-bump).
+#[test]
+fn every_line_and_every_branch_compose() {
+    // f() ->
+    //   case x of      % line 2
+    //     a -> ok1;    % line 3
+    //     _ -> ok2     % line 4
+    //   end.
+    let case_expr = Expr::Case {
+        subject: Box::new(Expr::Atom {
+            value: "x".parse::<Atom>().unwrap(),
+            anno: Anno::new(2),
+        }),
+        clauses: vec![
+            Clause {
+                patterns: vec![Expr::Atom {
+                    value: "a".parse::<Atom>().unwrap(),
+                    anno: Anno::new(3),
+                }],
+                guards: vec![],
+                body: vec![Expr::Atom {
+                    value: "ok1".parse::<Atom>().unwrap(),
+                    anno: Anno::new(3),
+                }],
+                anno: Anno::new(3),
+            },
+            Clause {
+                patterns: vec![Expr::Atom {
+                    value: "_".parse::<Atom>().unwrap(),
+                    anno: Anno::new(4),
+                }],
+                guards: vec![],
+                body: vec![Expr::Atom {
+                    value: "ok2".parse::<Atom>().unwrap(),
+                    anno: Anno::new(4),
+                }],
+                anno: Anno::new(4),
+            },
+        ],
+        anno: Anno::new(2),
+    };
+    let module = single_body_module(2, vec![case_expr]);
+
+    let pass = Instrument {
+        bump_call: counter_bump_call(),
+        sites: vec![InstrumentSite::EveryLine, InstrumentSite::EveryBranch],
+    };
+    let result = pass.run(module).unwrap();
+    let body = match &result.forms[0] {
+        Form::Function { clauses, .. } => &clauses[0].body,
+        _ => panic!("expected Function"),
+    };
+
+    // EveryLine: the outer body should have at least one bump before the case.
+    assert!(
+        body.iter().any(|e| is_remote_call(e, "counters", "add")),
+        "EveryLine: outer body must contain a bump"
+    );
+
+    // EveryBranch + EveryLine composition: each case arm body must contain
+    // at least TWO bump calls (one EveryBranch arm bump + one EveryLine line
+    // bump).  Pre-fix, only one bump per arm (EveryBranch is skipped).
+    let case_clauses = match body.iter().find(|e| matches!(e, Expr::Case { .. })) {
+        Some(Expr::Case { clauses, .. }) => clauses,
+        _ => panic!("expected a Case expression in the body"),
+    };
+    for (i, arm) in case_clauses.iter().enumerate() {
+        let bump_count = arm
+            .body
+            .iter()
+            .filter(|e| is_remote_call(e, "counters", "add"))
+            .count();
+        assert!(
+            bump_count >= 2,
+            "case arm {i} must have at least 2 bumps (EveryBranch + EveryLine), got {bump_count}"
+        );
+    }
+}
+
+/// `EveryClauseBody` still works correctly when used alone (no EveryLine /
+/// EveryBranch interaction needed here -- this is a regression guard for the
+/// basic single-site path).
 #[test]
 fn every_line_existing_sites_unaffected() {
     let pass = Instrument {

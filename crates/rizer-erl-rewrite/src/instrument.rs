@@ -186,10 +186,15 @@ impl Pass for Instrument {
                         .into_iter()
                         .enumerate()
                         .map(|(clause_idx, clause)| {
-                            if self.is_every_line() {
-                                // EveryLine: per-line dedup over the clause
-                                // body; recurse into nested constructs.
-                                let body = instrument_body_every_line(
+                            // EveryLine: per-line dedup over the clause body;
+                            // recurse into nested body-bearing constructs.
+                            // This runs independently of EveryBranch and the
+                            // clause-head bump -- all three compose.
+                            // OTP's sys_coverage.erl munge_body / munge_clauses
+                            // family applies both line and branch coverage
+                            // simultaneously without short-circuiting.
+                            let body = if self.is_every_line() {
+                                instrument_body_every_line(
                                     clause.body,
                                     &self.bump_call,
                                     &module_atom,
@@ -198,20 +203,35 @@ impl Pass for Instrument {
                                     clause_idx as u32,
                                     &mut site_counter,
                                     &mut HashSet::new(),
-                                )?;
-                                return Ok(Clause {
-                                    patterns: clause.patterns,
-                                    guards: clause.guards,
+                                )?
+                            } else {
+                                clause.body
+                            };
+
+                            // EveryBranch instruments the arms of every branch
+                            // node found anywhere in the clause body, via the
+                            // canonical exhaustive walker (nested branches
+                            // included). The function-clause head itself is not
+                            // a branch node here -- that is the head bump below.
+                            // Runs after EveryLine so both passes compose.
+                            let body = if self.is_every_branch() {
+                                instrument_branch_arms_in_body(
                                     body,
-                                    anno: clause.anno,
-                                });
-                            }
+                                    &self.bump_call,
+                                    &module_atom,
+                                    &name,
+                                    arity,
+                                    &mut site_counter,
+                                )?
+                            } else {
+                                body
+                            };
 
                             // Function-clause-head bump (EveryClauseBody /
                             // Functions / SpecificClauses). Emitted -- and its
-                            // site index assigned -- before the body is walked,
-                            // so the head site precedes the branch sites nested
-                            // inside this clause in emission order.
+                            // site index assigned -- after line/branch body
+                            // instrumentation, prepended to the fully-walked
+                            // body so it is first at runtime.
                             let head_bump = if self.should_instrument_clause(
                                 &func_ref,
                                 clause_idx as u32,
@@ -235,31 +255,13 @@ impl Pass for Instrument {
                                 None
                             };
 
-                            // EveryBranch instruments the arms of every branch
-                            // node found anywhere in the clause body, via the
-                            // canonical exhaustive walker (nested branches
-                            // included). The function-clause head itself is not
-                            // a branch node here -- that is the head bump above.
-                            let walked = if self.is_every_branch() {
-                                instrument_branch_arms_in_body(
-                                    clause.body,
-                                    &self.bump_call,
-                                    &module_atom,
-                                    &name,
-                                    arity,
-                                    &mut site_counter,
-                                )?
-                            } else {
-                                clause.body
-                            };
-
                             let body = match head_bump {
                                 Some(bump) => {
                                     let mut prefixed = vec![bump];
-                                    prefixed.extend(walked);
+                                    prefixed.extend(body);
                                     prefixed
                                 }
-                                None => walked,
+                                None => body,
                             };
 
                             Ok(Clause {
