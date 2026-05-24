@@ -135,7 +135,9 @@ fn drop_does_not_send_any_envelope() {
 /// A decode error leaves the connection usable.
 #[test]
 fn decode_error_connection_remains_usable() {
-    // First reply: a tuple -- triggers UnexpectedReply for nodename.
+    // First reply: a badrpc envelope -- triggers BadRpc for nodename.
+    // The test purpose is to confirm the connection stays usable; BadRpc
+    // counts as a decode-path error for that purpose.
     let bad = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
     // Second reply: valid nodename atom.
     let good = atom_term("peer@host");
@@ -143,8 +145,8 @@ fn decode_error_connection_remains_usable() {
 
     let first = live.nodename();
     assert!(
-        matches!(first, Err(NetKernelLiveError::UnexpectedReply { .. })),
-        "first call should fail with UnexpectedReply, got {first:?}"
+        matches!(first, Err(NetKernelLiveError::BadRpc { .. })),
+        "first call should fail with BadRpc, got {first:?}"
     );
 
     let second = live.nodename();

@@ -32,10 +32,11 @@ layer 4); this crate owns the connection-driving wrapper:
   `get_net_ticktime`), each of which encodes its arguments via the
   sans-io sibling's encoder, drives the RPC round trip, and decodes the
   reply via the sibling's decoder.
-- `NetKernelLiveError` -- the live error type, with eight variants
+- `NetKernelLiveError` -- the live error type, with nine variants
   covering both codec-side failures (re-surfaced via
   `From<NetKernelError>`) and live-only failures (`Connect`, `Adapter`,
-  `RpcTimeout`, `NodeDown`, `ZeroCreation`).
+  `RpcTimeout`, `NodeDown`, `ZeroCreation`). Includes `BadRpc` lifted
+  from the codec so remote crash envelopes are visible at the top level.
 
 Per ADR 0017, the sans-io codec is `rizer-net-kernel`. Tool builders
 that want only the encoders / decoders without the I/O stack compose
@@ -93,7 +94,8 @@ What this crate adds on top of the codec:
 - The three live methods that drive each BIF round trip through an
   `Adapter`.
 - The four live-only `NetKernelLiveError` variants (`Connect`,
-  `Adapter`, `RpcTimeout`, `NodeDown`).
+  `Adapter`, `RpcTimeout`, `NodeDown`) plus `BadRpc` lifted from the
+  codec for top-level visibility.
 - `From<NetKernelError>` so codec errors flatten naturally into the
   live error during `?` propagation.
 

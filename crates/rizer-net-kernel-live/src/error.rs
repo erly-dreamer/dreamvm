@@ -31,6 +31,19 @@ pub enum NetKernelLiveError {
     #[error("control-plane adapter failed: {0}")]
     Adapter(#[source] Box<dyn StdError + Send + Sync>),
 
+    /// The remote node wrapped the reply in a `{badrpc, Reason}` envelope.
+    ///
+    /// Lifted from `rizer_net_kernel::NetKernelError::BadRpc`; see that type
+    /// for the full OTP source reference.
+    #[error("remote RPC error in {call}: {{badrpc, {reason:?}}}")]
+    BadRpc {
+        /// The remote call that returned the badrpc envelope.
+        call: &'static str,
+        /// The reason term from `{badrpc, Reason}`. Boxed so this variant
+        /// stays the same size as the others.
+        reason: Box<Term>,
+    },
+
     /// RPC reply was an unexpected shape.
     #[error("unexpected reply to {call}: {term:?}")]
     UnexpectedReply {
@@ -102,6 +115,7 @@ impl rizer_rpc_live::LiveError for NetKernelLiveError {
 impl From<NetKernelError> for NetKernelLiveError {
     fn from(e: NetKernelError) -> Self {
         match e {
+            NetKernelError::BadRpc { call, reason } => Self::BadRpc { call, reason },
             NetKernelError::UnexpectedReply { call, term } => Self::UnexpectedReply { call, term },
             NetKernelError::MissingStateKey { call, key } => Self::MissingStateKey { call, key },
             NetKernelError::DecodeState { call, field, got } => {
@@ -151,6 +165,39 @@ mod tests {
 
         let err = NetKernelLiveError::Adapter(Box::new(MockErr));
         assert!(err.to_string().contains("mock adapter failure"));
+    }
+
+    #[test]
+    fn from_net_kernel_error_lifts_bad_rpc() {
+        let reason = Box::new(atom_term("nodedown"));
+        let codec_err = NetKernelError::BadRpc {
+            call: "net_kernel:nodename",
+            reason: reason.clone(),
+        };
+        let live_err: NetKernelLiveError = codec_err.into();
+        assert!(
+            matches!(
+                live_err,
+                NetKernelLiveError::BadRpc {
+                    call: "net_kernel:nodename",
+                    ..
+                }
+            ),
+            "expected BadRpc, got {live_err:?}"
+        );
+    }
+
+    #[test]
+    fn from_net_kernel_error_non_badrpc_goes_to_unexpected_reply() {
+        let codec_err = NetKernelError::UnexpectedReply {
+            call: "net_kernel:get_state",
+            term: Box::new(atom_term("weird")),
+        };
+        let live_err: NetKernelLiveError = codec_err.into();
+        assert!(
+            matches!(live_err, NetKernelLiveError::UnexpectedReply { .. }),
+            "expected UnexpectedReply, got {live_err:?}"
+        );
     }
 
     #[test]
