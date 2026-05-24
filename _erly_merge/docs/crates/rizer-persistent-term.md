@@ -243,6 +243,12 @@ expectations.
 - **Real-OTP integration** (in `rizer-persistent-term-live::tests::realotp`):
   end-to-end against an `OtpFixture` ephemeral node. Per ADR 0016, no
   separate codec oracle.
+- **Round-trip property tests** (`tests/proptest_round_trip.rs`): 4 proptest
+  cases covering `get_all`, `get` (present path), `get_default`, and `info`.
+  The `info` case exercises `SmallInteger`/`Integer`/`BigInt` encoding of
+  `count` and `memory` via a local `u64_to_term` helper -- particularly
+  valuable for large `memory` values above i32::MAX that hit the BigInt
+  little-endian accumulation path.
 
 ## Runtime stance
 
