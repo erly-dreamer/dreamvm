@@ -54,3 +54,9 @@ lint:
 # Run the full test suite through nextest (noise-reduced).
 nextest:
     cargo nextest run --workspace
+
+# Mechanical scope-doc coherence check: variant counts, named-type existence,
+# test counts, dead deps. Not part of preflight by default -- run standalone
+# to surface drift; tune false-positive rate before promoting.
+check-scope-docs:
+    cargo xtask check-scope-docs

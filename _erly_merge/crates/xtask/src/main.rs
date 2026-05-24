@@ -13,6 +13,16 @@
 //!                              "Must build before ready" items. Part of `preflight`.
 //!   check-deferrals            Verify that every entry under "### Deferred (with
 //!                              engineering reason)" in each scope doc carries a
+//!   check-scope-docs           Mechanically verify scope-doc-vs-code coherence:
+//!                              (1) variant-count claims ("N variants") against enum
+//!                              body counts; (2) named-type existence for Rust paths
+//!                              in backticks (CamelCase::CamelCase); (3) test-count
+//!                              claims ("N tests" near a tests/*.rs reference);
+//!                              (4) dead workspace-crate deps (path = "../rizer-X"
+//!                              with no rizer_X usage in src/). Not part of preflight
+//!                              by default -- run standalone or add to preflight when
+//!                              false-positive rate is acceptably low.
+//!
 //!                              recognisable engineering-reason marker (`*Engineering
 //!                              reason:*` or `Engineering reason:`), and does not
 //!                              rely solely on anti-pattern non-reasons
@@ -423,6 +433,7 @@ fn main() {
         Some("check-layers") => exit_on_err(cmd_check_layers()),
         Some("check-roadmap-status") => exit_on_err(cmd_check_roadmap_status()),
         Some("check-deferrals") => exit_on_err(cmd_check_deferrals()),
+        Some("check-scope-docs") => exit_on_err(cmd_check_scope_docs()),
         Some("check-fixtures-compile") => exit_on_err(cmd_check_fixtures_compile()),
         Some("gen-atom-oracle") => exit_on_err(oracle::gen_atom_oracle()),
         Some("gen-elixir-module-oracle") => exit_on_err(oracle::gen_elixir_module_oracle()),
@@ -512,7 +523,7 @@ fn usage() {
     eprintln!("usage: cargo xtask <subcommand>");
     eprintln!(
         "available: preflight, check-layers, check-roadmap-status, check-deferrals, \
-         check-fixtures-compile, \
+         check-scope-docs, check-fixtures-compile, \
          sync-fixture-cache, \
          gen-atom-oracle, gen-elixir-module-oracle, gen-elixir-dbgi-oracle, \
          gen-etf-oracle, gen-beam-format-oracle, gen-beam-disasm-oracle, gen-cookie-oracle, \
@@ -939,6 +950,870 @@ fn cmd_check_fixtures_compile() -> Result<(), String> {
         skipped_erl + skipped_ex + skipped_gleam
     );
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// check-scope-docs
+// ---------------------------------------------------------------------------
+
+/// Mechanically verify scope-doc-vs-code coherence across `docs/crates/rizer-*.md`.
+///
+/// Four checks:
+///
+/// 1. **Variant-count claims.** Lines containing "N variants" (word or digit)
+///    next to a `TypeName` are parsed; the type is grepped in the crate's
+///    `src/` as a `pub enum TypeName`; if found, its variant count is
+///    compared against the doc claim.
+///
+/// 2. **Named-type existence.** Backticked Rust paths of the form
+///    `CamelCase::CamelCase` that name a symbol inside this crate are
+///    grepped in `src/`. Missing symbols are flagged as "scope doc references
+///    symbol not in code."
+///
+/// 3. **Test-count claims.** Lines containing both a `tests/foo.rs` reference
+///    and a `(N tests)` parenthetical are parsed; the actual `#[test]`
+///    count in the referenced file is compared.
+///
+/// 4. **Dead workspace deps.** Every `path = "../rizer-X"` dep in `Cargo.toml`
+///    is checked for at least one `rizer_X` usage in the crate's `src/`.
+///    Dev-dependencies are excluded from this check (they are only compiled
+///    when tests run and may be unused in a test suite that delegates to a
+///    child crate).
+///
+/// False-positive mitigations:
+/// - Variant counts are only checked when the type name can be identified
+///   on the same line as the count claim (not vague "several variants").
+/// - Named-type check skips: Erlang function patterns (`module:fn/N`),
+///   known cross-crate types (`Term::Atom`, `Term::Tuple`, etc.),
+///   and identifiers whose leading segment matches a known external crate
+///   (Result, Option, Box, etc.).
+/// - Test-count check only fires when both a test-file path and a digit
+///   count appear on the same line in a recognisable `(N tests)` form.
+fn cmd_check_scope_docs() -> Result<(), String> {
+    let metadata = MetadataCommand::new()
+        .exec()
+        .map_err(|e| format!("cargo metadata failed: {e}"))?;
+    let root = Path::new(metadata.workspace_root.as_str());
+    let scope_docs_dir = root.join("docs/crates");
+    let crates_dir = root.join("crates");
+
+    let mut findings: Vec<String> = Vec::new();
+    let mut docs_checked = 0usize;
+
+    // Collect scope docs, sorted for deterministic output.
+    let mut entries: Vec<_> = std::fs::read_dir(&scope_docs_dir)
+        .map_err(|e| format!("cannot read {}: {e}", scope_docs_dir.display()))?
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.path()
+                .extension()
+                .and_then(|x| x.to_str())
+                .map(|x| x == "md")
+                .unwrap_or(false)
+        })
+        .filter(|e| {
+            e.path()
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.starts_with("rizer-"))
+                .unwrap_or(false)
+        })
+        .collect();
+    entries.sort_by_key(|e| e.path());
+
+    for entry in &entries {
+        let doc_path = entry.path();
+        let file_name = doc_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+        let crate_name = file_name.trim_end_matches(".md").to_string();
+        let src_dir = crates_dir.join(&crate_name).join("src");
+        let cargo_toml = crates_dir.join(&crate_name).join("Cargo.toml");
+
+        // Skip scope docs for crates that don't have a src/ yet (anticipated).
+        if !src_dir.is_dir() {
+            continue;
+        }
+
+        let content = std::fs::read_to_string(&doc_path)
+            .map_err(|e| format!("cannot read {}: {e}", doc_path.display()))?;
+        docs_checked += 1;
+
+        // -- Check 1: variant-count claims --
+        check_variant_counts(&doc_path, &crate_name, &content, &src_dir, &mut findings);
+
+        // -- Check 2: named-type existence --
+        check_named_types(&doc_path, &crate_name, &content, &src_dir, &mut findings);
+
+        // -- Check 3: test-count claims --
+        check_test_counts(&doc_path, &crate_name, &content, &src_dir, &mut findings);
+
+        // -- Check 4: dead workspace deps --
+        if cargo_toml.is_file() {
+            check_dead_deps(&cargo_toml, &src_dir, &mut findings);
+        }
+    }
+
+    if findings.is_empty() {
+        eprintln!("check-scope-docs: ok ({docs_checked} scope docs checked)");
+        Ok(())
+    } else {
+        for f in &findings {
+            eprintln!("{f}");
+        }
+        Err(format!(
+            "{} scope-doc coherence finding(s) -- update scope docs or code to match",
+            findings.len()
+        ))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Check 1: variant-count claims
+// ---------------------------------------------------------------------------
+
+/// Numeric words mapped to their integer values for variant-count parsing.
+fn word_to_num(word: &str) -> Option<usize> {
+    match word.to_ascii_lowercase().as_str() {
+        "one" | "1" => Some(1),
+        "two" | "2" => Some(2),
+        "three" | "3" => Some(3),
+        "four" | "4" => Some(4),
+        "five" | "5" => Some(5),
+        "six" | "6" => Some(6),
+        "seven" | "7" => Some(7),
+        "eight" | "8" => Some(8),
+        "nine" | "9" => Some(9),
+        "ten" | "10" => Some(10),
+        "eleven" | "11" => Some(11),
+        "twelve" | "12" => Some(12),
+        "thirteen" | "13" => Some(13),
+        "fourteen" | "14" => Some(14),
+        "fifteen" | "15" => Some(15),
+        "sixteen" | "16" => Some(16),
+        "seventeen" | "17" => Some(17),
+        "eighteen" | "18" => Some(18),
+        "nineteen" | "19" => Some(19),
+        "twenty" | "20" => Some(20),
+        // For larger numbers, only match digit strings up to 99.
+        s if s.parse::<usize>().is_ok() => s.parse().ok(),
+        _ => None,
+    }
+}
+
+/// True if `s` is a capitalised-identifier-style word (no spaces, starts with
+/// uppercase letter).
+fn looks_like_type_name(s: &str) -> bool {
+    let first = s.chars().next();
+    first.map(|c| c.is_uppercase()).unwrap_or(false) && s.chars().all(|c| c.is_alphanumeric())
+}
+
+/// Count variants of `pub enum TypeName` in Rust source files under `src_dir`.
+///
+/// Returns `None` if the enum is not found (may live in a dep or is in a
+/// different crate). Returns `Some(count)` with the number of variants found.
+///
+/// Strategy: scan every `.rs` file for `pub enum <TypeName>` (without generic
+/// params), then count lines that look like variant declarations until the
+/// closing `}` at top indentation level.
+fn count_enum_variants(src_dir: &Path, type_name: &str) -> Option<usize> {
+    let rs_files = collect_rs_files(src_dir);
+    for path in &rs_files {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        if let Some(count) = count_variants_in_text(&text, type_name) {
+            return Some(count);
+        }
+    }
+    None
+}
+
+/// Count enum variants for `type_name` in `text`, or `None` if not found.
+///
+/// Strategy: find `pub enum TypeName`, then scan lines at exactly the
+/// variant indentation level (enum body indent + 4 spaces or 1 tab step)
+/// that start with an uppercase letter and are not doc comments or
+/// attributes. We use a proper brace-depth tracker but check the variant
+/// condition using the depth BEFORE processing braces on the current line.
+fn count_variants_in_text(text: &str, type_name: &str) -> Option<usize> {
+    // Look for `pub enum TypeName` (with optional generics / where clause on
+    // subsequent lines, but we don't bother tracking those -- we just look
+    // for the `{` opening and count from there).
+    let lines: Vec<&str> = text.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let trimmed = lines[i].trim_start();
+        // Match `pub enum TypeName` with an optional `<` for generics or `{`.
+        // We accept `pub enum Foo`, `pub enum Foo<`, `pub enum Foo {`.
+        let is_target = trimmed.starts_with("pub enum ") && {
+            let rest = trimmed.strip_prefix("pub enum ").unwrap_or("");
+            rest.starts_with(type_name)
+                && rest[type_name.len()..]
+                    .chars()
+                    .next()
+                    .map(|c| !c.is_alphanumeric() && c != '_')
+                    .unwrap_or(true)
+        };
+        if is_target {
+            // Found the enum. Count variants.
+            //
+            // A variant is a line whose ENTRY brace depth is 1 (i.e., we are
+            // directly inside the enum body, not inside a variant's fields),
+            // that starts with an uppercase letter, and is not a doc comment
+            // or attribute.
+            //
+            // We track depth using the depth BEFORE processing the current
+            // line's braces so that `VariantName {` is caught at depth 1
+            // (the `{` opens depth 2 but we see the variant before it does).
+            let mut depth = 0i32;
+            let mut count = 0usize;
+            let mut in_body = false;
+            let mut j = i;
+            while j < lines.len() {
+                let line = lines[j];
+                let trimmed_j = line.trim_start();
+                let indent = line.len() - line.trim_start().len();
+
+                // Capture entry depth for variant check.
+                let entry_depth = depth;
+
+                // Process all braces on this line to update depth.
+                for ch in trimmed_j.chars() {
+                    match ch {
+                        '{' => {
+                            depth += 1;
+                            in_body = true;
+                        }
+                        '}' => {
+                            depth -= 1;
+                        }
+                        _ => {}
+                    }
+                }
+
+                // A variant line is one where entry_depth == 1 and the line
+                // has some indentation (i.e., is inside the enum body) and
+                // starts with an uppercase letter, and is not a comment or attr.
+                if in_body && entry_depth == 1 && indent > 0 {
+                    let first_char = trimmed_j.chars().next().unwrap_or(' ');
+                    let is_doc = trimmed_j.starts_with("///") || trimmed_j.starts_with("//");
+                    let is_attr = trimmed_j.starts_with('#');
+                    let is_empty = trimmed_j.is_empty();
+                    if first_char.is_uppercase() && !is_doc && !is_attr && !is_empty {
+                        count += 1;
+                    }
+                }
+
+                if in_body && depth == 0 {
+                    // Exited the enum body.
+                    break;
+                }
+                j += 1;
+            }
+            return Some(count);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Collect all `.rs` files under `dir`, recursively.
+fn collect_rs_files(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    collect_rs_files_rec(dir, &mut out);
+    out.sort();
+    out
+}
+
+fn collect_rs_files_rec(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_rs_files_rec(&path, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            out.push(path);
+        }
+    }
+}
+
+/// Scan `content` for lines claiming "N variants" near a type name.
+/// For each match, try to find and count the enum in the crate's `src/`.
+fn check_variant_counts(
+    doc_path: &Path,
+    _crate_name: &str,
+    content: &str,
+    src_dir: &Path,
+    findings: &mut Vec<String>,
+) {
+    // Pattern examples we want to catch:
+    //   "SupervisorLiveError -- the live error type, with eight variants"
+    //   "- `BootScriptError` with all six variants reachable"
+    //   "closed `Item` enum (41 variants mirroring `pi_args[]`)"
+    //   "`StatisticsKey` -- 19 variants covering"
+    //   "CoreErlangError with FOUR variants"
+    //
+    // We look for lines that contain both:
+    //   (a) a count: a numeric word or digit sequence adjacent to "variant(s)"
+    //   (b) a type name: a backtick-quoted identifier OR a bare CamelCase word
+    //       on the same line, nearby the count.
+    //
+    // We deliberately skip lines where the "variants" word clearly refers to
+    // an Erlang term shape (e.g. "Term variants") or to a generic concept
+    // like "v0.1 variant" (singular with no count).
+
+    for (line_no, line) in content.lines().enumerate() {
+        let line_no = line_no + 1;
+
+        // Must contain "variant" (or "variants").
+        let lower = line.to_ascii_lowercase();
+        if !lower.contains("variant") {
+            continue;
+        }
+
+        // Skip lines that are about Erlang term shapes or code-side
+        // one-off mentions that aren't about enum sizes.
+        // "v0.1 variant" / "v0.2 variant" -- these mean "the v0.1 version/item".
+        if lower.contains("v0.") && lower.contains("variant") && !lower.contains("variants") {
+            continue;
+        }
+        // "Term variant" -- refers to term grammar, not Rust enums.
+        if lower.contains("term variant") {
+            continue;
+        }
+        // "wire variant" -- refers to wire-protocol shape.
+        if lower.contains("wire variant") {
+            continue;
+        }
+        // "BranchLabel::Clause is the only v0.1 variant" -- singular, no count.
+        // Already handled by the v0. guard above; belt-and-suspenders.
+        if lower.contains("only") && lower.contains("variant") && !lower.contains("variants") {
+            continue;
+        }
+        // "X extends the EPMD adapter's three-variant enum" -- the count refers
+        // to the extended type, not the type named on this line. Skip lines where
+        // the variant count is in a subordinate clause describing another type.
+        if lower.contains("extends") && lower.contains("variant") {
+            continue;
+        }
+        // "re-surfaces N variants verbatim and adds M live-only variants" -- the
+        // "N variants" is about the sans-io sibling, not this crate's enum.
+        if lower.contains("re-surface") && lower.contains("variant") {
+            continue;
+        }
+
+        // Extract the count token adjacent to "variant" or "variants".
+        // We look for tokens immediately before "variant" on the same line.
+        let claimed_count = extract_variant_count(line);
+        let Some(claimed) = claimed_count else {
+            continue;
+        };
+
+        // Extract a type name from the same line. Prefer backtick-quoted names.
+        let type_name = extract_type_name_from_line(line);
+        let Some(type_name) = type_name else {
+            continue;
+        };
+
+        // Now try to count the enum in code.
+        let actual = count_enum_variants(src_dir, &type_name);
+        let Some(actual) = actual else {
+            // Type not found in this crate's src -- likely lives in a dep or is
+            // a doc-only type name. Skip rather than false-flag.
+            continue;
+        };
+
+        if actual != claimed {
+            findings.push(format!(
+                "{}:{}: variant count drift on {}: doc claims {}, code has {}",
+                doc_path.display(),
+                line_no,
+                type_name,
+                claimed,
+                actual,
+            ));
+        }
+    }
+}
+
+/// Extract the numeric count adjacent to "variant" or "variants" on the line.
+///
+/// Looks for patterns like:
+///   "eight variants", "41 variants", "all six variants", "FOUR variants"
+///   "the 14 variants"
+fn extract_variant_count(line: &str) -> Option<usize> {
+    let lower = line.to_ascii_lowercase();
+    // Find the position of "variant" in the lowercased line.
+    let variant_pos = lower.find("variant")?;
+    // Look at tokens preceding "variant" in the original line (split on whitespace
+    // and punctuation).
+    let before = &line[..variant_pos];
+    // Split the prefix on whitespace, take the last few tokens.
+    let tokens: Vec<&str> = before.split_whitespace().collect();
+    // Walk backwards through tokens looking for a number word or digit.
+    // Skip small filler words like "all", "the", "with", "both".
+    let fillers: &[&str] = &["all", "the", "with", "both", "and", "of", "covering", "for"];
+    for token in tokens.iter().rev() {
+        let t_lower = token.to_ascii_lowercase();
+        // Strip trailing punctuation from the token.
+        let t_clean: String = t_lower.chars().filter(|c| c.is_alphanumeric()).collect();
+        if fillers.contains(&t_clean.as_str()) {
+            continue;
+        }
+        if let Some(n) = word_to_num(&t_clean) {
+            return Some(n);
+        }
+        // If this token is something else (a type name, a preposition), stop.
+        break;
+    }
+    None
+}
+
+/// Extract the type name (a `CamelCase` identifier) from the line.
+///
+/// Prefers backtick-quoted names (`FooError`). Falls back to looking for
+/// the first CamelCase word on the line. Returns `None` when no credible
+/// type name is found.
+fn extract_type_name_from_line(line: &str) -> Option<String> {
+    // Preferred: backtick-quoted identifier that looks like a type name.
+    // Collect all backtick-quoted tokens.
+    let mut btick_names: Vec<&str> = Vec::new();
+    let mut chars = line.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if c == '`' {
+            let start = i + 1;
+            let mut end = start;
+            for (j, cc) in line[start..].char_indices() {
+                if cc == '`' {
+                    end = start + j;
+                    break;
+                }
+            }
+            if end > start {
+                let token = &line[start..end];
+                // Strip Rust path prefix (take last segment for the type name).
+                // We want the simple identifier, not the full path.
+                let ident = token.split("::").next().unwrap_or(token);
+                // Only keep if it looks like a type name (starts uppercase, alphanumeric).
+                if looks_like_type_name(ident) {
+                    btick_names.push(ident);
+                }
+            }
+            // Advance past the closing backtick.
+            for _ in 0..(end.saturating_sub(start) + 1) {
+                chars.next();
+            }
+        }
+    }
+
+    // From the backtick-quoted names, prefer one that ends with "Error",
+    // "Error<", or other typical enum suffixes; otherwise take the first.
+    if !btick_names.is_empty() {
+        let preferred = btick_names
+            .iter()
+            .find(|n| {
+                n.ends_with("Error")
+                    || n.ends_with("Kind")
+                    || n.ends_with("State")
+                    || n.ends_with("Reason")
+                    || n.ends_with("Action")
+            })
+            .copied()
+            .unwrap_or(btick_names[0]);
+        return Some(preferred.to_string());
+    }
+
+    // Fallback: first CamelCase word on the line (no backticks found).
+    // We look for words that start with an uppercase letter and contain
+    // at least one lowercase letter (ruling out all-caps abbreviations).
+    for word in line.split_whitespace() {
+        // Strip punctuation from the word.
+        let clean: String = word.chars().filter(|c| c.is_alphanumeric()).collect();
+        if clean.len() >= 4
+            && looks_like_type_name(&clean)
+            && clean.chars().any(|c| c.is_lowercase())
+        {
+            return Some(clean);
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Check 2: named-type existence
+// ---------------------------------------------------------------------------
+
+/// Well-known leading segments that are external crates / stdlib types.
+/// A backticked path whose leading segment matches one of these is skipped.
+const EXTERNAL_LEADING_SEGMENTS: &[&str] = &[
+    // Rust std
+    "std",
+    "Result",
+    "Option",
+    "Box",
+    "Vec",
+    "String",
+    "HashMap",
+    "HashSet",
+    "Arc",
+    "Rc",
+    "Mutex",
+    "RwLock",
+    "BTreeMap",
+    "BTreeSet",
+    "PhantomData",
+    "Cow",
+    "From",
+    "Into",
+    "TryFrom",
+    "TryInto",
+    "Iterator",
+    "Error",
+    // External ecosystem crates
+    "thiserror",
+    "serde",
+    "tokio",
+    "bytes",
+    "tracing",
+    "anyhow",
+    // rizer-etf Term variants that appear everywhere in docs.
+    // These live in rizer-etf, not in each crate's src.
+    "Term",
+    // rizer-erldist types referenced from many scope docs.
+    "DistMessage",
+    "DistEvent",
+    "Adapter",
+    // Other commonly-imported types
+    "Pid",
+    "NodeName",
+    "Atom",
+    "MfaRef",
+    "Mfa",
+    "Duration",
+    "Instant",
+    "Path",
+    "PathBuf",
+    "OtpRelease",
+];
+
+/// Check whether `segment` is a known external/stdlib leading segment.
+fn is_external_segment(segment: &str) -> bool {
+    EXTERNAL_LEADING_SEGMENTS.contains(&segment)
+}
+
+/// True if `token` looks like an Erlang MFA reference (contains `:` or `/N`).
+fn is_erlang_ref(token: &str) -> bool {
+    // `erlang:process_info/2` or `module:function/arity`
+    token.contains(':') || (token.contains('/') && token.chars().last().unwrap_or('x').is_numeric())
+}
+
+/// Scan `content` for backticked Rust paths `Leading::Trailing` and check
+/// that the symbol exists in `src_dir`.
+fn check_named_types(
+    doc_path: &Path,
+    _crate_name: &str,
+    content: &str,
+    src_dir: &Path,
+    findings: &mut Vec<String>,
+) {
+    // Lazy cache: which symbols have we already searched for (to avoid
+    // grepping the same thing multiple times per doc)?
+    let mut checked: HashSet<String> = HashSet::new();
+
+    // Build the set of Rs files once.
+    let rs_files = collect_rs_files(src_dir);
+    if rs_files.is_empty() {
+        return;
+    }
+
+    for (line_no, line) in content.lines().enumerate() {
+        let line_no = line_no + 1;
+        // Extract all backticked tokens from the line.
+        let tokens = extract_backtick_tokens(line);
+        for token in tokens {
+            // Only check tokens that look like `Foo::Bar` paths (contain `::`).
+            if !token.contains("::") {
+                continue;
+            }
+            // Skip Erlang-style refs.
+            if is_erlang_ref(&token) {
+                continue;
+            }
+            // Split on `::` and check the leading segment.
+            let parts: Vec<&str> = token.splitn(2, "::").collect();
+            let leading = parts[0];
+            let trailing = parts.get(1).copied().unwrap_or("");
+
+            // Only flag paths where the leading segment starts uppercase
+            // (Rust type path) and trailing also starts uppercase
+            // (variant or associated type, not a method call like `Foo::new`).
+            if !leading
+                .chars()
+                .next()
+                .map(|c| c.is_uppercase())
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            if !trailing
+                .chars()
+                .next()
+                .map(|c| c.is_uppercase())
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            // Skip known external types.
+            if is_external_segment(leading) {
+                continue;
+            }
+
+            // The symbol to search for in src. We search for the trailing
+            // segment (variant/associated type name) as it appears in code.
+            // Strip any trailing punctuation from trailing.
+            let trailing_clean: String = trailing
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            if trailing_clean.is_empty() {
+                continue;
+            }
+
+            // The full path key for deduplication.
+            let key = format!("{leading}::{trailing_clean}");
+            if checked.contains(&key) {
+                continue;
+            }
+            checked.insert(key.clone());
+
+            // Search for the trailing segment in the src files.
+            // We look for the trailing name as an identifier (not inside a string).
+            // A simple grep for the bare name is enough -- if the variant
+            // exists in this crate's src it will appear as an identifier.
+            let found = rs_files.iter().any(|path| {
+                let Ok(text) = std::fs::read_to_string(path) else {
+                    return false;
+                };
+                // Check if trailing_clean appears as a word boundary match.
+                // Simple containment is sufficient given the CamelCase shape
+                // -- false matches are rare for multi-word names.
+                text.contains(&trailing_clean)
+            });
+
+            if !found {
+                findings.push(format!(
+                    "{}:{}: scope doc references `{}` which is not defined in {}",
+                    doc_path.display(),
+                    line_no,
+                    key,
+                    src_dir.display(),
+                ));
+            }
+        }
+    }
+}
+
+/// Extract all backtick-quoted tokens from `line`.
+fn extract_backtick_tokens(line: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut in_bt = false;
+    let mut start = 0usize;
+    for (i, c) in line.char_indices() {
+        match c {
+            '`' if !in_bt => {
+                in_bt = true;
+                start = i + 1;
+            }
+            '`' if in_bt => {
+                if i > start {
+                    tokens.push(line[start..i].to_string());
+                }
+                in_bt = false;
+            }
+            _ => {}
+        }
+    }
+    tokens
+}
+
+// ---------------------------------------------------------------------------
+// Check 3: test-count claims
+// ---------------------------------------------------------------------------
+
+/// Scan `content` for lines that mention both a test file (`tests/foo.rs`)
+/// and a parenthetical count (`(N tests)` or `(N test`). Compare the claimed
+/// count against `#[test]` occurrences in the referenced file.
+fn check_test_counts(
+    doc_path: &Path,
+    _crate_name: &str,
+    content: &str,
+    src_dir: &Path,
+    findings: &mut Vec<String>,
+) {
+    // src_dir is crates/rizer-X/src; the test file lives at crates/rizer-X/tests/.
+    let crate_dir = src_dir.parent().unwrap_or(src_dir);
+
+    for (line_no, line) in content.lines().enumerate() {
+        let line_no = line_no + 1;
+
+        // Must mention a test file path like `tests/foo.rs`.
+        if !line.contains("tests/") || !line.contains(".rs") {
+            continue;
+        }
+        // Must contain a parenthetical count like "(57 tests)" or "(57 test".
+        // Look for `(<digit>+ test`.
+        let Some(paren_pos) = line.find('(') else {
+            continue;
+        };
+        let after_paren = &line[paren_pos + 1..];
+        // Parse digit sequence immediately after '('.
+        let digit_str: String = after_paren.chars().take_while(|c| c.is_numeric()).collect();
+        if digit_str.is_empty() {
+            continue;
+        }
+        let after_digits = &after_paren[digit_str.len()..];
+        // Check that what follows the digits is " test".
+        if !after_digits.trim_start().starts_with("test") {
+            continue;
+        }
+        let Ok(claimed) = digit_str.parse::<usize>() else {
+            continue;
+        };
+
+        // Extract the test file path from the line (first `tests/...rs` segment).
+        let Some(test_path) = extract_test_path(line) else {
+            continue;
+        };
+
+        // Resolve the test file path relative to the crate root.
+        let test_file = crate_dir.join(&test_path);
+        if !test_file.is_file() {
+            // File doesn't exist; skip rather than flag (might be a future file).
+            continue;
+        }
+
+        let Ok(test_content) = std::fs::read_to_string(&test_file) else {
+            continue;
+        };
+        // Count #[test] occurrences.
+        let actual = test_content.matches("#[test]").count();
+
+        if actual != claimed {
+            findings.push(format!(
+                "{}:{}: test count drift in {}: doc claims {}, file has {}",
+                doc_path.display(),
+                line_no,
+                test_path,
+                claimed,
+                actual,
+            ));
+        }
+    }
+}
+
+/// Extract the first `tests/...rs` path from `line`.
+fn extract_test_path(line: &str) -> Option<String> {
+    // Find a backtick-quoted path like `tests/foo.rs` or a bare `tests/foo.rs`.
+    // We look for "tests/" in the line and collect until whitespace, backtick,
+    // or closing paren.
+    let idx = line.find("tests/")?;
+    let rest = &line[idx..];
+    let end = rest
+        .find(|c: char| c.is_whitespace() || c == '`' || c == ')' || c == ',' || c == '\'')
+        .unwrap_or(rest.len());
+    let candidate = &rest[..end];
+    if candidate.ends_with(".rs") {
+        Some(candidate.to_string())
+    } else {
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Check 4: dead workspace deps
+// ---------------------------------------------------------------------------
+
+/// Parse `Cargo.toml` for `path = "../rizer-X"` entries in `[dependencies]`
+/// (not `[dev-dependencies]`). For each, verify that `rizer_X` (hyphen
+/// converted to underscore) appears in at least one `.rs` file under `src/`.
+fn check_dead_deps(cargo_toml: &Path, src_dir: &Path, findings: &mut Vec<String>) {
+    let Ok(content) = std::fs::read_to_string(cargo_toml) else {
+        return;
+    };
+
+    // Collect path-dep names from the [dependencies] section only.
+    // We stop before [dev-dependencies] or [build-dependencies].
+    let dep_names = parse_path_deps_from_toml(&content);
+    if dep_names.is_empty() {
+        return;
+    }
+
+    // Concatenate all src/ Rust source for a single-pass scan.
+    let rs_files = collect_rs_files(src_dir);
+    let all_src: String = rs_files
+        .iter()
+        .filter_map(|p| std::fs::read_to_string(p).ok())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    for dep_name in &dep_names {
+        // Convert crate name (rizer-foo) to crate identifier (rizer_foo).
+        let use_name = dep_name.replace('-', "_");
+        // Look for `rizer_foo` or `use rizer_foo` or `extern crate rizer_foo`.
+        // A simple substring check is sufficient for the CamelCase-free use_name.
+        if !all_src.contains(&use_name) {
+            findings.push(format!(
+                "{}: dead dep `{dep_name}` (not used in src/)",
+                cargo_toml.display(),
+            ));
+        }
+    }
+}
+
+/// Parse `[dependencies]` path deps from Cargo.toml text.
+///
+/// Returns the crate names (e.g. `rizer-etf`) for entries of the form:
+///   `rizer-etf = { path = "../rizer-etf" }`
+///
+/// Stops at `[dev-dependencies]` or `[build-dependencies]`.
+fn parse_path_deps_from_toml(content: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut in_deps = false;
+
+    for line in content.lines() {
+        let trimmed = line.trim();
+        // Section headers.
+        if trimmed.starts_with('[') {
+            in_deps = trimmed == "[dependencies]";
+            continue;
+        }
+        if !in_deps {
+            continue;
+        }
+        // Skip comments and empty lines.
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        // Parse `rizer-X = { path = "../rizer-X" }` or
+        //        `rizer-X = { path = "../rizer-X", ... }`.
+        if !trimmed.contains("path") || !trimmed.contains("..") {
+            continue;
+        }
+        // Extract the crate name (left side of `=`).
+        if let Some((name, rest)) = trimmed.split_once('=') {
+            let name = name.trim();
+            // Only track rizer-* workspace crates.
+            if name.starts_with("rizer-") && rest.contains("path") {
+                names.push(name.to_string());
+            }
+        }
+    }
+    names
 }
 
 // ---------------------------------------------------------------------------
