@@ -94,6 +94,48 @@ fork a parallel type. Forks of identity types are a recurring
 pre-existing-condition class in cross-crate codebases; the
 project actively rejects the shape.
 
+## When you fix a pattern in one crate, sweep the workspace for siblings
+
+Bugs and design patterns propagate across rizer's sibling crates
+via copy-paste templating. When a buildout copies the shape of an
+existing crate as a starting point -- which is encouraged for
+consistency -- it copies the working patterns AND the bugs. A fix
+applied to one crate without a sibling sweep leaves the rest of
+the workspace carrying the same defect, often for months until the
+next audit re-surfaces it.
+
+Recurring failure shapes observed:
+
+- **Identity type forks** (the canonical case, covered above).
+- **Mandatory-flag check duplication** across plaintext / TLS
+  adapter pairs -- one crate gets a fix, the sibling sits with the
+  same bug.
+- **Silent `_ => {}` catch-alls on event enums** -- one
+  dispatcher gets explicit per-variant arms; sibling dispatchers
+  still drop new variants silently.
+- **Template-propagated scope-doc deferrals** -- "deferred for
+  v0.1, same posture as <other crate>" propagates a weak-trigger
+  deferral across N crates; the cure is N+1 commits or one
+  workspace sweep, but never per-crate triage one at a time.
+- **Const / bitmask redefinitions** -- the same value appears in
+  3 files; an OTP version bump that changes the value drifts
+  silently in some sites and not others.
+
+**Discipline:** when fixing a non-trivial pattern bug in one
+crate, grep the workspace for the same shape before declaring
+the fix complete. The grep is cheap; the cost of finding a
+sibling instance later is high. The same logic that fixed the
+first instance applies to the rest; bundling the sibling fixes
+into the same wave is the right shape, even if it widens the
+commit footprint.
+
+**Process tooling:** the audit-then-fix sweep is the discipline
+running on a single class of defect. The grep + per-site
+assessment + fix-or-document-with-comment cycle is the same
+shape as the "convert silent catch-all to explicit per-variant
+arms" pattern -- the explicit arms make the next sweep cheap
+because the audit ran once and recorded its verdict in the code.
+
 ## Local complexity over global complexity
 
 A 200-line function that does one thing clearly is preferable
