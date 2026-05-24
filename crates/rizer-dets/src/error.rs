@@ -14,6 +14,14 @@ pub enum DetsError {
         /// Minimum required length.
         needed: usize,
     },
+    /// Input is too short to hold the 4-byte trailer after the header.
+    #[error("input is too short for a v9 trailer ({len} bytes; need at least {needed})")]
+    TrailerTruncated {
+        /// Length of the supplied byte slice.
+        len: usize,
+        /// Minimum required length.
+        needed: usize,
+    },
     /// Magic cookie did not match `?MAGIC = 0x0abcdef`. Either the
     /// bytes are not a DETS file or the file is some other format.
     #[error("not a DETS file (cookie 0x{cookie:08x} != 0x0abcdef)")]

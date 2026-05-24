@@ -202,7 +202,7 @@ pub(crate) fn parse_header(bytes: &[u8]) -> Result<DetsHeader, DetsError> {
 /// declared trailer value.
 pub(crate) fn read_trailer(bytes: &[u8]) -> Result<u32, DetsError> {
     if bytes.len() < HEADEND + 4 {
-        return Err(DetsError::HeaderTruncated {
+        return Err(DetsError::TrailerTruncated {
             len: bytes.len(),
             needed: HEADEND + 4,
         });

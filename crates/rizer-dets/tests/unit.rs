@@ -63,6 +63,29 @@ fn header_truncated_under_312() {
 }
 
 #[test]
+fn trailer_truncated_when_no_trailer_bytes() {
+    // Build a 312-byte slice (exactly HEADEND) with valid cookie, type,
+    // version, and hash fields so parse_header succeeds, but read_trailer
+    // then fails because there are no trailer bytes. parse must surface
+    // TrailerTruncated, not HeaderTruncated, so a tool builder can
+    // distinguish the two cases.
+    let mut bytes = vec![0u8; 312];
+    let put_u32 = |buf: &mut [u8], off: usize, v: u32| {
+        buf[off..off + 4].copy_from_slice(&v.to_be_bytes());
+    };
+    put_u32(&mut bytes, 4, 0x00ab_cdef); // cookie = MAGIC
+    put_u32(&mut bytes, 8, 1);           // closed_properly = 1
+    put_u32(&mut bytes, 12, 1);          // type = set
+    put_u32(&mut bytes, 16, 9);          // version = 9
+    put_u32(&mut bytes, 48, 1);          // hash_method = phash2
+    let err = parse(&bytes).unwrap_err();
+    assert!(
+        matches!(err, DetsError::TrailerTruncated { needed: 316, .. }),
+        "expected TrailerTruncated; got: {err:?}"
+    );
+}
+
+#[test]
 fn not_a_dets_file_when_cookie_wrong() {
     let mut bytes = minimal_header();
     // Stomp the cookie.
