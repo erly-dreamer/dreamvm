@@ -9,13 +9,14 @@
 // is intentionally cleared so the encoder uses the 'p' PASS_THROUGH path.
 //
 // Why PASS_THROUGH (no atom cache) for proptest:
-// The atom-cache path has an encoder-side bug (two distinct atoms that hash to
-// the same 2039-slot can both be emitted as "new-entry" in a single distribution
-// header, causing the decoder to reject the frame with DuplicateNewEntry).  That
-// bug is in a code path exercised by the existing oracle tests.  The proptest
-// suite tests the control-message encode/decode pair; the 'p' pass-through is the
-// natural test vehicle (it is what OTP uses when the atom cache is not negotiated,
-// and it is what connection_unit.rs uses throughout).
+// This suite tests the control-message encode/decode pair; the 'p' PASS_THROUGH
+// path is the natural test vehicle for that.  It is what OTP uses when the atom
+// cache is not negotiated, and it is what connection_unit.rs uses throughout, so
+// the proptest exercises the same shape as the established unit-test infrastructure.
+// The 'D' (DistHeader / atom-cache) path is covered by its own oracle tests plus
+// the focused intra-batch hash-collision unit test in src/atom_cache.rs; a future
+// proptest target dedicated to the 'D' path would need additional harness work
+// (full_flags_connection() and assert_dist_roundtrip() both assume PASS_THROUGH).
 //
 // Lossless variants (all of them in v0.1): Link, Send (with/without trace
 // token), Exit, Exit2, RegSend, GroupLeader, MonitorP, DemonitorP,
