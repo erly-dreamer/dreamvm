@@ -108,4 +108,13 @@ pub enum CoverLiveError {
         /// Static description of why form-patch was needed but not available.
         reason: &'static str,
     },
+
+    /// `code:reset_coverage/1` returned `{error, Reason}`. Distinct from
+    /// [`CoverLiveError::CoverNotAvailable`], which covers the
+    /// `coverage_support() = false` path only.
+    #[error("reset_coverage failed: {reason}")]
+    ResetFailed {
+        /// Human-readable reason from the peer-side error term.
+        reason: String,
+    },
 }

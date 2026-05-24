@@ -154,6 +154,9 @@ pub enum ModuleFilter {
     /// behavioural guarantee 6.
     All,
     Include(Vec<Atom>),
+    /// Instrument all modules except those in the exclusion list.
+    /// Unlike `All`, `Exclude` does NOT apply the stdlib skip
+    /// automatically -- callers control the full excluded set.
     Exclude(Vec<Atom>),
 }
 
@@ -233,7 +236,7 @@ impl<'a, A: rizer_erldist::Adapter> CoverSession<'a, A> {
         f: F,
     ) -> Result<(R, CoverageSnapshot), CoverLiveError>
     where
-        F: FnOnce(&mut A) -> R;
+        F: FnOnce() -> R;
 
     /// Snapshot at a fixed interval. Returns a watcher that
     /// yields snapshots until dropped or `end_watch()` is called.
@@ -275,6 +278,7 @@ impl<'a, A: rizer_erldist::Adapter> ClusterCoverSession<'a, A> {
     /// the survey continues on the rest.
     pub fn begin(
         pool: &'a mut rizer_dist_pool::Pool<A>,
+        local_caller: rizer_rpc::LocalCaller,
         config: CoverConfig,
         timeout: Duration,
     ) -> Result<Self, CoverLiveError>;

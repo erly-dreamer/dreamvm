@@ -1560,6 +1560,7 @@ fn unknown_tag_rejected() {
 ///   - `'D'` (68, `DOP_DIST_HEADER`) at byte 0: atom-cache header.
 ///   - `'p'` (112, PASS_THROUGH) at byte 0: legacy pass-through.
 ///   - `131 'D' ...` (131 followed by 68): native OTP atom-cache path.
+///
 /// Bare ETF (131 followed by anything other than 'D') has no authority in
 /// the OTP dist protocol spec; accepting it defensively is the
 /// coerce-on-malformed antipattern.
