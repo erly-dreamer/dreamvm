@@ -270,6 +270,17 @@ pub enum EpmdBlockingError {
         /// The value that failed to parse.
         value: String,
     },
+    /// The NAMES_RESP port field does not match the port we connected to.
+    ///
+    /// OTP's `get_epmd_port()` check in `erl_epmd.erl:664-671` cross-checks
+    /// the 4-byte EPMD port header in the NAMES_RESP against the expected port
+    /// and returns `{error, address}` on mismatch.
+    EpmdPortMismatch {
+        /// The port value the daemon included in its NAMES_RESP header.
+        got: u32,
+        /// The port we connected to (from `ConnectOptions::port`).
+        expected: u16,
+    },
 }
 
 impl fmt::Display for EpmdBlockingError {
@@ -301,6 +312,11 @@ impl fmt::Display for EpmdBlockingError {
             Self::InvalidEnv { var, value } => write!(
                 f,
                 "environment variable {var} has an unparseable value: {value:?}"
+            ),
+            Self::EpmdPortMismatch { got, expected } => write!(
+                f,
+                "NAMES_RESP port field {got} does not match connected port {expected}; \
+                 response may be from a different EPMD instance"
             ),
         }
     }
@@ -788,7 +804,18 @@ pub fn names(host: &str, options: &ConnectOptions) -> Result<NamesResponse, Epmd
     write_all(&mut stream, &frame)?;
 
     let reply = read_to_eof(&mut stream)?;
-    decode_names_response(&reply).map_err(|source| EpmdBlockingError::Decode { source })
+    let resp =
+        decode_names_response(&reply).map_err(|source| EpmdBlockingError::Decode { source })?;
+    // Cross-check the EPMD port embedded in the response header against the
+    // port we actually connected to. OTP performs this check in erl_epmd.erl:664-671
+    // (get_epmd_port() comparison) and returns {error, address} on mismatch.
+    if resp.epmd_port != u32::from(options.port) {
+        return Err(EpmdBlockingError::EpmdPortMismatch {
+            got: resp.epmd_port,
+            expected: options.port,
+        });
+    }
+    Ok(resp)
 }
 
 /// Send a `KILL_REQ` to the EPMD daemon at `host`.

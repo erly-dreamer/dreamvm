@@ -165,11 +165,34 @@ fn names_resp_empty(epmd_port: u32) -> Vec<u8> {
     epmd_port.to_be_bytes().to_vec()
 }
 
-/// NAMES_RESP with two entries.
-fn names_resp_two_entries(epmd_port: u32) -> Vec<u8> {
-    let mut v = epmd_port.to_be_bytes().to_vec();
-    v.extend_from_slice(b"name foo at port 1234\nname bar at port 5678\n");
-    v
+/// Emit a NAMES_RESP where the 4-byte port header matches the listen port,
+/// then optionally append extra body bytes. Returns the `(SocketAddr, JoinHandle)`.
+fn spawn_names_emitter(body_suffix: &[u8]) -> (SocketAddr, std::thread::JoinHandle<Vec<u8>>) {
+    // We need the port before we can build the reply, so bind first.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("local_addr");
+    let port = addr.port();
+    let mut reply = (port as u32).to_be_bytes().to_vec();
+    reply.extend_from_slice(body_suffix);
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .ok();
+        let mut received = Vec::new();
+        let mut len_buf = [0u8; 2];
+        if stream.read_exact(&mut len_buf).is_ok() {
+            received.extend_from_slice(&len_buf);
+            let n = u16::from_be_bytes(len_buf) as usize;
+            let mut payload = vec![0u8; n];
+            if stream.read_exact(&mut payload).is_ok() {
+                received.extend_from_slice(&payload);
+            }
+        }
+        stream.write_all(&reply).ok();
+        received
+    });
+    (addr, handle)
 }
 
 /// KILL reply: OK.
@@ -328,12 +351,11 @@ fn port_please_not_found() {
 
 #[test]
 fn names_empty() {
-    let reply = names_resp_empty(4369);
-    let (addr, _handle) = spawn_epmd_emitter(reply);
+    let (addr, _handle) = spawn_names_emitter(b"");
     let opts = opts_for(addr);
 
     let resp = names("127.0.0.1", &opts).expect("names");
-    assert_eq!(resp.epmd_port, 4369);
+    assert_eq!(resp.epmd_port, u32::from(addr.port()));
     assert!(resp.entries.is_empty());
 }
 
@@ -343,8 +365,7 @@ fn names_empty() {
 
 #[test]
 fn names_multi_entry() {
-    let reply = names_resp_two_entries(4369);
-    let (addr, _handle) = spawn_epmd_emitter(reply);
+    let (addr, _handle) = spawn_names_emitter(b"name foo at port 1234\nname bar at port 5678\n");
     let opts = opts_for(addr);
 
     let resp = names("127.0.0.1", &opts).expect("names");
@@ -371,10 +392,7 @@ fn names_multi_entry() {
 fn names_long_name_entry() {
     let long_name = "a".repeat(250);
     let line = format!("name {long_name} at port 4242\n");
-    let mut reply = 4369u32.to_be_bytes().to_vec();
-    reply.extend_from_slice(line.as_bytes());
-
-    let (addr, _handle) = spawn_epmd_emitter(reply);
+    let (addr, _handle) = spawn_names_emitter(line.as_bytes());
     let opts = opts_for(addr);
 
     let resp = names("127.0.0.1", &opts).expect("names");
@@ -1063,4 +1081,48 @@ fn register_unknown_tag_returns_bad_response_tag() {
         ),
         "expected Decode(BadResponseTag{{got:0xAB}}), got: {err}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// F-0001: names() validates epmd_port against the connected port
+// ---------------------------------------------------------------------------
+
+/// A NAMES_RESP whose 4-byte port header differs from the port we connected
+/// to must produce `EpmdBlockingError::EpmdPortMismatch`. This mirrors OTP's
+/// `get_epmd_port()` cross-check in `erl_epmd.erl:664-671`.
+#[test]
+fn names_epmd_port_mismatch_returns_error() {
+    // Send a NAMES_RESP whose 4-byte port header is 4369, but we will
+    // connect on a randomly-assigned port that is almost certainly not 4369.
+    let reply = names_resp_empty(4369);
+    let (addr, _handle) = spawn_epmd_emitter(reply);
+    // opts_for uses addr.port(), which is a random OS-assigned port != 4369.
+    let opts = opts_for(addr);
+    assert_ne!(
+        addr.port(),
+        4369,
+        "test fixture: random port should not be 4369"
+    );
+
+    let err = names("127.0.0.1", &opts).expect_err("mismatched epmd_port should be rejected");
+    match err {
+        EpmdBlockingError::EpmdPortMismatch { got, expected } => {
+            assert_eq!(got, 4369);
+            assert_eq!(expected, addr.port());
+        }
+        other => panic!("expected EpmdPortMismatch, got: {other}"),
+    }
+}
+
+/// A NAMES_RESP whose port header exactly matches the connected port is accepted.
+/// Regression guard: ensure the check does not fire on a well-behaved daemon.
+#[test]
+fn names_epmd_port_match_succeeds() {
+    let (addr, _handle) = spawn_names_emitter(b"");
+    let opts = opts_for(addr);
+    // spawn_names_emitter writes the listen port into the response header,
+    // so this should succeed without EpmdPortMismatch.
+    let resp = names("127.0.0.1", &opts).expect("matching port should succeed");
+    assert_eq!(resp.epmd_port, u32::from(addr.port()));
+    assert!(resp.entries.is_empty());
 }
