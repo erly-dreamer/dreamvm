@@ -228,11 +228,10 @@ impl<'a, A: Adapter> Anchor<'a, A> {
                 minimum,
             });
         }
-        let (pending_id, msg) = self.rpc.call(
-            atom("rizer_companion"),
-            atom("cleanup_anchor"),
-            args_cleanup_anchor(&anchor_pid, action_count),
-        );
+        let args = args_cleanup_anchor(&anchor_pid, action_count)?;
+        let (pending_id, msg) =
+            self.rpc
+                .call(atom("rizer_companion"), atom("cleanup_anchor"), args);
         send_msg(self.adapter, msg)?;
         let start = Instant::now();
         let reply = drive_pending(self.adapter, self.rpc, pending_id, timeout)?;

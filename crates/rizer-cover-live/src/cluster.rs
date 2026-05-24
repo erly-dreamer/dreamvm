@@ -563,7 +563,7 @@ fn cleanup_anchor<A: Adapter>(
     action_count: usize,
     timeout: Duration,
 ) -> Result<(), CoverLiveError> {
-    let args = rizer_anchor::args_cleanup_anchor(pid, action_count);
+    let args = rizer_anchor::args_cleanup_anchor(pid, action_count)?;
     let (pending_id, msg) = rpc.call(atom("rizer_companion"), atom("cleanup_anchor"), args);
     send_msg(adapter, msg)?;
     let reply = drive_pending(

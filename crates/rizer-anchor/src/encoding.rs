@@ -7,6 +7,7 @@
 use rizer_etf::Term;
 use rizer_symbols::{Atom, NodeName, Pid};
 
+use crate::error::ActionCountOverflow;
 use crate::types::CleanupAction;
 
 // ---------------------------------------------------------------------------
@@ -112,9 +113,20 @@ pub fn args_ping_anchor(anchor_pid: &Pid) -> Term {
 /// time of the call. The companion uses this to compute a scaled reply
 /// timeout (`reply_timeout_for(ActionCount)`) so that large action lists
 /// do not false-timeout while the peer is still running cleanup.
-pub fn args_cleanup_anchor(anchor_pid: &Pid, action_count: usize) -> Term {
-    let count_term = Term::Integer(action_count as i32);
-    proper_list(vec![Term::Pid(anchor_pid.clone()), count_term])
+///
+/// Returns [`ActionCountOverflow`] if `action_count` does not fit in
+/// `i32` (the wire width the companion expects). In practice
+/// unreachable -- registered action counts are small -- but the guard
+/// is the documentation: silent truncation would either underflow or
+/// wrap to a tiny value, collapsing the scaled reply timeout.
+pub fn args_cleanup_anchor(
+    anchor_pid: &Pid,
+    action_count: usize,
+) -> Result<Term, ActionCountOverflow> {
+    let count_i32 =
+        i32::try_from(action_count).map_err(|_| ActionCountOverflow { action_count })?;
+    let count_term = Term::Integer(count_i32);
+    Ok(proper_list(vec![Term::Pid(anchor_pid.clone()), count_term]))
 }
 
 /// Build the `args` term for `rizer_companion:dismiss_anchor/1`.

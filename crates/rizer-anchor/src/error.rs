@@ -29,6 +29,29 @@ pub struct ActionFailure {
 pub use rizer_etf::TermDescription;
 
 // ---------------------------------------------------------------------------
+// ActionCountOverflow
+// ---------------------------------------------------------------------------
+
+/// The registered action count overflows `i32`, which is the wire
+/// width the companion expects for the second arg of
+/// `cleanup_anchor/2`. The companion guards
+/// `is_integer(ActionCount), ActionCount >= 0`; a silent truncation
+/// here would either underflow or wrap to a tiny value, collapsing
+/// the scaled reply timeout for what would actually be a huge
+/// cleanup list.
+///
+/// In practice this is unreachable -- registered action counts are
+/// small -- but the guard is the documentation: the wire type is
+/// `i32`, not `usize`. Returned by [`crate::args_cleanup_anchor`]
+/// when its `action_count` does not fit `i32`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("action_count {action_count} exceeds i32::MAX")]
+pub struct ActionCountOverflow {
+    /// The `usize` value that did not fit in `i32`.
+    pub action_count: usize,
+}
+
+// ---------------------------------------------------------------------------
 // AnchorError
 // ---------------------------------------------------------------------------
 
@@ -107,6 +130,12 @@ pub enum AnchorError<E: std::error::Error + 'static> {
         /// What the Rust side knows about the peer-side process state.
         last_known_state: OrphanState,
     },
+
+    /// The registered action count overflows `i32`, which is the wire
+    /// width the companion expects for the second arg of
+    /// `cleanup_anchor/2`. See [`ActionCountOverflow`].
+    #[error(transparent)]
+    ActionCountOverflow(#[from] ActionCountOverflow),
 
     /// `cleanup_now` was called with a timeout shorter than the
     /// companion's reply window for the registered action count.

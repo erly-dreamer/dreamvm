@@ -83,6 +83,7 @@ pub(crate) fn anchor_err_to_cover<E: std::error::Error>(e: AnchorError<E>) -> Co
         AnchorError::CleanupTimeoutTooShort { .. } => CoverLiveError::AnchorRequired {
             reason: "cleanup_now timeout shorter than companion reply window for action count",
         },
+        AnchorError::ActionCountOverflow(overflow) => CoverLiveError::ActionCountOverflow(overflow),
     }
 }
 
@@ -157,8 +158,8 @@ fn resolve_module_filter(filter: &ModuleFilter, loaded: &[Atom]) -> Vec<Atom> {
 /// the pid + count (not the `Anchor` handle) avoids lifetime co-ownership
 /// between the anchor and the session, while still allowing a proper
 /// cleanup_now call with the scaled reply timeout.
-fn args_cleanup_anchor_term(pid: &Pid, action_count: usize) -> Term {
-    rizer_anchor::args_cleanup_anchor(pid, action_count)
+fn args_cleanup_anchor_term(pid: &Pid, action_count: usize) -> Result<Term, CoverLiveError> {
+    rizer_anchor::args_cleanup_anchor(pid, action_count).map_err(CoverLiveError::from)
 }
 
 fn decode_cleanup_now_reply(reply: Term) -> Result<(), CoverLiveError> {
@@ -500,13 +501,20 @@ impl<A: Adapter> Drop for CoverSession<'_, A> {
         // Best-effort: send cleanup_anchor without waiting for the reply.
         // We cannot block in Drop; the peer-side anchor handles the rest.
         if let Some((ref pid, action_count)) = self.anchor_pid {
-            let args = args_cleanup_anchor_term(pid, action_count);
-            let (_pending_id, msg) = self.rpc.call(
-                known_atom("rizer_companion"),
-                known_atom("cleanup_anchor"),
-                args,
-            );
-            let _ = self.adapter.send(msg);
+            // Drop is best-effort; an `ActionCountOverflow` here is
+            // unreachable in practice (a Rust process holding billions
+            // of cleanup actions would have OOM'd long before) and we
+            // cannot propagate from Drop. The peer-side anchor still
+            // runs cleanup on nodedown via `monitor_node` even if this
+            // fire-and-forget dispatch is skipped.
+            if let Ok(args) = args_cleanup_anchor_term(pid, action_count) {
+                let (_pending_id, msg) = self.rpc.call(
+                    known_atom("rizer_companion"),
+                    known_atom("cleanup_anchor"),
+                    args,
+                );
+                let _ = self.adapter.send(msg);
+            }
         }
     }
 }
@@ -628,7 +636,7 @@ fn cleanup_anchor_now<A: Adapter>(
     action_count: usize,
     timeout: Duration,
 ) -> Result<(), CoverLiveError> {
-    let args = args_cleanup_anchor_term(pid, action_count);
+    let args = args_cleanup_anchor_term(pid, action_count)?;
     let (pending_id, msg) = rpc.call(
         known_atom("rizer_companion"),
         known_atom("cleanup_anchor"),

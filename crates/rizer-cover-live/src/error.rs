@@ -63,6 +63,11 @@ pub enum CoverLiveError {
     #[error("adapter error: {0}")]
     Adapter(String),
 
+    /// The registered action count for an anchor `cleanup_anchor` RPC
+    /// overflows `i32`, the wire width the companion expects.
+    #[error(transparent)]
+    ActionCountOverflow(#[from] rizer_anchor::ActionCountOverflow),
+
     /// The underlying connection did not negotiate `DFLAG_SPAWN`; erpc methods
     /// require it.
     #[error("spawn flag not negotiated: {0}")]
