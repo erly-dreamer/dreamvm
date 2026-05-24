@@ -127,13 +127,10 @@ impl DistListener {
         };
         self.listener.set_nonblocking(false).ok();
 
-        if self.options.check_ip {
-            let local_ip = self.local_addr().ip();
-            if !check_ip_for_peer(local_ip, peer_addr.ip()) {
-                return Err(DistBlockingError::PeerOutsideLocalSubnet {
-                    peer: peer_addr.ip(),
-                });
-            }
+        if self.options.check_ip && !check_ip_for_peer(peer_addr.ip()) {
+            return Err(DistBlockingError::PeerOutsideLocalSubnet {
+                peer: peer_addr.ip(),
+            });
         }
 
         self.run_acceptor_handshake(stream)
@@ -795,13 +792,10 @@ impl DistListenerNoEpmd {
         };
         self.listener.set_nonblocking(false).ok();
 
-        if self.options.check_ip {
-            let local_ip = self.local_addr().ip();
-            if !check_ip_for_peer(local_ip, peer_addr.ip()) {
-                return Err(DistBlockingError::PeerOutsideLocalSubnet {
-                    peer: peer_addr.ip(),
-                });
-            }
+        if self.options.check_ip && !check_ip_for_peer(peer_addr.ip()) {
+            return Err(DistBlockingError::PeerOutsideLocalSubnet {
+                peer: peer_addr.ip(),
+            });
         }
 
         // Delegate to a shared helper using the same logic as DistListener.

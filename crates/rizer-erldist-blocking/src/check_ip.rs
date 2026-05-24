@@ -2,7 +2,8 @@
 //!
 //! Mirrors OTP's `check_ip/2` in `inet_tcp_dist.erl:559-589`, which gates
 //! inbound distribution connections to peers whose IP falls in the same subnet
-//! as the listening socket.  The OTP algorithm (`inet_tcp_dist.erl:583-589`):
+//! as any of the listening node's interfaces.  OTP's algorithm
+//! (`inet_tcp_dist.erl:583-589`):
 //!
 //! ```erlang
 //! check_ip(Driver, [{OwnIP, _, Netmask}|IFs], PeerIP) ->
@@ -13,6 +14,13 @@
 //! check_ip(_Driver, [], PeerIP) ->
 //!     {false, PeerIP}.
 //! ```
+//!
+//! The recursion scans every interface returned by `inet:getif/1` (the full
+//! system interface list) and permits the peer if its IP falls in any
+//! interface's subnet, regardless of which interface the listener is bound
+//! to. On exhaustion the terminating clause returns `{false, PeerIP}` --
+//! reject.  We mirror both: scan all interfaces; permit on any subnet match;
+//! reject when no interface matches.
 //!
 //! Both the plaintext adapter (`rizer-erldist-blocking`) and the TLS adapter
 //! (`rizer-erldist-tls-blocking`) implement the same filter.  The helpers live
@@ -25,84 +33,62 @@
 
 use std::net::IpAddr;
 
-/// Check whether `peer` is in the same subnet as the listener's local IP.
+/// Check whether `peer` falls in the subnet of any interface in `ifaces`.
 ///
-/// Walks `ifaces` to find the interface whose IP matches `local`, then applies
-/// that interface's exact netmask.  Mirrors OTP's `check_ip/3` in
-/// `inet_tcp_dist.erl:583-589` which computes
-/// `PeerIp band Netmask =:= ListenIp band Netmask`.
+/// Mirrors OTP's `check_ip/3` in `inet_tcp_dist.erl:583-589`: for each
+/// interface, applies the bitwise test
+/// `PeerIp band Netmask =:= IfaceIp band Netmask`.  Returns `true` on the
+/// first matching interface; returns `false` if no interface matches (OTP's
+/// terminating clause `check_ip(_Driver, [], PeerIP) -> {false, PeerIP}` at
+/// `inet_tcp_dist.erl:588-589`).
 ///
-/// If no interface matching `local` is found (e.g. the listener is bound to
-/// `0.0.0.0` / `::` and `local.ip().is_unspecified()` so no iface owns it
-/// verbatim), returns `true` to avoid spurious rejections.
+/// An empty `ifaces` list returns `false` (no interfaces -> no possible
+/// subnet match -> reject), matching OTP's terminating clause.
 ///
-/// **Divergence from OTP for wildcard binds.** OTP's `get_ifs/1` calls
-/// `inet:getif/1` which returns every interface on the system, and `check_ip/3`
-/// scans the full list, rejecting (`{false, PeerIP}`) when no interface
-/// matches (`inet_tcp_dist.erl:588-589`). This helper instead does a single
-/// `find()` against the configured `local` IP and falls back to permit. For
-/// a listener bound to a concrete IP the two algorithms agree; for a
-/// wildcard bind rizer is strictly more permissive than OTP. Tightening the
-/// wildcard path to scan all interfaces requires reworking the helper
-/// signature and is deferred until a consumer surfaces the gap.
+/// Mixed address families (a V4 peer against a V6 interface, or vice versa)
+/// never match -- OTP's `Driver:mask/2` is family-specific and a mismatched
+/// pair drops through to the next interface.
 ///
 /// The `ifaces` parameter enables dependency injection for unit tests.
 /// Production callers use [`check_ip_for_peer`], which queries the real
 /// system interfaces via `if_addrs::get_if_addrs()`.
-pub fn is_same_subnet(local: IpAddr, peer: IpAddr, ifaces: &[if_addrs::Interface]) -> bool {
+pub fn is_same_subnet(peer: IpAddr, ifaces: &[if_addrs::Interface]) -> bool {
     use if_addrs::IfAddr;
 
-    // Find the interface matching the listener's local IP.
-    let matching = ifaces.iter().find(|iface| iface.ip() == local);
-
-    let iface = match matching {
-        Some(i) => i,
-        // No interface found for this IP (wildcard bind, etc.): permit.
-        None => return true,
-    };
-
-    match (&iface.addr, peer) {
-        (IfAddr::V4(ifv4), IpAddr::V4(p)) => {
-            // OTP: PeerIp band Netmask =:= ListenIp band Netmask
-            let netmask = ifv4.netmask.octets();
-            let local_octets = ifv4.ip.octets();
-            let peer_octets = p.octets();
-            let mut i = 0;
-            while i < 4 {
-                if (local_octets[i] & netmask[i]) != (peer_octets[i] & netmask[i]) {
-                    return false;
-                }
-                i += 1;
+    for iface in ifaces {
+        let matches = match (&iface.addr, peer) {
+            (IfAddr::V4(ifv4), IpAddr::V4(p)) => {
+                let netmask = ifv4.netmask.octets();
+                let iface_octets = ifv4.ip.octets();
+                let peer_octets = p.octets();
+                (0..4).all(|i| (iface_octets[i] & netmask[i]) == (peer_octets[i] & netmask[i]))
             }
-            true
-        }
-        (IfAddr::V6(ifv6), IpAddr::V6(p)) => {
-            // OTP: PeerIp band Netmask =:= ListenIp band Netmask
-            let netmask = ifv6.netmask.octets();
-            let local_octets = ifv6.ip.octets();
-            let peer_octets = p.octets();
-            let mut i = 0;
-            while i < 16 {
-                if (local_octets[i] & netmask[i]) != (peer_octets[i] & netmask[i]) {
-                    return false;
-                }
-                i += 1;
+            (IfAddr::V6(ifv6), IpAddr::V6(p)) => {
+                let netmask = ifv6.netmask.octets();
+                let iface_octets = ifv6.ip.octets();
+                let peer_octets = p.octets();
+                (0..16).all(|i| (iface_octets[i] & netmask[i]) == (peer_octets[i] & netmask[i]))
             }
-            true
+            _ => false,
+        };
+        if matches {
+            return true;
         }
-        // Mixed address families: different subnets.
-        _ => false,
     }
+    false
 }
 
-/// Query the real system interfaces and check whether `peer` is in the same
-/// subnet as the listener's local IP.
+/// Query the real system interfaces and check whether `peer` falls in the
+/// subnet of any one of them.
 ///
 /// Returns `true` if `if_addrs::get_if_addrs()` fails (best-effort; avoids
 /// spurious rejections on systems where interface enumeration is unavailable).
-pub fn check_ip_for_peer(local: IpAddr, peer: IpAddr) -> bool {
+/// This is the only deliberate divergence from OTP -- OTP would call
+/// `?shutdown(no_node)` at `inet_tcp_dist.erl:566` on a `get_ifs` failure,
+/// which is harsher than we want for a filter that is itself best-effort.
+pub fn check_ip_for_peer(peer: IpAddr) -> bool {
     match if_addrs::get_if_addrs() {
-        Ok(ifaces) => is_same_subnet(local, peer, &ifaces),
+        Ok(ifaces) => is_same_subnet(peer, &ifaces),
         // Interface enumeration failed: permit rather than block.
         Err(_) => true,
     }
@@ -171,9 +157,9 @@ mod tests {
         // Loopback: /8 netmask (255.0.0.0).
         let iface = make_iface_v4(Ipv4Addr::new(127, 0, 0, 1), Ipv4Addr::new(255, 0, 0, 0));
         let ifaces = vec![iface];
-        assert!(is_same_subnet(v4(127, 0, 0, 1), v4(127, 0, 0, 1), &ifaces));
-        assert!(is_same_subnet(v4(127, 0, 0, 1), v4(127, 0, 0, 2), &ifaces));
-        assert!(is_same_subnet(v4(127, 0, 0, 1), v4(127, 1, 2, 3), &ifaces));
+        assert!(is_same_subnet(v4(127, 0, 0, 1), &ifaces));
+        assert!(is_same_subnet(v4(127, 0, 0, 2), &ifaces));
+        assert!(is_same_subnet(v4(127, 1, 2, 3), &ifaces));
     }
 
     #[test]
@@ -185,7 +171,7 @@ mod tests {
         let iface = make_iface_v6(Ipv6Addr::LOCALHOST, netmask);
         let ifaces = vec![iface];
         let lo = IpAddr::V6(Ipv6Addr::LOCALHOST);
-        assert!(is_same_subnet(lo, lo, &ifaces));
+        assert!(is_same_subnet(lo, &ifaces));
     }
 
     #[test]
@@ -196,16 +182,8 @@ mod tests {
             Ipv4Addr::new(255, 255, 255, 0),
         );
         let ifaces = vec![iface];
-        assert!(is_same_subnet(
-            v4(192, 168, 1, 10),
-            v4(192, 168, 1, 20),
-            &ifaces
-        ));
-        assert!(is_same_subnet(
-            v4(192, 168, 1, 10),
-            v4(192, 168, 1, 254),
-            &ifaces
-        ));
+        assert!(is_same_subnet(v4(192, 168, 1, 20), &ifaces));
+        assert!(is_same_subnet(v4(192, 168, 1, 254), &ifaces));
     }
 
     #[test]
@@ -216,11 +194,7 @@ mod tests {
             Ipv4Addr::new(255, 255, 255, 0),
         );
         let ifaces = vec![iface];
-        assert!(!is_same_subnet(
-            v4(192, 168, 1, 1),
-            v4(192, 168, 2, 1),
-            &ifaces
-        ));
+        assert!(!is_same_subnet(v4(192, 168, 2, 1), &ifaces));
     }
 
     #[test]
@@ -228,43 +202,37 @@ mod tests {
         // /16 netmask: 10.1.x.x vs 10.2.x.x are different subnets.
         let iface = make_iface_v4(Ipv4Addr::new(10, 1, 0, 1), Ipv4Addr::new(255, 255, 0, 0));
         let ifaces = vec![iface];
-        assert!(!is_same_subnet(v4(10, 1, 0, 1), v4(10, 2, 0, 1), &ifaces));
+        assert!(!is_same_subnet(v4(10, 2, 0, 1), &ifaces));
     }
 
     #[test]
     fn different_subnet_ipv4_loopback_vs_non_loopback() {
-        // Loopback listener with /8 netmask; 192.168.x.x peer is outside.
+        // Loopback interface with /8 netmask; 192.168.x.x peer is outside.
         let iface = make_iface_v4(Ipv4Addr::new(127, 0, 0, 1), Ipv4Addr::new(255, 0, 0, 0));
         let ifaces = vec![iface];
-        assert!(!is_same_subnet(
-            v4(127, 0, 0, 1),
-            v4(192, 168, 1, 1),
-            &ifaces
-        ));
+        assert!(!is_same_subnet(v4(192, 168, 1, 1), &ifaces));
     }
 
     #[test]
     fn same_subnet_ipv6_same_64() {
         // /64 prefix: first 8 bytes masked, last 8 bytes zero in netmask.
         let netmask = Ipv6Addr::new(0xffff, 0xffff, 0xffff, 0xffff, 0, 0, 0, 0);
-        let local_ip = Ipv6Addr::new(0x2001, 0x0db8, 0x0001, 0x0002, 0, 0, 0, 1);
-        let iface = make_iface_v6(local_ip, netmask);
+        let iface_ip = Ipv6Addr::new(0x2001, 0x0db8, 0x0001, 0x0002, 0, 0, 0, 1);
+        let iface = make_iface_v6(iface_ip, netmask);
         let ifaces = vec![iface];
-        let a = v6([0x2001, 0xdb8, 0x1, 0x2, 0, 0, 0, 1]);
-        let b = v6([0x2001, 0xdb8, 0x1, 0x2, 0xffff, 0xffff, 0xffff, 0xffff]);
-        assert!(is_same_subnet(a, b, &ifaces));
+        let peer = v6([0x2001, 0xdb8, 0x1, 0x2, 0xffff, 0xffff, 0xffff, 0xffff]);
+        assert!(is_same_subnet(peer, &ifaces));
     }
 
     #[test]
     fn different_subnet_ipv6_64_differs() {
         // /64 prefix: different 4th segment means different subnet.
         let netmask = Ipv6Addr::new(0xffff, 0xffff, 0xffff, 0xffff, 0, 0, 0, 0);
-        let local_ip = Ipv6Addr::new(0x2001, 0x0db8, 0x0001, 0x0002, 0, 0, 0, 1);
-        let iface = make_iface_v6(local_ip, netmask);
+        let iface_ip = Ipv6Addr::new(0x2001, 0x0db8, 0x0001, 0x0002, 0, 0, 0, 1);
+        let iface = make_iface_v6(iface_ip, netmask);
         let ifaces = vec![iface];
-        let a = v6([0x2001, 0xdb8, 0x1, 0x2, 0, 0, 0, 1]);
-        let b = v6([0x2001, 0xdb8, 0x1, 0x3, 0, 0, 0, 1]);
-        assert!(!is_same_subnet(a, b, &ifaces));
+        let peer = v6([0x2001, 0xdb8, 0x1, 0x3, 0, 0, 0, 1]);
+        assert!(!is_same_subnet(peer, &ifaces));
     }
 
     #[test]
@@ -272,16 +240,31 @@ mod tests {
         // A V4 interface cannot match a V6 peer.
         let iface = make_iface_v4(Ipv4Addr::new(127, 0, 0, 1), Ipv4Addr::new(255, 0, 0, 0));
         let ifaces = vec![iface];
-        let v4_addr = v4(127, 0, 0, 1);
         let v6_addr = IpAddr::V6(Ipv6Addr::LOCALHOST);
-        assert!(!is_same_subnet(v4_addr, v6_addr, &ifaces));
+        assert!(!is_same_subnet(v6_addr, &ifaces));
     }
 
     #[test]
-    fn no_matching_interface_permits() {
-        // When no interface matches `local`, is_same_subnet returns true (permissive).
+    fn empty_iface_list_rejects() {
+        // OTP's terminating clause (`inet_tcp_dist.erl:588-589`) returns
+        // `{false, PeerIP}` when the interface list is exhausted; we mirror
+        // that with `false`.
         let ifaces: Vec<if_addrs::Interface> = Vec::new();
-        // No interface for 10.0.0.1 -- permit rather than block.
-        assert!(is_same_subnet(v4(10, 0, 0, 1), v4(192, 168, 1, 1), &ifaces));
+        assert!(!is_same_subnet(v4(10, 0, 0, 1), &ifaces));
+    }
+
+    #[test]
+    fn second_iface_matches_when_first_does_not() {
+        // OTP's recursion falls through to the next interface on a per-iface
+        // mismatch; ensure we don't stop at the first non-matching iface.
+        let iface_a = make_iface_v4(Ipv4Addr::new(10, 1, 0, 1), Ipv4Addr::new(255, 255, 0, 0));
+        let iface_b = make_iface_v4(
+            Ipv4Addr::new(192, 168, 1, 1),
+            Ipv4Addr::new(255, 255, 255, 0),
+        );
+        let ifaces = vec![iface_a, iface_b];
+        // Peer is in iface_b's subnet but not iface_a's; OTP iterates to
+        // the matching iface and permits.
+        assert!(is_same_subnet(v4(192, 168, 1, 42), &ifaces));
     }
 }

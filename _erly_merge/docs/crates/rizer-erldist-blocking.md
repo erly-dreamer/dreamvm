@@ -55,13 +55,17 @@ The `check_ip` subnet filter mirrors OTP's `check_ip/2` in
 the same gate; the shared helpers (`is_same_subnet`, `check_ip_for_peer`)
 live in this crate's `check_ip` module and are re-used by
 `rizer-erldist-tls-blocking` via its dependency on this crate. The filter
-uses `if_addrs::get_if_addrs()` to obtain each interface's exact netmask and
-applies the same bitwise `PeerIp band Netmask =:= ListenIp band Netmask` test
-as OTP. Wildcard-bound listeners (`0.0.0.0` / `::`) with no matching interface
-entry are permitted rather than blocked -- this is strictly more permissive
-than OTP, which scans all interfaces and rejects on no-match
-(`inet_tcp_dist.erl:588-589`). Tightening the wildcard path to match OTP is
-deferred until a consumer surfaces the gap.
+scans every interface returned by `if_addrs::get_if_addrs()` and applies the
+bitwise `PeerIp band Netmask =:= IfaceIp band Netmask` test against each
+interface in turn, permitting on the first match and rejecting only when
+no interface matches -- the same algorithm OTP runs via `inet:getif/1` plus
+the recursion at `inet_tcp_dist.erl:583-589` (terminating with
+`{false, PeerIP}` at `:588-589` when the interface list is exhausted).
+The only deliberate divergence is the `get_if_addrs()`-error path: rizer
+permits rather than rejecting, where OTP would `?shutdown(no_node)` on a
+`get_ifs` failure -- a filter that cannot enumerate interfaces is itself
+best-effort, and rejecting every connection in that state is harsher than
+the gate's contract warrants.
 
 Acceptor-side integration test against a real OTP node (`tests/realotp.rs`
 acceptor half) is `#[ignore]`-gated pending scheduling; the unit-level
