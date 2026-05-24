@@ -62,7 +62,28 @@ fn names_resp(epmd_port: u32, body: &str) -> Vec<u8> {
 
 #[test]
 fn poll_through_scripted_emitter_diffs_correctly() {
-    let (addr, handle) = spawn_emitter(names_resp(4369, "name foo at port 1000\n"));
+    // Bind first so the NAMES_RESP body can carry the actual bound port.
+    // `names()` cross-checks the body's epmd_port field against the port
+    // it connected to (per `erl_epmd.erl:664-671`); a hard-coded value
+    // only happened to pass when the loopback bound port matched the
+    // test machine's lack-of-real-epmd state.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1:0");
+    let addr = listener.local_addr().expect("local_addr");
+    let body = names_resp(u32::from(addr.port()), "name foo at port 1000\n");
+    let handle: JoinHandle<Vec<u8>> = thread::spawn(move || {
+        let (mut stream, _peer) = listener.accept().expect("accept");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut received = vec![0u8; 3];
+        stream.read_exact(&mut received).expect("read NAMES_REQ");
+        stream.write_all(&body).expect("write reply");
+        received
+    });
+
     let mut s = EpmdLocalStrategy::new("127.0.0.1").with_epmd_options(opts_for(addr));
     let update = s.poll().expect("poll ok");
     assert_eq!(update.added.len(), 1);
