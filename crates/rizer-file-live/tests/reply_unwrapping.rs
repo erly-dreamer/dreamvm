@@ -323,6 +323,41 @@ fn read_file_info_badrpc_surfaces_typed_error() {
 }
 
 // ---------------------------------------------------------------------------
+// {error, {no_translation, Binary}} routing through the drive loop
+//
+// OTP's file:list_dir/1 returns {error, {no_translation, Filename}} when a
+// directory entry's bytes cannot be translated into the VM's filename encoding
+// (kernel/src/file.erl:1034-1042, +fnue mode). The raw latin-1 filename bytes
+// must be preserved in FileError::NoTranslation -- not stringified, not
+// dropped. This test routes the full {error, {no_translation, Binary}} shape
+// through FileLive::list_dir to confirm end-to-end surfacing.
+// ---------------------------------------------------------------------------
+
+/// `{error, {no_translation, Binary}}` through `list_dir` surfaces as
+/// `Codec(NoTranslation)` with the raw bytes preserved.
+#[test]
+fn list_dir_no_translation_surfaces_typed_error() {
+    let raw_bytes = vec![0xFFu8, 0xFE, 0xFD];
+    let reply = Term::Tuple(vec![
+        atom_term("error"),
+        Term::Tuple(vec![
+            atom_term("no_translation"),
+            Term::Binary(raw_bytes.clone()),
+        ]),
+    ]);
+    let mut live = build_live(vec![reply]);
+    let err = live.list_dir("/mnt/nasty").unwrap_err();
+    let FileLiveError::Codec(FileError::NoTranslation { call, filename }) = err else {
+        panic!("expected Codec(NoTranslation), got {err:?}");
+    };
+    assert_eq!(call, "file:list_dir/1");
+    assert_eq!(
+        filename, raw_bytes,
+        "raw filename bytes must be preserved verbatim"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Live-only failure paths
 // ---------------------------------------------------------------------------
 
