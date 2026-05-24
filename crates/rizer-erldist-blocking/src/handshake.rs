@@ -584,12 +584,53 @@ pub(crate) fn run_manual_acceptor_handshake_inner(
     let expanded_local_bits = expand_mandatory_25_flag(local.dflags.bits());
     let negotiated_flags = DFlags::from_bits(expanded_local_bits & peer_flags.bits());
 
+    // Validate that the peer advertises all mandatory flags before sending
+    // send_challenge. Mirrors the main acceptor state machine (rizer-erldist
+    // handshake.rs) and OTP's dist_util.erl:222 `check_dflags` which is called
+    // BEFORE send_challenge on the acceptor side (dist.h:80-98 defines the set).
+    const DFLAG_DIST_MANDATORY: u64 = 0x04
+        | 0x10
+        | 0x100
+        | 0x1_0000
+        | 0x80
+        | 0x4_0000
+        | 0x800
+        | 0x2_0000
+        | 0x200
+        | 0x400
+        | 0x0100_0000
+        | 0x4_0000_0000
+        | 0x0200_0000;
+    let missing_mandatory = DFLAG_DIST_MANDATORY & !expanded_peer_flags_bits;
+    if missing_mandatory != 0 {
+        let status_frame = encode_status_frame(b"not_allowed");
+        stream.write_all(&status_frame).ok();
+        use rizer_erldist::DFlag;
+        for &flag in &[
+            DFlag::Handshake23,
+            DFlag::UnlinkId,
+            DFlag::V4Nc,
+            DFlag::BigCreation,
+            DFlag::NewFunTags,
+        ] {
+            if flag.bits() & missing_mandatory != 0 {
+                return Err(DistBlockingError::MissingMandatoryFlag { flag });
+            }
+        }
+        return Err(DistBlockingError::PeerStatusNotAllowed);
+    }
+
     // Use the canonical challenge generator, matching the main state-machine path.
     let challenge: u32 = gen_challenge();
 
     let local_name = local.node_name.to_string();
+    // Send send_challenge with the FULL local flag set (pre-intersection).
+    // OTP sends PreThisFlags (full local set) in send_challenge at dist_util.erl:228;
+    // adjust_flags (intersection) happens at :232 AFTER the frame is on the wire.
+    // Use local.dflags.bits() (the raw configured set, matching OTP's make_this_flags
+    // output) rather than expanded_local_bits (which is only used for the AND step).
     let challenge_frame = build_send_challenge_frame(
-        negotiated_flags.bits(),
+        local.dflags.bits(),
         challenge,
         local.creation(),
         &local_name,
@@ -626,7 +667,7 @@ pub(crate) fn run_manual_acceptor_handshake_inner(
             .map_err(|_| DistBlockingError::AuthFailed {
                 stage: rizer_erldist::AuthStage::ChallengeReply,
             })?;
-    let expected_digest = compute_digest(cookie, challenge);
+    let expected_digest = compute_digest(cookie, challenge)?;
     if received_digest != expected_digest {
         return Err(DistBlockingError::AuthFailed {
             stage: rizer_erldist::AuthStage::ChallengeReply,
@@ -635,7 +676,7 @@ pub(crate) fn run_manual_acceptor_handshake_inner(
 
     let initiator_challenge = u32::from_be_bytes(reply_body[1..5].try_into().unwrap_or([0u8; 4]));
 
-    let ack_digest = compute_digest(cookie, initiator_challenge);
+    let ack_digest = compute_digest(cookie, initiator_challenge)?;
     let ack_frame = build_challenge_ack_frame(&ack_digest);
     stream.write_all(&ack_frame).map_err(|e| {
         if is_timeout_error(&e) {

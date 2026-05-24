@@ -413,13 +413,55 @@ impl DistListener {
         let local_flags = self.local.dflags;
         let negotiated_flags = DFlags::from_bits(local_flags.bits() & peer_flags.bits());
 
+        // Validate that the peer advertises all mandatory flags before sending
+        // send_challenge. The main acceptor state machine performs this check at
+        // handle_recv_name (rizer-erldist/src/handshake.rs) which mirrors OTP's
+        // dist_util.erl:222 `check_dflags(HSData1, EDF)` called BEFORE send_challenge.
+        // OTP's full mandatory set is DFLAG_DIST_MANDATORY (dist.h:80-98).
+        const DFLAG_DIST_MANDATORY: u64 = 0x04
+            | 0x10
+            | 0x100
+            | 0x1_0000
+            | 0x80
+            | 0x4_0000
+            | 0x800
+            | 0x2_0000
+            | 0x200
+            | 0x400
+            | 0x0100_0000
+            | 0x4_0000_0000
+            | 0x0200_0000;
+        let missing_mandatory = DFLAG_DIST_MANDATORY & !expanded_peer_flags_bits;
+        if missing_mandatory != 0 {
+            let status_frame = encode_status_frame(b"not_allowed");
+            stream.write_all(&status_frame).ok();
+            // Return MissingMandatoryFlag for the first named missing flag if
+            // recognisable, else PeerStatusNotAllowed (matches the main path).
+            use rizer_erldist::DFlag;
+            for &flag in &[
+                DFlag::Handshake23,
+                DFlag::UnlinkId,
+                DFlag::V4Nc,
+                DFlag::BigCreation,
+                DFlag::NewFunTags,
+            ] {
+                if flag.bits() & missing_mandatory != 0 {
+                    return Err(DistBlockingError::MissingMandatoryFlag { flag });
+                }
+            }
+            return Err(DistBlockingError::PeerStatusNotAllowed);
+        }
+
         // Use the canonical challenge generator, matching the main state-machine path.
         let challenge: u32 = gen_challenge();
 
         let local_name = self.local.node_name.to_string();
-        // Send send_challenge.
+        // Send send_challenge with the FULL local flag set (pre-intersection).
+        // OTP sends PreThisFlags (full local set) in send_challenge; intersection
+        // (adjust_flags) happens AFTER recv_challenge on the initiator side.
+        // dist_util.erl:228 sends ThisFlags (full local), :232 does the AND.
         let challenge_frame = build_send_challenge_frame(
-            negotiated_flags.bits(),
+            local_flags.bits(),
             challenge,
             self.local.creation(),
             &local_name,
@@ -459,7 +501,7 @@ impl DistListener {
                 .map_err(|_| DistBlockingError::AuthFailed {
                     stage: rizer_erldist::AuthStage::ChallengeReply,
                 })?;
-        let expected_digest = compute_digest(&self.cookie, challenge);
+        let expected_digest = compute_digest(&self.cookie, challenge)?;
         if received_digest != expected_digest {
             return Err(DistBlockingError::AuthFailed {
                 stage: rizer_erldist::AuthStage::ChallengeReply,
@@ -471,7 +513,7 @@ impl DistListener {
             u32::from_be_bytes(reply_body[1..5].try_into().unwrap_or([0u8; 4]));
 
         // Send challenge_ack.
-        let ack_digest = compute_digest(&self.cookie, initiator_challenge);
+        let ack_digest = compute_digest(&self.cookie, initiator_challenge)?;
         let ack_frame = build_challenge_ack_frame(&ack_digest);
         stream.write_all(&ack_frame).map_err(|e| {
             if is_timeout_error(&e) {

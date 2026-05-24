@@ -82,11 +82,36 @@ pub(crate) fn build_challenge_ack_frame(digest: &[u8; 16]) -> Vec<u8> {
     buf
 }
 
-/// Compute `MD5(cookie_bytes ++ challenge_decimal_string)`.
-pub(crate) fn compute_digest(cookie: &str, challenge: u32) -> [u8; 16] {
+/// Compute `MD5(Latin-1(cookie) ++ challenge_decimal_string)`.
+///
+/// OTP formula: `erlang:md5([atom_to_list(Cookie)|integer_to_list(Challenge)])`.
+/// `atom_to_list/1` yields codepoints; `erlang:md5/1` treats each integer as a
+/// single byte (Latin-1, not UTF-8). For pure-ASCII cookies the encodings are
+/// identical; codepoints 0x80..=0xFF differ: UTF-8 encodes them as two bytes,
+/// OTP feeds one byte per codepoint. Using `cookie.as_bytes()` (UTF-8) produces
+/// a wrong digest for such cookies.
+///
+/// Returns `Err(AuthFailed { ChallengeReply })` if the cookie contains a codepoint
+/// above U+00FF; such a cookie cannot be represented as a single Latin-1 byte and
+/// would produce a different digest than OTP. Mirrors `rizer-erldist`'s
+/// `gen_digest` (`handshake.rs`) which returns `Err(DistError::BadCookieDigest)`.
+///
+/// Reference: `dist_util.erl:gen_digest/2` lines 546-547.
+pub(crate) fn compute_digest(
+    cookie: &str,
+    challenge: u32,
+) -> Result<[u8; 16], crate::error::DistBlockingError> {
     use md5::{Digest, Md5};
     let mut h = Md5::new();
-    h.update(cookie.as_bytes());
+    for ch in cookie.chars() {
+        let cp = ch as u32;
+        if cp > 0xFF {
+            return Err(crate::error::DistBlockingError::AuthFailed {
+                stage: rizer_erldist::AuthStage::ChallengeReply,
+            });
+        }
+        h.update([cp as u8]);
+    }
     h.update(challenge.to_string().as_bytes());
-    h.finalize().into()
+    Ok(h.finalize().into())
 }
