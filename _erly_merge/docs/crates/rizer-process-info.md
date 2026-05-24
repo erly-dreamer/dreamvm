@@ -142,6 +142,7 @@ documentation lives in the source (`src/types.rs`).
 
 ```text
 pub enum ProcessInfoError {
+    BadRpc { call: &'static str, reason: Box<Term> },
     UnexpectedReply { call: &'static str, term: Box<Term> },
     DecodeItem {
         call: &'static str,
@@ -157,7 +158,7 @@ pub enum TermDescription {
 ```
 
 The live wrapping (`rizer-process-info-live::
-ProcessInfoLiveError`) re-surfaces these two variants and
+ProcessInfoLiveError`) re-surfaces these three variants and
 adds four live-only variants (`Connect`, `Adapter`,
 `RpcTimeout`, `NodeDown`); `From<ProcessInfoError>` lets live
 methods `?`-propagate. The former `RpcEncode` variant is gone:

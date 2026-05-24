@@ -20,6 +20,7 @@ use rizer_etf::{
     expect_nonneg_integer as etf_expect_nonneg_integer, expect_pid as etf_expect_pid,
     expect_tuple_ref as etf_expect_tuple_ref,
 };
+use rizer_rpc::is_badrpc;
 use rizer_symbols::{Atom, Pid};
 
 use crate::error::TermDescription;
@@ -50,6 +51,12 @@ pub fn parse_process_info_reply(
     call: &'static str,
     requested_items: &[crate::Item],
 ) -> Result<Option<ProcessInfo>, ProcessInfoError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(ProcessInfoError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
     match &term {
         Term::Atom(a) if a.as_str() == "undefined" => return Ok(None),
         Term::Nil => return Ok(Some(ProcessInfo::default())),
@@ -137,6 +144,12 @@ pub fn parse_process_info_reply(
 ///
 /// Returns a `Vec<Pid>` or an `UnexpectedReply` if the shape is wrong.
 pub fn parse_processes_reply(term: Term, call: &'static str) -> Result<Vec<Pid>, ProcessInfoError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(ProcessInfoError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
     match &term {
         Term::Nil => return Ok(Vec::new()),
         Term::List { .. } => {}

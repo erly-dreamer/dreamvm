@@ -20,16 +20,31 @@ pub use rizer_etf::TermDescription;
 /// Errors returned by the sans-io codec for `erlang:process_info/2`
 /// and `erlang:processes/0`.
 ///
-/// Covers the codec-side failure modes: decoder-shape mismatches
-/// (`UnexpectedReply`, `DecodeItem`). The live-drive-loop failures
-/// (Connect, Adapter, RpcTimeout, NodeDown) live in
-/// `rizer_process_info_live::ProcessInfoLiveError`, which wraps this
-/// type.
+/// Covers the codec-side failure modes: the `{badrpc, Reason}` remote-crash
+/// envelope (`BadRpc`), decoder-shape mismatches (`UnexpectedReply`,
+/// `DecodeItem`). The live-drive-loop failures (Connect, Adapter, RpcTimeout,
+/// NodeDown) live in `rizer_process_info_live::ProcessInfoLiveError`, which
+/// wraps this type.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ProcessInfoError {
-    /// RPC reply was an unexpected shape (e.g. `{badrpc, {EXIT, _}}` from a
-    /// `badarg` on an unknown item, or a top-level shape that is neither
-    /// `undefined` nor a list).
+    /// The remote node wrapped the reply in a `{badrpc, Reason}` envelope.
+    ///
+    /// OTP's `rpc:call/4` wraps remote crashes and nodedown failures in this
+    /// shape (`rpc.erl::execute_call/3` lines 306-323 and
+    /// `rpcify_exception/1` lines 550-563). The `reason` field preserves the
+    /// full reason term so consumers can distinguish `nodedown` from
+    /// `{'EXIT', system_limit}` and other crash shapes.
+    #[error("remote RPC error in {call}: {{badrpc, {reason:?}}}")]
+    BadRpc {
+        /// The remote call that returned the badrpc envelope.
+        call: &'static str,
+        /// The reason term from `{badrpc, Reason}`. Boxed so this variant
+        /// stays the same size as the others.
+        reason: Box<Term>,
+    },
+
+    /// RPC reply was an unexpected shape (a top-level shape that is neither
+    /// `undefined` nor a list, or a non-pid in the `processes/0` reply).
     #[error("unexpected reply to {call}: {term:?}")]
     UnexpectedReply {
         /// The remote call whose reply was malformed.

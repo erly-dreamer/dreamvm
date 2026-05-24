@@ -1598,3 +1598,70 @@ fn improper_pid_list_tail_surfaces_unexpected_reply() {
         "expected UnexpectedReply for improper pid list, got {err:?}"
     );
 }
+
+// ===========================================================================
+// BadRpc detection -- every parse_*_reply must surface ProcessInfoError::BadRpc
+// before attempting shape-level decoding.
+//
+// OTP's rpc:call/4 wraps remote crashes and nodedown in {badrpc, Reason}
+// (rpc.erl::execute_call/3 lines 306-323). Without first-check detection,
+// a {badrpc, nodedown} tuple would surface as UnexpectedReply -- typed
+// source discarded.
+// ===========================================================================
+
+fn badrpc(reason: Term) -> Term {
+    Term::Tuple(vec![atom_term("badrpc"), reason])
+}
+
+#[test]
+fn process_info_badrpc_nodedown_surfaces_bad_rpc() {
+    let reply = badrpc(atom_term("nodedown"));
+    let err = parse_process_info_reply(reply, "erlang:process_info", &[]).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ProcessInfoError::BadRpc {
+                call: "erlang:process_info",
+                ..
+            }
+        ),
+        "expected BadRpc, got {err:?}"
+    );
+}
+
+#[test]
+fn process_info_badrpc_exit_preserves_reason() {
+    let reason = Term::Tuple(vec![atom_term("EXIT"), atom_term("system_limit")]);
+    let err =
+        parse_process_info_reply(badrpc(reason.clone()), "erlang:process_info", &[]).unwrap_err();
+    let ProcessInfoError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
+}
+
+#[test]
+fn processes_badrpc_nodedown_surfaces_bad_rpc() {
+    let reply = badrpc(atom_term("nodedown"));
+    let err = parse_processes_reply(reply, "erlang:processes").unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ProcessInfoError::BadRpc {
+                call: "erlang:processes",
+                ..
+            }
+        ),
+        "expected BadRpc, got {err:?}"
+    );
+}
+
+#[test]
+fn processes_badrpc_exit_preserves_reason() {
+    let reason = Term::Tuple(vec![atom_term("EXIT"), atom_term("system_limit")]);
+    let err = parse_processes_reply(badrpc(reason.clone()), "erlang:processes").unwrap_err();
+    let ProcessInfoError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
+}
