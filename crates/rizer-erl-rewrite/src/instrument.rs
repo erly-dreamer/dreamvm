@@ -117,8 +117,11 @@ pub enum InstrumentSite {
     ///
     /// Comprehension result-expressions (`Lc` / `Bc` / `Mc`) are single
     /// expressions or map entries, not statement sequences; they are not
-    /// treated as body sequences but nested body-bearing constructs inside
-    /// qualifiers (e.g. a `case` inside a filter) are still instrumented.
+    /// treated as body sequences. Nested body-bearing constructs inside
+    /// qualifiers (e.g. a `case` inside a generator body or filter) are
+    /// also not currently descended into -- a dedicated qualifier walk
+    /// would be needed; deferred because the common case is trivial
+    /// filter and generator expressions with no nested bodies.
     ///
     /// `ctx.line` in the `Custom` closure carries the source line of the
     /// bump being emitted; `ctx.index` is the global per-site counter
