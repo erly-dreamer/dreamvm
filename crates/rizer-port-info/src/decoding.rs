@@ -15,6 +15,7 @@ use rizer_etf::{
     Term, expect_atom as etf_expect_atom, expect_bool as etf_expect_bool,
     expect_nonneg_integer as etf_expect_nonneg_integer, expect_pid as etf_expect_pid,
 };
+use rizer_rpc::is_badrpc;
 use rizer_symbols::{Atom, Pid, Port};
 
 use crate::error::{PortInfoError, describe_term};
@@ -36,6 +37,12 @@ use crate::types::{Locking, PortInfo, PortInfoItem};
 ///
 /// Reference: `erts/preloaded/src/erlang.erl:5085-5087`.
 pub fn parse_ports_reply(term: Term, call: &'static str) -> Result<Vec<Port>, PortInfoError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(PortInfoError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
     let elements = match term {
         Term::Nil => return Ok(vec![]),
         Term::List { elements, .. } => elements,
@@ -81,6 +88,12 @@ pub fn parse_port_info_reply(
     term: Term,
     call: &'static str,
 ) -> Result<Option<PortInfo>, PortInfoError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(PortInfoError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
     match &term {
         Term::Atom(a) if a.as_str() == "undefined" => return Ok(None),
         Term::Nil => return Ok(Some(PortInfo::default())),
@@ -145,6 +158,12 @@ pub fn parse_port_info_item_reply(
     item: &Item,
     call: &'static str,
 ) -> Result<Option<PortInfoItem>, PortInfoError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(PortInfoError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
     match &term {
         // Port is dead.
         Term::Atom(a) if a.as_str() == "undefined" => return Ok(None),

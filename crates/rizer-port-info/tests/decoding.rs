@@ -564,3 +564,97 @@ fn port_info_item_name_improper_charlist_is_error() {
         "expected WrongValueType for improper charlist, got {result:?}"
     );
 }
+
+// ===========================================================================
+// BadRpc detection -- every parse_*_reply must surface PortInfoError::BadRpc
+// before attempting shape-level decoding.
+//
+// OTP's rpc:call/4 wraps remote crashes and nodedown in {badrpc, Reason}
+// (rpc.erl::execute_call/3 lines 306-323). Without first-check detection,
+// a {badrpc, nodedown} tuple would surface as UnexpectedReply -- typed
+// source discarded.
+// ===========================================================================
+
+/// Build a `{badrpc, Reason}` envelope.
+fn badrpc(reason: Term) -> Term {
+    Term::Tuple(vec![atom_term("badrpc"), reason])
+}
+
+#[test]
+fn ports_badrpc_nodedown_surfaces_bad_rpc() {
+    let reply = badrpc(atom_term("nodedown"));
+    let err = parse_ports_reply(reply, "erlang:ports").unwrap_err();
+    assert!(
+        matches!(
+            err,
+            PortInfoError::BadRpc {
+                call: "erlang:ports",
+                ..
+            }
+        ),
+        "expected BadRpc, got {err:?}"
+    );
+}
+
+#[test]
+fn ports_badrpc_exit_preserves_reason() {
+    let reason = Term::Tuple(vec![atom_term("EXIT"), atom_term("system_limit")]);
+    let err = parse_ports_reply(badrpc(reason.clone()), "erlang:ports").unwrap_err();
+    let PortInfoError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
+}
+
+#[test]
+fn port_info_badrpc_nodedown_surfaces_bad_rpc() {
+    let reply = badrpc(atom_term("nodedown"));
+    let err = parse_port_info_reply(reply, "erlang:port_info/1").unwrap_err();
+    assert!(
+        matches!(
+            err,
+            PortInfoError::BadRpc {
+                call: "erlang:port_info/1",
+                ..
+            }
+        ),
+        "expected BadRpc, got {err:?}"
+    );
+}
+
+#[test]
+fn port_info_badrpc_exit_preserves_reason() {
+    let reason = Term::Tuple(vec![atom_term("EXIT"), atom_term("system_limit")]);
+    let err = parse_port_info_reply(badrpc(reason.clone()), "erlang:port_info/1").unwrap_err();
+    let PortInfoError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
+}
+
+#[test]
+fn port_info_item_badrpc_nodedown_surfaces_bad_rpc() {
+    let reply = badrpc(atom_term("nodedown"));
+    let err = parse_port_info_item_reply(reply, &Item::Id, "erlang:port_info/2").unwrap_err();
+    assert!(
+        matches!(
+            err,
+            PortInfoError::BadRpc {
+                call: "erlang:port_info/2",
+                ..
+            }
+        ),
+        "expected BadRpc, got {err:?}"
+    );
+}
+
+#[test]
+fn port_info_item_badrpc_exit_preserves_reason() {
+    let reason = Term::Tuple(vec![atom_term("EXIT"), atom_term("system_limit")]);
+    let err = parse_port_info_item_reply(badrpc(reason.clone()), &Item::Id, "erlang:port_info/2")
+        .unwrap_err();
+    let PortInfoError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
+}
