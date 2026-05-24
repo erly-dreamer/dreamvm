@@ -256,19 +256,30 @@ fn erlang_local_pid_nonode() {
 
 #[test]
 fn erlang_local_pid_matching_node() {
+    // Distributed pids carry the full name@host atom (external.c:2967);
+    // pid_is_local compares full vs full via NodeName::as_str().
     let local = node_name("mynode@myhost");
-    let pid = Pid::new(atom("mynode"), 100, 5, 1);
+    let pid = Pid::new(atom("mynode@myhost"), 100, 5, 1);
     assert_eq!(erl().pid(&pid, Some(&local)).to_string(), "<0.100.5>");
 }
 
 #[test]
 fn erlang_remote_pid() {
     let local = node_name("mynode@myhost");
-    let pid = Pid::new(atom("othernode"), 10, 0, 1);
+    let pid = Pid::new(atom("othernode@otherhost"), 10, 0, 1);
     assert_eq!(
         erl().pid(&pid, Some(&local)).to_string(),
-        "<othernode.10.0>"
+        "<othernode@otherhost.10.0>"
     );
+}
+
+#[test]
+fn erlang_pid_short_atom_is_remote() {
+    // A pid whose node atom is the short form (name only, no @host) does NOT
+    // match a local NodeName -- the full-atom comparison rejects it as remote.
+    let local = node_name("mynode@myhost");
+    let pid = Pid::new(atom("mynode"), 7, 3, 1);
+    assert_eq!(erl().pid(&pid, Some(&local)).to_string(), "<mynode.7.3>");
 }
 
 #[test]
@@ -446,6 +457,28 @@ fn erlang_term_bigint_large_decimal() {
         erl().term(&b).to_string(),
         "340282366920938463463374607431768211456"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Non-ASCII atom rendering
+// ---------------------------------------------------------------------------
+
+#[test]
+fn erlang_bare_latin1_atom() {
+    // U+00E9 (`é`) is in the Latin-1 atom-start range (U+00DF..=U+00FF minus
+    // U+00F7); `erl_scan` accepts it as a bare-atom start character.
+    // `push_atom_name` must emit it unquoted.
+    let a = atom("élan");
+    assert_eq!(erl().atom(&a).to_string(), "élan");
+}
+
+#[test]
+fn erlang_quoted_latin1_uppercase_atom() {
+    // U+00C0 (`À`) is in the Latin-1 uppercase supplement range; `erl_scan`
+    // treats it as a variable-start character, not an atom-start character.
+    // `push_atom_name` must single-quote it.
+    let a = atom("Àla");
+    assert_eq!(erl().atom(&a).to_string(), "'Àla'");
 }
 
 // ---------------------------------------------------------------------------

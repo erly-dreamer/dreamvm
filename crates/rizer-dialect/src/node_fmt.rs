@@ -9,14 +9,16 @@ use crate::Dialect;
 /// Return `true` if `pid.node()` refers to the local node.
 ///
 /// A pid is local when its node atom matches either:
-/// - the `name` portion of `local_node` (the part before `@`), or
+/// - the full `name@host` atom of `local_node` (distributed pids carry the
+///   full atom per `erts/emulator/beam/external.c:2967` and
+///   `erl_node_tables.h:136`), or
 /// - the literal `"nonode@nohost"` (OTP's standard non-distributed name).
 fn pid_is_local(pid: &Pid, local_node: Option<&NodeName>) -> bool {
     if pid.node().as_str() == "nonode@nohost" {
         return true;
     }
     if let Some(n) = local_node {
-        return pid.node().as_str() == n.name();
+        return pid.node().as_str() == n.as_str();
     }
     false
 }

@@ -45,16 +45,20 @@ pub(crate) fn fmt_module(
                 ModuleRef::Elixir(parts) => {
                     // Strip the `"Elixir"` prefix and join with `.`.
                     // Parts always start with `"Elixir"` per ModuleRef invariant.
-                    // `["Elixir"]` -> `"Elixir"` (the bare `Elixir` module).
+                    // `["Elixir"]`          -> `"Elixir"` (the bare `Elixir` module).
+                    // `["Elixir", "Elixir"]` -> `"Elixir.Elixir"` (the reserved
+                    //   child module; must not collapse to `"Elixir"` as that
+                    //   conflates two distinct BEAM atoms per
+                    //   elixir_module.erl:364-366).
                     // `["Elixir", "Foo", "Bar"]` -> `"Foo.Bar"`.
                     let slice = parts.as_slice();
-                    if slice.len() == 1 {
-                        // Bare `Elixir` module: display as `Elixir`.
-                        f.write_str("Elixir")
-                    } else {
-                        // Skip the first part (`"Elixir"`) and join the rest.
-                        let joined: Vec<&str> = slice[1..].iter().map(|p| p.as_ref()).collect();
-                        f.write_str(&joined.join("."))
+                    match slice {
+                        [_only] => f.write_str("Elixir"),
+                        [_, second] if second.as_ref() == "Elixir" => f.write_str("Elixir.Elixir"),
+                        _ => {
+                            let joined: Vec<&str> = slice[1..].iter().map(|p| p.as_ref()).collect();
+                            f.write_str(&joined.join("."))
+                        }
                     }
                 }
                 ModuleRef::Gleam(parts) => {

@@ -78,6 +78,20 @@ fn elixir_bare_elixir_module() {
 }
 
 #[test]
+fn elixir_elixir_elixir_module_is_disambiguated() {
+    // The BEAM atom 'Elixir.Elixir' has parts ["Elixir", "Elixir"].
+    // ModuleRef::elixir(&["Elixir", "Elixir"]) stores as-is since the first
+    // part is already "Elixir". slice[1..] = ["Elixir"] would naively render
+    // as "Elixir", conflating it with the bare root. The renderer must produce
+    // "Elixir.Elixir" to preserve the distinction (elixir_module.erl:364-366).
+    let m = ModuleRef::elixir(&["Elixir", "Elixir"]);
+    assert_eq!(elx().module(&m).to_string(), "Elixir.Elixir");
+    // Bare root ["Elixir"] still renders as "Elixir" (no regression).
+    let bare = ModuleRef::elixir(&[]);
+    assert_eq!(elx().module(&bare).to_string(), "Elixir");
+}
+
+#[test]
 fn elixir_gleam_module_is_atom_with_at() {
     // `mod@sub` is a valid bare atom in Erlang (lowercase first char, `@` is
     // a valid continuation). `push_atom_name` does not quote it, so the Elixir
@@ -242,18 +256,32 @@ fn elixir_local_pid_nonode() {
 
 #[test]
 fn elixir_local_pid_matching_node() {
+    // Distributed pids carry the full name@host atom (external.c:2967);
+    // pid_is_local compares full vs full via NodeName::as_str().
     let local = node_name("mynode@myhost");
-    let pid = Pid::new(atom("mynode"), 100, 5, 1);
+    let pid = Pid::new(atom("mynode@myhost"), 100, 5, 1);
     assert_eq!(elx().pid(&pid, Some(&local)).to_string(), "#PID<0.100.5>");
 }
 
 #[test]
 fn elixir_remote_pid() {
     let local = node_name("mynode@myhost");
-    let pid = Pid::new(atom("othernode"), 10, 0, 1);
+    let pid = Pid::new(atom("othernode@otherhost"), 10, 0, 1);
     assert_eq!(
         elx().pid(&pid, Some(&local)).to_string(),
-        "#PID<othernode.10.0>"
+        "#PID<othernode@otherhost.10.0>"
+    );
+}
+
+#[test]
+fn elixir_pid_short_atom_is_remote() {
+    // A pid whose node atom is the short form (name only, no @host) does NOT
+    // match a local NodeName -- the full-atom comparison rejects it as remote.
+    let local = node_name("mynode@myhost");
+    let pid = Pid::new(atom("mynode"), 7, 3, 1);
+    assert_eq!(
+        elx().pid(&pid, Some(&local)).to_string(),
+        "#PID<mynode.7.3>"
     );
 }
 
@@ -276,6 +304,62 @@ fn elixir_port_same_as_erlang() {
 fn elixir_reference() {
     let r = Ref::new(atom("mynode"), 1, &[1, 2, 3]).unwrap();
     assert_eq!(elx().reference(&r, None).to_string(), "#Ref<mynode.1.2.3>");
+}
+
+// ---------------------------------------------------------------------------
+// Non-ASCII atom rendering
+// ---------------------------------------------------------------------------
+
+#[test]
+fn elixir_bare_latin1_atom() {
+    // U+00E9 (`é`) is a Latin-1 atom-start char in OTP's erl_scan; it renders
+    // bare in Erlang quoting. Elixir dialect prepends `:` but does not add
+    // inner quotes.
+    let a = atom("élan");
+    assert_eq!(elx().atom(&a).to_string(), ":élan");
+}
+
+#[test]
+fn elixir_quoted_latin1_uppercase_atom() {
+    // U+00C0 (`À`) triggers quoting in push_atom_name (variable-start char).
+    // Elixir dialect prepends `:` and wraps with single quotes.
+    let a = atom("Àla");
+    assert_eq!(elx().atom(&a).to_string(), ":'Àla'");
+}
+
+// ---------------------------------------------------------------------------
+// Elixir MFA with operator-name function atoms
+// ---------------------------------------------------------------------------
+
+#[test]
+fn elixir_function_operator_name_div() {
+    // `div` is an Erlang reserved keyword; push_atom_name quotes it.
+    // Elixir dialect: `Kernel.'div'/2`.
+    let f = FunctionRef::new(ModuleRef::elixir(&["Kernel"]), atom("div"), 2);
+    assert_eq!(elx().function(&f).to_string(), "Kernel.'div'/2");
+}
+
+#[test]
+fn elixir_function_operator_name_rem() {
+    // `rem` is an Erlang reserved keyword; push_atom_name quotes it.
+    let f = FunctionRef::new(ModuleRef::elixir(&["Kernel"]), atom("rem"), 2);
+    assert_eq!(elx().function(&f).to_string(), "Kernel.'rem'/2");
+}
+
+#[test]
+fn elixir_function_operator_name_not() {
+    // `not` is an Erlang reserved keyword; push_atom_name quotes it.
+    let f = FunctionRef::new(ModuleRef::elixir(&["Kernel"]), atom("not"), 1);
+    assert_eq!(elx().function(&f).to_string(), "Kernel.'not'/1");
+}
+
+#[test]
+fn elixir_mfa_operator_name_div() {
+    // Elixir dialect via Mfa (raw BEAM atoms). `div` is reserved; quoted.
+    assert_eq!(
+        elx().mfa(&mfa("Elixir.Kernel", "div", 2)).to_string(),
+        "Kernel.'div'/2"
+    );
 }
 
 // ---------------------------------------------------------------------------

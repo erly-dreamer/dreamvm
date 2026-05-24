@@ -85,3 +85,25 @@ fn depth_cap_applies_in_elixir_dialect() {
         "expected truncation in Elixir dialect: {rendered}"
     );
 }
+
+#[test]
+fn depth_cap_applies_to_improper_list_tail() {
+    // An improper list `[head | tail]` where the tail itself is deeply nested.
+    // The tail is passed to fmt_term at depth+1, so a tail at MAX_TERM_DEPTH
+    // must be truncated to `...` just like an oversized list element.
+    let deep_tail = nested_tuple(MAX_TERM_DEPTH);
+    let list = Term::List {
+        elements: vec![Term::Atom(atom("head"))],
+        tail: Box::new(deep_tail),
+    };
+    let rendered = Dialect::Erlang.term(&list).to_string();
+    assert!(
+        rendered.contains("..."),
+        "expected tail truncation in improper list: {rendered}"
+    );
+    // The head element at depth+1 must still be visible.
+    assert!(
+        rendered.contains("head"),
+        "expected head element to remain visible: {rendered}"
+    );
+}
