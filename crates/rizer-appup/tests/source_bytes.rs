@@ -98,21 +98,16 @@ fn empty_input_surfaces_source_parse_error() {
 
 #[test]
 fn trailing_content_after_term_surfaces_source_parse_error() {
-    // rizer-erl-term's `parse_term` rejects input with trailing tokens after
-    // the first well-formed term. This checks that `from_source_bytes` does
-    // not silently ignore the trailing content.
-    //
-    // Note: `from_source_bytes` uses `rizer_erl_term::parse_term` which
-    // accepts exactly one term followed by whitespace/nothing. A second term
-    // after the first `.` is trailing content that should be rejected.
+    // `from_source_bytes` uses `rizer_erl_term::parse_term`, which rejects
+    // input that has trailing tokens past the first well-formed term ending
+    // in `.`. A second term sneaking in undetected would let a typo silently
+    // disappear, so surface trailing content as a SourceParse error.
     let src = b"{\"1.0\", [], []}.\nfoo.\n";
-    // Either the parser rejects the trailing `foo.` (SourceParse) or -- if
-    // rizer-erl-term only reads the first term -- from_term succeeds on the
-    // valid appup. Either outcome is correct; what must NOT happen is a panic.
-    let _result = from_source_bytes(src);
-    // No assertion on the variant: the contract is "no panic". The structural
-    // test above (surfaces_post_term_appup_error_unchanged) already covers the
-    // SourceParse path; the realfixture tests cover the happy path.
+    let err = from_source_bytes(src).unwrap_err();
+    assert!(
+        matches!(err, AppupError::SourceParse { .. }),
+        "expected SourceParse on trailing content, got {err:?}"
+    );
 }
 
 #[test]

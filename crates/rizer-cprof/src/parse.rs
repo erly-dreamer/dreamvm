@@ -10,10 +10,10 @@
 //! Negative integers and overflowing BigInts return
 //! `CprofError::InvalidCount`.
 //!
-//! The cprof.erl `-dialyzer({no_improper_lists, analyse/2})` pragma
-//! (line 372) is a false-positive silencer: the actual return values
-//! are proper lists. The parser rejects improper lists with
-//! `InvalidShape`.
+//! The `-dialyzer({no_improper_lists, analyse/2})` pragma in
+//! `cprof.erl` (above the `analyse/2` clause) is a false-positive
+//! silencer: the actual return values are proper lists. The parser
+//! rejects improper lists with `InvalidShape`.
 
 use rizer_etf::{BigInt, Sign, Term};
 use rizer_symbols::Atom;
