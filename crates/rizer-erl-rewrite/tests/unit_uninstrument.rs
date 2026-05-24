@@ -6,6 +6,23 @@ use rizer_erl_rewrite::{
 };
 use rizer_symbols::Atom;
 
+fn instrument_uninstrument(module: Module) -> Module {
+    let instr = Instrument {
+        bump_call: BumpCall {
+            module: "cov".parse::<Atom>().unwrap(),
+            function: "bump".parse::<Atom>().unwrap(),
+            args_template: BumpArgsTemplate::CounterAdd,
+        },
+        sites: vec![InstrumentSite::EveryLine],
+    };
+    let uninstr = Uninstrument {
+        bump_call_module: "cov".parse::<Atom>().unwrap(),
+        bump_call_function: "bump".parse::<Atom>().unwrap(),
+    };
+    let instrumented = instr.run(module.clone()).unwrap();
+    uninstr.run(instrumented).unwrap()
+}
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -193,4 +210,60 @@ fn uninstrument_inside_case_clauses() {
         },
         _ => panic!("expected Function"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// F-0002: Uninstrument descends into Maybe / MaybeMatch
+// ---------------------------------------------------------------------------
+
+/// Round-trip for a module containing a `maybe ... else ... end` expression.
+///
+/// EveryLine instruments the maybe body and else-clause bodies.
+/// Uninstrument must strip those bumps; otherwise the round-trip contract
+/// `Uninstrument(Instrument(m)) == m` is broken.
+#[test]
+fn round_trip_instrument_uninstrument_maybe_expr() {
+    // f() ->
+    //   maybe
+    //     ok       % line 2: maybe body
+    //   else
+    //     _ -> err % line 4: else clause body
+    //   end.
+    let module = Module {
+        name: "test".parse::<Atom>().unwrap(),
+        forms: vec![Form::Function {
+            name: "f".parse::<Atom>().unwrap(),
+            arity: 0,
+            clauses: vec![Clause {
+                patterns: vec![],
+                guards: vec![],
+                body: vec![Expr::Maybe {
+                    body: vec![Expr::Atom {
+                        value: "ok".parse::<Atom>().unwrap(),
+                        anno: Anno::new(2),
+                    }],
+                    else_clauses: vec![Clause {
+                        patterns: vec![Expr::Atom {
+                            value: "_".parse::<Atom>().unwrap(),
+                            anno: Anno::new(4),
+                        }],
+                        guards: vec![],
+                        body: vec![Expr::Atom {
+                            value: "err".parse::<Atom>().unwrap(),
+                            anno: Anno::new(4),
+                        }],
+                        anno: Anno::new(4),
+                    }],
+                    anno: Anno::new(1),
+                }],
+                anno: Anno::new(1),
+            }],
+            anno: Anno::new(1),
+        }],
+    };
+    let restored = instrument_uninstrument(module.clone());
+    assert_eq!(
+        module, restored,
+        "Uninstrument(Instrument(m)) must equal original for maybe expressions"
+    );
 }

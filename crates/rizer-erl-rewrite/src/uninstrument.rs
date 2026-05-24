@@ -190,6 +190,34 @@ impl Uninstrument {
                 body: self.remove_bumps(body, func, &anno)?,
                 anno,
             }),
+            // `maybe Body [else ElseClauses] end` -- instrument descends into
+            // both the maybe body and each else-clause body (EveryLine treats
+            // them as independent statement sequences).  Uninstrument must
+            // mirror that descent or the round-trip contract breaks.
+            Expr::Maybe {
+                body,
+                else_clauses,
+                anno,
+            } => {
+                let body = self.remove_bumps(body, func, &anno)?;
+                let else_clauses = self.uninstrument_clauses(else_clauses, func)?;
+                Ok(Expr::Maybe {
+                    body,
+                    else_clauses,
+                    anno,
+                })
+            }
+            // `Pattern ?= Expression` inside a maybe block: recurse into
+            // the RHS expression (which may itself contain body-bearing nodes).
+            Expr::MaybeMatch {
+                pattern,
+                expr,
+                anno,
+            } => Ok(Expr::MaybeMatch {
+                pattern,
+                expr: Box::new(self.uninstrument_expr(*expr, func)?),
+                anno,
+            }),
             // Pass through all other variants unchanged.
             other => Ok(other),
         }
