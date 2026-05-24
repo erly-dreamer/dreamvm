@@ -310,3 +310,157 @@ fn assert_vsn(beam_path: &std::path::Path, major: u32, alias: &str) -> Result<()
 pub(crate) fn beams_dir() -> PathBuf {
     xtask_dir().join(BEAMS_DIR_REL)
 }
+
+const COMPANION_TEST_DIR_REL: &str = "../rizer-companion-beams/companion/test";
+
+/// Default OTP major to run the companion EUnit suite against. We pick
+/// one (the newest in the matrix) for the EUnit lane rather than every
+/// row; the receive-shape / module-API tests are not version-sensitive,
+/// and running them once is enough to catch the regressions the suite
+/// guards. The per-major `.beam` build is exercised separately by
+/// `check-companion-beams`.
+const TEST_OTP_ALIAS: &str = "erlang@28.3";
+
+/// Compile the companion source AND the EUnit test source against the
+/// pinned test OTP major and run `eunit:test/2` over the test module.
+///
+/// Race-coverage tests live here (the `{nodedown, _}` drain of
+/// `{dismiss, _}` / `{cleanup, _}` from commit 847de884, and the
+/// `monitor_node/2` notalive guard from the same commit) because they
+/// exercise message-ordering shapes that the Rust-side unit tests
+/// cannot reach. The EUnit runner is the smallest infrastructure that
+/// makes such tests possible.
+pub fn test_companion_beams() -> Result<(), String> {
+    let dir = xtask_dir();
+    let src = dir.join(COMPANION_SRC_REL);
+    let test_dir = dir.join(COMPANION_TEST_DIR_REL);
+
+    if !src.exists() {
+        return Err(format!("companion source not found: {}", src.display()));
+    }
+    if !test_dir.exists() {
+        return Err(format!(
+            "companion test directory not found: {}",
+            test_dir.display()
+        ));
+    }
+
+    let tmpdir = tempfile::tempdir().map_err(|e| format!("creating temp dir for EUnit: {e}"))?;
+    let tmp = tmpdir.path();
+
+    // Compile companion source first.
+    let status = Command::new("mise")
+        .args([
+            "x",
+            TEST_OTP_ALIAS,
+            "--",
+            "erlc",
+            "-W",
+            "+debug_info",
+            "-o",
+            tmp.to_str().ok_or("non-UTF-8 tmpdir path")?,
+            src.to_str().ok_or("non-UTF-8 source path")?,
+        ])
+        .status()
+        .map_err(|e| format!("spawning mise for erlc (companion): {e}"))?;
+    if !status.success() {
+        return Err(format!(
+            "erlc on rizer_companion.erl ({TEST_OTP_ALIAS}) failed (exit {})",
+            status.code().unwrap_or(-1)
+        ));
+    }
+
+    // Compile every test source.
+    let test_srcs: Vec<PathBuf> = fs::read_dir(&test_dir)
+        .map_err(|e| format!("listing test dir {}: {e}", test_dir.display()))?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("erl"))
+        .collect();
+
+    if test_srcs.is_empty() {
+        return Err(format!(
+            "no .erl test sources found in {}",
+            test_dir.display()
+        ));
+    }
+
+    let mut compile_args: Vec<&str> = vec![
+        "x",
+        TEST_OTP_ALIAS,
+        "--",
+        "erlc",
+        "-W",
+        "+debug_info",
+        "-pa",
+        tmp.to_str().ok_or("non-UTF-8 tmpdir path")?,
+        "-o",
+        tmp.to_str().ok_or("non-UTF-8 tmpdir path")?,
+    ];
+    let test_srcs_str: Vec<&str> = test_srcs
+        .iter()
+        .map(|p| p.to_str().ok_or("non-UTF-8 test src path"))
+        .collect::<Result<Vec<_>, _>>()?;
+    compile_args.extend_from_slice(&test_srcs_str);
+    let status = Command::new("mise")
+        .args(&compile_args)
+        .status()
+        .map_err(|e| format!("spawning mise for erlc (tests): {e}"))?;
+    if !status.success() {
+        return Err(format!(
+            "erlc on test sources ({TEST_OTP_ALIAS}) failed (exit {})",
+            status.code().unwrap_or(-1)
+        ));
+    }
+
+    // Build the eunit:test/2 call for every test module discovered.
+    let test_modules: Vec<String> = test_srcs
+        .iter()
+        .filter_map(|p| {
+            p.file_stem()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_string())
+        })
+        .collect();
+    if test_modules.is_empty() {
+        return Err("no test modules resolved from test sources".to_string());
+    }
+    // Run as `eunit:test([module1, module2, ...], [verbose])` and assert ok.
+    // The trailing `halt(case Result of ok -> 0; _ -> 1 end)` propagates a
+    // non-zero exit on EUnit failure so the xtask surfaces a clean error.
+    let module_list = test_modules.join(",");
+    // Tests need to register themselves as the local node (the race tests
+    // call `node()` and inject `{nodedown, node()}`). Pass `-sname rizer_eunit`
+    // so net_kernel starts; the node name itself is irrelevant.
+    let eval = format!(
+        "Result = eunit:test([{module_list}], [verbose]), \
+         erlang:halt(case Result of ok -> 0; _ -> 1 end)."
+    );
+    let status = Command::new("mise")
+        .args([
+            "x",
+            TEST_OTP_ALIAS,
+            "--",
+            "erl",
+            "-noshell",
+            "-sname",
+            "rizer_eunit",
+            "-pa",
+            tmp.to_str().ok_or("non-UTF-8 tmpdir path")?,
+            "-eval",
+            &eval,
+        ])
+        .status()
+        .map_err(|e| format!("spawning mise for erl: {e}"))?;
+    if !status.success() {
+        return Err(format!(
+            "EUnit ({TEST_OTP_ALIAS}) failed (exit {}); see verbose output above",
+            status.code().unwrap_or(-1)
+        ));
+    }
+    eprintln!(
+        "test-companion-beams: ok ({} test module(s) on {TEST_OTP_ALIAS})",
+        test_modules.len()
+    );
+    Ok(())
+}

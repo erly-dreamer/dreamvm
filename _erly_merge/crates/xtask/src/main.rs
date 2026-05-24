@@ -443,6 +443,7 @@ fn main() {
         Some("gen-cookie-oracle") => exit_on_err(oracle::gen_cookie_oracle()),
         Some("gen-companion-beams") => exit_on_err(oracle::gen_companion_beams()),
         Some("check-companion-beams") => exit_on_err(oracle::check_companion_beams()),
+        Some("test-companion-beams") => exit_on_err(oracle::test_companion_beams()),
         Some("gen-erl-ast-oracle") => exit_on_err(oracle::gen_erl_ast_oracle()),
         Some("gen-epmd-oracle") => exit_on_err(oracle::gen_epmd_oracle()),
         Some("gen-erldist-oracle") => exit_on_err(oracle::gen_erldist_oracle()),
@@ -527,7 +528,7 @@ fn usage() {
          gen-atom-oracle, gen-elixir-module-oracle, gen-elixir-dbgi-oracle, \
          gen-etf-oracle, gen-beam-format-oracle, gen-beam-disasm-oracle, gen-cookie-oracle, \
          gen-companion-beams, \
-         check-companion-beams, gen-erl-ast-oracle, \
+         check-companion-beams, test-companion-beams, gen-erl-ast-oracle, \
          gen-epmd-oracle, gen-erldist-oracle, gen-rpc-oracle, gen-spec-oracle, \
          gen-types-stdlib, check-types-stdlib, check-types-stdlib-coverage, \
          gen-appup-fixtures, gen-relup-fixtures, gen-release-fixtures, gen-erl-term-oracle, \
@@ -581,6 +582,10 @@ fn cmd_preflight() -> Result<(), String> {
         (
             "xtask check-companion-beams",
             &["xtask", "check-companion-beams"],
+        ),
+        (
+            "xtask test-companion-beams",
+            &["xtask", "test-companion-beams"],
         ),
         ("xtask check-types-stdlib", &["xtask", "check-types-stdlib"]),
         (
