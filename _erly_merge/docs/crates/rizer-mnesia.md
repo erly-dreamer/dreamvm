@@ -373,7 +373,7 @@ pub enum MnesiaError {
     },
     /// A schema row was not of shape `{schema, Atom, [{Key, Val}]}`.
     #[error("schema row is malformed: {detail}")]
-    SchemaRowShape { detail: &'static str },
+    SchemaRowShape { detail: String },
     /// A cstruct field had an unexpected type. Surfaces the key
     /// and the unexpected term shape so a consumer can debug a
     /// truly novel mnesia encoding.
@@ -387,7 +387,7 @@ pub enum MnesiaError {
     #[error("cstruct for `{name}` declares no storage location")]
     CstructNoStorage { name: Atom },
     /// `<tab>.DCD` parse failed at the disk_log layer.
-    #[error("DCD parse for {table}: {source}")]
+    #[error("DCD parse for `{table}`: {source}")]
     Dcd {
         table: Atom,
         #[source]
@@ -395,15 +395,14 @@ pub enum MnesiaError {
     },
     /// `<tab>.DCD` log-header was missing or had the wrong kind
     /// or version.
-    #[error("DCD for {table} has bad log header (kind={kind:?}, \
-             version={version:?})")]
+    #[error("DCD for `{table}` has bad log header (kind={kind:?}, version={version:?})")]
     DcdBadHeader {
         table: Atom,
         kind: Option<Atom>,
         version: Option<String>,
     },
     /// `<tab>.DCL` parse failed at the disk_log layer.
-    #[error("DCL parse for {table}: {source}")]
+    #[error("DCL parse for `{table}`: {source}")]
     Dcl {
         table: Atom,
         #[source]
@@ -411,21 +410,20 @@ pub enum MnesiaError {
     },
     /// `<tab>.DCL` log-header was missing or had the wrong kind
     /// or version.
-    #[error("DCL for {table} has bad log header (kind={kind:?}, \
-             version={version:?})")]
+    #[error("DCL for `{table}` has bad log header (kind={kind:?}, version={version:?})")]
     DclBadHeader {
         table: Atom,
         kind: Option<Atom>,
         version: Option<String>,
     },
     /// A DCL entry's term shape was not a recognised op tuple.
-    #[error("DCL op for {table} has unrecognised shape: {detail}")]
+    #[error("DCL op for `{table}` has unrecognised shape: {detail}")]
     DclOpShape {
         table: Atom,
         detail: String,
     },
     /// `<tab>.DAT` parse failed at the DETS layer.
-    #[error("disc-only DAT parse for {table}: {source}")]
+    #[error("disc-only DAT parse for `{table}`: {source}")]
     DiscOnly {
         table: Atom,
         #[source]
@@ -433,7 +431,7 @@ pub enum MnesiaError {
     },
     /// Consumer asked for a table that does not appear in the
     /// schema.
-    #[error("unknown table: {name}")]
+    #[error("unknown table: `{name}`")]
     UnknownTable { name: Atom },
 }
 ```
