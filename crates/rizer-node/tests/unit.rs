@@ -1701,6 +1701,74 @@ fn spawn_request_handle_new_and_deferred_flags() {
     node.shutdown().unwrap();
 }
 
+// ---------------------------------------------------------------------------
+// process_info shape correctness (erl_bif_info.c:1810-1814, erlang.erl:8452)
+// ---------------------------------------------------------------------------
+
+/// F-0007: `process_info(Pid, registered_name)` on an unnamed process must
+/// return bare `[]`, NOT `{registered_name, []}` (erlang.erl:8452-8454:
+/// "This strange behavior is because of historical reasons.").
+#[test]
+fn process_info_registered_name_unnamed_returns_bare_list() {
+    let mut node = Node::start_no_epmd(make_config(1)).expect("start");
+    let pid = node.local_pid();
+    let _ = node.subscribe(pid.clone());
+
+    let key = Term::Atom(atom("registered_name"));
+    let reply = node._test_process_info_reply(&pid, &key);
+
+    let empty_list = Term::List {
+        elements: vec![],
+        tail: Box::new(Term::Nil),
+    };
+    assert_eq!(
+        reply, empty_list,
+        "process_info(Pid, registered_name) on unnamed process must return bare []; got {reply:?}"
+    );
+
+    node.shutdown().unwrap();
+}
+
+/// F-0008: `process_info(Pid, monitors)` for a process monitoring a named
+/// process must return `{process, {Name, Node}}` not `{process, Name}`
+/// (erl_bif_info.c:1810-1814).
+#[test]
+fn process_info_monitors_named_target_includes_node() {
+    use rizer_erldist::MonitorTarget;
+
+    let mut node = Node::start_no_epmd(make_config(1)).expect("start");
+    let watcher = node.local_pid();
+    let _ = node.subscribe(watcher.clone());
+
+    // Monitor a named process (the name does not need to exist for the
+    // monitor registry to record the target).
+    let target_name = atom("some_service");
+    node.monitor(watcher.clone(), MonitorTarget::Name(target_name.clone()))
+        .expect("monitor");
+
+    let key = Term::Atom(atom("monitors"));
+    let reply = node._test_process_info_reply(&watcher, &key);
+
+    // Single-item form returns {monitors, [{process, {some_service, node_name}}]}.
+    let node_name_atom = Term::Atom(Atom::from_utf8(b"test@127.0.0.1").expect("valid atom"));
+    let expected_entry = Term::Tuple(vec![
+        Term::Atom(atom("process")),
+        Term::Tuple(vec![Term::Atom(target_name), node_name_atom]),
+    ]);
+    let monitors_list = Term::List {
+        elements: vec![expected_entry],
+        tail: Box::new(Term::Nil),
+    };
+    let expected = Term::Tuple(vec![Term::Atom(atom("monitors")), monitors_list]);
+
+    assert_eq!(
+        reply, expected,
+        "monitors for named target must be {{process, {{Name, Node}}}}; got {reply:?}"
+    );
+
+    node.shutdown().unwrap();
+}
+
 /// F-0003 regression guard: explicit `exit(Pid, normal)` via `Node::exit`
 /// must still kill a non-trapping process.  The `from_link=false` path
 /// must NOT apply the normal-ignore rule.

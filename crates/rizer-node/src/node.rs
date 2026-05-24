@@ -1356,6 +1356,15 @@ impl Node {
         }
     }
 
+    /// Test seam: call `NodeCore::build_process_info_reply` for `pid` and `item_arg`.
+    ///
+    /// Exercises the same code path as the RPC-intercepted process_info handler
+    /// without requiring a real peer connection.
+    #[doc(hidden)]
+    pub fn _test_process_info_reply(&self, pid: &Pid, item_arg: &Term) -> Term {
+        self.core.borrow().build_process_info_reply(pid, item_arg)
+    }
+
     /// Disconnect from `peer`.
     pub fn disconnect(&mut self, peer: &NodeName) -> Result<(), NodeError> {
         self.core.borrow_mut().disconnect(peer)
@@ -2115,7 +2124,18 @@ impl NodeCore {
             }
             Term::Atom(key_atom) => {
                 // Single-item form: return {Key, Value} or undefined.
+                //
+                // Special case: `registered_name` on an unnamed process returns
+                // bare `[]`, not `{registered_name, []}`.  This is OTP's
+                // documented "strange behavior because of historical reasons"
+                // (erlang.erl:8452-8454).
                 match self.process_info_value(pid, key_atom) {
+                    Some(value)
+                        if key_atom.as_str() == "registered_name"
+                            && matches!(&value, Term::List { elements, .. } if elements.is_empty()) =>
+                    {
+                        value
+                    }
                     Some(value) => Term::Tuple(vec![Term::Atom(key_atom.clone()), value]),
                     None => undefined,
                 }
@@ -2152,6 +2172,8 @@ impl NodeCore {
                 })
             }
             "monitors" => {
+                let local_node_atom = Atom::from_utf8(self.name.as_str().as_bytes())
+                    .expect("NodeName already validated UTF-8");
                 let refs = self.monitor_registry.refs_for_source_pid(pid);
                 let terms: Vec<Term> = refs
                     .into_iter()
@@ -2160,7 +2182,12 @@ impl NodeCore {
                             let process_atom = Atom::from_utf8(b"process").expect("valid atom");
                             let target_term = match &e.target {
                                 rizer_symbols::MonitorTarget::Pid(p) => Term::Pid(p.clone()),
-                                rizer_symbols::MonitorTarget::Name(a) => Term::Atom(a.clone()),
+                                // OTP returns {process, {RegName, Node}} for named monitors
+                                // (erl_bif_info.c:1810-1814, erlang.erl:8584).
+                                rizer_symbols::MonitorTarget::Name(a) => Term::Tuple(vec![
+                                    Term::Atom(a.clone()),
+                                    Term::Atom(local_node_atom.clone()),
+                                ]),
                             };
                             Term::Tuple(vec![Term::Atom(process_atom), target_term])
                         })
