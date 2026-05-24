@@ -1246,3 +1246,47 @@ are tested under proptest-style enumeration (commutativity, cross-
 kind union membership, disjoint same-kind union, foreign-kind-leg
 variant); any new shape recognised should land with at least the
 same coverage shape.
+
+## Why does `NodeDownReason` omit OTP's `connection_setup_failed`?
+
+OTP's `net_kernel` defines four `nodedown_reason` values:
+`connection_setup_failed`, `connection_closed`, `net_tick_timeout`,
+`send_net_tick_failed`. rizer's `NodeDownReason` (`rizer-erldist::
+connection::NodeDownReason`) carries only the last three -- the
+absence of `connection_setup_failed` is deliberate, not an oversight.
+
+`connection_setup_failed` is what OTP fires when a connection that has
+already sent `nodeup` to net_kernel later dies before completing
+`setnode/2`. The window OTP cares about is "nodeup distributed, but
+the dist controller never went live." Listeners distinguish it from
+`connection_closed` to decide retry semantics: a setup-phase failure
+might recover differently from a steady-state failure.
+
+rizer's API draws the line at a different point. The
+`HandshakeEvent::HandshakeComplete` emission *is* rizer's "nodeup"
+equivalent: it is the unambiguous "this connection is now ready" signal
+the consumer waits on. Before `HandshakeComplete`, every failure
+surfaces as a typed handshake event (`Closed { reason: CloseReason::
+ProtocolError(_) | AuthFailed | UnsupportedVersion | ...}`) carrying
+the precise stage and cause -- richer information than OTP's coarse
+`connection_setup_failed` atom. After `HandshakeComplete`, failures
+route through `NodeDownReason`. There is no rizer-side window
+analogous to OTP's "nodeup-but-not-yet-setnode" gap, because rizer
+does not pre-announce: the consumer's first signal that a connection
+exists *is* the readiness signal.
+
+The new `WaitPending` event + `resolve_pending` method (the
+up_pending acceptor's late-handshake coordination hook) further
+sharpens this: the late-handshake phase OTP's `connection_setup_failed`
+covers is exposed in rizer at the handshake-event layer, where the
+consumer can act on it with full typed context.
+
+The asymmetry is structural, not a gap. A consumer building over
+rizer-erldist that wants OTP-faithful `nodedown_reason` semantics
+distinguishes "handshake failed" from "established connection
+went down" by event source (handshake events vs `DistEvent::Closed`)
+rather than by a discriminator atom on a single shared event type.
+
+Reference: OTP `net_kernel.erl` `nodedown_reason` definition;
+audit decline in `~/audits/rizer/false-positives.md` "rizer-erldist:
+NodeDownReason missing ConnectionSetupFailed variant" (2026-05-24).

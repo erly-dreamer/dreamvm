@@ -1762,6 +1762,14 @@ pub fn expand_mandatory_25_flag(flags: u64) -> u64 {
 /// so that its manual-acceptor path does not re-implement challenge generation.
 ///
 /// For production use only. Tests use the deterministic constructors below.
+///
+/// We use `rand::random` (a CSPRNG) rather than OTP's deterministic mix of
+/// `phash2` / `monotonic_time` / `unique_integer` / four `statistics` calls
+/// (`dist_util.erl:553-565`). The challenge is opaque to the handshake
+/// protocol -- its only role is as input to the MD5 digest, and any 32-bit
+/// value works. The CSPRNG gives stronger entropy with the same observable
+/// shape; OTP's mixing function exists because OTP did not have a CSPRNG
+/// on the bootstrap path. Same rationale as `rizer-cookie::gen_cookie_string`.
 pub fn gen_challenge() -> u32 {
     rand::random()
 }
