@@ -1738,6 +1738,7 @@ name = "rizer-erl-ast"
 version = "0.0.0"
 dependencies = [
  "num-bigint",
+ "proptest",
  "rizer-beam-format",
  "rizer-etf",
  "rizer-symbols",

@@ -522,21 +522,68 @@ deferred for a concrete engineering reason.
 - Scope-doc Status set to `ready` (Release: v0.1) and the
   Per-crate at-a-glance row in `02-roadmap.md` updated.
 
-The following items the original v0.1 plan called for moved to
-**Open questions** with explicit triggers because v0.1 ships
-without them:
+The following items from the original v0.1 plan are now shipped
+or carry explicit engineering-bounded deferral:
 
-- *Property tests with proptest generators.* The committed
-  oracle's 95 hand-curated entries cover the wire shapes;
-  proptest-shaped randomised generation lands when a regression
-  not caught by oracle coverage motivates it.
-- *Pretty-printer round-trip via OTP's `erl_parse`.* The
-  oracle as shipped does parse-only round-trip (decode oracle
-  ETF -> our parser -> fingerprint match). Wiring the printer
-  output back through OTP's `erl_parse` and asserting the
-  reparsed-fingerprint matches is the next probe extension;
-  open question with a regeneration trigger when a consumer
-  needs guaranteed printer-output-validity.
+- *Property tests with proptest generators.* Shipped at
+  `crates/rizer-erl-ast/tests/proptest_round_trip.rs`.
+  The encode/decode pair under test is `print_module` (Form ->
+  Erlang source string) and `parse_forms` (ETF Term -> Form,
+  after OTP recompile via the `round_trip_probe.erl` escript).
+  Covered in this suite:
+  - Forms: `Module`, empty `Export`, `Import`, `Function`
+    (zero-arity with literal body; one-arity with a bound
+    variable parameter).
+  - Expressions (in function bodies): `Atom`, `Integer`, `Nil`,
+    `Tuple`, `Cons` list, `String` (printable ASCII), `BinOp`
+    (Add/Sub/Mul), `UnaryOp` (Minus/Bnot), remote `Call`,
+    `Match` (variable binding).
+  - Type expressions (in `-type` forms): built-in `Call`
+    (atom/integer/any/binary/boolean), atom literal, integer
+    literal, `Tuple`, `List` (proper), `Union` (2-variant),
+    `Var` (as `-type T(A) :: A`).
+  - 5 proptest tests, 64 cases each; self-skips when `escript`
+    is absent.
+  Not yet covered by proptest generators (each with reason):
+  - `case` / `if` / `receive` / `try` / `maybe` expressions --
+    nested clause bodies expand the generator surface; clause-
+    separator rules introduce inter-variant constraints that make
+    shrinking fragile.
+  - `LambdaFun` / `NamedFun` -- require arbitrary function bodies
+    recursively; the fixed-depth recursion limit would blow up
+    test time without a careful lazy-tree strategy.
+  - Non-arithmetic `BinOp` (Send, list ops) -- operator precedence
+    interaction with parenthesisation needs dedicated study.
+  - `String` with non-ASCII codepoints -- the printer emits
+    integer-list fallback; round-trip through OTP has codepoint
+    encoding subtleties for rare values.
+  - `BigInteger` / `Float` / `Char` -- parseable and printable,
+    but floating-point representation and OTP scanner escape rules
+    add equivalence edge cases that need dedicated study.
+  - `-spec` / `-callback` forms -- multi-clause specs with
+    constraints interact with the TypeConstraint printer in ways
+    not yet round-trip-verified under proptest.
+  - `-record` / `-native_record` / `-compile` forms -- raw `Term`
+    values inside compile options and record default expressions
+    require a controlled sub-strategy to avoid generating Terms
+    that OTP rejects as type errors.
+  - Non-empty `-export` lists -- enforcing that exported functions
+    are defined in the same module requires cross-form generator
+    coordination; covered by fixed-fixture tests in
+    `round_trip_realotp.rs` instead.
+- *Pretty-printer round-trip via OTP's `erl_parse` (per-fixture).*
+  Shipped: `crates/rizer-erl-ast/tests/round_trip_realotp.rs`
+  covers 7 committed BEAM fixtures. The proptest suite above
+  extends this to randomly generated modules.
+  Remaining open question: fuzzing the printer output through
+  `erl_parse` directly (without a compile step) to catch
+  syntactic validity violations below the compiler-error level.
+  Engineering blocker: requires a lightweight OTP-side harness
+  that calls `erl_parse:parse_form/1` rather than
+  `compile:file/2`, and returns parse errors rather than compile
+  errors; the existing probe compiles to BEAM. Deferred until a
+  shape is found to fail the current compile-level check without
+  being caught by the existing proptest suite.
 - *Fuzz target.* Same deferral posture as `rizer-etf` and
   `rizer-beam-format`.
 

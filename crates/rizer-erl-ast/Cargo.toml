@@ -22,5 +22,6 @@ num-bigint = { workspace = true }
 
 [dev-dependencies]
 rizer-beam-format = { path = "../rizer-beam-format" }
+proptest = "1"
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
