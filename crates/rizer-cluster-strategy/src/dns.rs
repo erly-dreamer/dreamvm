@@ -72,10 +72,17 @@ impl DnsStrategy {
     /// Public so consumers driving resolution themselves (custom resolver,
     /// SRV polyfill, test harness) can reuse the diff logic without
     /// re-implementing it.
-    pub fn apply_addresses<I>(&mut self, addresses: I) -> DiscoveryUpdate
+    ///
+    /// Returns [`DiscoveryError::Configuration`] when the configured
+    /// `node_name_prefix` or `suffix` would cause every produced node
+    /// name to fail to parse (empty prefix, prefix or suffix containing
+    /// `@`, whitespace, etc.); per-address parse failures from oddly-
+    /// formed IPs combined with the suffix remain silent drops.
+    pub fn apply_addresses<I>(&mut self, addresses: I) -> Result<DiscoveryUpdate, DiscoveryError>
     where
         I: IntoIterator<Item = SocketAddr>,
     {
+        self.validate_config()?;
         let current: HashSet<NodeName> = addresses
             .into_iter()
             .filter_map(|addr| {
@@ -84,16 +91,37 @@ impl DnsStrategy {
             })
             .collect();
         let (added, removed) = diff_sets(&mut self.known, current);
-        DiscoveryUpdate {
+        Ok(DiscoveryUpdate {
             added,
             removed,
             steady: false,
-        }
+        })
+    }
+
+    /// Probe whether `self.node_name_prefix` and `self.suffix` would
+    /// compose into a parseable `NodeName` with a stub host part. Catches
+    /// the "every entry fails silently" foot-gun (empty prefix, prefix
+    /// or suffix with `@`, whitespace, etc.) up front rather than
+    /// returning an empty diff.
+    fn validate_config(&self) -> Result<(), DiscoveryError> {
+        // 127.0.0.1 is a stand-in for the resolved IP; whatever the
+        // resolver returns is a structurally valid IP literal that
+        // cannot itself introduce `@` or whitespace.
+        let probe = format!("{}@127.0.0.1{}", self.node_name_prefix, self.suffix);
+        NodeName::parse(&probe)
+            .map(|_| ())
+            .map_err(|e| DiscoveryError::Configuration {
+                reason: format!(
+                    "node_name_prefix {:?} + suffix {:?} would produce invalid node names: {e}",
+                    self.node_name_prefix, self.suffix
+                ),
+            })
     }
 }
 
 impl DiscoveryStrategy for DnsStrategy {
     fn poll(&mut self) -> Result<DiscoveryUpdate, DiscoveryError> {
+        self.validate_config()?;
         let DnsQuery::AHost { hostname } = &self.query;
         // Port is irrelevant; the resolver requires `host:port` form. The
         // resolver returns SocketAddrs but we only care about the IPs.
@@ -103,7 +131,7 @@ impl DiscoveryStrategy for DnsStrategy {
                 source: Box::new(e),
             }
         })?;
-        Ok(self.apply_addresses(lookup))
+        self.apply_addresses(lookup)
     }
 
     fn poll_interval(&self) -> Duration {
@@ -137,7 +165,9 @@ mod tests {
     #[test]
     fn first_poll_reports_all_addresses_as_added() {
         let mut s = fresh();
-        let u = s.apply_addresses([sa4(10, 0, 0, 1), sa4(10, 0, 0, 2)]);
+        let u = s
+            .apply_addresses([sa4(10, 0, 0, 1), sa4(10, 0, 0, 2)])
+            .expect("config ok");
         assert!(!u.steady);
         let mut added = u.added.clone();
         added.sort();
@@ -148,8 +178,12 @@ mod tests {
     #[test]
     fn second_poll_diffs_against_known_set() {
         let mut s = fresh();
-        let _ = s.apply_addresses([sa4(10, 0, 0, 1), sa4(10, 0, 0, 2)]);
-        let u = s.apply_addresses([sa4(10, 0, 0, 1), sa4(10, 0, 0, 3)]);
+        let _ = s
+            .apply_addresses([sa4(10, 0, 0, 1), sa4(10, 0, 0, 2)])
+            .expect("config ok");
+        let u = s
+            .apply_addresses([sa4(10, 0, 0, 1), sa4(10, 0, 0, 3)])
+            .expect("config ok");
         assert_eq!(u.added, vec![nn("my-app@10.0.0.3")]);
         assert_eq!(u.removed, vec![nn("my-app@10.0.0.2")]);
     }
@@ -158,16 +192,17 @@ mod tests {
     fn unchanged_set_yields_empty_diff() {
         let mut s = fresh();
         let addrs = [sa4(10, 0, 0, 1)];
-        let _ = s.apply_addresses(addrs);
-        let u = s.apply_addresses(addrs);
+        let _ = s.apply_addresses(addrs).expect("config ok");
+        let u = s.apply_addresses(addrs).expect("config ok");
         assert!(u.is_empty());
     }
 
     #[test]
-    fn invalid_combined_name_is_skipped_not_fatal() {
+    fn suffix_containing_at_surfaces_configuration_error() {
         // A suffix that injects '@' would make the combined `prefix@host`
-        // ambiguous; NodeName::parse rejects it as BadAtCount. The strategy
-        // drops such entries rather than failing the entire poll.
+        // ambiguous; without validation every entry would silently drop.
+        // The strategy surfaces this as Configuration instead of returning
+        // an empty diff.
         let mut s = DnsStrategy::new(
             DnsQuery::AHost {
                 hostname: "x".into(),
@@ -175,15 +210,54 @@ mod tests {
             "app",
             "@junk", // suffix carries a stray '@'
         );
-        let u = s.apply_addresses([sa4(10, 0, 0, 1)]);
-        assert!(u.added.is_empty());
-        assert!(u.removed.is_empty());
+        match s.apply_addresses([sa4(10, 0, 0, 1)]) {
+            Err(DiscoveryError::Configuration { reason }) => {
+                assert!(reason.contains("@junk"));
+            }
+            other => panic!("expected Configuration, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn empty_prefix_surfaces_configuration_error() {
+        let mut s = DnsStrategy::new(
+            DnsQuery::AHost {
+                hostname: "x".into(),
+            },
+            "",
+            "",
+        );
+        match s.apply_addresses([sa4(10, 0, 0, 1)]) {
+            Err(DiscoveryError::Configuration { reason }) => {
+                assert!(reason.contains("node_name_prefix"));
+            }
+            other => panic!("expected Configuration, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn prefix_containing_at_surfaces_configuration_error() {
+        let mut s = DnsStrategy::new(
+            DnsQuery::AHost {
+                hostname: "x".into(),
+            },
+            "app@bad",
+            "",
+        );
+        match s.apply_addresses([sa4(10, 0, 0, 1)]) {
+            Err(DiscoveryError::Configuration { reason }) => {
+                assert!(reason.contains("app@bad"));
+            }
+            other => panic!("expected Configuration, got {other:?}"),
+        }
     }
 
     #[test]
     fn duplicate_addresses_are_deduplicated() {
         let mut s = fresh();
-        let u = s.apply_addresses([sa4(10, 0, 0, 1), sa4(10, 0, 0, 1)]);
+        let u = s
+            .apply_addresses([sa4(10, 0, 0, 1), sa4(10, 0, 0, 1)])
+            .expect("config ok");
         assert_eq!(u.added, vec![nn("my-app@10.0.0.1")]);
     }
 
@@ -196,7 +270,7 @@ mod tests {
             "app",
             ".cluster",
         );
-        let u = s.apply_addresses([sa4(10, 0, 0, 7)]);
+        let u = s.apply_addresses([sa4(10, 0, 0, 7)]).expect("config ok");
         // NodeName accepts ".cluster" after the IP because it has no '@'.
         assert_eq!(u.added, vec![nn("app@10.0.0.7.cluster")]);
     }
@@ -215,7 +289,7 @@ mod tests {
     fn ipv6_node_names_are_structurally_valid() {
         let mut s = fresh();
         let v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0);
-        let u = s.apply_addresses([v6]);
+        let u = s.apply_addresses([v6]).expect("config ok");
         // ::1 stringifies to "::1"; node name "my-app@::1" has exactly one
         // @-separator so NodeName::parse accepts it.
         assert_eq!(u.added, vec![nn("my-app@::1")]);

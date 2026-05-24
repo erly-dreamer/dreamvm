@@ -71,26 +71,53 @@ impl EpmdLocalStrategy {
     ///
     /// Public so consumers driving EPMD themselves (multi-host fan-out,
     /// custom timeouts) can reuse the diff logic without re-implementing it.
-    pub fn apply_names(&mut self, response: &NamesResponse) -> DiscoveryUpdate {
+    ///
+    /// Returns [`DiscoveryError::Configuration`] when `self.host` would
+    /// cause every produced node name to fail to parse (empty host, host
+    /// containing `@`, whitespace, etc.); individual EPMD entry names that
+    /// fail to combine into a valid node name are silently dropped --
+    /// see [`Self::poll`].
+    pub fn apply_names(
+        &mut self,
+        response: &NamesResponse,
+    ) -> Result<DiscoveryUpdate, DiscoveryError> {
+        self.validate_config()?;
         let current: HashSet<NodeName> = response
             .entries
             .iter()
             .filter_map(|entry| NodeName::parse(&format!("{}@{}", entry.name, self.host)).ok())
             .collect();
         let (added, removed) = diff_sets(&mut self.known, current);
-        DiscoveryUpdate {
+        Ok(DiscoveryUpdate {
             added,
             removed,
             steady: false,
-        }
+        })
+    }
+
+    /// Probe whether `self.host` would compose into a parseable
+    /// `NodeName` with a stub name part. Catches the "every entry fails
+    /// silently" foot-gun (empty host, host with `@`, whitespace, etc.)
+    /// up front rather than returning an empty diff. Per-entry failures
+    /// from oddly-named EPMD registrations remain silent drops.
+    fn validate_config(&self) -> Result<(), DiscoveryError> {
+        NodeName::parse(&format!("probe@{}", self.host))
+            .map(|_| ())
+            .map_err(|e| DiscoveryError::Configuration {
+                reason: format!(
+                    "EPMD host {:?} would produce invalid node names: {e}",
+                    self.host
+                ),
+            })
     }
 }
 
 impl DiscoveryStrategy for EpmdLocalStrategy {
     fn poll(&mut self) -> Result<DiscoveryUpdate, DiscoveryError> {
+        self.validate_config()?;
         let response = names(&self.host, &self.epmd_options)
             .map_err(|source| map_epmd_error(&self.host, source))?;
-        Ok(self.apply_names(&response))
+        self.apply_names(&response)
     }
 
     fn poll_interval(&self) -> Duration {
@@ -150,7 +177,7 @@ mod tests {
     fn first_poll_reports_all_entries_as_added() {
         let mut s = EpmdLocalStrategy::new("box");
         let r = resp(vec![entry("alpha", 1), entry("beta", 2)]);
-        let u = s.apply_names(&r);
+        let u = s.apply_names(&r).expect("config ok");
         assert!(!u.steady);
         let mut added = u.added.clone();
         added.sort();
@@ -161,9 +188,13 @@ mod tests {
     #[test]
     fn second_poll_diffs_against_known_set() {
         let mut s = EpmdLocalStrategy::new("box");
-        let _ = s.apply_names(&resp(vec![entry("alpha", 1), entry("beta", 2)]));
+        let _ = s
+            .apply_names(&resp(vec![entry("alpha", 1), entry("beta", 2)]))
+            .expect("config ok");
         // beta drops, gamma joins.
-        let u = s.apply_names(&resp(vec![entry("alpha", 1), entry("gamma", 3)]));
+        let u = s
+            .apply_names(&resp(vec![entry("alpha", 1), entry("gamma", 3)]))
+            .expect("config ok");
         assert_eq!(u.added, vec![nn("gamma@box")]);
         assert_eq!(u.removed, vec![nn("beta@box")]);
         assert!(!u.steady);
@@ -173,8 +204,8 @@ mod tests {
     fn unchanged_set_yields_empty_diff() {
         let mut s = EpmdLocalStrategy::new("box");
         let r = resp(vec![entry("alpha", 1)]);
-        let _ = s.apply_names(&r);
-        let u = s.apply_names(&r);
+        let _ = s.apply_names(&r).expect("config ok");
+        let u = s.apply_names(&r).expect("config ok");
         assert!(u.added.is_empty());
         assert!(u.removed.is_empty());
     }
@@ -182,8 +213,10 @@ mod tests {
     #[test]
     fn empty_response_after_populated_drops_all() {
         let mut s = EpmdLocalStrategy::new("box");
-        let _ = s.apply_names(&resp(vec![entry("alpha", 1), entry("beta", 2)]));
-        let u = s.apply_names(&resp(vec![]));
+        let _ = s
+            .apply_names(&resp(vec![entry("alpha", 1), entry("beta", 2)]))
+            .expect("config ok");
+        let u = s.apply_names(&resp(vec![])).expect("config ok");
         assert!(u.added.is_empty());
         let mut removed = u.removed.clone();
         removed.sort();
@@ -196,8 +229,35 @@ mod tests {
         // `name@host` ambiguous; NodeName::parse rejects it as BadAtCount.
         // The strategy drops such entries rather than failing the poll.
         let mut s = EpmdLocalStrategy::new("box");
-        let u = s.apply_names(&resp(vec![entry("ok", 1), entry("bad@thing", 2)]));
+        let u = s
+            .apply_names(&resp(vec![entry("ok", 1), entry("bad@thing", 2)]))
+            .expect("config ok");
         assert_eq!(u.added, vec![nn("ok@box")]);
+    }
+
+    #[test]
+    fn empty_host_surfaces_configuration_error() {
+        let mut s = EpmdLocalStrategy::new("");
+        match s.apply_names(&resp(vec![entry("alpha", 1)])) {
+            Err(DiscoveryError::Configuration { reason }) => {
+                assert!(reason.contains("EPMD host"));
+            }
+            other => panic!("expected Configuration, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn host_containing_at_surfaces_configuration_error() {
+        // self.host with '@' would compose into a node name with two
+        // '@'s; NodeName::parse rejects it. Without validation every
+        // entry would silently drop.
+        let mut s = EpmdLocalStrategy::new("box@extra");
+        match s.apply_names(&resp(vec![entry("alpha", 1)])) {
+            Err(DiscoveryError::Configuration { reason }) => {
+                assert!(reason.contains("box@extra"));
+            }
+            other => panic!("expected Configuration, got {other:?}"),
+        }
     }
 
     #[test]

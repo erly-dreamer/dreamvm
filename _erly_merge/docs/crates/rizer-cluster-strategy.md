@@ -223,8 +223,13 @@ impl EpmdLocalStrategy {
 
     /// Apply a `NamesResponse` already obtained from EPMD and diff
     /// against the strategy's last-known set. Exposed so consumers
-    /// driving EPMD themselves can reuse the diff logic.
-    pub fn apply_names(&mut self, response: &NamesResponse) -> DiscoveryUpdate;
+    /// driving EPMD themselves can reuse the diff logic. Returns
+    /// `DiscoveryError::Configuration` when `self.host` would cause
+    /// every produced node name to fail to parse.
+    pub fn apply_names(
+        &mut self,
+        response: &NamesResponse,
+    ) -> Result<DiscoveryUpdate, DiscoveryError>;
 }
 
 impl DiscoveryStrategy for EpmdLocalStrategy {
@@ -305,8 +310,13 @@ impl DnsStrategy {
     /// Apply a set of resolved addresses and diff against the
     /// strategy's last-known set. Exposed so consumers driving
     /// resolution themselves (custom resolver, SRV polyfill, test
-    /// harness) can reuse the diff logic.
-    pub fn apply_addresses<I>(&mut self, addresses: I) -> DiscoveryUpdate
+    /// harness) can reuse the diff logic. Returns
+    /// `DiscoveryError::Configuration` when `node_name_prefix` or
+    /// `suffix` would cause every produced node name to fail to parse.
+    pub fn apply_addresses<I>(
+        &mut self,
+        addresses: I,
+    ) -> Result<DiscoveryUpdate, DiscoveryError>
     where
         I: IntoIterator<Item = SocketAddr>;
 }
