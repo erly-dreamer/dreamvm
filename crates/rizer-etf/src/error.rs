@@ -87,6 +87,24 @@ pub enum DecodeError {
     /// decodes arity via the generic term decoder then validates
     /// `is_small(temp) && arity >= 0` (external.c).
     InvalidExportArity,
+    /// An integer-typed wire value (`SMALL_BIG_EXT` / `LARGE_BIG_EXT`) was a
+    /// valid fixnum on OTP but its magnitude exceeded `i32`. Used by the
+    /// `NewFun` `old_index` / `old_uniq` decode path; the rizer-side fields
+    /// are `i32`, so OTP fixnums above that range surface here rather than
+    /// silently truncating.
+    IntegerOutOfRangeI32,
+    /// A `LARGE_BIG_EXT` declared a digit-byte count that exceeded the
+    /// `BIG_ARITY_MAX * sizeof(ErtsDigit)` cap OTP applies in its sizing
+    /// pass (`external.c::decoded_size`). On 64-bit BEAM this is 65535 * 8
+    /// = 524280 bytes. Per the trust model, format crates trust the user's
+    /// own toolchain; the cap is a correctness bound mirroring OTP's, not
+    /// adversarial-input hardening.
+    BigIntTooLarge {
+        /// The declared digit-byte count from the wire.
+        declared: usize,
+        /// The cap OTP enforces: `BIG_ARITY_MAX * sizeof(ErtsDigit)`.
+        cap: usize,
+    },
 }
 
 impl fmt::Display for DecodeError {
@@ -138,6 +156,13 @@ impl fmt::Display for DecodeError {
             }
             Self::InvalidExportArity => {
                 f.write_str("EXPORT_EXT arity is not a non-negative integer in 0..=255")
+            }
+            Self::IntegerOutOfRangeI32 => f.write_str("decoded integer value does not fit in i32"),
+            Self::BigIntTooLarge { declared, cap } => {
+                write!(
+                    f,
+                    "LARGE_BIG_EXT declared {declared}-byte digit array exceeds OTP cap of {cap} bytes"
+                )
             }
         }
     }

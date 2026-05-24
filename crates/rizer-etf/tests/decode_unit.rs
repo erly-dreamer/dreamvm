@@ -666,6 +666,125 @@ fn export_ext_integer_ext_arity() {
 }
 
 #[test]
+fn export_ext_small_big_arity_is_accepted() {
+    // OTP's decoder validates `is_small(temp) && arity >= 0` via the generic
+    // term decoder (external.c:5000-5007), so any tag that produces a
+    // fixnum-range value is accepted -- including SMALL_BIG_EXT for a
+    // small magnitude. OTP's own encoder never emits this shape, but a
+    // tool builder writing a custom encoder can, and the decoder must
+    // accept what OTP accepts.
+    let mut v = vec![113]; // EXPORT_EXT
+    v.extend_from_slice(&make_node_utf8_atom("erlang"));
+    v.extend_from_slice(&make_node_utf8_atom("abs"));
+    // SMALL_BIG_EXT: tag 110, n=1, sign=0, digit=5 -> arity 5.
+    v.extend_from_slice(&[110, 1, 0, 5]);
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)).unwrap(),
+        Term::Export(Export {
+            module: atom("erlang"),
+            function: atom("abs"),
+            arity: 5,
+        })
+    );
+}
+
+#[test]
+fn new_fun_ext_small_big_old_fields_accepted_when_in_range() {
+    // NEW_FUN_EXT with old_index / old_uniq encoded as SMALL_BIG_EXT. Both
+    // values fit i32; both must decode successfully (fidelity with OTP's
+    // `dec_term + is_small` validation at external.c:5115-5130).
+    let uniq = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+    let mut payload: Vec<u8> = Vec::new();
+    payload.push(2u8); // arity
+    payload.extend_from_slice(&uniq);
+    payload.extend_from_slice(&0u32.to_be_bytes()); // index
+    payload.extend_from_slice(&0u32.to_be_bytes()); // num_free
+    payload.extend_from_slice(&make_node_utf8_atom("mymod"));
+    // old_index = 7 as SMALL_BIG_EXT
+    payload.extend_from_slice(&[110, 1, 0, 7]);
+    // old_uniq = -3 as SMALL_BIG_EXT (sign byte != 0 -> negative)
+    payload.extend_from_slice(&[110, 1, 1, 3]);
+    // pid
+    payload.push(88); // NEW_PID_EXT
+    payload.extend_from_slice(&make_node_utf8_atom("nonode@nohost"));
+    payload.extend_from_slice(&0u32.to_be_bytes());
+    payload.extend_from_slice(&0u32.to_be_bytes());
+    payload.extend_from_slice(&1u32.to_be_bytes());
+
+    let size = (4 + payload.len()) as u32;
+    let mut v = vec![112]; // NEW_FUN_EXT
+    v.extend_from_slice(&size.to_be_bytes());
+    v.extend_from_slice(&payload);
+
+    let expected_pid = Pid::new(atom("nonode@nohost"), 0, 0, 1);
+    let decoded = decode_with_prefix(&with_prefix(v)).unwrap();
+    match decoded {
+        Term::NewFun(nf) => {
+            assert_eq!(nf.old_index, 7);
+            assert_eq!(nf.old_uniq, -3);
+            assert_eq!(nf.pid, expected_pid);
+        }
+        other => panic!("expected NewFun, got {other:?}"),
+    }
+}
+
+#[test]
+fn new_fun_ext_small_big_old_field_overflow_surfaces_typed_error() {
+    // SMALL_BIG_EXT carrying 8 nonzero digit bytes (value way beyond i32).
+    // Must surface IntegerOutOfRangeI32 rather than silently truncating.
+    let uniq = [0u8; 16];
+    let mut payload: Vec<u8> = Vec::new();
+    payload.push(0u8);
+    payload.extend_from_slice(&uniq);
+    payload.extend_from_slice(&0u32.to_be_bytes());
+    payload.extend_from_slice(&0u32.to_be_bytes());
+    payload.extend_from_slice(&make_node_utf8_atom("m"));
+    // old_index = 0xFFFFFFFFFFFFFFFF as SMALL_BIG_EXT (8 0xFF digits).
+    payload.push(110);
+    payload.push(8);
+    payload.push(0);
+    payload.extend_from_slice(&[0xFFu8; 8]);
+    // old_uniq doesn't matter; we should fail at old_index.
+    payload.extend_from_slice(&[97, 0]);
+    payload.push(88);
+    payload.extend_from_slice(&make_node_utf8_atom("nonode@nohost"));
+    payload.extend_from_slice(&0u32.to_be_bytes());
+    payload.extend_from_slice(&0u32.to_be_bytes());
+    payload.extend_from_slice(&1u32.to_be_bytes());
+    let size = (4 + payload.len()) as u32;
+    let mut v = vec![112];
+    v.extend_from_slice(&size.to_be_bytes());
+    v.extend_from_slice(&payload);
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)).unwrap_err(),
+        DecodeError::IntegerOutOfRangeI32
+    );
+}
+
+#[test]
+fn large_big_ext_oversized_digit_count_rejected_before_allocation() {
+    // OTP's `decoded_size` pass caps LARGE_BIG_EXT at BIG_ARITY_MAX *
+    // sizeof(ErtsDigit) before any allocation (external.c:6115-6121).
+    // 64-bit BEAM: 65535 * 8 = 524280 bytes. We mirror that cap; without
+    // it a crafted input declaring n = 4 GiB would trigger an OOM.
+    // Build a minimal LARGE_BIG_EXT header declaring a 1 MiB digit array.
+    // (Actual bytes don't need to be present; the cap check fires before
+    // read_bytes_owned consumes them.)
+    let declared: u32 = 1_048_576;
+    let mut v = vec![111]; // LARGE_BIG_EXT
+    v.extend_from_slice(&declared.to_be_bytes());
+    // We do NOT supply the payload; the cap check must fire first.
+    let err = decode_with_prefix(&with_prefix(v)).unwrap_err();
+    match err {
+        DecodeError::BigIntTooLarge { declared: d, cap } => {
+            assert_eq!(d, declared as usize);
+            assert_eq!(cap, 65535 * 8);
+        }
+        other => panic!("expected BigIntTooLarge, got {other:?}"),
+    }
+}
+
+#[test]
 fn new_fun_ext_basic() {
     // Build a minimal NEW_FUN_EXT with 0 free vars.
     // Layout: tag(1) size(4) arity(1) uniq(16) index(4) num_free(4)

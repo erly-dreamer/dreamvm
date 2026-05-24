@@ -27,6 +27,14 @@ const DEPTH_CAP: usize = 1024;
 // pre-allocation before decompression.
 const MAX_COMPRESSED_DECODED: usize = 32 * 1024 * 1024;
 
+// Maximum LARGE_BIG_EXT digit-byte count, matching OTP's
+// `n > BIG_ARITY_MAX*sizeof(ErtsDigit)` cap in `external.c::decoded_size`
+// (external.c:6115-6121). On 64-bit BEAM: BIG_ARITY_MAX = (1 << 16) - 1
+// per `erl_term.h:466` and sizeof(ErtsDigit) = 8 (ErtsDigit = Uint per
+// big.h:29), so the byte cap is 65535 * 8 = 524280. We use the 64-bit
+// value as the canonical reference per the mise.toml-pinned toolchain.
+const LARGE_BIG_DIGIT_BYTE_CAP: usize = 65535 * 8;
+
 // Tag byte constants matching the OTP spec.
 mod tag {
     pub const COMPRESSED: u8 = 80;
@@ -299,6 +307,12 @@ impl<'a, 'b> Decoder<'a, 'b> {
             }
             tag::LARGE_BIG_EXT => {
                 let n = usize::try_from(self.read_u32()?).map_err(|_| DecodeError::Truncated)?;
+                if n > LARGE_BIG_DIGIT_BYTE_CAP {
+                    return Err(DecodeError::BigIntTooLarge {
+                        declared: n,
+                        cap: LARGE_BIG_DIGIT_BYTE_CAP,
+                    });
+                }
                 self.decode_bigint(n)
             }
 
@@ -692,14 +706,78 @@ impl<'a, 'b> Decoder<'a, 'b> {
         }))
     }
 
-    /// Read an integer term (SMALL_INTEGER_EXT or INTEGER_EXT) as i32,
-    /// used for NewFun OldIndex and OldUniq fields.
+    /// Read an integer term as i32 from any fixnum-producing tag.
+    ///
+    /// Used for `EXPORT_EXT` arity and `NEW_FUN_EXT` `OldIndex` / `OldUniq`
+    /// fields. OTP decodes these via the generic `dec_term` and validates
+    /// `is_small(temp)` (external.c:5000-5007 for export arity,
+    /// external.c:5115-5130 for newfun fields), accepting any tag that
+    /// produces a fixnum -- including `SMALL_BIG_EXT` and `LARGE_BIG_EXT`
+    /// when the bignum value fits the fixnum range. OTP's own encoder
+    /// never produces these shapes for these fields (it uses
+    /// `make_small` + `enc_term` so the wire is always `SMALL_INTEGER_EXT`
+    /// or `INTEGER_EXT`), but a tool builder writing a custom encoder, or
+    /// a future OTP encoder change, can produce them; we mirror OTP's
+    /// decode contract rather than the OTP encoder's current behavior.
+    ///
+    /// The rizer-side storage is `i32`, which is narrower than OTP's
+    /// 64-bit fixnum range; values that fit OTP fixnum but exceed `i32`
+    /// surface as `IntegerOutOfRangeI32` rather than silently truncating.
     fn read_integer_term(&mut self) -> Result<i32, DecodeError> {
         let t = self.read_u8()?;
         match t {
             tag::SMALL_INTEGER_EXT => Ok(self.read_u8()? as i32),
             tag::INTEGER_EXT => self.read_i32(),
+            tag::SMALL_BIG_EXT => {
+                let n = self.read_u8()? as usize;
+                self.read_bigint_as_i32(n)
+            }
+            tag::LARGE_BIG_EXT => {
+                let n = usize::try_from(self.read_u32()?).map_err(|_| DecodeError::Truncated)?;
+                if n > LARGE_BIG_DIGIT_BYTE_CAP {
+                    return Err(DecodeError::BigIntTooLarge {
+                        declared: n,
+                        cap: LARGE_BIG_DIGIT_BYTE_CAP,
+                    });
+                }
+                self.read_bigint_as_i32(n)
+            }
             _ => Err(DecodeError::UnknownTag(t)),
+        }
+    }
+
+    /// Read a `SMALL_BIG_EXT` / `LARGE_BIG_EXT` payload (sign + `n` digit
+    /// bytes, little-endian) and convert to `i32`. Returns
+    /// `IntegerOutOfRangeI32` when the magnitude exceeds `i32`'s range.
+    /// Trailing zero-byte digits are tolerated so an encoder that pads
+    /// the digit array does not falsely overflow.
+    fn read_bigint_as_i32(&mut self, n: usize) -> Result<i32, DecodeError> {
+        let sign_byte = self.read_u8()?;
+        let negative = sign_byte != 0;
+        let digits = self.read_bytes(n)?;
+        // Strip trailing zero bytes; anything beyond the first 4 significant
+        // bytes cannot fit i32.
+        let significant_len = digits
+            .iter()
+            .rposition(|&b| b != 0)
+            .map(|p| p + 1)
+            .unwrap_or(0);
+        if significant_len > 4 {
+            return Err(DecodeError::IntegerOutOfRangeI32);
+        }
+        let mut magnitude: u64 = 0;
+        for (i, &b) in digits.iter().take(significant_len).enumerate() {
+            magnitude |= u64::from(b) << (i * 8);
+        }
+        if negative {
+            // i32::MIN's magnitude is i32::MAX + 1; anything larger overflows.
+            if magnitude > (i32::MAX as u64) + 1 {
+                return Err(DecodeError::IntegerOutOfRangeI32);
+            }
+            // -magnitude as i64 fits i32 exactly when magnitude <= i32::MAX + 1.
+            Ok(-(magnitude as i64) as i32)
+        } else {
+            i32::try_from(magnitude).map_err(|_| DecodeError::IntegerOutOfRangeI32)
         }
     }
 }
