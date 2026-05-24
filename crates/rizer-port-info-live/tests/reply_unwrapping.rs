@@ -158,7 +158,26 @@ fn info_item_locking_port_level() {
 // Malformed reply paths
 // ---------------------------------------------------------------------------
 
-/// `ports` with a non-list reply surfaces as `Codec(UnexpectedReply)`.
+/// `ports` with a `{badrpc, Reason}` reply surfaces as `Codec(BadRpc)`.
+#[test]
+fn ports_badrpc_reply_surfaces_as_codec_badrpc() {
+    let reply = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
+    let mut live = build_live(vec![reply]);
+    let err = live.ports().unwrap_err();
+    assert!(
+        matches!(err, PortInfoLiveError::Codec(_)),
+        "expected Codec(BadRpc) error, got {err:?}"
+    );
+    // Confirm the inner codec error is BadRpc, not UnexpectedReply.
+    if let PortInfoLiveError::Codec(inner) = err {
+        assert!(
+            inner.to_string().contains("badrpc"),
+            "inner error should mention badrpc, got {inner}"
+        );
+    }
+}
+
+/// `ports` with a non-list, non-badrpc reply surfaces as `Codec(UnexpectedReply)`.
 #[test]
 fn ports_non_list_reply_is_codec_error() {
     let reply = atom_term("badrpc");

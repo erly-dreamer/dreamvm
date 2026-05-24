@@ -160,4 +160,23 @@ mod tests {
         let msg = live_err.to_string();
         assert!(msg.contains("erlang:ports"), "{msg}");
     }
+
+    #[test]
+    fn from_port_info_error_badrpc_becomes_codec_badrpc() {
+        use rizer_etf::Term;
+        use rizer_otp_harness::mock::atom_term;
+        let codec_err = PortInfoError::BadRpc {
+            call: "erlang:ports",
+            reason: Box::new(atom_term("nodedown")),
+        };
+        let live_err: PortInfoLiveError = codec_err.into();
+        assert!(
+            matches!(live_err, PortInfoLiveError::Codec(_)),
+            "expected Codec(BadRpc), got {live_err:?}"
+        );
+        assert!(
+            live_err.to_string().contains("badrpc"),
+            "error message should mention badrpc, got {live_err}"
+        );
+    }
 }
