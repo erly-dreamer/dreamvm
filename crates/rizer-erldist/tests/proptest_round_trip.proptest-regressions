@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 5277df94711e6d7ee0ac7f7bba8e47be471fe34255b81601ee581e04e44bcf19 # shrinks to msg = SpawnRequest { request_id: Ref { node: Atom { inner: "a" }, creation: 0, ids: [0] }, from: Pid { node: Atom { inner: "a" }, id: 0, serial: 0, creation: 0 }, group_leader: Pid { node: Atom { inner: "a" }, id: 0, serial: 0, creation: 0 }, module: Atom { inner: "y_t_29c774" }, function: Atom { inner: "a" }, arity: 0, arg_list: Nil, options: [Priority(Atom { inner: "_" })], trace_token: Some(SmallInteger(48)) }

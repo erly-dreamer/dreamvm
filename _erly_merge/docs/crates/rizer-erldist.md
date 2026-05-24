@@ -1418,12 +1418,13 @@ the work that makes it honest to ship without it now.
   rather than rejecting them); the SPAWN scenarios need the
   probe to issue `erpc:call` against a worker module that
   produces the curated success and failure shapes.
-- **Round-trip property tests.** Deferred for v0.1, same
-  posture as `rizer-epmd`. The committed oracle plus the
-  unit-test enumeration pin the wire shapes; proptest
-  generators that synthesise arbitrary `DistMessage`
-  values land when a regression escapes the curated
-  coverage.
+- **Round-trip property tests.** Shipped.
+  `crates/rizer-erldist/tests/proptest_round_trip.rs` covers
+  all 19 `DistMessage` variants with 256 proptest cases each
+  (19 proptest tests total). Uses the `'p'` PASS_THROUGH path
+  (DFLAG_DIST_HDR_ATOM_CACHE cleared); generators produce
+  arbitrary `Pid`, `Ref`, `Atom`, and depth-bounded `Term`
+  payloads. Precedent: `rizer-etf/tests/roundtrip.rs`.
 - **Fuzz target.** Deferred. Same posture as `rizer-etf`,
   `rizer-beam-format`, and `rizer-epmd`: oracle plus
   per-error unit tests cover the wire-shape branches;
