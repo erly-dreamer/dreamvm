@@ -565,7 +565,44 @@ fn run_acceptor_dist_handshake(
                     missing: DFlags::from_bits(flag.bits()),
                 });
             }
-            _ => {}
+            // UnsupportedVersion: the peer sent a legacy 'n' (OTP 22 or older)
+            // send_name.  The state machine transitions to Failed and emits
+            // Closed immediately after, but surface this as a typed error here
+            // so the caller sees PeerVersionTooOld rather than ClosedDuringHandshake.
+            HandshakeEvent::UnsupportedVersion { peer_supports } => {
+                return Err(TlsDistBlockingError::PeerVersionTooOld { peer_supports });
+            }
+            // FlagNegotiationFailed: diagnostic companion to MissingMandatoryFlag;
+            // the blocking adapter already returns on the first MissingMandatoryFlag
+            // arm above.  Informational only at this site.
+            HandshakeEvent::FlagNegotiationFailed { .. } => {}
+            // The following variants cannot fire from AwaitingName (the only
+            // state active when this initial feed_bytes call processes the
+            // send_name frame on the TLS acceptor path).
+            HandshakeEvent::HandshakeComplete { .. } => unreachable!(
+                "HandshakeComplete cannot fire from AwaitingName on the TLS acceptor path"
+            ),
+            HandshakeEvent::StatusAlive { .. } => {
+                unreachable!("StatusAlive is initiator-only; cannot fire on the acceptor path")
+            }
+            HandshakeEvent::DynamicNameAssigned { .. } => unreachable!(
+                "DynamicNameAssigned is initiator-only; cannot fire on the acceptor path"
+            ),
+            HandshakeEvent::EarlyStatus { .. } => {
+                unreachable!("EarlyStatus is initiator-only; cannot fire on the acceptor path")
+            }
+            HandshakeEvent::ChallengeReplyMismatch { .. } => unreachable!(
+                "ChallengeReplyMismatch cannot fire from AwaitingName; \
+                 only emitted during challenge_reply validation"
+            ),
+            HandshakeEvent::AcceptorUpPending { .. } => unreachable!(
+                "AcceptorUpPending cannot fire on this acceptor path; \
+                 mark_up_pending is not called in run_acceptor_dist_handshake"
+            ),
+            HandshakeEvent::WaitPending { .. } => unreachable!(
+                "WaitPending cannot fire from AwaitingName; \
+                 only emitted after challenge_reply on the up_pending path"
+            ),
         }
     }
 
