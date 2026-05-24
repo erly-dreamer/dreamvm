@@ -748,13 +748,29 @@ fn run_up_pending_state_machine_inner(
                 HandshakeEvent::ChallengeReplyMismatch { .. } => {}
                 HandshakeEvent::FlagNegotiationFailed { .. } => {}
                 // WaitPending: the sans-io machine paused after validating
-                // challenge_reply on the up_pending path. The blocking adapter
-                // has no kernel to coordinate with; auto-resolve immediately so
-                // the ack is sent and HandshakeComplete is emitted in the next
-                // iteration. Sans-io consumers building visible-node cluster
-                // coordination call resolve_pending() themselves after killing
-                // the old connection.
-                HandshakeEvent::WaitPending { .. } => {
+                // challenge_reply on the up_pending path, between
+                // challenge_reply validation and challenge_ack send. This
+                // mirrors OTP's `wait_pending/1` in `dist_util.erl:371-381`,
+                // where net_kernel is asked to confirm the old connection is
+                // dead before the new one sends `challenge_ack`.
+                //
+                // When `options.wait_pending_resolver` is `Some`, invoke it
+                // so cluster builders using a shared listener with
+                // `AcceptDecision::UpPending` can coordinate the death of the
+                // old per-peer connection before allowing the new one to
+                // complete. An `Err` return aborts the handshake with
+                // `WaitPendingRejected`; the peer sees the connection close
+                // without receiving a `challenge_ack`.
+                //
+                // When `None` (the default), auto-resolve immediately --
+                // correct for single-connection clients but loses OTP's
+                // split-brain protection for visible-node cluster members.
+                HandshakeEvent::WaitPending { peer_name } => {
+                    if let Some(resolver) = options.wait_pending_resolver.as_ref() {
+                        resolver(&peer_name)
+                            .map_err(|source| DistBlockingError::WaitPendingRejected { source })?;
+                    }
+                    // Resolver Ok (or unset): resume by acking and completing.
                     let resolve_events = handshake.resolve_pending();
                     for rev in resolve_events {
                         match rev {

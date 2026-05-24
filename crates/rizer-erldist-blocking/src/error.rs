@@ -188,6 +188,14 @@ pub enum DistBlockingError {
         /// The raw bytes received (after the `'s'` tag was stripped).
         got: Vec<u8>,
     },
+
+    /// The up_pending `wait_pending_resolver` closure returned an error;
+    /// the handshake was aborted before challenge_ack was sent. The peer
+    /// will observe the connection closing without an ack.
+    WaitPendingRejected {
+        /// The error returned by the resolver closure.
+        source: std::io::Error,
+    },
 }
 
 impl fmt::Display for DistBlockingError {
@@ -307,6 +315,12 @@ impl fmt::Display for DistBlockingError {
                     got
                 )
             }
+            Self::WaitPendingRejected { source } => {
+                write!(
+                    f,
+                    "wait_pending_resolver aborted the up_pending handshake: {source}"
+                )
+            }
         }
     }
 }
@@ -324,6 +338,7 @@ impl std::error::Error for DistBlockingError {
             Self::Read { source } => Some(source),
             Self::EncodeOnSend { source } => Some(source),
             Self::DecodeAfterHandshake { source } => Some(source),
+            Self::WaitPendingRejected { source } => Some(source),
             _ => None,
         }
     }

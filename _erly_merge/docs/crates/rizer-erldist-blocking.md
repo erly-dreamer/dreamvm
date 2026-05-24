@@ -258,13 +258,18 @@ pub struct AcceptOptions {
     pub handshake_timeout: Duration,
     pub tick: TickConfig,
     pub max_simultaneous_handshakes: u32,           // bounded; default 16
+    pub wait_pending_resolver: Option<WaitPendingResolver>, // default None
 }
+
+/// Fn(&NodeName) -> Result<(), io::Error>, wrapped in Arc for Clone.
+pub type WaitPendingResolver = Arc<dyn Fn(&NodeName) -> Result<(), io::Error> + Send + Sync>;
 
 pub enum AcceptDecision {
     Accept,                                         // send status = ok
     Refuse,                                         // send status = nok
     AllowSimultaneous,                              // send status = ok_simultaneous
     NotAllowed,                                     // send status = not_allowed
+    UpPending,                                      // send status = alive (simultaneous-connect path)
 }
 ```
 
@@ -316,6 +321,34 @@ listener's working memory; reaching the cap surfaces as
 `DistBlockingError::TooManyPendingHandshakes` from `accept`. The
 bound is a correctness ceiling (per stewardship resilience), not
 a DoS-hardening knob.
+
+### Visible-node cluster coordination (`wait_pending_resolver`)
+
+OTP's dist handshake includes a pause point between
+`challenge_reply` validation and `challenge_ack` send on the
+`up_pending` acceptor path (`dist_util.erl:371-381`,
+`wait_pending/1`). OTP blocks there waiting for net_kernel to
+confirm the old per-peer connection is dead before allowing the
+new connection to signal "ready". Without this pause a cluster
+could briefly have two logical connections to the same peer
+(split-brain window).
+
+The blocking adapter mirrors this with `AcceptOptions::wait_pending_resolver`:
+
+- **Default (`None`)**: the adapter auto-resolves immediately.
+  Correct for single-connection clients (tool builders, analysers)
+  but loses the split-brain protection for visible-node cluster
+  members.
+- **`Some(resolver)`**: the closure is called synchronously inside
+  the accept loop with the initiator's `NodeName` before the ack
+  is sent. `Ok(())` proceeds; `Err(e)` aborts the handshake with
+  `DistBlockingError::WaitPendingRejected { source: e }` -- the
+  peer sees the connection close without receiving a `challenge_ack`.
+
+Cluster builders using `AcceptDecision::UpPending` and a shared
+listener should supply a resolver that confirms the old per-peer
+connection is dead (e.g. calls into the connection registry and
+blocks until the old entry is removed) before returning `Ok`.
 
 ### `DistConnection::send`
 

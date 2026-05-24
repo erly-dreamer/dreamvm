@@ -3157,3 +3157,244 @@ fn up_pending_blocking_adapter_auto_resolves_wait_pending() {
         "acceptor must see initiator's node name after auto-resolved wait_pending"
     );
 }
+
+/// `AcceptDecision::UpPending` with a `Some(|_| Ok(()))` resolver completes
+/// the handshake successfully and calls the resolver exactly once with the
+/// initiator's `NodeName`.
+///
+/// Fail-when-reverted: if the resolver hook is not invoked, the call count
+/// will be 0 and the assertion panics.
+#[test]
+fn up_pending_with_resolver_ok_completes_handshake() {
+    use std::net::TcpStream;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let call_count = Arc::new(AtomicUsize::new(0));
+    let call_count_clone = Arc::clone(&call_count);
+    let seen_name: Arc<Mutex<Option<NodeName>>> = Arc::new(Mutex::new(None));
+    let seen_name_clone = Arc::clone(&seen_name);
+
+    let local = HandshakeIdentity::new(
+        NodeName::parse("acceptor@127.0.0.1").expect("valid"),
+        HARNESS_CREATION,
+        HandshakeRole::Acceptor,
+        DFlags::default(),
+    );
+    let bind_addr: SocketAddr = "127.0.0.1:0".parse().expect("valid addr");
+
+    let resolver: rizer_erldist_blocking::WaitPendingResolver = Arc::new(move |name| {
+        call_count_clone.fetch_add(1, Ordering::SeqCst);
+        *seen_name_clone.lock().expect("lock") = Some(name.clone());
+        Ok(())
+    });
+
+    let opts = AcceptOptions {
+        handshake_timeout: Duration::from_secs(5),
+        tick: TickConfig {
+            net_ticktime: Duration::from_millis(200),
+            tick_intensity: 4,
+            poll_interval: Duration::from_millis(10),
+            max_pending_writes_bytes: 16 * 1024 * 1024,
+            ..Default::default()
+        },
+        wait_pending_resolver: Some(resolver),
+        ..Default::default()
+    };
+
+    let mut listener = bind_without_epmd(bind_addr, local, COOKIE.to_owned(), opts).expect("bind");
+    let listen_addr = listener.local_addr();
+    listener.set_accept_predicate(Box::new(|_| AcceptDecision::UpPending));
+
+    // Spawn a raw peer driving the full up_pending exchange.
+    let raw_peer = thread::spawn(move || {
+        let mut stream = TcpStream::connect(listen_addr).expect("connect");
+        stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
+
+        // 1. Send send_name.
+        let send_name = build_send_name_raw(DFlags::default().bits(), 1, "init@127.0.0.1");
+        stream.write_all(&send_name).expect("write send_name");
+
+        // 2. Read "alive" status.
+        let mut len_buf = [0u8; 2];
+        stream.read_exact(&mut len_buf).expect("read status len");
+        let status_len = u16::from_be_bytes(len_buf) as usize;
+        let mut status_body = vec![0u8; status_len];
+        stream.read_exact(&mut status_body).expect("read status");
+        assert_eq!(&status_body[1..], b"alive");
+
+        // 3. Reply "strue".
+        stream
+            .write_all(&build_status(b"true"))
+            .expect("write true");
+
+        // 4. Read send_challenge.
+        let mut len_buf2 = [0u8; 2];
+        stream
+            .read_exact(&mut len_buf2)
+            .expect("read challenge len");
+        let ch_len = u16::from_be_bytes(len_buf2) as usize;
+        let mut ch_body = vec![0u8; ch_len];
+        stream.read_exact(&mut ch_body).expect("read challenge");
+        let acc_challenge = u32::from_be_bytes(ch_body[9..13].try_into().expect("4 bytes"));
+
+        // 5. Reply with challenge_reply.
+        let our_challenge: u32 = 0x5678_CDEF;
+        let digest = test_digest(COOKIE, acc_challenge);
+        let mut reply = vec![b'r'];
+        reply.extend_from_slice(&our_challenge.to_be_bytes());
+        reply.extend_from_slice(&digest);
+        let mut reply_frame = (reply.len() as u16).to_be_bytes().to_vec();
+        reply_frame.extend_from_slice(&reply);
+        stream
+            .write_all(&reply_frame)
+            .expect("write challenge_reply");
+
+        // 6. Read challenge_ack. The resolver returned Ok so the ack must arrive.
+        let mut len_buf3 = [0u8; 2];
+        stream.read_exact(&mut len_buf3).expect("read ack len");
+        let ack_len = u16::from_be_bytes(len_buf3) as usize;
+        let mut ack_body = vec![0u8; ack_len];
+        stream.read_exact(&mut ack_body).expect("read ack");
+        assert_eq!(ack_body[0], b'a', "ack tag");
+        ack_body
+    });
+
+    let accepted = listener
+        .accept_with_timeout(Duration::from_secs(5))
+        .expect("accept must succeed with Ok resolver");
+
+    let _ = raw_peer.join().expect("peer thread");
+
+    // Resolver called exactly once.
+    assert_eq!(
+        call_count.load(Ordering::SeqCst),
+        1,
+        "wait_pending_resolver must be called exactly once"
+    );
+    // Resolver received the initiator's NodeName.
+    assert_eq!(
+        seen_name.lock().expect("lock").as_ref(),
+        Some(&NodeName::parse("init@127.0.0.1").expect("valid")),
+        "resolver must receive the initiator's NodeName"
+    );
+    // Handshake completed successfully.
+    assert_eq!(
+        accepted.peer().name,
+        NodeName::parse("init@127.0.0.1").expect("valid"),
+        "acceptor must see initiator's node name after resolver Ok"
+    );
+}
+
+/// `AcceptDecision::UpPending` with a resolver returning `Err` aborts the
+/// handshake before `challenge_ack` is sent and returns
+/// `DistBlockingError::WaitPendingRejected`.
+///
+/// Fail-when-reverted: if the resolver error is not propagated, the test
+/// panics on `expect_err` or the `WaitPendingRejected` match fails.
+#[test]
+fn up_pending_with_resolver_err_aborts_handshake() {
+    use std::net::TcpStream;
+
+    let local = HandshakeIdentity::new(
+        NodeName::parse("acceptor@127.0.0.1").expect("valid"),
+        HARNESS_CREATION,
+        HandshakeRole::Acceptor,
+        DFlags::default(),
+    );
+    let bind_addr: SocketAddr = "127.0.0.1:0".parse().expect("valid addr");
+
+    let resolver: rizer_erldist_blocking::WaitPendingResolver =
+        Arc::new(|_name| Err(std::io::Error::other("old conn still alive")));
+
+    let opts = AcceptOptions {
+        handshake_timeout: Duration::from_secs(5),
+        tick: TickConfig {
+            net_ticktime: Duration::from_millis(200),
+            tick_intensity: 4,
+            poll_interval: Duration::from_millis(10),
+            max_pending_writes_bytes: 16 * 1024 * 1024,
+            ..Default::default()
+        },
+        wait_pending_resolver: Some(resolver),
+        ..Default::default()
+    };
+
+    let mut listener = bind_without_epmd(bind_addr, local, COOKIE.to_owned(), opts).expect("bind");
+    let listen_addr = listener.local_addr();
+    listener.set_accept_predicate(Box::new(|_| AcceptDecision::UpPending));
+
+    // Spawn a raw peer that drives up to challenge_reply; after sending it the
+    // connection will be closed by the acceptor (no ack arrives).
+    let _raw_peer = thread::spawn(move || {
+        let mut stream = TcpStream::connect(listen_addr).expect("connect");
+        stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
+
+        // 1. Send send_name.
+        let send_name = build_send_name_raw(DFlags::default().bits(), 1, "init@127.0.0.1");
+        stream.write_all(&send_name).expect("write send_name");
+
+        // 2. Read "alive" status.
+        let mut len_buf = [0u8; 2];
+        stream.read_exact(&mut len_buf).ok();
+        let status_len = u16::from_be_bytes(len_buf) as usize;
+        let mut status_body = vec![0u8; status_len];
+        stream.read_exact(&mut status_body).ok();
+
+        // 3. Reply "strue".
+        let _ = stream.write_all(&build_status(b"true"));
+
+        // 4. Read send_challenge.
+        let mut len_buf2 = [0u8; 2];
+        stream.read_exact(&mut len_buf2).ok();
+        let ch_len = u16::from_be_bytes(len_buf2) as usize;
+        let mut ch_body = vec![0u8; ch_len];
+        stream.read_exact(&mut ch_body).ok();
+        let acc_challenge = if ch_body.len() >= 13 {
+            u32::from_be_bytes(ch_body[9..13].try_into().expect("4 bytes"))
+        } else {
+            0
+        };
+
+        // 5. Reply with challenge_reply.
+        let our_challenge: u32 = 0xDEAD_BEEF;
+        let digest = test_digest(COOKIE, acc_challenge);
+        let mut reply = vec![b'r'];
+        reply.extend_from_slice(&our_challenge.to_be_bytes());
+        reply.extend_from_slice(&digest);
+        let mut reply_frame = (reply.len() as u16).to_be_bytes().to_vec();
+        reply_frame.extend_from_slice(&reply);
+        let _ = stream.write_all(&reply_frame);
+
+        // The acceptor aborts; the connection closes before sending challenge_ack.
+        // Drain until EOF so the peer thread exits cleanly.
+        stream
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .ok();
+        let mut tmp = [0u8; 64];
+        loop {
+            match stream.read(&mut tmp) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    });
+
+    let err = listener
+        .accept_with_timeout(Duration::from_secs(5))
+        .expect_err("resolver Err must abort the handshake");
+
+    assert!(
+        matches!(err, DistBlockingError::WaitPendingRejected { .. }),
+        "expected WaitPendingRejected, got: {err}"
+    );
+
+    // Verify the source message propagates.
+    if let DistBlockingError::WaitPendingRejected { source } = err {
+        assert!(
+            source.to_string().contains("old conn still alive"),
+            "source message must match the resolver error: {source}"
+        );
+    }
+}

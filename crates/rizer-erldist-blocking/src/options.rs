@@ -1,9 +1,23 @@
+use std::fmt;
 use std::time::Duration;
 
 use rizer_epmd_blocking::AddressFamily;
 
 use crate::error::DistBlockingError;
 use crate::tick::TickConfig;
+
+/// Closure called during the up_pending acceptor handshake between
+/// challenge_reply validation and challenge_ack send. Use this to
+/// coordinate with whatever tracks active per-peer connections
+/// (rizer-node, an application-side registry, etc.) before allowing
+/// the new connection to signal "ready" to the peer.
+///
+/// Mirrors OTP's `wait_pending/1` in `dist_util.erl:371-381`. OTP
+/// blocks on a `{Kernel, pending}` reply from net_kernel; the rizer
+/// equivalent is this synchronous closure call inside the accept
+/// loop. Returning `Err` aborts the handshake with the inner error.
+pub type WaitPendingResolver =
+    std::sync::Arc<dyn Fn(&rizer_symbols::NodeName) -> Result<(), std::io::Error> + Send + Sync>;
 
 /// How the initiator resolves a simultaneous-connect `"alive"` status reply.
 ///
@@ -108,7 +122,7 @@ impl ConnectOptions {
 }
 
 /// Options for [`crate::bind`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AcceptOptions {
     /// Options for the EPMD registration.
     pub epmd: rizer_epmd_blocking::ConnectOptions,
@@ -124,6 +138,16 @@ pub struct AcceptOptions {
     ///
     /// Default: 16.
     pub max_simultaneous_handshakes: u32,
+    /// Hook called between challenge_reply validation and challenge_ack
+    /// send in the up_pending acceptor path. See `WaitPendingResolver`.
+    ///
+    /// Default: `None`. The blocking adapter then auto-resolves
+    /// immediately -- correct for single-connection clients but loses
+    /// OTP's split-brain protection. Cluster builders accepting on a
+    /// shared listener with `AcceptDecision::UpPending` should set this
+    /// to a closure that confirms the old per-peer connection is dead
+    /// before returning `Ok`.
+    pub wait_pending_resolver: Option<WaitPendingResolver>,
 }
 
 impl Default for AcceptOptions {
@@ -133,7 +157,30 @@ impl Default for AcceptOptions {
             handshake_timeout: Duration::from_secs(10),
             tick: TickConfig::default(),
             max_simultaneous_handshakes: 16,
+            wait_pending_resolver: None,
         }
+    }
+}
+
+impl fmt::Debug for AcceptOptions {
+    // Manual Debug to avoid printing Arc<dyn Fn> (not Debug).
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AcceptOptions")
+            .field("epmd", &self.epmd)
+            .field("handshake_timeout", &self.handshake_timeout)
+            .field("tick", &self.tick)
+            .field(
+                "max_simultaneous_handshakes",
+                &self.max_simultaneous_handshakes,
+            )
+            .field(
+                "wait_pending_resolver",
+                &self
+                    .wait_pending_resolver
+                    .as_ref()
+                    .map(|_| "<WaitPendingResolver>"),
+            )
+            .finish()
     }
 }
 
