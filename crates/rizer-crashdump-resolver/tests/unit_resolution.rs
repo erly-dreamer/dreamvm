@@ -501,6 +501,33 @@ fn sub_binary_unregistered_intermediate_produces_unresolved() {
     );
 }
 
+#[test]
+fn sub_binary_non_binary_intermediate_produces_unresolved() {
+    // The `_ => Unresolved` fallback in resolve_sub_binary fires when the
+    // address pointed to by a SubBinary is registered in the heap map, but
+    // contains something other than a HeapBinary, RefcBinary, or SubBinary
+    // (e.g. a Float). This is a degenerate dump shape but must not panic.
+    //
+    // 100: SubBinary ptr=0x200, offset=0, size=1
+    // 200: Float "3.14e+00"  -- a non-binary intermediate
+    let body = concat!(
+        "=proc_heap:<0.1.0>\n",
+        "100:Ys200:0:1\n",
+        "200:F8:3.14e+00\n",
+    );
+    let bytes = build_dump(body);
+    let mut cd = from_bytes(&bytes).expect("dump should parse");
+    cd.load_all_terms();
+    let resolver = HeapResolver::new(&cd);
+
+    let result = resolver.resolve_at(0x100);
+    assert!(
+        matches!(result, ResolvedTerm::Unresolved { addr: 0x200 }),
+        "sub-binary with non-binary intermediate should produce Unresolved(0x200), got: {:?}",
+        result
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Happy-path: flat Map
 // ---------------------------------------------------------------------------
@@ -578,6 +605,133 @@ fn flat_map_with_unresolved_keys_surfaces_incomplete_map() {
             assert_eq!(values[1], ResolvedTerm::SmallInt(2));
         }
         other => panic!("expected IncompleteMap, got: {:?}", other),
+    }
+}
+
+#[test]
+fn incomplete_map_keys_depth_cut() {
+    // When the keys pointer (H200) resolves to DepthCut rather than a tuple,
+    // the map must surface IncompleteMap { keys: DepthCut { addr }, values }.
+    // This exercises the `other => IncompleteMap` branch of resolve_map for
+    // the DepthCut case.
+    //
+    // Layout:
+    //   100: Mf1:H200:I99   -- flat map, keys at H200, one value
+    //   200: t1:H300         -- single-element tuple containing a pointer
+    //   300: t1:H400         -- another hop
+    //   400: t1:A2:ok        -- final value (never reached at max_depth=2)
+    //
+    // With max_depth=2:
+    //   resolve_at(0x100) -> depth=0, enters resolve_entry for Mf
+    //   resolve_map: resolves H200 with depth=0
+    //     resolve_addr(200, depth=0) -> resolve_entry(Tuple([H300]), depth=1)
+    //       resolve_term(H300, depth=1) -> resolve_addr(300, depth=1)
+    //         resolve_entry(Tuple([H400]), depth=2)  -- depth==max_depth -> DepthCut
+    //   H200 resolves to Tuple([DepthCut{400}]), which IS a tuple of len 1
+    //   ... actually we need to make H200 resolve to DepthCut itself.
+    //   Easiest: make H200 point directly to a chain deep enough to cut.
+    //
+    // Revised: use max_depth=1 and a two-hop chain at the keys address.
+    //   100: Mf1:H200:I99
+    //   200: t1:H300
+    //   300: t1:A2:ok
+    // With max_depth=1:
+    //   resolve keys: resolve_addr(200, depth=0) -> depth 0+1=1 == max_depth -> DepthCut{200}
+    let body = concat!(
+        "=proc_heap:<0.1.0>\n",
+        "100:Mf1:H200:I99\n",
+        "200:t1:H300\n",
+        "300:t1:A2:ok\n",
+    );
+    let bytes = build_dump(body);
+    let mut cd = from_bytes(&bytes).expect("dump should parse");
+    cd.load_all_terms();
+    let opts = ResolveOptions {
+        max_depth: 1,
+        follow_shared: true,
+    };
+    let resolver = HeapResolver::with_options(&cd, opts);
+
+    let result = resolver.resolve_at(0x100);
+    match &result {
+        ResolvedTerm::IncompleteMap { keys, values } => {
+            assert!(
+                matches!(**keys, ResolvedTerm::DepthCut { addr: 0x200 }),
+                "expected DepthCut(0x200) keys, got: {:?}",
+                keys
+            );
+            assert_eq!(values.len(), 1);
+            assert_eq!(values[0], ResolvedTerm::SmallInt(99));
+        }
+        other => panic!(
+            "expected IncompleteMap with DepthCut keys, got: {:?}",
+            other
+        ),
+    }
+}
+
+#[test]
+fn incomplete_map_keys_cycle() {
+    // When the keys pointer resolves to Cycle rather than a tuple,
+    // IncompleteMap { keys: Cycle { addr }, values } is produced.
+    // This exercises the `other => IncompleteMap` branch for the Cycle case.
+    //
+    // Build a chain where H200 creates a cycle with follow_shared=false:
+    //   100: Mf1:H200:I99
+    //   200: t1:H200    -- tuple whose element points back to 200 (self-cycle)
+    //
+    // resolve_at(0x100, depth=0):
+    //   resolve_map: resolve_term(H200, depth=0)
+    //     resolve_addr(200, depth=0): visited={200}, resolve_entry(Tuple[H200], depth=1)
+    //       resolve_term(H200, depth=1): 200 in visited -> Cycle{200}
+    //   -> Tuple([Cycle{200}])   -- a tuple, len=1, matches values len=1
+    //
+    // With follow_shared=false the cycle is preserved across shared refs;
+    // but here we need the keys term itself to be Cycle, not a tuple.
+    //
+    // Simplest: use a direct self-referential pointer as the keys term.
+    //   100: Mf1:H200:I99
+    //   200: t1:H100   -- tuple pointing back to 100 (the map entry itself)
+    //
+    // resolve_at(0x100): visited={100}, resolve_entry(Mf, depth=1)
+    //   resolve_map: resolve_term(H200, depth=1)
+    //     resolve_addr(200, depth=1): visited={100,200}, resolve_entry(Tuple[H100], depth=2)
+    //       resolve_term(H100, depth=2): 100 in visited -> Cycle{100}
+    //   -> Tuple([Cycle{100}]) -- len=1 matches values len=1, so this produces Map not IncompleteMap
+    //
+    // We need the keys term itself (the TermValue stored in MapData::Flat.keys) to resolve
+    // to Cycle, which means the TermValue for keys must be a HeapPointer to an addr that
+    // is in the visited set at map-resolution time. That requires the keys pointer to equal
+    // the map's own address. The map entry at 0x100 gets visited before resolve_map is called.
+    //
+    //   100: Mf1:H100:I99   -- keys = H100, which points at itself
+    //
+    // resolve_at(0x100): visited={100}, resolve_entry(Mf, depth=1)
+    //   resolve_map: resolve_term(H100, depth=1)
+    //     resolve_addr(100, depth=1): 100 in visited -> Cycle{100}
+    //   -> keys resolved to Cycle{100} (not a tuple) -> IncompleteMap
+    let body = concat!("=proc_heap:<0.1.0>\n", "100:Mf1:H100:I99\n",);
+    let bytes = build_dump(body);
+    let mut cd = from_bytes(&bytes).expect("dump should parse");
+    cd.load_all_terms();
+    // follow_shared=false: second visit stays as Cycle even after pop.
+    // follow_shared=true: post-order pop means the first resolution of H100
+    //   itself (via resolve_addr) has already added 100 to visited before
+    //   resolve_entry is called, so H100 inside the map sees it as Cycle.
+    let resolver = HeapResolver::new(&cd);
+
+    let result = resolver.resolve_at(0x100);
+    match &result {
+        ResolvedTerm::IncompleteMap { keys, values } => {
+            assert!(
+                matches!(**keys, ResolvedTerm::Cycle { addr: 0x100 }),
+                "expected Cycle(0x100) keys, got: {:?}",
+                keys
+            );
+            assert_eq!(values.len(), 1);
+            assert_eq!(values[0], ResolvedTerm::SmallInt(99));
+        }
+        other => panic!("expected IncompleteMap with Cycle keys, got: {:?}", other),
     }
 }
 
