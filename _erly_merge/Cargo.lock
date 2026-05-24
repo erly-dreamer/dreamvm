@@ -764,6 +764,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "if-addrs"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c0a05c691e1fae256cf7013d99dad472dc52d5543322761f83ec8d47eab40d2b"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "indexmap"
 version = "2.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1796,6 +1806,7 @@ dependencies = [
 name = "rizer-erldist-tls-blocking"
 version = "0.0.0"
 dependencies = [
+ "if-addrs",
  "md-5",
  "rcgen",
  "rizer-epmd-blocking",
@@ -1927,6 +1938,7 @@ dependencies = [
 name = "rizer-global"
 version = "0.0.0"
 dependencies = [
+ "proptest",
  "rizer-etf",
  "rizer-otp-harness",
  "rizer-rpc",
@@ -2046,6 +2058,7 @@ dependencies = [
 name = "rizer-net-kernel"
 version = "0.0.0"
 dependencies = [
+ "proptest",
  "rizer-etf",
  "rizer-otp-harness",
  "rizer-rpc",
@@ -2105,6 +2118,7 @@ dependencies = [
 name = "rizer-persistent-term"
 version = "0.0.0"
 dependencies = [
+ "proptest",
  "rizer-etf",
  "rizer-otp-harness",
  "rizer-rpc",
@@ -2132,6 +2146,7 @@ dependencies = [
 name = "rizer-pg"
 version = "0.0.0"
 dependencies = [
+ "proptest",
  "rizer-etf",
  "rizer-otp-harness",
  "rizer-rpc",
@@ -2356,6 +2371,7 @@ dependencies = [
 name = "rizer-supervisor"
 version = "0.0.0"
 dependencies = [
+ "proptest",
  "rizer-etf",
  "rizer-otp-harness",
  "rizer-rpc",
