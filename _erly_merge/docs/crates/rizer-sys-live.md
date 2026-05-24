@@ -35,7 +35,7 @@ layer 4); this crate owns the connection-driving wrapper:
 - `SysLiveError` -- the live error type, with nine variants
   covering both codec-side failures (re-surfaced via
   `From<SysError>`) and live-only failures (`Connect`,
-  `Adapter`, `RpcTimeout`, `NodeDown`).
+  `Adapter`, `RpcTimeout`, `NodeDown`, `ZeroCreation`).
 
 Per ADR 0017, the sans-io codec is `rizer-sys`. Tool builders
 that want only the encoders / decoders without the I/O stack
