@@ -282,14 +282,15 @@ but semantically invalid per OTP.
   pass against OTP source. Lands in a sibling crate
   (`rizer-bootscript`, anticipated) once a consumer needs
   it. v0.1 ships the bytes.
-- **Typed `relup` walking inside the release.** Tool-builder
-  test: a release tarball with a `relup` should expose the
-  parsed `Relup` directly. Engineering reason: `rizer-relup`
-  ships at this same phase; a follow-on release wires the two
-  together
-  (`Release::relup -> Option<Result<Relup, RelupError>>`).
-  Skipping at v0.1 keeps the crate boundaries clean and
-  avoids shipping a v0.1 with a half-integrated dependency.
+- **Typed `relup` walking inside the release (`Release::relup`
+  accessor).** Tool-builder test: a release tarball with a
+  `relup` should expose the parsed `Relup` directly via
+  `Release::relup -> Option<Result<Relup, RelupError>>`.
+  Engineering reason: deferred until `rizer-relup` ships;
+  dependency already in place. Once `rizer-relup` is ready,
+  wiring the two together is mechanical (decode the raw bytes
+  via `rizer-etf::decode_term`, then `rizer-relup::from_term`).
+  Skipping at v0.1 keeps the crate boundaries clean.
 - **Typed `sys.config` and `vm.args`.** Tool-builder test:
   a consumer wants to know which Erlang nodes the release
   configures, which kernel parameters, etc. Engineering
@@ -451,31 +452,24 @@ parse our `beams.values()` further), `rizer-appup`
    and using indices instead of slices) lands later if
    consumers surface ergonomics complaints. v0.1 ships
    borrowed; the same trade-off `rizer-beam-format` made.
-2. **`rizer-relup` integration.** v0.1 exposes raw `relup`
-   bytes. A follow-on release likely adds a convenience
-   accessor
-   `Release::relup -> Option<Result<Relup, ReleaseError>>`
-   that internally calls `rizer-etf::decode_term` then
-   `rizer-relup::from_term`. Decision deferred until that
-   accessor earns a forcing function.
-3. **Typed `.app` file parsing.** Each `ApplicationDir`
+2. **Typed `.app` file parsing.** Each `ApplicationDir`
    exposes `app_file_bytes`. Parsing it into a typed
    `AppResource` value belongs in `rizer-app-resource`
    (anticipated, deferred). When that crate ships, this
    crate adds an `app() -> Option<Result<AppResource,
    ReleaseError>>` accessor.
-4. **Path-canonicalisation policy.** v0.1 stores tarball
+3. **Path-canonicalisation policy.** v0.1 stores tarball
    paths as the strings the tar headers carried, with
    `../` and absolute paths rejected. Policy questions
    surfaced by real fixtures: trailing-slash entries,
    case-folding on paths, symlink entries. Document and
    decide as the corpus grows.
-5. **Fixture regeneration.** The xtask `gen-release-
+4. **Fixture regeneration.** The xtask `gen-release-
    fixtures` runs a multi-step probe escript that compiles
    test apps and invokes `systools:make_tar`. Reasonably
    non-trivial; document the recipe in
    `tests/fixtures/README.md`.
-6. **Mix release shape variations.** Mix releases include
+5. **Mix release shape variations.** Mix releases include
    `releases/COOKIE`, `releases/start_erl.data`, and a
    slightly different `.app` file shape. v0.1 surfaces
    Mix-specific files as `extras`; if a Mix-targeting

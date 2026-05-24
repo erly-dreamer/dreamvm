@@ -105,7 +105,8 @@ fn stub_beam() -> Vec<u8> {
     let mut out = Vec::new();
     // IFF header: "FOR1", total content size (big-endian u32), "BEAM"
     out.extend_from_slice(b"FOR1");
-    out.extend_from_slice(&8u32.to_be_bytes()); // content len: just "BEAM" + empty AtU8
+    // Content = "BEAM" (4) + "AtU8" (4) + chunk-size (4) = 12 bytes.
+    out.extend_from_slice(&12u32.to_be_bytes());
     out.extend_from_slice(b"BEAM");
     // AtU8 chunk: id + size (0) -- minimal valid chunk
     out.extend_from_slice(b"AtU8");
