@@ -330,6 +330,7 @@ fn reply_parse_error_from_app_runtime(err: AppRuntimeError) -> ReplyParseError {
             SrcTd::Port => Cluster::Port,
             SrcTd::Map { entries } => Cluster::Map { entries },
             SrcTd::Binary { bytes } => Cluster::Binary { bytes },
+            SrcTd::AtomCacheRef { index } => Cluster::AtomCacheRef { index },
             SrcTd::OtherShape => Cluster::Other,
         }
     }
