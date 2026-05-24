@@ -14,8 +14,8 @@ The Rust-side packaging crate that bundles `rizer_companion`
 peer-side Erlang code (compiled `.beam` blobs) as `include_bytes!`
 constants. The crate has a tiny API: enumerate supported peer
 OTP versions, fetch the .beam bytes that match a given peer's
-runtime version, query metadata (module name, exported
-functions, `vsn` attribute). The crate ships compiled artifacts
+runtime version, and expose the companion's module name and
+`vsn` attribute. The crate ships compiled artifacts
 so consumers can load the companion onto a peer at runtime via
 `code:load_binary/3` over rpc, without requiring the peer to
 have a build toolchain or a rebar3 / mix.exs dependency.
