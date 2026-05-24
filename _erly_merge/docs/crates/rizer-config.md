@@ -289,8 +289,15 @@ OTP's `check_conf_sys/4`:
   programmatically build a vm.args render their own bytes; the
   format is trivial enough that an emitter would be one
   consumer-side helper, not a crate API.
-- **sys.config emitter.** Same posture as vm.args writing: out
-  of domain. The right shape is a release-builder concern.
+- **sys.config production-ready emitter.** `render_sys_config`
+  exists to back the structural round-trip proptest (parse ->
+  render -> parse yields an equal SysConfig). It is not a
+  release-builder tool: whitespace and comments are not
+  preserved, and no formatting options are exposed. A
+  full-featured, human-readable sys.config formatter (comment
+  preservation, configurable indentation) is out of domain --
+  the right shape is a release-builder concern outside this
+  crate's scope.
 - **Environment-variable substitution.** OTP processes
   `$ENV_VAR` references in vm.args via the shell that launches
   `erl`; not a property of the file format itself. v0.1
@@ -429,10 +436,15 @@ enforces.
   oracle is deferred for the engineering reason listed in Out
   of scope.
 - **Property tests.** Structural round-trip parse-render-parse
-  for vm.args over a small synthetic generator (parsed flags
-  equal across the round trip; render normalises whitespace,
-  so the property is structural, not byte-for-byte). The
-  sys.config round-trip property is deferred per Out of scope.
+  for both vm.args and sys.config over small synthetic
+  generators (parsed output equals generator input across the
+  round trip; render normalises whitespace, so the property is
+  structural, not byte-for-byte). Both are shipped in
+  `tests/properties.rs`. For sys.config, the generator produces
+  `App` entries (atom app name, up to 4 atom-keyed env pairs
+  with recursively-generated Term values) and `Include` entries
+  (printable ASCII paths); the round-trip calls
+  `render_sys_config` then `parse_sys_config`.
 
 ## Runtime stance
 

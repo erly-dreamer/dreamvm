@@ -276,6 +276,57 @@ impl SysConfig {
     }
 }
 
+/// Render a `SysConfig` back to bytes that [`parse_sys_config`] accepts.
+///
+/// The rendered form is structurally-equivalent: `parse_sys_config(render_sys_config(&cfg).as_bytes()) == Ok(cfg)`.
+/// It is NOT byte-for-byte equal to any specific OTP input -- whitespace
+/// and comments are not preserved. Atom quoting follows `rizer-symbols`'
+/// canonical rules; include paths are re-encoded as Erlang charlist strings.
+pub fn render_sys_config(config: &SysConfig) -> String {
+    let mut out = String::new();
+    out.push('[');
+    for (i, entry) in config.entries.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        match entry {
+            SysConfigEntry::App { name, env } => {
+                out.push('{');
+                rizer_symbols::push_atom_name(&mut out, name.as_str());
+                out.push_str(",[");
+                for (j, (key, val)) in env.iter().enumerate() {
+                    if j > 0 {
+                        out.push(',');
+                    }
+                    out.push('{');
+                    rizer_symbols::push_atom_name(&mut out, key.as_str());
+                    out.push(',');
+                    out.push_str(&rizer_erl_term::print_term(val));
+                    out.push('}');
+                }
+                out.push_str("]}");
+            }
+            SysConfigEntry::Include { path } => {
+                // Encode the path as an Erlang charlist (list of codepoints).
+                // This form always parses back correctly -- the printer's
+                // charlist heuristic (printable ASCII -> double-quoted string)
+                // applies to exactly the cases that also parse as charlist,
+                // so either representation is accepted by parse_sys_config.
+                out.push('[');
+                for (j, ch) in path.chars().enumerate() {
+                    if j > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&(ch as u32).to_string());
+                }
+                out.push(']');
+            }
+        }
+    }
+    out.push_str("].");
+    out
+}
+
 /// Parse a `sys.config` / `app.config` file into a typed [`SysConfig`].
 ///
 /// Total over the input shape; never panics. Errors are recoverable

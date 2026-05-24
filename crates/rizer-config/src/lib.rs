@@ -16,5 +16,7 @@
 mod sys_config;
 mod vm_args;
 
-pub use sys_config::{ResolveError, SysConfig, SysConfigEntry, SysConfigError, parse_sys_config};
+pub use sys_config::{
+    ResolveError, SysConfig, SysConfigEntry, SysConfigError, parse_sys_config, render_sys_config,
+};
 pub use vm_args::{VmArgs, VmArgsError, VmFlag, parse_vm_args};

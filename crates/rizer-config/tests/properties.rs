@@ -1,16 +1,23 @@
 //! Property tests for rizer-config.
 //!
-//! v0.1 covers vm.args round-trip (parse -> emit -> parse yields the
-//! same flag set). sys.config round-trip is deferred -- it would
-//! require a print_term-aware emitter, which `rizer-erl-term`
-//! already exposes; layering an SysConfig-roundtrip on top is
-//! straightforward future work but not needed for v0.1
-//! correctness coverage (which is provided by structural
-//! validation against rizer-erl-term's already-oracle-backed
-//! parser per ADR 0010).
+//! Covers structural round-trip for both vm.args and sys.config:
+//!
+//! - **vm.args**: parse -> emit -> parse yields the same flag set.
+//! - **sys.config**: render_sys_config -> parse_sys_config yields a
+//!   structurally-equal SysConfig. Whitespace and comments are not
+//!   preserved; equality is structural.
 
 use proptest::prelude::*;
-use rizer_config::{VmArgs, VmArgsError, parse_vm_args};
+use rizer_config::{
+    SysConfig, SysConfigEntry, VmArgs, VmArgsError, parse_sys_config, parse_vm_args,
+    render_sys_config,
+};
+use rizer_etf::{BigInt, EtfFloat, Sign, Term};
+use rizer_symbols::Atom;
+
+// ===========================================================================
+// vm.args generators
+// ===========================================================================
 
 /// Generate a single non-whitespace token. ASCII letters and digits;
 /// avoids `#` (comment marker) and the leading `-` / `+` (those are
@@ -31,7 +38,7 @@ fn arb_flag() -> impl Strategy<Value = (String, Vec<String>)> {
 }
 
 /// Render flags back to vm.args text.
-fn render(flags: &[(String, Vec<String>)]) -> String {
+fn render_vmargs(flags: &[(String, Vec<String>)]) -> String {
     let mut out = String::new();
     for (name, args) in flags {
         out.push_str(name);
@@ -44,12 +51,129 @@ fn render(flags: &[(String, Vec<String>)]) -> String {
     out
 }
 
+// ===========================================================================
+// sys.config generators
+// ===========================================================================
+
+/// Generate a valid atom name (unquoted-safe: lowercase start, alphanumeric body).
+fn arb_atom() -> impl Strategy<Value = Atom> {
+    "[a-z][a-z0-9_]{0,10}".prop_map(|s| Atom::from_utf8(s.as_bytes()).unwrap())
+}
+
+/// Leaf Term that can legally appear as a sys.config env value and
+/// round-trips through rizer-erl-term's print_term -> parse_term.
+///
+/// Excludes Term::Map (order-sensitive equality / map key ordering
+/// differs between rizer-etf and OTP, same exclusion as rizer-erl-term's
+/// own proptest), Pid/Port/Reference/NewFun/BitBinary/AtomCacheRef
+/// (runtime-only, not parser-producible).
+fn arb_leaf_term() -> impl Strategy<Value = Term> {
+    prop_oneof![
+        // Atom
+        "[a-z][a-z0-9_]{0,10}".prop_map(|s| Term::Atom(Atom::from_utf8(s.as_bytes()).unwrap())),
+        // SmallInteger (0..=255)
+        (0u8..=255u8).prop_map(Term::SmallInteger),
+        // Integer (i32, outside SmallInteger range so they don't collapse)
+        prop_oneof![
+            (256i32..=32767i32).prop_map(Term::Integer),
+            (-32768i32..=-1i32).prop_map(Term::Integer),
+        ],
+        // BigInt (small magnitude for speed)
+        (2_147_483_648i64..=4_294_967_295i64).prop_map(|v| {
+            let mut digits = Vec::new();
+            let mut mag = v as u64;
+            while mag > 0 {
+                digits.push((mag & 0xFF) as u8);
+                mag >>= 8;
+            }
+            Term::BigInt(BigInt {
+                sign: Sign::Positive,
+                digits,
+            })
+        }),
+        // Float (finite, avoids NaN/Inf)
+        (-1e6f64..=1e6f64)
+            .prop_filter("must be finite", |f| f.is_finite())
+            .prop_map(|f| Term::Float(EtfFloat::try_from(f).unwrap())),
+        // Binary
+        proptest::collection::vec(any::<u8>(), 0..8).prop_map(Term::Binary),
+        // Nil
+        Just(Term::Nil),
+    ]
+}
+
+/// Recursive Term generator with bounded depth (max 3 levels).
+///
+/// Produces Tuple and proper List in addition to leaves. Improper lists
+/// are excluded: as env *values* they are legal, but they complicate
+/// generators and the leaf/tuple/list space already exercises the
+/// round-trip thoroughly.
+fn arb_term() -> impl Strategy<Value = Term> {
+    arb_leaf_term().prop_recursive(3, 32, 6, |inner| {
+        prop_oneof![
+            // Tuple
+            proptest::collection::vec(inner.clone(), 0..6).prop_map(Term::Tuple),
+            // Proper list: require at least 1 element. Empty proper list
+            // `Term::List { elements: [], tail: Nil }` is non-canonical --
+            // rizer-erl-term's parser always emits `Term::Nil` for `[]`.
+            // A generated empty List would survive print_term (prints "[]")
+            // but parse back as Term::Nil, breaking structural equality.
+            proptest::collection::vec(inner.clone(), 1..6).prop_map(|elements| Term::List {
+                elements,
+                tail: Box::new(Term::Nil),
+            }),
+        ]
+    })
+}
+
+/// Generate one env pair (atom key, arbitrary term value).
+fn arb_env_pair() -> impl Strategy<Value = (Atom, Term)> {
+    (arb_atom(), arb_term())
+}
+
+/// Generate an include path: printable ASCII, no `"` or `\`, non-empty.
+///
+/// These constraints ensure the path is a valid include path that
+/// round-trips: render_sys_config encodes it as a charlist
+/// (list of codepoints), which parse_sys_config decodes back to the
+/// same String via string_to_utf8.
+fn arb_include_path() -> impl Strategy<Value = String> {
+    // Printable ASCII excluding '"', '\', and whitespace-only edge cases.
+    // Use a fixed alphabet: alphanumeric, '.', '/', '_', '-'.
+    "[a-zA-Z0-9._/-][a-zA-Z0-9._/-]{0,20}".prop_map(|s| s.to_string())
+}
+
+/// Generate one SysConfigEntry.
+fn arb_sys_config_entry() -> impl Strategy<Value = SysConfigEntry> {
+    prop_oneof![
+        // App entry: atom name, up to 4 env pairs.
+        (arb_atom(), proptest::collection::vec(arb_env_pair(), 0..=4),)
+            .prop_map(|(name, env)| SysConfigEntry::App { name, env }),
+        // Include entry.
+        arb_include_path().prop_map(|path| SysConfigEntry::Include { path }),
+    ]
+}
+
+/// Generate a SysConfig with up to 5 entries.
+fn arb_sys_config() -> impl Strategy<Value = SysConfig> {
+    proptest::collection::vec(arb_sys_config_entry(), 0..=5)
+        .prop_map(|entries| SysConfig { entries })
+}
+
+// ===========================================================================
+// Property tests
+// ===========================================================================
+
 proptest! {
     #![proptest_config(ProptestConfig { cases: 64, ..ProptestConfig::default() })]
 
+    // -----------------------------------------------------------------------
+    // vm.args
+    // -----------------------------------------------------------------------
+
     #[test]
     fn vmargs_round_trip(flags in proptest::collection::vec(arb_flag(), 0..=10)) {
-        let text = render(&flags);
+        let text = render_vmargs(&flags);
         let parsed: VmArgs = parse_vm_args(text.as_bytes())
             .expect("generator yields valid vm.args");
         prop_assert_eq!(parsed.flags.len(), flags.len());
@@ -68,5 +192,22 @@ proptest! {
             Ok(_) => {}
             Err(VmArgsError::InvalidUtf8 { .. }) | Err(VmArgsError::MalformedFlag { .. }) => {}
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // sys.config
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn sysconfg_round_trip(cfg in arb_sys_config()) {
+        let rendered = render_sys_config(&cfg);
+        let parsed = parse_sys_config(rendered.as_bytes())
+            .expect("render_sys_config must produce valid sys.config bytes");
+        prop_assert_eq!(
+            parsed,
+            cfg,
+            "structural round-trip failed: rendered={:?}",
+            rendered,
+        );
     }
 }
