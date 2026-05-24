@@ -3,7 +3,7 @@ use std::io;
 use std::net::SocketAddr;
 
 use rizer_epmd_blocking::AddressFamily;
-use rizer_erldist::{AuthStage, CloseReason, DFlag, DistError};
+use rizer_erldist::{AuthStage, CloseReason, DFlags, DistError};
 use rizer_symbols::NodeName;
 
 use crate::events::TimeoutStage;
@@ -90,10 +90,16 @@ pub enum DistBlockingError {
         /// The version the peer reported, if it could be parsed.
         peer_supports: Option<u16>,
     },
-    /// The peer did not set a flag that v0.1 requires.
-    MissingMandatoryFlag {
-        /// The flag that was absent.
-        flag: DFlag,
+    /// The peer did not set one or more flags that v0.1 requires.
+    ///
+    /// `missing` is the bitwise AND of `DFLAG_DIST_MANDATORY` with the
+    /// complement of the peer's expanded flag set -- i.e. every mandatory bit
+    /// the peer failed to set after `expand_mandatory_25_flag` normalisation.
+    /// Check individual bits against [`rizer_erldist::DFlag`] variants or inspect
+    /// the raw bitmask for unnamed legacy bits.
+    MissingMandatoryFlags {
+        /// The full set of absent mandatory bits (named and legacy).
+        missing: DFlags,
     },
     /// `Connection::send` failed to encode the outbound message.
     ///
@@ -138,6 +144,14 @@ pub enum DistBlockingError {
         peer: NodeName,
         /// The decision that caused the refusal.
         decision: AcceptDecision,
+        /// The I/O error from writing the status frame to the peer, if any.
+        ///
+        /// OTP's `send_status` treats a send failure as fatal
+        /// (`dist_util.erl:1129-1137`). The connection is dropped on return
+        /// regardless; this field preserves the diagnostic for callers that
+        /// want to distinguish a clean refusal from one where the status
+        /// frame could not be delivered.
+        status_write_error: Option<io::Error>,
     },
 
     /// The acceptor reported `nok`: the connection was rejected because a
@@ -247,8 +261,32 @@ impl fmt::Display for DistBlockingError {
                     "peer sent legacy 'n' packet (OTP 22 or earlier); requires OTP 23+"
                 ),
             },
-            Self::MissingMandatoryFlag { flag } => {
-                write!(f, "peer is missing required capability flag {flag:?}")
+            Self::MissingMandatoryFlags { missing } => {
+                use rizer_erldist::NAMED_MANDATORY_FLAGS;
+                write!(f, "peer is missing required capability flags (")?;
+                let mut first = true;
+                for &flag in NAMED_MANDATORY_FLAGS {
+                    if missing.contains(flag) {
+                        if !first {
+                            write!(f, ", ")?;
+                        }
+                        write!(f, "{flag:?}")?;
+                        first = false;
+                    }
+                }
+                // Unnamed bits not covered by NAMED_MANDATORY_FLAGS.
+                let named_bits: u64 = NAMED_MANDATORY_FLAGS
+                    .iter()
+                    .map(|f| f.bits())
+                    .fold(0, |a, b| a | b);
+                let unnamed = missing.bits() & !named_bits;
+                if unnamed != 0 {
+                    if !first {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "unnamed bits {unnamed:#x}")?;
+                }
+                write!(f, ")")
             }
             Self::EncodeOnSend { source } => {
                 write!(f, "message encode failed on send: {source}")
@@ -275,11 +313,19 @@ impl fmt::Display for DistBlockingError {
             Self::HealthCheckMismatch => {
                 write!(f, "health check reply did not match expected shape")
             }
-            Self::AcceptRefused { peer, decision } => {
+            Self::AcceptRefused {
+                peer,
+                decision,
+                status_write_error,
+            } => {
                 write!(
                     f,
                     "accept predicate refused connection from {peer} ({decision:?})"
-                )
+                )?;
+                if let Some(e) = status_write_error {
+                    write!(f, "; status frame write failed: {e}")?;
+                }
+                Ok(())
             }
             Self::PeerStatusNok => {
                 write!(f, "acceptor rejected connection with status 'nok'")

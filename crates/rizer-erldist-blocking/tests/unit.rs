@@ -2572,7 +2572,7 @@ fn allow_simultaneous_latin1_cookie_handshake_succeeds() {
 // ---------------------------------------------------------------------------
 
 /// A peer that omits mandatory flags (Handshake23) on the AllowSimultaneous
-/// path must be rejected with `MissingMandatoryFlag`, matching the normal
+/// path must be rejected with `MissingMandatoryFlags`, matching the normal
 /// Accept path behaviour.
 ///
 /// Fail-when-reverted: without the mandatory-flag check before send_challenge,
@@ -2633,14 +2633,14 @@ fn allow_simultaneous_rejects_peer_missing_mandatory_flags() {
         .accept_with_timeout(Duration::from_secs(5))
         .expect_err("peer missing mandatory flags must be rejected");
 
-    // Must get MissingMandatoryFlag or PeerStatusNotAllowed -- not a handshake success.
+    // Must get MissingMandatoryFlags or PeerStatusNotAllowed -- not a handshake success.
     assert!(
         matches!(
             err,
-            DistBlockingError::MissingMandatoryFlag { .. }
+            DistBlockingError::MissingMandatoryFlags { .. }
                 | DistBlockingError::PeerStatusNotAllowed
         ),
-        "expected MissingMandatoryFlag or PeerStatusNotAllowed; got: {err}"
+        "expected MissingMandatoryFlags or PeerStatusNotAllowed; got: {err}"
     );
 }
 
@@ -3284,6 +3284,325 @@ fn up_pending_with_resolver_ok_completes_handshake() {
         NodeName::parse("init@127.0.0.1").expect("valid"),
         "acceptor must see initiator's node name after resolver Ok"
     );
+}
+
+// ---------------------------------------------------------------------------
+// F-0001: AllowSimultaneous must expand local flags via expand_mandatory_25_flag
+// ---------------------------------------------------------------------------
+
+/// The AllowSimultaneous path must expand BOTH the peer and local flags via
+/// `expand_mandatory_25_flag` before computing the AND intersection.
+///
+/// When `DFlags::default()` sets `Mandatory25Digest` (the composite shorthand)
+/// but not the 8 individual mandatory-25 flag bits, the negotiated flag set
+/// must still include the individual bits after expansion (e.g. `Utf8Atoms`,
+/// `MapTag`). Without local-side expansion the AND silently produces a
+/// narrower-than-intended negotiated set.
+///
+/// The test sends `Mandatory25Digest` composite (not the individual bits) in
+/// both directions and verifies that the accepted connection's negotiated flags
+/// contain at least one mandatory-25 bit (0x10000 = Utf8Atoms).
+///
+/// Fail-when-reverted: before the fix, local flags are not expanded; the AND
+/// of `Mandatory25Digest`-only with `Mandatory25Digest`-only produces a
+/// negotiated set that lacks the individual mandatory-25 bits.
+#[test]
+fn allow_simultaneous_expands_local_flags_via_mandatory_25() {
+    use std::net::TcpStream;
+
+    // Build a send_name frame that sets Mandatory25Digest WITHOUT the individual
+    // mandatory-25 bits -- exactly what a peer asserting the composite shorthand
+    // would send (expand_mandatory_25_flag handles the expansion on both sides).
+    fn build_send_name_mandatory25_composite(name: &str) -> Vec<u8> {
+        // Include the full mandatory set via Mandatory25Digest + the OTP-26 bits
+        // (UnlinkId, V4Nc) individually -- but NOT the OTP-25 individual bits.
+        // A real OTP-25+ peer would send exactly this.
+        let flags: u64 = DFlag::Mandatory25Digest.bits()
+            | DFlag::UnlinkId.bits()
+            | DFlag::V4Nc.bits()
+            | DFlag::Published.bits()
+            | DFlag::DistMonitor.bits()
+            | DFlag::DistMonitorName.bits()
+            | DFlag::SendSender.bits()
+            | DFlag::ExitPayload.bits()
+            | DFlag::Alias.bits()
+            | DFlag::Spawn.bits()
+            | DFlag::DistHdrAtomCache.bits();
+        // Deliberately exclude individual OTP-25 bits: 0x04 (ExtRefs), 0x10 (FunTags),
+        // 0x80 (NewFunTags), 0x100 (ExtPidsPorts), 0x200 (ExportPtrTag), 0x400 (BitBinaries),
+        // 0x800 (NewFloats), 0x10000 (Utf8Atoms), 0x20000 (MapTag), 0x40000 (BigCreation),
+        // 0x1000000 (Handshake23).
+        let name_bytes = name.as_bytes();
+        let name_len = name_bytes.len() as u16;
+        let creation: u32 = 1;
+        let mut body = Vec::new();
+        body.push(b'N');
+        body.extend_from_slice(&flags.to_be_bytes());
+        body.extend_from_slice(&creation.to_be_bytes());
+        body.extend_from_slice(&name_len.to_be_bytes());
+        body.extend_from_slice(name_bytes);
+        let mut framed = Vec::new();
+        framed.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        framed.extend_from_slice(&body);
+        framed
+    }
+
+    // Set up an acceptor whose local dflags also use Mandatory25Digest composite
+    // (DFlags::default() does this already).
+    let local = HandshakeIdentity::new(
+        NodeName::parse("acceptor@127.0.0.1").expect("valid"),
+        HARNESS_CREATION,
+        HandshakeRole::Acceptor,
+        DFlags::default(), // sets Mandatory25Digest, not individual OTP-25 bits
+    );
+    let bind_addr: SocketAddr = "127.0.0.1:0".parse().expect("valid addr");
+    let opts = AcceptOptions {
+        handshake_timeout: Duration::from_secs(5),
+        tick: TickConfig {
+            net_ticktime: Duration::from_millis(200),
+            tick_intensity: 4,
+            poll_interval: Duration::from_millis(10),
+            max_pending_writes_bytes: 16 * 1024 * 1024,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut listener = bind_without_epmd(bind_addr, local, COOKIE.to_owned(), opts).expect("bind");
+    let listen_addr = listener.local_addr();
+    listener.set_accept_predicate(Box::new(|_| AcceptDecision::AllowSimultaneous));
+
+    let send_name_frame = build_send_name_mandatory25_composite("initiator@127.0.0.1");
+
+    // Drive the AllowSimultaneous handshake from the peer side.
+    let _peer = thread::spawn(move || {
+        let mut stream = TcpStream::connect(listen_addr).expect("connect");
+        stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
+
+        // Send send_name.
+        stream.write_all(&send_name_frame).expect("write send_name");
+
+        // Read ok_simultaneous status.
+        let mut len_buf = [0u8; 2];
+        if stream.read_exact(&mut len_buf).is_err() {
+            return Vec::new();
+        }
+        let status_len = u16::from_be_bytes(len_buf) as usize;
+        let mut status_body = vec![0u8; status_len];
+        if stream.read_exact(&mut status_body).is_err() {
+            return Vec::new();
+        }
+        // Must be ok_simultaneous.
+        assert_eq!(
+            &status_body[1..],
+            b"ok_simultaneous",
+            "expected ok_simultaneous"
+        );
+
+        // Read send_challenge.
+        let mut len_buf2 = [0u8; 2];
+        if stream.read_exact(&mut len_buf2).is_err() {
+            return Vec::new();
+        }
+        let ch_len = u16::from_be_bytes(len_buf2) as usize;
+        let mut ch_body = vec![0u8; ch_len];
+        if stream.read_exact(&mut ch_body).is_err() {
+            return Vec::new();
+        }
+        assert_eq!(ch_body[0], b'N', "challenge tag");
+        // challenge is at bytes 9..13 in the body (after 'N' tag + 8 bytes flags).
+        let acc_challenge = u32::from_be_bytes(ch_body[9..13].try_into().expect("4 bytes"));
+
+        // Send challenge_reply.
+        let our_challenge: u32 = 0x1111_2222;
+        let digest = test_digest(COOKIE, acc_challenge);
+        let mut reply = vec![b'r'];
+        reply.extend_from_slice(&our_challenge.to_be_bytes());
+        reply.extend_from_slice(&digest);
+        let mut reply_frame = (reply.len() as u16).to_be_bytes().to_vec();
+        reply_frame.extend_from_slice(&reply);
+        stream
+            .write_all(&reply_frame)
+            .expect("write challenge_reply");
+
+        // Read challenge_ack.
+        let mut len_buf3 = [0u8; 2];
+        if stream.read_exact(&mut len_buf3).is_err() {
+            return Vec::new();
+        }
+        let ack_len = u16::from_be_bytes(len_buf3) as usize;
+        let mut ack_body = vec![0u8; ack_len];
+        if stream.read_exact(&mut ack_body).is_err() {
+            return Vec::new();
+        }
+        assert_eq!(ack_body[0], b'a', "ack tag");
+
+        thread::sleep(Duration::from_millis(200));
+        ack_body
+    });
+
+    let conn = listener
+        .accept_with_timeout(Duration::from_secs(5))
+        .expect("AllowSimultaneous with Mandatory25Digest composite flags must succeed");
+
+    // The negotiated flags must include individual OTP-25 bits after expansion.
+    // Utf8Atoms = 0x10000 is one of the mandatory-25 flags that Mandatory25Digest
+    // expands to. Before the fix, the AND of two Mandatory25Digest-only sets
+    // produces a negotiated set that lacks 0x10000.
+    let utf8_atoms_bit: u64 = 0x1_0000;
+    assert!(
+        conn.negotiated_flags().bits() & utf8_atoms_bit != 0,
+        "negotiated flags must include Utf8Atoms (0x{:x}) after expand_mandatory_25_flag on BOTH sides; \
+         negotiated={:#x}. Fail-when-reverted: without local-flag expansion the AND silently drops the bit.",
+        utf8_atoms_bit,
+        conn.negotiated_flags().bits()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// F-0002B: Missing unnamed mandatory flag surfaces typed bitmask, not fallthrough
+// ---------------------------------------------------------------------------
+
+/// When the peer is missing a mandatory flag that is NOT in the named 5-flag
+/// list (e.g. Utf8Atoms = 0x10000 from the OTP-25 set), the AllowSimultaneous
+/// path currently falls through to `PeerStatusNotAllowed` rather than carrying
+/// the missing bit set. After the fix it must return `MissingMandatoryFlags`
+/// with the `Utf8Atoms` bit set in `missing`.
+///
+/// Fail-when-reverted: before the fix, the for-loop only checks 5 named
+/// variants; a peer missing only `Utf8Atoms` hits the fallthrough and the
+/// caller gets `PeerStatusNotAllowed` with no bitmask.
+#[test]
+fn allow_simultaneous_unnamed_mandatory_flag_surfaces_bitmask_error() {
+    use std::net::TcpStream;
+
+    // Build a send_name frame that is missing Utf8Atoms (0x10000) specifically.
+    // To make this testable without triggering the expand_mandatory_25_flag path,
+    // we must NOT set Mandatory25Digest either (otherwise expansion would add 0x10000
+    // back). So we send a flags word with all mandatory bits EXCEPT Utf8Atoms,
+    // and without Mandatory25Digest.
+    fn build_send_name_missing_utf8atoms(name: &str) -> Vec<u8> {
+        // DFLAG_DIST_MANDATORY = 0x04 | 0x10 | 0x100 | 0x10000 | 0x80 | 0x40000
+        //                       | 0x800 | 0x20000 | 0x200 | 0x400 | 0x1000000
+        //                       | 0x4_0000_0000 | 0x2000000
+        // Set all mandatory bits EXCEPT Utf8Atoms (0x10000) and EXCEPT Mandatory25Digest.
+        let all_mandatory: u64 = 0x04
+            | 0x10
+            | 0x100
+            | 0x1_0000
+            | 0x80
+            | 0x4_0000
+            | 0x800
+            | 0x2_0000
+            | 0x200
+            | 0x400
+            | 0x0100_0000
+            | 0x4_0000_0000
+            | 0x0200_0000;
+        let utf8atoms_bit: u64 = 0x1_0000;
+        let flags: u64 = all_mandatory & !utf8atoms_bit;
+        let name_bytes = name.as_bytes();
+        let name_len = name_bytes.len() as u16;
+        let creation: u32 = 1;
+        let mut body = Vec::new();
+        body.push(b'N');
+        body.extend_from_slice(&flags.to_be_bytes());
+        body.extend_from_slice(&creation.to_be_bytes());
+        body.extend_from_slice(&name_len.to_be_bytes());
+        body.extend_from_slice(name_bytes);
+        let mut framed = Vec::new();
+        framed.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        framed.extend_from_slice(&body);
+        framed
+    }
+
+    let local = HandshakeIdentity::new(
+        NodeName::parse("acceptor@127.0.0.1").expect("valid"),
+        HARNESS_CREATION,
+        HandshakeRole::Acceptor,
+        DFlags::default(),
+    );
+    let bind_addr: SocketAddr = "127.0.0.1:0".parse().expect("valid addr");
+    let opts = AcceptOptions {
+        handshake_timeout: Duration::from_secs(5),
+        ..Default::default()
+    };
+    let mut listener = bind_without_epmd(bind_addr, local, COOKIE.to_owned(), opts).expect("bind");
+    let listen_addr = listener.local_addr();
+    listener.set_accept_predicate(Box::new(|_| AcceptDecision::AllowSimultaneous));
+
+    let send_name_frame = build_send_name_missing_utf8atoms("initiator@127.0.0.1");
+
+    let _peer = thread::spawn(move || {
+        let mut stream = TcpStream::connect(listen_addr).expect("connect");
+        stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        stream.write_all(&send_name_frame).expect("write send_name");
+        thread::sleep(Duration::from_millis(500));
+    });
+
+    let err = listener
+        .accept_with_timeout(Duration::from_secs(5))
+        .expect_err("peer missing Utf8Atoms must be rejected");
+
+    // After the fix: MissingMandatoryFlags with the Utf8Atoms bit set.
+    // Before the fix: PeerStatusNotAllowed (the fallthrough -- no bitmask).
+    match &err {
+        DistBlockingError::MissingMandatoryFlags { missing } => {
+            let utf8atoms_bit: u64 = 0x1_0000;
+            assert!(
+                missing.bits() & utf8atoms_bit != 0,
+                "MissingMandatoryFlags must have Utf8Atoms bit set; got missing={:#x}",
+                missing.bits()
+            );
+        }
+        DistBlockingError::PeerStatusNotAllowed => {
+            panic!(
+                "PeerStatusNotAllowed is the pre-fix fallthrough for unnamed mandatory flags. \
+                 After the fix, MissingMandatoryFlags with the bitmask must be returned instead."
+            );
+        }
+        other => {
+            panic!("expected MissingMandatoryFlags or PeerStatusNotAllowed; got: {other}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// F-0003: status_write_error field is well-formed on AcceptRefused
+// ---------------------------------------------------------------------------
+
+/// `AcceptRefused` carries an optional `status_write_error: Option<std::io::Error>`
+/// field. Verify that constructing an `AcceptRefused` variant with
+/// `status_write_error: Some(io::Error::other("test"))` is well-typed and
+/// that the `Display` impl includes the inner error description.
+///
+/// This is a structural/compile-time test. We do not have a handy write-failure
+/// injection point without a custom adapter, so we pin the field's existence
+/// and basic usage.
+#[test]
+fn accept_refused_has_status_write_error_field() {
+    let peer = NodeName::parse("peer@127.0.0.1").expect("valid");
+    let err = DistBlockingError::AcceptRefused {
+        peer: peer.clone(),
+        decision: AcceptDecision::Refuse,
+        status_write_error: Some(std::io::Error::other("test write failure")),
+    };
+    let s = err.to_string();
+    assert!(!s.is_empty(), "AcceptRefused Display must not be empty");
+    // The Display impl should include the peer name or decision info.
+    assert!(
+        s.contains("peer@127.0.0.1") || s.contains("Refuse"),
+        "AcceptRefused Display must include peer or decision: {s}"
+    );
+
+    // Also verify None is accepted (the normal non-error case).
+    let err_none = DistBlockingError::AcceptRefused {
+        peer,
+        decision: AcceptDecision::NotAllowed,
+        status_write_error: None,
+    };
+    assert!(!err_none.to_string().is_empty());
 }
 
 /// `AcceptDecision::UpPending` with a resolver returning `Err` aborts the

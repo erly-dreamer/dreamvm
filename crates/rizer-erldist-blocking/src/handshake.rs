@@ -4,8 +4,9 @@ use std::time::Instant;
 
 use rizer_epmd_blocking::{AddressFamily, PortResponse};
 use rizer_erldist::{
-    CloseReason, Connection, DFlags, DistError, Framing, Handshake, HandshakeEvent,
-    HandshakeIdentity, HandshakeState, PeerInfo, expand_mandatory_25_flag, gen_challenge,
+    CloseReason, Connection, DFLAG_DIST_MANDATORY, DFlags, DistError, Framing, Handshake,
+    HandshakeEvent, HandshakeIdentity, HandshakeState, PeerInfo, expand_mandatory_25_flag,
+    gen_challenge,
 };
 use rizer_symbols::NodeName;
 
@@ -223,7 +224,9 @@ fn run_handshake(
                     return Err(DistBlockingError::PeerVersionTooOld { peer_supports });
                 }
                 HandshakeEvent::MissingMandatoryFlag { flag } => {
-                    return Err(DistBlockingError::MissingMandatoryFlag { flag });
+                    return Err(DistBlockingError::MissingMandatoryFlags {
+                        missing: DFlags::from_bits(flag.bits()),
+                    });
                 }
                 HandshakeEvent::Closed { reason } => {
                     return Err(map_close_reason(reason));
@@ -424,22 +427,24 @@ pub(crate) fn run_acceptor_handshake_inner(
         }
         AcceptDecision::Refuse => {
             let status_frame = encode_status_frame(b"nok");
-            stream.write_all(&status_frame).ok();
+            let status_write_error = stream.write_all(&status_frame).err();
             let peer = peer_name_parsed
                 .unwrap_or_else(|| NodeName::parse("unknown@unknown").expect("static valid"));
             Err(DistBlockingError::AcceptRefused {
                 peer,
                 decision: AcceptDecision::Refuse,
+                status_write_error,
             })
         }
         AcceptDecision::NotAllowed => {
             let status_frame = encode_status_frame(b"not_allowed");
-            stream.write_all(&status_frame).ok();
+            let status_write_error = stream.write_all(&status_frame).err();
             let peer = peer_name_parsed
                 .unwrap_or_else(|| NodeName::parse("unknown@unknown").expect("static valid"));
             Err(DistBlockingError::AcceptRefused {
                 peer,
                 decision: AcceptDecision::NotAllowed,
+                status_write_error,
             })
         }
     }
@@ -476,7 +481,9 @@ pub(crate) fn run_acceptor_state_machine_inner(
                 return Err(DistBlockingError::AuthFailed { stage });
             }
             HandshakeEvent::MissingMandatoryFlag { flag } => {
-                return Err(DistBlockingError::MissingMandatoryFlag { flag });
+                return Err(DistBlockingError::MissingMandatoryFlags {
+                    missing: DFlags::from_bits(flag.bits()),
+                });
             }
             HandshakeEvent::UnsupportedVersion { peer_supports } => {
                 return Err(DistBlockingError::PeerVersionTooOld { peer_supports });
@@ -529,7 +536,9 @@ pub(crate) fn run_acceptor_state_machine_inner(
                     return Err(DistBlockingError::PeerVersionTooOld { peer_supports });
                 }
                 HandshakeEvent::MissingMandatoryFlag { flag } => {
-                    return Err(DistBlockingError::MissingMandatoryFlag { flag });
+                    return Err(DistBlockingError::MissingMandatoryFlags {
+                        missing: DFlags::from_bits(flag.bits()),
+                    });
                 }
                 HandshakeEvent::Closed { reason } => {
                     return Err(map_close_reason(reason));
@@ -668,7 +677,9 @@ fn run_up_pending_state_machine_inner(
                 return Err(DistBlockingError::AuthFailed { stage });
             }
             HandshakeEvent::MissingMandatoryFlag { flag } => {
-                return Err(DistBlockingError::MissingMandatoryFlag { flag });
+                return Err(DistBlockingError::MissingMandatoryFlags {
+                    missing: DFlags::from_bits(flag.bits()),
+                });
             }
             HandshakeEvent::UnsupportedVersion { peer_supports } => {
                 return Err(DistBlockingError::PeerVersionTooOld { peer_supports });
@@ -736,7 +747,9 @@ fn run_up_pending_state_machine_inner(
                     return Err(DistBlockingError::PeerVersionTooOld { peer_supports });
                 }
                 HandshakeEvent::MissingMandatoryFlag { flag } => {
-                    return Err(DistBlockingError::MissingMandatoryFlag { flag });
+                    return Err(DistBlockingError::MissingMandatoryFlags {
+                        missing: DFlags::from_bits(flag.bits()),
+                    });
                 }
                 HandshakeEvent::Closed { reason } => {
                     return Err(map_close_reason(reason));
@@ -887,6 +900,8 @@ pub(crate) fn run_manual_acceptor_handshake_inner(
     // state-machine path (dist_util.erl:expand_mandatory_25_flag/1 ~248-256).
     // A peer that sets DFLAG_MANDATORY_25_DIGEST without the individual flags
     // is asserting they are all set; skipping expansion silently drops them.
+    // Expand BOTH sides so DFlags::default()'s Mandatory25Digest shorthand
+    // is normalised before the AND (dist_util.erl:248-256).
     let expanded_peer_flags_bits = expand_mandatory_25_flag(peer_flags_bits);
     let peer_flags = DFlags::from_bits(expanded_peer_flags_bits);
     let expanded_local_bits = expand_mandatory_25_flag(local.dflags.bits());
@@ -896,36 +911,13 @@ pub(crate) fn run_manual_acceptor_handshake_inner(
     // send_challenge. Mirrors the main acceptor state machine (rizer-erldist
     // handshake.rs) and OTP's dist_util.erl:222 `check_dflags` which is called
     // BEFORE send_challenge on the acceptor side (dist.h:80-98 defines the set).
-    const DFLAG_DIST_MANDATORY: u64 = 0x04
-        | 0x10
-        | 0x100
-        | 0x1_0000
-        | 0x80
-        | 0x4_0000
-        | 0x800
-        | 0x2_0000
-        | 0x200
-        | 0x400
-        | 0x0100_0000
-        | 0x4_0000_0000
-        | 0x0200_0000;
     let missing_mandatory = DFLAG_DIST_MANDATORY & !expanded_peer_flags_bits;
     if missing_mandatory != 0 {
         let status_frame = encode_status_frame(b"not_allowed");
         stream.write_all(&status_frame).ok();
-        use rizer_erldist::DFlag;
-        for &flag in &[
-            DFlag::Handshake23,
-            DFlag::UnlinkId,
-            DFlag::V4Nc,
-            DFlag::BigCreation,
-            DFlag::NewFunTags,
-        ] {
-            if flag.bits() & missing_mandatory != 0 {
-                return Err(DistBlockingError::MissingMandatoryFlag { flag });
-            }
-        }
-        return Err(DistBlockingError::PeerStatusNotAllowed);
+        return Err(DistBlockingError::MissingMandatoryFlags {
+            missing: DFlags::from_bits(missing_mandatory),
+        });
     }
 
     // Use the canonical challenge generator, matching the main state-machine path.

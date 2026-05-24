@@ -4,8 +4,8 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
 use rizer_erldist::{
-    CloseReason, Connection, DFlags, Framing, Handshake, HandshakeEvent, HandshakeIdentity,
-    PeerInfo, expand_mandatory_25_flag, gen_challenge,
+    CloseReason, Connection, DFLAG_DIST_MANDATORY, DFlags, Framing, Handshake, HandshakeEvent,
+    HandshakeIdentity, PeerInfo, expand_mandatory_25_flag, gen_challenge,
 };
 use rizer_symbols::NodeName;
 
@@ -209,22 +209,24 @@ impl DistListener {
             }
             AcceptDecision::Refuse => {
                 let status_frame = encode_status_frame(b"nok");
-                stream.write_all(&status_frame).ok();
+                let status_write_error = stream.write_all(&status_frame).err();
                 let peer = peer_name_parsed
                     .unwrap_or_else(|| NodeName::parse("unknown@unknown").expect("static valid"));
                 Err(DistBlockingError::AcceptRefused {
                     peer,
                     decision: AcceptDecision::Refuse,
+                    status_write_error,
                 })
             }
             AcceptDecision::NotAllowed => {
                 let status_frame = encode_status_frame(b"not_allowed");
-                stream.write_all(&status_frame).ok();
+                let status_write_error = stream.write_all(&status_frame).err();
                 let peer = peer_name_parsed
                     .unwrap_or_else(|| NodeName::parse("unknown@unknown").expect("static valid"));
                 Err(DistBlockingError::AcceptRefused {
                     peer,
                     decision: AcceptDecision::NotAllowed,
+                    status_write_error,
                 })
             }
         }
@@ -286,7 +288,9 @@ impl DistListener {
                         return Err(DistBlockingError::PeerVersionTooOld { peer_supports });
                     }
                     HandshakeEvent::MissingMandatoryFlag { flag } => {
-                        return Err(DistBlockingError::MissingMandatoryFlag { flag });
+                        return Err(DistBlockingError::MissingMandatoryFlags {
+                            missing: DFlags::from_bits(flag.bits()),
+                        });
                     }
                     HandshakeEvent::Closed { reason } => {
                         return Err(DistBlockingError::ClosedDuringHandshake { reason });
@@ -382,7 +386,9 @@ impl DistListener {
                     return Err(DistBlockingError::AuthFailed { stage });
                 }
                 HandshakeEvent::MissingMandatoryFlag { flag } => {
-                    return Err(DistBlockingError::MissingMandatoryFlag { flag });
+                    return Err(DistBlockingError::MissingMandatoryFlags {
+                        missing: DFlags::from_bits(flag.bits()),
+                    });
                 }
                 HandshakeEvent::UnsupportedVersion { peer_supports } => {
                     return Err(DistBlockingError::PeerVersionTooOld { peer_supports });
@@ -440,50 +446,25 @@ impl DistListener {
         // state-machine path (dist_util.erl:expand_mandatory_25_flag/1 ~248-256).
         // A peer that sets DFLAG_MANDATORY_25_DIGEST without the individual flags
         // is asserting they are all set; skipping expansion silently drops them.
+        // Expand BOTH sides so DFlags::default()'s Mandatory25Digest shorthand
+        // is normalised before the AND (dist_util.erl:248-256).
         let expanded_peer_flags_bits = expand_mandatory_25_flag(peer_flags_bits);
         let peer_flags = DFlags::from_bits(expanded_peer_flags_bits);
-
-        // Negotiate flags: intersection with local flags.
-        let local_flags = self.local.dflags;
-        let negotiated_flags = DFlags::from_bits(local_flags.bits() & peer_flags.bits());
+        let expanded_local_bits = expand_mandatory_25_flag(self.local.dflags.bits());
+        let negotiated_flags = DFlags::from_bits(expanded_local_bits & peer_flags.bits());
 
         // Validate that the peer advertises all mandatory flags before sending
         // send_challenge. The main acceptor state machine performs this check at
         // handle_recv_name (rizer-erldist/src/handshake.rs) which mirrors OTP's
         // dist_util.erl:222 `check_dflags(HSData1, EDF)` called BEFORE send_challenge.
         // OTP's full mandatory set is DFLAG_DIST_MANDATORY (dist.h:80-98).
-        const DFLAG_DIST_MANDATORY: u64 = 0x04
-            | 0x10
-            | 0x100
-            | 0x1_0000
-            | 0x80
-            | 0x4_0000
-            | 0x800
-            | 0x2_0000
-            | 0x200
-            | 0x400
-            | 0x0100_0000
-            | 0x4_0000_0000
-            | 0x0200_0000;
         let missing_mandatory = DFLAG_DIST_MANDATORY & !expanded_peer_flags_bits;
         if missing_mandatory != 0 {
             let status_frame = encode_status_frame(b"not_allowed");
             stream.write_all(&status_frame).ok();
-            // Return MissingMandatoryFlag for the first named missing flag if
-            // recognisable, else PeerStatusNotAllowed (matches the main path).
-            use rizer_erldist::DFlag;
-            for &flag in &[
-                DFlag::Handshake23,
-                DFlag::UnlinkId,
-                DFlag::V4Nc,
-                DFlag::BigCreation,
-                DFlag::NewFunTags,
-            ] {
-                if flag.bits() & missing_mandatory != 0 {
-                    return Err(DistBlockingError::MissingMandatoryFlag { flag });
-                }
-            }
-            return Err(DistBlockingError::PeerStatusNotAllowed);
+            return Err(DistBlockingError::MissingMandatoryFlags {
+                missing: DFlags::from_bits(missing_mandatory),
+            });
         }
 
         // Use the canonical challenge generator, matching the main state-machine path.
@@ -495,7 +476,7 @@ impl DistListener {
         // (adjust_flags) happens AFTER recv_challenge on the initiator side.
         // dist_util.erl:228 sends ThisFlags (full local), :232 does the AND.
         let challenge_frame = build_send_challenge_frame(
-            local_flags.bits(),
+            self.local.dflags.bits(),
             challenge,
             self.local.creation(),
             &local_name,

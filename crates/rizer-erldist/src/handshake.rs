@@ -48,12 +48,17 @@ const TAG_CHALLENGE_REPLY: u8 = b'r';
 const TAG_CHALLENGE_ACK: u8 = b'a';
 const TAG_LEGACY_SEND_NAME: u8 = b'n';
 
-// The named mandatory flags rizer models, reported per-flag as
-// `MissingMandatoryFlag` for consumer-actionable diagnostics. This is the
-// subset of `DFLAG_DIST_MANDATORY` that has a `DFlag` variant; the full set
-// (including the legacy always-on bits below) is enforced via
-// `DFLAG_DIST_MANDATORY`.
-const NAMED_MANDATORY_FLAGS: &[DFlag] = &[
+/// The named mandatory flags rizer models, reported per-flag as
+/// `MissingMandatoryFlag` for consumer-actionable diagnostics.
+///
+/// This is the subset of [`DFLAG_DIST_MANDATORY`] whose bits map to a named
+/// [`DFlag`] variant. The full mandatory set (including the legacy always-on
+/// bits) is enforced via `DFLAG_DIST_MANDATORY`; this slice is for producing
+/// human-readable diagnostic messages.
+///
+/// Exported so that adapter crates (`rizer-erldist-blocking`, etc.) can import
+/// for per-bit display rather than maintaining local copies.
+pub const NAMED_MANDATORY_FLAGS: &[DFlag] = &[
     DFlag::Handshake23,
     DFlag::UnlinkId,
     DFlag::V4Nc,
@@ -61,12 +66,19 @@ const NAMED_MANDATORY_FLAGS: &[DFlag] = &[
     DFlag::NewFunTags,
 ];
 
-// OTP's full mandatory flag set: `DFLAG_DIST_MANDATORY` =
-// `DFLAG_DIST_MANDATORY_25 | DFLAG_DIST_MANDATORY_26` (`dist.h:80-98`). Values
-// verbatim from `erts/emulator/beam/dist.h`. Enforced against the peer's flags
-// after `expand_mandatory_25_flag` (a peer may assert the OTP-25 set via the
-// `DFLAG_MANDATORY_25_DIGEST` shorthand rather than the individual bits).
-const DFLAG_DIST_MANDATORY: u64 =
+/// OTP's full mandatory distribution-capability flag set.
+///
+/// `DFLAG_DIST_MANDATORY = DFLAG_DIST_MANDATORY_25 | DFLAG_DIST_MANDATORY_26`
+/// (`erts/emulator/beam/dist.h:80-98`). Values sourced verbatim from OTP.
+///
+/// Enforced against the peer's flags **after** `expand_mandatory_25_flag`:
+/// a peer may assert the OTP-25 set via `DFLAG_MANDATORY_25_DIGEST` shorthand
+/// rather than setting the individual bits; expansion normalises both before
+/// the check.
+///
+/// Exported so that adapter crates (`rizer-erldist-blocking`, etc.) can import
+/// the canonical value rather than maintaining a local copy.
+pub const DFLAG_DIST_MANDATORY: u64 =
     // DFLAG_DIST_MANDATORY_25
     0x04          // DFLAG_EXTENDED_REFERENCES
     | 0x10        // DFLAG_FUN_TAGS
