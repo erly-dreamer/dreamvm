@@ -3,38 +3,94 @@
 //! `FileInfo` mirrors the `#file_info{}` record from `kernel/include/file.hrl`.
 //! `FileType` models the `type` field atom set.
 //! `Access` models the `access` field atom set.
-//! `FileTime` carries the local-time tuple `{{Y,M,D},{H,Mi,S}}` that OTP
-//! returns by default (without `{time, posix}`).
+//! `FileTime` carries the timestamp returned in `#file_info{}` time fields;
+//! the variant depends on the `file_info_option()` used at call time.
+//! `FileTimeFormat` encodes the `{time, local | universal | posix}` option.
 //!
 //! Reference: `kernel/include/file.hrl` and `kernel/doc/references/file.md`.
+
+use rizer_etf::Term;
+use rizer_symbols::Atom;
+
+// ---------------------------------------------------------------------------
+// FileTimeFormat
+// ---------------------------------------------------------------------------
+
+/// The `{time, ...}` option accepted by `file:read_file_info/2`.
+///
+/// Controls the representation of `atime`, `mtime`, and `ctime` in the
+/// returned `#file_info{}` record.
+///
+/// Reference: `kernel/src/file.erl:342-343`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileTimeFormat {
+    /// `{time, local}` -- calendar tuple `{{Y,M,D},{H,Mi,S}}` in the local
+    /// timezone. This is the default for the one-argument
+    /// `read_file_info/1` form.
+    Local,
+    /// `{time, universal}` -- calendar tuple `{{Y,M,D},{H,Mi,S}}` in UTC.
+    Universal,
+    /// `{time, posix}` -- non-negative integer (POSIX epoch seconds).
+    /// Useful for cross-machine / cross-timezone comparisons.
+    Posix,
+}
+
+impl FileTimeFormat {
+    /// Encode as the `{time, Atom}` option term for the
+    /// `file:read_file_info/2` args list.
+    pub(crate) fn to_term(self) -> Term {
+        let atom_str = match self {
+            Self::Local => "local",
+            Self::Universal => "universal",
+            Self::Posix => "posix",
+        };
+        let time_key = Atom::from_utf8(b"time").expect("static atom");
+        let time_val = Atom::from_utf8(atom_str.as_bytes()).expect("static atom");
+        Term::Tuple(vec![Term::Atom(time_key), Term::Atom(time_val)])
+    }
+}
 
 // ---------------------------------------------------------------------------
 // FileTime
 // ---------------------------------------------------------------------------
 
-/// A local-time timestamp as returned by `file:read_file_info/1`.
+/// A timestamp as returned in the `atime`, `mtime`, or `ctime` field of
+/// `#file_info{}`.
 ///
-/// OTP returns time fields as `{{Year, Month, Day}, {Hour, Min, Sec}}` local
-/// calendar tuples by default. The `{time, posix}` option produces POSIX
-/// epoch integers instead, but that form requires `read_file_info/2` --
-/// out of scope for v0.1.
+/// The variant matches the `{time, ...}` option used at call time:
+/// - [`FileTime::Calendar`] -- produced by `{time, local}` (default) or
+///   `{time, universal}`. Carries a decomposed date-time tuple.
+/// - [`FileTime::Posix`] -- produced by `{time, posix}`. Carries a
+///   POSIX epoch seconds integer. Useful for cross-machine or
+///   cross-timezone comparisons.
 ///
 /// Reference: `kernel/include/file.hrl`, `kernel/doc/references/file.md`
 /// (the `atime`, `mtime`, `ctime` fields).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FileTime {
-    /// Year (e.g. 2024).
-    pub year: u16,
-    /// Month (1-12).
-    pub month: u8,
-    /// Day (1-31).
-    pub day: u8,
-    /// Hour (0-23).
-    pub hour: u8,
-    /// Minute (0-59).
-    pub minute: u8,
-    /// Second (0-59, or 60 for a leap second on platforms that report it).
-    pub second: u8,
+pub enum FileTime {
+    /// Calendar tuple produced by `{time, local}` or `{time, universal}`.
+    Calendar {
+        /// Year (e.g. 2024).
+        year: u16,
+        /// Month (1-12).
+        month: u8,
+        /// Day (1-31).
+        day: u8,
+        /// Hour (0-23).
+        hour: u8,
+        /// Minute (0-59).
+        minute: u8,
+        /// Second (0-59, or 60 for a leap second on platforms that report it).
+        second: u8,
+    },
+    /// POSIX epoch seconds produced by `{time, posix}`.
+    ///
+    /// Negative values are theoretically possible (pre-epoch timestamps on
+    /// some platforms) but not expected for typical filesystem metadata.
+    Posix {
+        /// Seconds since the POSIX epoch (1970-01-01T00:00:00Z).
+        seconds: i64,
+    },
 }
 
 // ---------------------------------------------------------------------------

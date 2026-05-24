@@ -20,6 +20,8 @@ use rizer_etf::Term;
 
 pub use rizer_rpc::RpcEnvelope;
 
+use crate::types::FileTimeFormat;
+
 // ---------------------------------------------------------------------------
 // Public entry points
 // ---------------------------------------------------------------------------
@@ -61,7 +63,7 @@ pub fn encode_list_dir_call(path: &str) -> RpcEnvelope {
 /// `Path` is encoded as a charlist.
 ///
 /// Note: this is the one-argument form, which uses the `local` time option
-/// by default. Time fields in `FileInfo` will be local-calendar tuples.
+/// by default. Time fields in `FileInfo` will be `FileTime::Calendar` tuples.
 ///
 /// Reference: `kernel/src/file.erl:665-666`.
 pub fn encode_read_file_info_call(path: &str) -> RpcEnvelope {
@@ -70,6 +72,37 @@ pub fn encode_read_file_info_call(path: &str) -> RpcEnvelope {
         function: known_atom("read_file_info"),
         args: list1(str_to_charlist(path)),
         label: "file:read_file_info/1",
+    }
+}
+
+/// Encode a `file:read_file_info(Path, [Opts])` envelope with explicit options.
+///
+/// Returns `{ok, #file_info{...}}` or `{error, Reason}`.
+/// `Path` is encoded as a charlist; `time_format` encodes as a `{time, Atom}`
+/// option term in the options list.
+///
+/// Use `FileTimeFormat::Posix` to receive POSIX epoch seconds in the time
+/// fields (`FileTime::Posix { seconds }`) rather than local-calendar tuples.
+/// This is more useful for cross-machine / cross-timezone comparisons.
+///
+/// Reference: `kernel/src/file.erl:655-666`, `file.erl:342-343`.
+pub fn encode_read_file_info_with_opts_call(
+    path: &str,
+    time_format: FileTimeFormat,
+) -> RpcEnvelope {
+    let opts = Term::List {
+        elements: vec![time_format.to_term()],
+        tail: Box::new(Term::Nil),
+    };
+    let args = Term::List {
+        elements: vec![str_to_charlist(path), opts],
+        tail: Box::new(Term::Nil),
+    };
+    RpcEnvelope {
+        module: known_atom("file"),
+        function: known_atom("read_file_info"),
+        args,
+        label: "file:read_file_info/2",
     }
 }
 

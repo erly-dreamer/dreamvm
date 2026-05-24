@@ -21,10 +21,10 @@ this crate owns the connection-driving wrapper:
 - `FileLive::with_adapter(adapter, rpc, peer_info)` -- caller-built
   adapter, fabricated identity. First-class entry point for TLS dist
   and tests per ADR 0024.
-- Four typed methods: `read_file`, `read_file_with_max`, `list_dir`,
-  `read_file_info`. Each encodes its arguments via the sans-io sibling's
-  encoder, drives the RPC round trip, and decodes the reply via the
-  sibling's decoder.
+- Five typed methods: `read_file`, `read_file_with_max`, `list_dir`,
+  `read_file_info`, `read_file_info_with_opts`. Each encodes its arguments
+  via the sans-io sibling's encoder, drives the RPC round trip, and
+  decodes the reply via the sibling's decoder.
 - `FileLiveError` -- wraps `FileError` (the sans-io codec error) via
   `#[from]` plus the live-only variants: `Connect`, `Adapter`,
   `RpcTimeout`, `NodeDown`.
@@ -80,14 +80,20 @@ What this crate adds:
 - `list_dir(&mut self, path: &str) -> Result<Vec<String>, FileLiveError>`
   -- directory entries decoded from charlists.
 - `read_file_info(&mut self, path: &str) -> Result<FileInfo, FileLiveError>`
-  -- file metadata including time fields as `FileTime` (local calendar
-  tuple form).
+  -- file metadata including time fields as `FileTime::Calendar` (local
+  calendar tuple form; OTP default for the one-argument form).
+- `read_file_info_with_opts(&mut self, path: &str, time_format: FileTimeFormat) -> Result<FileInfo, FileLiveError>`
+  -- two-argument form with explicit time representation. Use
+  `FileTimeFormat::Posix` to receive POSIX epoch seconds (`FileTime::Posix
+  { seconds }`) in the `atime`, `mtime`, and `ctime` fields -- more useful
+  for cross-machine / cross-timezone comparisons. Reference:
+  `kernel/src/file.erl:342-343, 655-666`.
 - `peer(&self) -> &PeerInfo` -- identity of the remote peer.
 - `close(self)` -- explicit drop for symmetry with `DistConnection`.
 - `FileLiveError` with the full variant set.
 - Re-exports of the sans-io sibling's public surface (`FileInfo`,
-  `FileType`, `Access`, `FileTime`, `PosixError`, `FileError`) so live-
-  client consumers do not need a second dep.
+  `FileType`, `Access`, `FileTime`, `FileTimeFormat`, `PosixError`,
+  `FileError`) so live-client consumers do not need a second dep.
 
 **Default cap rationale.** `read_file` applies 16 MiB by default because
 deployment agents, configuration readers, and forensic tools typically
@@ -140,6 +146,9 @@ issued. Drop closes the dist connection via `DistConnection`'s `Drop`.
   filenames to `Vec<String>`.
 - [x] `read_file_info(path)` -- encodes, drives RPC, decodes `FileInfo`
   with typed time, file-type, and access.
+- [x] `read_file_info_with_opts(path, time_format)` -- two-argument form
+  with `FileTimeFormat`; surfaces `FileTime::Posix { seconds }` for
+  `FileTimeFormat::Posix` and `FileTime::Calendar` for local/universal.
 - [x] `FileLiveError` variants cover all live-drive-loop failure modes
   and wrap `FileError` via `#[from]`.
 - [x] `tests/lifecycle.rs` -- sequential calls, drop-no-envelope,

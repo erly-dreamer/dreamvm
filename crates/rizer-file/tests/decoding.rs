@@ -425,7 +425,14 @@ fn read_file_info_ok_regular_file() {
     assert_eq!(info.size, 1024);
     assert_eq!(info.file_type, FileType::Regular);
     assert_eq!(info.access, Access::Read);
-    assert_eq!(info.atime.year, 2024);
+    // Calendar tuple form (the default one-argument form uses {time, local}).
+    let FileTime::Calendar { year, .. } = info.atime else {
+        panic!(
+            "expected Calendar variant for default read_file_info, got {:?}",
+            info.atime
+        );
+    };
+    assert_eq!(year, 2024);
 }
 
 #[test]
@@ -517,12 +524,23 @@ fn read_file_info_time_fields_decode() {
     };
     let reply = ok_reply(info_tuple);
     let info = parse_read_file_info_reply(reply).expect("time decode");
-    assert_eq!(info.atime.year, 2024);
-    assert_eq!(info.atime.month, 3);
-    assert_eq!(info.atime.day, 15);
-    assert_eq!(info.atime.hour, 10);
-    assert_eq!(info.atime.minute, 30);
-    assert_eq!(info.atime.second, 45);
+    let FileTime::Calendar {
+        year,
+        month,
+        day,
+        hour,
+        minute,
+        second,
+    } = info.atime
+    else {
+        panic!("expected Calendar variant, got {:?}", info.atime);
+    };
+    assert_eq!(year, 2024);
+    assert_eq!(month, 3);
+    assert_eq!(day, 15);
+    assert_eq!(hour, 10);
+    assert_eq!(minute, 30);
+    assert_eq!(second, 45);
 }
 
 // ---------------------------------------------------------------------------
@@ -723,6 +741,59 @@ fn timestamp_second_over_u8_max_is_wrong_field_type() {
     assert!(
         matches!(err, FileError::WrongFieldType { .. }),
         "expected WrongFieldType for second 256, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// POSIX timestamp decoding -- FileTime::Posix variant
+//
+// When read_file_info/2 is called with {time, posix}, OTP returns bare
+// integers in the atime/mtime/ctime slots instead of calendar tuples.
+// The decoder must surface FileTime::Posix { seconds } for these.
+// ---------------------------------------------------------------------------
+
+/// Build a file_info tuple with the given term in all three time slots,
+/// using the same helper structure as `file_info_with_raw_time` but accepting
+/// a pre-built time term.
+fn file_info_with_posix_time(posix_seconds: i32) -> Term {
+    let time_term = Term::Integer(posix_seconds);
+    file_info_with_raw_time(time_term)
+}
+
+/// A posix-integer time value decodes to `FileTime::Posix { seconds }`.
+#[test]
+fn posix_timestamp_decodes_to_posix_variant() {
+    let epoch_seconds: i32 = 1_700_000_000;
+    let reply = ok_reply(file_info_with_posix_time(epoch_seconds));
+    let info = parse_read_file_info_reply(reply).expect("posix time decode");
+    match info.atime {
+        FileTime::Posix { seconds } => assert_eq!(seconds, i64::from(epoch_seconds)),
+        other => panic!("expected Posix variant for integer time, got {other:?}"),
+    }
+}
+
+/// Zero epoch (1970-01-01T00:00:00Z) is valid.
+#[test]
+fn posix_timestamp_zero_is_valid() {
+    let reply = ok_reply(file_info_with_posix_time(0));
+    let info = parse_read_file_info_reply(reply).expect("zero posix time");
+    assert!(
+        matches!(info.atime, FileTime::Posix { seconds: 0 }),
+        "expected Posix(0), got {:?}",
+        info.atime
+    );
+}
+
+/// A calendar tuple continues to decode to `FileTime::Calendar`.
+#[test]
+fn calendar_tuple_decodes_to_calendar_variant() {
+    let info_tuple = file_info_tuple(512, "regular", "read", 2025);
+    let reply = ok_reply(info_tuple);
+    let info = parse_read_file_info_reply(reply).expect("calendar time decode");
+    assert!(
+        matches!(info.atime, FileTime::Calendar { year: 2025, .. }),
+        "expected Calendar(2025), got {:?}",
+        info.atime
     );
 }
 

@@ -420,10 +420,12 @@ fn decode_access(t: &Term, call: &'static str) -> Result<Access, FileError> {
     }
 }
 
-/// Decode a time field from the local-calendar tuple `{{Y,M,D},{H,Mi,S}}`.
+/// Decode a time field from either a calendar tuple `{{Y,M,D},{H,Mi,S}}`
+/// or a POSIX epoch-seconds integer.
 ///
 /// OTP's `read_file_info/1` (one-argument form) uses the `local` time option
-/// by default and returns time as calendar `datetime()` tuples.
+/// by default and returns time as calendar `datetime()` tuples. The two-
+/// argument form with `{time, posix}` returns a non-negative integer.
 ///
 /// Reference: `kernel/include/file.hrl:32-43`.
 fn decode_file_time(
@@ -431,7 +433,24 @@ fn decode_file_time(
     field: &'static str,
     call: &'static str,
 ) -> Result<FileTime, FileError> {
-    // Expected shape: {{Y, M, D}, {H, Mi, S}}
+    // POSIX integer: OTP encodes posix timestamps as SmallInteger or Integer
+    // (i32). Current epoch values fit in i32 through at least 2038; OTP does
+    // not produce larger integer terms for file timestamps in practice.
+    match t {
+        Term::SmallInteger(n) => {
+            return Ok(FileTime::Posix {
+                seconds: i64::from(*n),
+            });
+        }
+        Term::Integer(n) => {
+            return Ok(FileTime::Posix {
+                seconds: i64::from(*n),
+            });
+        }
+        _ => {}
+    }
+
+    // Calendar tuple: {{Y, M, D}, {H, Mi, S}}
     let outer = match t {
         Term::Tuple(f) if f.len() == 2 => f,
         other => {
@@ -472,7 +491,7 @@ fn decode_file_time(
     let minute = require_u8(&time_fields[1], field, call)?;
     let second = require_u8(&time_fields[2], field, call)?;
 
-    Ok(FileTime {
+    Ok(FileTime::Calendar {
         year,
         month,
         day,

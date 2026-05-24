@@ -35,6 +35,7 @@ mod types;
 pub use decoding::{parse_list_dir_reply, parse_read_file_info_reply, parse_read_file_reply};
 pub use encoding::{
     RpcEnvelope, encode_list_dir_call, encode_read_file_call, encode_read_file_info_call,
+    encode_read_file_info_with_opts_call,
 };
 pub use error::{FileError, PosixError, TermDescription};
-pub use types::{Access, FileInfo, FileTime, FileType};
+pub use types::{Access, FileInfo, FileTime, FileTimeFormat, FileType};

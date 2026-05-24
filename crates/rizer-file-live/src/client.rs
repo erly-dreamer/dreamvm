@@ -6,8 +6,9 @@ use rizer_erldist::HandshakeIdentity;
 use rizer_erldist::PeerInfo;
 use rizer_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use rizer_file::{
-    FileInfo, encode_list_dir_call, encode_read_file_call, encode_read_file_info_call,
-    parse_list_dir_reply, parse_read_file_info_reply, parse_read_file_reply,
+    FileInfo, FileTimeFormat, encode_list_dir_call, encode_read_file_call,
+    encode_read_file_info_call, encode_read_file_info_with_opts_call, parse_list_dir_reply,
+    parse_read_file_info_reply, parse_read_file_reply,
 };
 use rizer_rpc::Rpc;
 use rizer_rpc_live::LiveClient;
@@ -152,8 +153,8 @@ impl<A: Adapter> FileLive<A> {
     /// Stat a remote file via `file:read_file_info(Path)`.
     ///
     /// Returns a [`FileInfo`] mirroring the `#file_info{}` record. Time
-    /// fields use the local calendar tuple form (`{{Y,M,D},{H,Mi,S}}`),
-    /// which is OTP's default for the one-argument form.
+    /// fields use `FileTime::Calendar` (local calendar tuple form), which is
+    /// OTP's default for the one-argument form.
     ///
     /// Returns `Err(FileLiveError::Codec(FileError::Posix { reason: Enoent }))` when
     /// the path does not exist.
@@ -161,6 +162,31 @@ impl<A: Adapter> FileLive<A> {
     /// Reference: `kernel/src/file.erl:665-666`.
     pub fn read_file_info(&mut self, path: &str) -> Result<FileInfo, FileLiveError> {
         let reply = self.0.run_rpc(encode_read_file_info_call(path))?;
+        parse_read_file_info_reply(reply).map_err(Into::into)
+    }
+
+    /// Stat a remote file via `file:read_file_info(Path, [Opts])`.
+    ///
+    /// Like [`read_file_info`], but allows the caller to specify the time
+    /// representation via `time_format`. Use [`FileTimeFormat::Posix`] to
+    /// receive POSIX epoch seconds in the `atime`, `mtime`, and `ctime`
+    /// fields (`FileTime::Posix { seconds }`), which is more useful for
+    /// cross-machine / cross-timezone comparisons.
+    ///
+    /// Returns `Err(FileLiveError::Codec(FileError::Posix { reason: Enoent }))` when
+    /// the path does not exist.
+    ///
+    /// Reference: `kernel/src/file.erl:655-666`, `file.erl:342-343`.
+    ///
+    /// [`read_file_info`]: FileLive::read_file_info
+    pub fn read_file_info_with_opts(
+        &mut self,
+        path: &str,
+        time_format: FileTimeFormat,
+    ) -> Result<FileInfo, FileLiveError> {
+        let reply = self
+            .0
+            .run_rpc(encode_read_file_info_with_opts_call(path, time_format))?;
         parse_read_file_info_reply(reply).map_err(Into::into)
     }
 }

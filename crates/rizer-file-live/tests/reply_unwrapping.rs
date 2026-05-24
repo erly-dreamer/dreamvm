@@ -17,8 +17,8 @@ use rizer_otp_harness::mock::{
     MockAdapter, atom_term, charlist, mock_peer_info, mock_rpc, ok_reply, proper_list,
 };
 
-use rizer_file::{FileError, FileType, PosixError};
-use rizer_file_live::{FileLive, FileLiveError};
+use rizer_file::{FileError, FileTime, FileType, PosixError};
+use rizer_file_live::{FileLive, FileLiveError, FileTimeFormat};
 
 fn build_live(replies: Vec<Term>) -> FileLive<MockAdapter> {
     let (adapter, _sent) = MockAdapter::new(replies);
@@ -123,6 +123,56 @@ fn read_file_info_directory_type() {
     let mut live = build_live(vec![reply]);
     let info = live.read_file_info("/etc").expect("read_file_info dir");
     assert_eq!(info.file_type, FileType::Directory);
+}
+
+// ---------------------------------------------------------------------------
+// read_file_info_with_opts -- FileTimeFormat::Posix path
+// ---------------------------------------------------------------------------
+
+/// When the mock returns a file_info reply with posix-integer time fields,
+/// `read_file_info_with_opts(..., FileTimeFormat::Posix)` surfaces them as
+/// `FileTime::Posix { seconds }`.
+#[test]
+fn read_file_info_with_opts_posix_time_surfaces_posix_variant() {
+    let epoch_seconds: i32 = 1_700_000_000;
+    let posix_time = Term::Integer(epoch_seconds);
+    let reply = ok_reply(Term::Tuple(vec![
+        atom_term("file_info"),
+        Term::Integer(512),
+        atom_term("regular"),
+        atom_term("read"),
+        posix_time.clone(),
+        posix_time.clone(),
+        posix_time,
+        Term::Integer(0o644),
+        Term::Integer(1),
+        Term::Integer(8),
+        Term::Integer(0),
+        Term::Integer(12345),
+        Term::Integer(1000),
+        Term::Integer(1000),
+    ]));
+    let mut live = build_live(vec![reply]);
+    let info = live
+        .read_file_info_with_opts("/etc/hostname", FileTimeFormat::Posix)
+        .expect("posix time info");
+    match info.atime {
+        FileTime::Posix { seconds } => {
+            assert_eq!(seconds, i64::from(epoch_seconds));
+        }
+        other => panic!("expected Posix variant, got {other:?}"),
+    }
+    // mtime and ctime also carry posix timestamps.
+    assert!(
+        matches!(info.mtime, FileTime::Posix { .. }),
+        "mtime should be Posix, got {:?}",
+        info.mtime
+    );
+    assert!(
+        matches!(info.ctime, FileTime::Posix { .. }),
+        "ctime should be Posix, got {:?}",
+        info.ctime
+    );
 }
 
 // ---------------------------------------------------------------------------

@@ -36,12 +36,12 @@ Reference: `kernel/src/file.erl:1075-1076` (`read_file/1`),
 
 ### Crate-wide shape
 
-Three public encoders, three public decoders, three typed result types
+Four public encoders, three public decoders, three typed result types
 (`Vec<u8>` for `read_file`, `Vec<String>` for `list_dir`, `FileInfo`
 for `read_file_info`), supporting types (`FileType`, `Access`,
-`FileTime`, `PosixError`), and one error type (`FileError`). All
-functions are pure: `Term` in, `Result<T, FileError>` out. No I/O, no
-`Adapter`, no connection management.
+`FileTime`, `FileTimeFormat`, `PosixError`), and one error type
+(`FileError`). All functions are pure: `Term` in, `Result<T, FileError>`
+out. No I/O, no `Adapter`, no connection management.
 
 The live consumer `rizer-file-live` calls these encoders, drives the
 round trip through an `Adapter`, and feeds replies to these decoders.
@@ -57,6 +57,11 @@ round trip through an `Adapter`, and feeds replies to these decoders.
 - `encode_read_file_info_call(path: &str) -> RpcEnvelope` -- the
   `file:read_file_info(Path)` call (one-argument form; uses the
   default `{time, local}` option). Path is encoded as a charlist.
+- `encode_read_file_info_with_opts_call(path: &str, time_format: FileTimeFormat) -> RpcEnvelope`
+  -- the `file:read_file_info(Path, [Opts])` two-argument form. Encodes
+  a `{time, local | universal | posix}` option. Use
+  `FileTimeFormat::Posix` to request POSIX epoch seconds in the time
+  fields. Reference: `kernel/src/file.erl:342-343, 655-666`.
 
 ### Per-BIF reply shapes
 
@@ -82,27 +87,39 @@ integers). Each filename is decoded to a Rust `String`.
 
 The list does not include `.` or `..` entries (OTP guarantees this).
 
-**`read_file_info/1`**
+**`read_file_info/1` and `read_file_info/2`**
 
 OTP returns `{ok, #file_info{}}` or `{error, Reason}`. On the dist
 wire `#file_info{}` arrives as a 14-field tuple:
 `{file_info, Size, Type, Access, Atime, Mtime, Ctime, Mode, Links,
 MajorDevice, MinorDevice, Inode, Uid, Gid}`.
+`parse_read_file_info_reply` handles both the one- and two-argument
+encoder outputs; it detects the time representation from the wire
+term (calendar tuple vs integer) rather than needing a separate decoder.
 
-Time fields are local-calendar tuples `{{Y,M,D},{H,Mi,S}}` because we
-call the one-argument form, which defaults to `{time, local}`. The
-`FileTime` type carries the six fields directly; no conversion to
-`SystemTime` is attempted (calendar-to-unix-epoch conversion requires a
-timezone, which we intentionally do not assume for v0.1).
+Time fields are either calendar tuples `{{Y,M,D},{H,Mi,S}}` or POSIX
+epoch integers, depending on the `{time, ...}` option used at call time.
+The `FileTime` enum carries both shapes:
+- `FileTime::Calendar { year, month, day, hour, minute, second }` --
+  produced by `{time, local}` (default) or `{time, universal}`.
+- `FileTime::Posix { seconds }` -- produced by `{time, posix}`.
+
+The `FileTimeFormat` enum encodes the option: `Local | Universal | Posix`.
+Pass `FileTimeFormat::Posix` to `encode_read_file_info_with_opts_call` for
+cross-machine / cross-timezone comparisons.
+
+No conversion to `SystemTime` is attempted (calendar-to-unix-epoch
+conversion requires a timezone, which we do not assume; posix-to-SystemTime
+is a one-liner for callers who want it).
 
 `FileInfo` fields (14 total, mirroring `#file_info{}`):
 - `size: u64` -- file size in bytes.
 - `file_type: FileType` -- see `FileType` enum.
 - `access: Access` -- see `Access` enum.
-- `atime: FileTime` -- last access time (local calendar).
-- `mtime: FileTime` -- last modification time (local calendar).
+- `atime: FileTime` -- last access time.
+- `mtime: FileTime` -- last modification time.
 - `ctime: FileTime` -- last status-change time on Unix; creation time
-  on Windows (local calendar).
+  on Windows.
 - `mode: u32` -- Unix permission bits (or Windows approximation).
 - `links: u32` -- number of hard links.
 - `major_device: u64` -- filesystem id (Unix) or drive number (Windows).
@@ -132,7 +149,16 @@ set is not expected to grow.
 `FileError` covers the codec-side failure modes:
 - `BadRpc { call, reason }` -- `{badrpc, Reason}` remote-crash envelope
   from `rpc:call/4`; preserves the full reason term.
-- `Posix { call, reason: PosixError }` -- OTP returned `{error, atom}`.
+- `BadArg { call }` -- OTP returned `{error, badarg}` (API misuse on
+  the remote side). Distinct from the posix set per `file.erl:1073`.
+- `Terminated { call }` -- OTP returned `{error, terminated}` (the file
+  process or port was terminated mid-call). Distinct from the posix set
+  per `file.erl:1073`.
+- `SystemLimit { call }` -- OTP returned `{error, system_limit}` (e.g.
+  too many open file descriptors). Distinct from the posix set per
+  `file.erl:1073`.
+- `Posix { call, reason: PosixError }` -- OTP returned `{error, atom}`
+  where the atom is in the `posix()` type from `file.erl:315-333`.
 - `FileTooLarge { call, size, cap }` -- `max_bytes` cap exceeded.
 - `UnexpectedReply { call, got }` -- wrong top-level reply shape.
 - `ExpectedBinary { call, got }` -- `{ok, X}` where X is not a binary.
@@ -219,14 +245,15 @@ cost without benefit.
 
 **Why `FileTime` rather than `SystemTime`?**
 
-Converting `{{Y,M,D},{H,Mi,S}}` calendar tuples to `SystemTime` requires
-a timezone (is the "local" timezone UTC, CET, JST?). The one-argument
-`read_file_info/1` always returns local time; the `{time, posix}` option
-(which returns Unix epoch integers) requires the two-argument form
-(`read_file_info/2`). For v0.1, shipping a correct `FileTime` struct
-that carries the six calendar fields honestly is simpler and
-non-misleading. Calendar-to-epoch conversion is a one-liner once a
-caller knows their timezone; baking in a broken conversion is not.
+Converting calendar tuples to `SystemTime` requires knowing the timezone
+(is "local" UTC, CET, JST?). The `{time, posix}` option returns epoch
+seconds which are timezone-agnostic; callers who want `SystemTime` can
+convert with `UNIX_EPOCH + Duration::from_secs(seconds as u64)`. Baking
+in a broken calendar-to-epoch conversion (which would silently produce
+wrong results under any non-local or non-UTC timezone) is worse than
+handing the typed value to the caller. The `FileTime` enum is honest:
+`Calendar` when the caller asked for a calendar representation, `Posix`
+when they asked for epoch seconds.
 
 ## Out of scope
 
@@ -259,15 +286,6 @@ caller knows their timezone; baking in a broken conversion is not.
 
 ### Deferred (with engineering reason)
 
-- **`file:read_file_info/2` with `{time, posix}` opt.** The two-argument
-  form can return Unix epoch integers for time fields instead of calendar
-  tuples. Supporting it requires either a second encoder / decoder pair
-  (since the reply shape changes) or a caller-supplied option that
-  changes the decoder's expected time format. The engineering work is
-  real and the design is non-trivial (the caller must pick the time
-  format at encode time and match at decode time). Deferred to a
-  follow-up; the one-argument form with local calendar time covers all
-  v0.1 tool-builder use cases.
 - **`file:list_dir_all/1`.** Separate BIF whose reply mixes `string`
   and `binary` filename entries (the `filename_all()` shape) so callers
   see every directory entry even when bytes are not valid under the

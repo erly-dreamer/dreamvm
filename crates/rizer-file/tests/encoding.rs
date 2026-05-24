@@ -6,7 +6,8 @@
 
 use rizer_etf::Term;
 use rizer_file::{
-    RpcEnvelope, encode_list_dir_call, encode_read_file_call, encode_read_file_info_call,
+    FileTimeFormat, RpcEnvelope, encode_list_dir_call, encode_read_file_call,
+    encode_read_file_info_call, encode_read_file_info_with_opts_call,
 };
 
 fn extract_list_elements(t: &Term) -> &[Term] {
@@ -134,6 +135,80 @@ fn read_file_info_path_encoded_as_charlist() {
     let elems = extract_list_elements(&env.args);
     let decoded = charlist_to_str(&elems[0]);
     assert_eq!(decoded, path);
+}
+
+// ---------------------------------------------------------------------------
+// file:read_file_info/2 (with opts)
+// ---------------------------------------------------------------------------
+
+/// `encode_read_file_info_with_opts_call` targets `file:read_file_info/2`.
+#[test]
+fn read_file_info_with_opts_label_is_arity_two() {
+    let env = encode_read_file_info_with_opts_call("/etc/hostname", FileTimeFormat::Posix);
+    assert_eq!(env.label, "file:read_file_info/2");
+}
+
+/// The opts encoder puts two elements in the args list:
+/// `[Path, [{time, posix}]]`.
+#[test]
+fn read_file_info_with_opts_args_are_path_and_opts_list() {
+    let path = "/etc/hostname";
+    let env = encode_read_file_info_with_opts_call(path, FileTimeFormat::Posix);
+    let args = extract_list_elements(&env.args);
+    assert_eq!(
+        args.len(),
+        2,
+        "args must have exactly two elements (path, opts)"
+    );
+    // arg[0]: path as charlist
+    let decoded_path = charlist_to_str(&args[0]);
+    assert_eq!(decoded_path, path);
+    // arg[1]: options list containing one element [{time, posix}]
+    let opts = extract_list_elements(&args[1]);
+    assert_eq!(opts.len(), 1, "opts list must have one element");
+    // The option is a {time, posix} 2-tuple.
+    match &opts[0] {
+        Term::Tuple(fields) if fields.len() == 2 => match (&fields[0], &fields[1]) {
+            (Term::Atom(k), Term::Atom(v)) => {
+                assert_eq!(k.as_str(), "time");
+                assert_eq!(v.as_str(), "posix");
+            }
+            other => panic!("expected {{time, posix}}, got {other:?}"),
+        },
+        other => panic!("expected 2-tuple option, got {other:?}"),
+    }
+}
+
+/// `{time, local}` encodes correctly.
+#[test]
+fn read_file_info_with_opts_local_format() {
+    let env = encode_read_file_info_with_opts_call("/tmp/x", FileTimeFormat::Local);
+    let args = extract_list_elements(&env.args);
+    let opts = extract_list_elements(&args[1]);
+    if let Term::Tuple(fields) = &opts[0] {
+        assert_eq!(
+            fields[1],
+            Term::Atom(rizer_symbols::Atom::from_utf8(b"local").unwrap())
+        );
+    } else {
+        panic!("expected tuple option");
+    }
+}
+
+/// `{time, universal}` encodes correctly.
+#[test]
+fn read_file_info_with_opts_universal_format() {
+    let env = encode_read_file_info_with_opts_call("/tmp/x", FileTimeFormat::Universal);
+    let args = extract_list_elements(&env.args);
+    let opts = extract_list_elements(&args[1]);
+    if let Term::Tuple(fields) = &opts[0] {
+        assert_eq!(
+            fields[1],
+            Term::Atom(rizer_symbols::Atom::from_utf8(b"universal").unwrap())
+        );
+    } else {
+        panic!("expected tuple option");
+    }
 }
 
 // ---------------------------------------------------------------------------

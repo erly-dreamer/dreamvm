@@ -32,4 +32,4 @@ mod error;
 
 pub use client::FileLive;
 pub use error::FileLiveError;
-pub use rizer_file::{Access, FileError, FileInfo, FileTime, FileType, PosixError};
+pub use rizer_file::{Access, FileError, FileInfo, FileTime, FileTimeFormat, FileType, PosixError};
