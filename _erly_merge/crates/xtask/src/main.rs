@@ -19,9 +19,7 @@
 //!                              in backticks (CamelCase::CamelCase); (3) test-count
 //!                              claims ("N tests" near a tests/*.rs reference);
 //!                              (4) dead workspace-crate deps (path = "../rizer-X"
-//!                              with no rizer_X usage in src/). Not part of preflight
-//!                              by default -- run standalone or add to preflight when
-//!                              false-positive rate is acceptably low.
+//!                              with no rizer_X usage in src/). Part of `preflight`.
 //!
 //!                              recognisable engineering-reason marker (`*Engineering
 //!                              reason:*` or `Engineering reason:`), and does not
@@ -593,6 +591,7 @@ fn cmd_preflight() -> Result<(), String> {
             &["xtask", "check-roadmap-status"],
         ),
         ("xtask check-deferrals", &["xtask", "check-deferrals"]),
+        ("xtask check-scope-docs", &["xtask", "check-scope-docs"]),
     ];
 
     let total_start = Instant::now();
