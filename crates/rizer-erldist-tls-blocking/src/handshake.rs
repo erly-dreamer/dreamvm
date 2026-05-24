@@ -449,7 +449,7 @@ impl TlsListener {
 
         if self.options.check_ip {
             let local_ip = self.local_addr().ip();
-            if !is_same_subnet(local_ip, peer_addr.ip()) {
+            if !check_ip_for_peer(local_ip, peer_addr.ip()) {
                 return Err(TlsDistBlockingError::PeerOutsideLocalSubnet {
                     peer: peer_addr.ip(),
                 });
@@ -477,7 +477,7 @@ impl TlsListener {
 
         if self.options.check_ip {
             let local_ip = self.local_addr().ip();
-            if !is_same_subnet(local_ip, peer_addr.ip()) {
+            if !check_ip_for_peer(local_ip, peer_addr.ip()) {
                 return Err(TlsDistBlockingError::PeerOutsideLocalSubnet {
                     peer: peer_addr.ip(),
                 });
@@ -739,46 +739,82 @@ fn set_tcp_timeouts(stream: &TlsStream, dur: Duration) -> Result<(), TlsDistBloc
         .map_err(|source| TlsDistBlockingError::Write { source })
 }
 
-/// Check whether `local` and `peer` are in the same subnet.
+/// Check whether `peer` is in the same subnet as the listener's local IP.
 ///
-/// Exposed for unit testing.
+/// Walks `ifaces` to find the interface whose IP matches `local`, then applies
+/// that interface's exact netmask. Mirrors OTP's `check_ip/1` in
+/// `inet_tls_dist.erl:713-735` which uses `inet:getifaddrs/0` to find the
+/// listener's exact netmask and computes
+/// `PeerIp band Netmask =:= ListenIp band Netmask`.
 ///
-/// Uses a /24 prefix for IPv4 and a /64 prefix for IPv6 as an approximation
-/// of OTP's `check_ip/1` (`inet_tls_dist.erl:713-735`), which uses
-/// `inet:getifaddrs/0` to obtain the exact netmask for the listening interface.
+/// If no interface matching `local` is found (e.g. the listener is bound to
+/// `0.0.0.0`), returns `true` to avoid spurious rejections -- the same
+/// permissive behaviour OTP uses when `check_ip` cannot resolve the interface.
 ///
-/// **Approximation.** The exact netmask is not queried (that would require the
-/// `if-addrs` crate, which is not currently a workspace dependency). /24 and
-/// /64 cover the common case; see `TlsAcceptOptions::check_ip` for the full
-/// caveat. Loopback addresses (127.x.x.x, ::1) are always considered in the
-/// same subnet as any other loopback address, matching typical development
-/// setups where both ends are on 127.0.0.1.
-pub(crate) fn is_same_subnet(local: std::net::IpAddr, peer: std::net::IpAddr) -> bool {
+/// The `ifaces` parameter enables dependency injection for unit tests.
+/// Production callers use [`check_ip_for_peer`], which queries the real
+/// system interfaces via `if_addrs::get_if_addrs()`.
+pub(crate) fn is_same_subnet(
+    local: std::net::IpAddr,
+    peer: std::net::IpAddr,
+    ifaces: &[if_addrs::Interface],
+) -> bool {
+    use if_addrs::IfAddr;
     use std::net::IpAddr;
 
-    match (local, peer) {
-        (IpAddr::V4(l), IpAddr::V4(p)) => {
-            // Loopback: both 127.x.x.x addresses are in the same /8 block.
-            if l.is_loopback() && p.is_loopback() {
-                return true;
+    // Find the interface matching the listener's local IP.
+    let matching = ifaces.iter().find(|iface| iface.ip() == local);
+
+    let iface = match matching {
+        Some(i) => i,
+        // No interface found for this IP (wildcard bind, etc.): permit.
+        None => return true,
+    };
+
+    match (&iface.addr, peer) {
+        (IfAddr::V4(ifv4), IpAddr::V4(p)) => {
+            // OTP: PeerIp band Netmask =:= ListenIp band Netmask
+            let netmask = ifv4.netmask.octets();
+            let local_octets = ifv4.ip.octets();
+            let peer_octets = p.octets();
+            let mut i = 0;
+            while i < 4 {
+                if (local_octets[i] & netmask[i]) != (peer_octets[i] & netmask[i]) {
+                    return false;
+                }
+                i += 1;
             }
-            // /24 prefix comparison: first three octets must match.
-            let l = l.octets();
-            let p = p.octets();
-            l[0] == p[0] && l[1] == p[1] && l[2] == p[2]
+            true
         }
-        (IpAddr::V6(l), IpAddr::V6(p)) => {
-            // Loopback: ::1 on both sides.
-            if l.is_loopback() && p.is_loopback() {
-                return true;
+        (IfAddr::V6(ifv6), IpAddr::V6(p)) => {
+            // OTP: PeerIp band Netmask =:= ListenIp band Netmask
+            let netmask = ifv6.netmask.octets();
+            let local_octets = ifv6.ip.octets();
+            let peer_octets = p.octets();
+            let mut i = 0;
+            while i < 16 {
+                if (local_octets[i] & netmask[i]) != (peer_octets[i] & netmask[i]) {
+                    return false;
+                }
+                i += 1;
             }
-            // /64 prefix comparison: first four u16 segments must match.
-            let l = l.segments();
-            let p = p.segments();
-            l[0] == p[0] && l[1] == p[1] && l[2] == p[2] && l[3] == p[3]
+            true
         }
-        // Mixed IPv4/IPv6: treat as different subnets.
+        // Mixed address families: different subnets.
         _ => false,
+    }
+}
+
+/// Query the real system interfaces and check whether `peer` is in the same
+/// subnet as the listener's local IP.
+///
+/// Returns `true` if `if_addrs::get_if_addrs()` fails (best-effort; avoids
+/// spurious rejections on systems where interface enumeration is unavailable).
+pub(crate) fn check_ip_for_peer(local: std::net::IpAddr, peer: std::net::IpAddr) -> bool {
+    match if_addrs::get_if_addrs() {
+        Ok(ifaces) => is_same_subnet(local, peer, &ifaces),
+        // Interface enumeration failed: permit rather than block.
+        Err(_) => true,
     }
 }
 
@@ -790,6 +826,38 @@ pub(crate) fn is_same_subnet(local: std::net::IpAddr, peer: std::net::IpAddr) ->
 mod tests {
     use super::is_same_subnet;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    /// Build a synthetic `if_addrs::Interface` for the given IPv4 address and netmask.
+    fn make_iface_v4(ip: Ipv4Addr, netmask: Ipv4Addr) -> if_addrs::Interface {
+        if_addrs::Interface {
+            name: "test0".to_owned(),
+            addr: if_addrs::IfAddr::V4(if_addrs::Ifv4Addr {
+                ip,
+                netmask,
+                prefixlen: netmask.octets().iter().map(|b| b.count_ones() as u8).sum(),
+                broadcast: None,
+            }),
+            index: None,
+            oper_status: if_addrs::IfOperStatus::Up,
+            is_p2p: false,
+        }
+    }
+
+    /// Build a synthetic `if_addrs::Interface` for the given IPv6 address and netmask.
+    fn make_iface_v6(ip: Ipv6Addr, netmask: Ipv6Addr) -> if_addrs::Interface {
+        if_addrs::Interface {
+            name: "test0".to_owned(),
+            addr: if_addrs::IfAddr::V6(if_addrs::Ifv6Addr {
+                ip,
+                netmask,
+                prefixlen: netmask.octets().iter().map(|b| b.count_ones() as u8).sum(),
+                broadcast: None,
+            }),
+            index: None,
+            oper_status: if_addrs::IfOperStatus::Up,
+            is_p2p: false,
+        }
+    }
 
     fn v4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
         IpAddr::V4(Ipv4Addr::new(a, b, c, d))
@@ -810,60 +878,120 @@ mod tests {
 
     #[test]
     fn same_subnet_loopback_ipv4() {
-        // Both loopback: same subnet.
-        assert!(is_same_subnet(v4(127, 0, 0, 1), v4(127, 0, 0, 1)));
-        assert!(is_same_subnet(v4(127, 0, 0, 1), v4(127, 0, 0, 2)));
-        assert!(is_same_subnet(v4(127, 1, 2, 3), v4(127, 4, 5, 6)));
+        // Loopback: /8 netmask (255.0.0.0).
+        let iface = make_iface_v4(Ipv4Addr::new(127, 0, 0, 1), Ipv4Addr::new(255, 0, 0, 0));
+        let ifaces = vec![iface];
+        assert!(is_same_subnet(v4(127, 0, 0, 1), v4(127, 0, 0, 1), &ifaces));
+        assert!(is_same_subnet(v4(127, 0, 0, 1), v4(127, 0, 0, 2), &ifaces));
+        assert!(is_same_subnet(v4(127, 0, 0, 1), v4(127, 1, 2, 3), &ifaces));
     }
 
     #[test]
     fn same_subnet_loopback_ipv6() {
+        // IPv6 loopback: /128 netmask (all bits set).
+        let netmask = Ipv6Addr::new(
+            0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff,
+        );
+        let iface = make_iface_v6(Ipv6Addr::LOCALHOST, netmask);
+        let ifaces = vec![iface];
         let lo = IpAddr::V6(Ipv6Addr::LOCALHOST);
-        assert!(is_same_subnet(lo, lo));
+        assert!(is_same_subnet(lo, lo, &ifaces));
     }
 
     #[test]
     fn same_subnet_ipv4_same_24() {
-        assert!(is_same_subnet(v4(192, 168, 1, 10), v4(192, 168, 1, 20)));
-        assert!(is_same_subnet(v4(10, 0, 0, 1), v4(10, 0, 0, 254)));
+        // /24 netmask (255.255.255.0).
+        let iface = make_iface_v4(
+            Ipv4Addr::new(192, 168, 1, 10),
+            Ipv4Addr::new(255, 255, 255, 0),
+        );
+        let ifaces = vec![iface];
+        assert!(is_same_subnet(
+            v4(192, 168, 1, 10),
+            v4(192, 168, 1, 20),
+            &ifaces
+        ));
+        assert!(is_same_subnet(
+            v4(192, 168, 1, 10),
+            v4(192, 168, 1, 254),
+            &ifaces
+        ));
     }
 
     #[test]
     fn different_subnet_ipv4_third_octet_differs() {
-        assert!(!is_same_subnet(v4(192, 168, 1, 1), v4(192, 168, 2, 1)));
-        assert!(!is_same_subnet(v4(10, 0, 1, 1), v4(10, 0, 2, 1)));
+        // /24 netmask: .1.x vs .2.x are different subnets.
+        let iface = make_iface_v4(
+            Ipv4Addr::new(192, 168, 1, 1),
+            Ipv4Addr::new(255, 255, 255, 0),
+        );
+        let ifaces = vec![iface];
+        assert!(!is_same_subnet(
+            v4(192, 168, 1, 1),
+            v4(192, 168, 2, 1),
+            &ifaces
+        ));
     }
 
     #[test]
     fn different_subnet_ipv4_second_octet_differs() {
-        assert!(!is_same_subnet(v4(10, 1, 0, 1), v4(10, 2, 0, 1)));
+        // /16 netmask: 10.1.x.x vs 10.2.x.x are different subnets.
+        let iface = make_iface_v4(Ipv4Addr::new(10, 1, 0, 1), Ipv4Addr::new(255, 255, 0, 0));
+        let ifaces = vec![iface];
+        assert!(!is_same_subnet(v4(10, 1, 0, 1), v4(10, 2, 0, 1), &ifaces));
     }
 
     #[test]
     fn different_subnet_ipv4_loopback_vs_non_loopback() {
-        assert!(!is_same_subnet(v4(127, 0, 0, 1), v4(192, 168, 1, 1)));
+        // Loopback listener with /8 netmask; 192.168.x.x peer is outside.
+        let iface = make_iface_v4(Ipv4Addr::new(127, 0, 0, 1), Ipv4Addr::new(255, 0, 0, 0));
+        let ifaces = vec![iface];
+        assert!(!is_same_subnet(
+            v4(127, 0, 0, 1),
+            v4(192, 168, 1, 1),
+            &ifaces
+        ));
     }
 
     #[test]
     fn same_subnet_ipv6_same_64() {
-        // Same /64 prefix (first 4 segments identical).
+        // /64 prefix: first 8 bytes masked, last 8 bytes zero in netmask.
+        let netmask = Ipv6Addr::new(0xffff, 0xffff, 0xffff, 0xffff, 0, 0, 0, 0);
+        let local_ip = Ipv6Addr::new(0x2001, 0x0db8, 0x0001, 0x0002, 0, 0, 0, 1);
+        let iface = make_iface_v6(local_ip, netmask);
+        let ifaces = vec![iface];
         let a = v6([0x2001, 0xdb8, 0x1, 0x2, 0, 0, 0, 1]);
         let b = v6([0x2001, 0xdb8, 0x1, 0x2, 0xffff, 0xffff, 0xffff, 0xffff]);
-        assert!(is_same_subnet(a, b));
+        assert!(is_same_subnet(a, b, &ifaces));
     }
 
     #[test]
     fn different_subnet_ipv6_64_differs() {
+        // /64 prefix: different 4th segment means different subnet.
+        let netmask = Ipv6Addr::new(0xffff, 0xffff, 0xffff, 0xffff, 0, 0, 0, 0);
+        let local_ip = Ipv6Addr::new(0x2001, 0x0db8, 0x0001, 0x0002, 0, 0, 0, 1);
+        let iface = make_iface_v6(local_ip, netmask);
+        let ifaces = vec![iface];
         let a = v6([0x2001, 0xdb8, 0x1, 0x2, 0, 0, 0, 1]);
         let b = v6([0x2001, 0xdb8, 0x1, 0x3, 0, 0, 0, 1]);
-        assert!(!is_same_subnet(a, b));
+        assert!(!is_same_subnet(a, b, &ifaces));
     }
 
     #[test]
     fn different_subnet_mixed_v4_v6() {
+        // A V4 interface cannot match a V6 peer.
+        let iface = make_iface_v4(Ipv4Addr::new(127, 0, 0, 1), Ipv4Addr::new(255, 0, 0, 0));
+        let ifaces = vec![iface];
         let v4_addr = v4(127, 0, 0, 1);
         let v6_addr = IpAddr::V6(Ipv6Addr::LOCALHOST);
-        assert!(!is_same_subnet(v4_addr, v6_addr));
-        assert!(!is_same_subnet(v6_addr, v4_addr));
+        assert!(!is_same_subnet(v4_addr, v6_addr, &ifaces));
+    }
+
+    #[test]
+    fn no_matching_interface_permits() {
+        // When no interface matches `local`, is_same_subnet returns true (permissive).
+        let ifaces: Vec<if_addrs::Interface> = Vec::new();
+        // No interface for 10.0.0.1 -- permit rather than block.
+        assert!(is_same_subnet(v4(10, 0, 0, 1), v4(192, 168, 1, 1), &ifaces));
     }
 }

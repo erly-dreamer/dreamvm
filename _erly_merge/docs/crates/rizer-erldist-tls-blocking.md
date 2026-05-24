@@ -342,15 +342,21 @@ IP is outside the listener's local subnet, returning
 
 This mirrors OTP's `application:get_env(kernel, check_ip)` /
 `check_ip/1` in `inet_tls_dist.erl:713-735`. OTP uses
-`inet:getifaddrs/0` to obtain the exact netmask for the
-listening interface and applies it as a bitwise mask
-(`inet_tls_dist.erl:749-757` `mask/2`). This adapter uses a
-/24 prefix for IPv4 and a /64 prefix for IPv6 as an
-approximation. Adding `if-addrs` for full netmask resolution
-is deferred (engineering bounded: the crate is not yet in the
-workspace). Operators on non-/24 or non-/64 subnets should
-note the difference. Loopback addresses (127.x.x.x, ::1) are
-always considered same-subnet with each other.
+`inet:getifaddrs/0` to obtain the exact netmask for the listening
+interface and applies it as a bitwise mask
+(`inet_tls_dist.erl:749-757` `mask/2`):
+`PeerIp band Netmask =:= ListenIp band Netmask`.
+
+This adapter does the same via the `if-addrs` workspace
+dependency (`if_addrs::get_if_addrs()`): it walks the host's
+interface list to find the one whose IP matches the listener's
+local address, extracts the exact netmask, and applies the same
+bitmask comparison. If no matching interface is found (e.g.
+wildcard-bound listener) or if interface enumeration fails, the
+check permits the connection rather than blocking it. The
+`is_same_subnet` helper takes the interface list as a parameter
+for unit testability; production callers go through
+`check_ip_for_peer`, which queries the real system interfaces.
 
 Default: `false`, matching OTP's default when the `check_ip`
 env var is absent.

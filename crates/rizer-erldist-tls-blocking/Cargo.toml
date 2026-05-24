@@ -22,6 +22,7 @@ md-5 = "0.10"
 # the C compile step; simpler and sufficient for the distribution use case.
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 rustls-pemfile = "2"
+if-addrs = { workspace = true }
 
 [dev-dependencies]
 rizer-rpc = { path = "../rizer-rpc" }

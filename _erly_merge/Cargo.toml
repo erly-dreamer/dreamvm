@@ -179,3 +179,9 @@ serde = { version = "1", features = ["derive", "rc"] }
 # silent multi-copy resolution if a future consumer picks a
 # different minor.
 rand = "0.9"
+# if-addrs is the workspace network-interface enumeration policy.
+# Used by rizer-erldist-tls-blocking for exact-netmask subnet checking
+# in TlsAcceptOptions::check_ip (mirrors OTP's inet:getifaddrs-based
+# check_ip/1 in inet_tls_dist.erl:713-735). Pure-Rust interface walk
+# via libc getifaddrs; no async, no extra C deps on Linux.
+if-addrs = "0.15"
