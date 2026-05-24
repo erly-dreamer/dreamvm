@@ -2,7 +2,10 @@
 //!
 //! Wraps `rizer_code::CodeError` (the sans-io codec error) and adds the
 //! live-drive-loop failure modes: `Connect`, `Adapter`, `RpcTimeout`,
-//! `NodeDown`.
+//! `NodeDown`. `From<CodeError>` flattens decoder errors into the matching
+//! variants so call sites can `?`-propagate naturally. `CodeError::BadRpc`
+//! is lifted to the top-level `BadRpc` variant for consumer-uniform retry
+//! logic across the `-live` family.
 //!
 //! Note: `BlockedByProcess` from `soft_purge` is NOT an error variant here.
 //! It is a typed success state surfaced as `SoftPurgeResult::BlockedByProcess`
@@ -12,6 +15,7 @@ use std::error::Error as StdError;
 
 use rizer_code::CodeError;
 use rizer_erldist_blocking::DistBlockingError;
+use rizer_etf::Term;
 
 // ---------------------------------------------------------------------------
 // CodeLiveError
@@ -31,10 +35,24 @@ pub enum CodeLiveError {
     #[error("control-plane adapter failed: {0}")]
     Adapter(#[source] Box<dyn StdError + Send + Sync>),
 
+    /// The remote node wrapped the reply in a `{badrpc, Reason}` envelope.
+    ///
+    /// OTP's `rpc:call/4` wraps remote crashes and nodedown failures in this
+    /// shape (`rpc.erl::execute_call/3` lines 306-323). Propagated from
+    /// `rizer_code::CodeError::BadRpc` and lifted top-level so consumers
+    /// can write uniform retry logic across the `-live` family.
+    #[error("remote RPC error in {call}: {{badrpc, {reason:?}}}")]
+    BadRpc {
+        /// The remote call that returned the badrpc envelope.
+        call: &'static str,
+        /// The reason term from `{badrpc, Reason}`. Boxed to keep size even.
+        reason: Box<Term>,
+    },
+
     /// Codec error from the sans-io decoder (unexpected reply shape,
     /// unrecognised status atom, wrong value type, etc.).
     #[error(transparent)]
-    Codec(#[from] CodeError),
+    Codec(CodeError),
 
     /// Round-trip exceeded the per-call timeout.
     #[error("rpc round-trip timed out for {call}")]
@@ -75,6 +93,15 @@ impl rizer_rpc_live::LiveError for CodeLiveError {
     }
 }
 
+impl From<CodeError> for CodeLiveError {
+    fn from(e: CodeError) -> Self {
+        match e {
+            CodeError::BadRpc { call, reason } => Self::BadRpc { call, reason },
+            other => Self::Codec(other),
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------
@@ -83,6 +110,7 @@ impl rizer_rpc_live::LiveError for CodeLiveError {
 mod tests {
     use super::*;
     use rizer_etf::TermDescription;
+    use rizer_otp_harness::mock::atom_term;
 
     #[test]
     fn rpc_timeout_displays_call_name() {
@@ -131,5 +159,33 @@ mod tests {
         let live_err: CodeLiveError = codec_err.into();
         let msg = live_err.to_string();
         assert!(msg.contains("code:all_loaded"), "{msg}");
+    }
+
+    #[test]
+    fn from_code_error_lifts_bad_rpc() {
+        let codec_err = CodeError::BadRpc {
+            call: "code:which",
+            reason: Box::new(atom_term("nodedown")),
+        };
+        let live_err: CodeLiveError = codec_err.into();
+        match live_err {
+            CodeLiveError::BadRpc { call, .. } => {
+                assert_eq!(call, "code:which");
+            }
+            other => panic!("expected BadRpc, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn from_code_error_non_badrpc_goes_to_codec() {
+        let codec_err = CodeError::UnexpectedReply {
+            call: "code:all_loaded",
+            got: TermDescription::Integer(42),
+        };
+        let live_err: CodeLiveError = codec_err.into();
+        assert!(
+            matches!(live_err, CodeLiveError::Codec(_)),
+            "expected Codec variant for non-BadRpc error, got {live_err:?}"
+        );
     }
 }

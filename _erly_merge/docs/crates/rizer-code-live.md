@@ -78,13 +78,18 @@ type system enforces it.
 
 ### Error type
 
-`CodeLiveError` wraps `CodeError` (via `#[from]`) and adds live-layer
-failure modes:
+`CodeLiveError` wraps `CodeError` via an explicit `From<CodeError>` impl
+and adds live-layer failure modes. Six variants:
 
 - `Connect(DistBlockingError)` -- dist handshake failed.
 - `Adapter(Box<dyn Error + Send + Sync>)` -- mid-call control-plane
   failure from the underlying `Adapter`.
-- `Codec(CodeError)` -- transparent; codec-side decode failure.
+- `BadRpc { call, reason: Box<Term> }` -- the remote node returned a
+  `{badrpc, Reason}` envelope. Lifted top-level from
+  `CodeError::BadRpc` for consumer-uniform retry logic across the
+  `-live` family (see `docs/stewardship/live-family-shape.md`).
+- `Codec(CodeError)` -- transparent; codec-side decode failure for any
+  non-BadRpc codec error.
 - `RpcTimeout { call }` -- round-trip exceeded the 5-second budget.
 - `NodeDown { call }` -- dist channel closed before reply arrived.
 
@@ -107,8 +112,8 @@ here. The live client does not add new verbs beyond the codec's eight.
 - [x] `purge` and `soft_purge` have doc-comments marking them destructive.
 - [x] `soft_purge` returns `Ok(BlockedByProcess)` for a `false` wire
   reply; `BlockedByProcess` is not an error variant in `CodeLiveError`.
-- [x] `CodeLiveError` wraps `CodeError` transparently; adds `Connect`,
-  `Adapter`, `RpcTimeout`, `NodeDown`.
+- [x] `CodeLiveError` wraps `CodeError` via explicit `From<CodeError>`; lifts
+  `BadRpc` top-level; adds `Connect`, `Adapter`, `RpcTimeout`, `NodeDown`.
 - [x] `tests/lifecycle.rs` -- reentrant-in-sequence, drop, codec-error
   recovery, adapter-failure, peer accessor, NodeDown routing.
 - [x] `tests/reply_unwrapping.rs` -- happy-path drive-loop tests for all
