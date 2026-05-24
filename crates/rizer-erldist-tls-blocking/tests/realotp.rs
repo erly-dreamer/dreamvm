@@ -297,7 +297,8 @@ fn connect_tls_and_rpc_call_returns_node_name() {
 
     // Build TLS config pointing at the test cert fixtures.
     use rizer_erldist_tls_blocking::TlsConfig;
-    use rustls::pki_types::CertificateDer;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use rustls_pki_types::pem::PemObject;
     use std::sync::Arc;
 
     let ca_der = fs::read(fixtures.join("ca.pem")).expect("read ca.pem");
@@ -306,21 +307,21 @@ fn connect_tls_and_rpc_call_returns_node_name() {
 
     let mut root_store = rustls::RootCertStore::empty();
     // Parse PEM-encoded CA cert.
-    let ca_certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut ca_der.as_slice())
-        .filter_map(|r| r.ok())
-        .collect();
+    let ca_certs: Vec<CertificateDer<'static>> =
+        CertificateDer::pem_reader_iter(&mut ca_der.as_slice())
+            .filter_map(|r| r.ok())
+            .collect();
     for cert in &ca_certs {
         root_store.add(cert.clone()).expect("add CA to root store");
     }
 
     let client_certs: Vec<CertificateDer<'static>> =
-        rustls_pemfile::certs(&mut client_cert_der.as_slice())
+        CertificateDer::pem_reader_iter(&mut client_cert_der.as_slice())
             .filter_map(|r| r.ok())
             .collect();
 
-    let client_key = rustls_pemfile::private_key(&mut client_key_der.as_slice())
-        .expect("parse private key")
-        .expect("key present");
+    let client_key =
+        PrivateKeyDer::from_pem_reader(&mut client_key_der.as_slice()).expect("parse private key");
 
     let tls_config = TlsConfig {
         mode: TlsClientMode::MutualAuth {

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls_pki_types::pem::PemObject;
 
 use crate::error::{ConfigError, TlsDistBlockingError, VerifyError};
 
@@ -531,7 +532,7 @@ fn load_ca_store(ca_pem: &Path) -> Result<rustls::RootCertStore, ConfigError> {
         source,
     })?;
     let mut reader = BufReader::new(data.as_slice());
-    let certs = rustls_pemfile::certs(&mut reader)
+    let certs = CertificateDer::pem_reader_iter(&mut reader)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| ConfigError::InvalidPem {
             path: ca_pem.to_owned(),
@@ -557,7 +558,7 @@ fn load_cert_chain(cert_pem: &Path) -> Result<Vec<CertificateDer<'static>>, Conf
         source,
     })?;
     let mut reader = BufReader::new(data.as_slice());
-    let certs = rustls_pemfile::certs(&mut reader)
+    let certs = CertificateDer::pem_reader_iter(&mut reader)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| ConfigError::InvalidPem {
             path: cert_pem.to_owned(),
@@ -577,16 +578,11 @@ fn load_private_key(key_pem: &Path) -> Result<PrivateKeyDer<'static>, ConfigErro
         source,
     })?;
     let mut reader = BufReader::new(data.as_slice());
-    // Try PKCS8 first, then RSA, then EC.
-    let key = rustls_pemfile::private_key(&mut reader)
-        .map_err(|e| ConfigError::InvalidPem {
-            path: key_pem.to_owned(),
-            reason: e.to_string(),
-        })?
-        .ok_or_else(|| ConfigError::InvalidPem {
-            path: key_pem.to_owned(),
-            reason: "no private key found in PEM file".to_owned(),
-        })?;
+    // Accepts PKCS8, RSA, and EC private key PEM sections.
+    let key = PrivateKeyDer::from_pem_reader(&mut reader).map_err(|e| ConfigError::InvalidPem {
+        path: key_pem.to_owned(),
+        reason: e.to_string(),
+    })?;
     Ok(key)
 }
 
@@ -595,7 +591,7 @@ fn parse_ca_store_from_bytes(
     label: &'static str,
 ) -> Result<rustls::RootCertStore, ConfigError> {
     let mut reader = BufReader::new(std::io::Cursor::new(bytes));
-    let certs = rustls_pemfile::certs(&mut reader)
+    let certs = CertificateDer::pem_reader_iter(&mut reader)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| ConfigError::InvalidPemBytes {
             label,
@@ -618,7 +614,7 @@ fn parse_cert_chain_from_bytes(
     label: &'static str,
 ) -> Result<Vec<CertificateDer<'static>>, ConfigError> {
     let mut reader = BufReader::new(std::io::Cursor::new(bytes));
-    let certs = rustls_pemfile::certs(&mut reader)
+    let certs = CertificateDer::pem_reader_iter(&mut reader)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| ConfigError::InvalidPemBytes {
             label,
@@ -635,15 +631,10 @@ fn parse_private_key_from_bytes(
     label: &'static str,
 ) -> Result<PrivateKeyDer<'static>, ConfigError> {
     let mut reader = BufReader::new(std::io::Cursor::new(bytes));
-    rustls_pemfile::private_key(&mut reader)
-        .map_err(|e| ConfigError::InvalidPemBytes {
-            label,
-            reason: e.to_string(),
-        })?
-        .ok_or(ConfigError::InvalidPemBytes {
-            label,
-            reason: "no private key found in PEM bytes".to_owned(),
-        })
+    PrivateKeyDer::from_pem_reader(&mut reader).map_err(|e| ConfigError::InvalidPemBytes {
+        label,
+        reason: e.to_string(),
+    })
 }
 
 // ---------------------------------------------------------------------------

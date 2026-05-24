@@ -185,3 +185,7 @@ rand = "0.9"
 # check_ip/1 in inet_tls_dist.erl:713-735). Pure-Rust interface walk
 # via libc getifaddrs; no async, no extra C deps on Linux.
 if-addrs = "0.15"
+# rustls-pki-types provides the PemObject trait (CertificateDer::pem_reader_iter,
+# PrivateKeyDer::from_pem_reader) used by rizer-erldist-tls-blocking for PEM
+# loading. Replaces the unmaintained rustls-pemfile 2.x (RUSTSEC-2025-0134).
+rustls-pki-types = { version = "1.9", features = ["std"] }
