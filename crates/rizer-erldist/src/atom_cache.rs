@@ -353,6 +353,15 @@ pub struct EncodedHeader {
 /// are omitted from the header and from `attab`; the body encoder will emit
 /// them in full because they have no tix assignment.  The existing entry at
 /// the colliding slot is kept -- OTP's `insert_acache_map` never evicts.
+///
+/// Intra-batch collisions (two distinct atoms in the same call that hash to
+/// the same vacant slot) are treated identically: only the first atom that
+/// claims a slot enters the header; subsequent atoms that would claim the same
+/// slot are omitted and encoded in full by the body encoder.  OTP's
+/// `insert_acache_map` (external.c:283-295) does the same: it records each
+/// atom's slot in a per-message `cix[]` array using the per-slot `iix` field
+/// as a claimed sentinel; the second atom hitting the same slot finds `iix >= 0`
+/// and is silently skipped.
 pub fn encode_dist_header(atoms: Vec<Atom>, cache: &mut AtomCache) -> EncodedHeader {
     // Deduplicate while preserving the first-seen order.  OTP assigns tix by
     // insertion order, so we must be deterministic.
@@ -374,9 +383,19 @@ pub fn encode_dist_header(atoms: Vec<Atom>, cache: &mut AtomCache) -> EncodedHea
     //                   The atom is not in the header and not in attab; the body
     //                   encoder falls back to encoding it in full.
     // Only Hit and Miss atoms enter the header and the attab.
+    //
+    // Intra-batch collision: `teach_outbound` is deferred until after the loop,
+    // so two distinct atoms that hash to the same vacant slot both produce
+    // `Miss { cix }` from `lookup_outbound`.  The second one must NOT be pushed
+    // with is_new=true -- the decoder's `install_inbound` would raise
+    // `DuplicateNewEntry`.  We track which slots this batch has already claimed
+    // and downgrade a second Miss on the same slot to the Full path (skip cache,
+    // emit in full).  OTP's `insert_acache_map` (external.c:289) achieves the
+    // same effect via its `iix >= 0` guard on the per-message `cix[]` array.
     let mut entries: Vec<(u16, bool, Atom)> = Vec::new();
     let mut attab: Vec<Atom> = Vec::new();
     let mut long_atoms = false;
+    let mut claimed_cix: std::collections::HashSet<u16> = std::collections::HashSet::new();
 
     for atom in &ordered {
         match cache.lookup_outbound(atom) {
@@ -385,6 +404,12 @@ pub fn encode_dist_header(atoms: Vec<Atom>, cache: &mut AtomCache) -> EncodedHea
                 attab.push(atom.clone());
             }
             OutboundLookup::Miss { cix } => {
+                if !claimed_cix.insert(cix) {
+                    // Intra-batch collision: an earlier atom in this batch already
+                    // claims this slot.  Treat as Full -- skip cache; the body
+                    // encoder emits this atom in full.
+                    continue;
+                }
                 if atom.as_bytes().len() > 255 {
                     long_atoms = true;
                 }
@@ -800,6 +825,100 @@ mod tests {
              attab: {:?}",
             encoded_second.attab
         );
+    }
+
+    /// When two distinct atoms in the **same** `encode_dist_header` call hash to
+    /// the same vacant slot, the second atom must be treated as a cache miss that
+    /// cannot be installed (same as `OutboundLookup::Full`): it is omitted from
+    /// the header and from `attab`, and the body encoder emits it in full.
+    ///
+    /// Without the fix, the classification loop calls `lookup_outbound` for both
+    /// atoms before `teach_outbound` is ever called (teaching is deferred until
+    /// after the loop).  Both calls return `Miss { cix: 1726 }` and both atoms
+    /// are pushed into `entries` with `is_new = true`.  The decoder then sees
+    /// the same slot marked new twice and raises `DuplicateNewEntry`.
+    ///
+    /// OTP's `insert_acache_map` (external.c:283-295) handles this identically:
+    /// it records each atom in a per-message `cix[]` array using the per-slot
+    /// `iix` field as a "claimed" sentinel; the second atom hitting the same slot
+    /// finds `iix >= 0` and is silently skipped, falling back to full wire
+    /// encoding.
+    ///
+    /// This test FAILS before the fix (the round-trip returns `DuplicateNewEntry`)
+    /// and PASSES after (the second atom is omitted from the header; attab has
+    /// one entry, not two; the decoder succeeds).
+    #[test]
+    fn intra_batch_hash_collision_round_trips() {
+        // atom_67 and atom_164 both hash to slot 1726 under prime_2039_hash.
+        // Verified by the brute-force helper below; hardcoded to avoid running
+        // the search on every test invocation.
+        let atom_a = Atom::from_utf8(b"atom_67").unwrap();
+        let atom_b = Atom::from_utf8(b"atom_164").unwrap();
+
+        // Precondition: both atoms hash to the same slot.
+        let slot_a = prime_2039_hash(atom_a.as_bytes()) as u16;
+        let slot_b = prime_2039_hash(atom_b.as_bytes()) as u16;
+        assert_eq!(
+            slot_a, slot_b,
+            "test precondition: atom_a and atom_b must hash to the same slot; got {} vs {}",
+            slot_a, slot_b
+        );
+
+        let mut cache = AtomCache::default();
+
+        // Encode both atoms in a single call with a vacant cache.
+        let encoded = encode_dist_header(vec![atom_a.clone(), atom_b.clone()], &mut cache);
+
+        // Round-trip: decode the header with a fresh inbound cache.
+        let mut inbound_cache = AtomCache::default();
+        // The encoded header starts at byte 0; skip the 'D' tag byte (index 1)
+        // and pass the rest to decode_dist_header (which expects bytes after 'D').
+        // Layout: [131, 'D', ...rest...]  -> rest starts at offset 2.
+        let result = decode_dist_header(&encoded.bytes[2..], &mut inbound_cache);
+        assert!(
+            result.is_ok(),
+            "decode_dist_header must succeed after the fix; got: {:?}",
+            result.err()
+        );
+
+        // atom_a was first: it must be in attab (taught via the header).
+        assert!(
+            encoded.attab.contains(&atom_a),
+            "atom_a (first atom, vacant slot) must appear in attab; attab: {:?}",
+            encoded.attab
+        );
+
+        // atom_b was second: it collides with atom_a's slot and must NOT be in attab.
+        // The body encoder will emit atom_b in full.
+        assert!(
+            !encoded.attab.contains(&atom_b),
+            "atom_b (intra-batch collision) must NOT be in attab; attab: {:?}",
+            encoded.attab
+        );
+
+        // attab must have exactly one entry (atom_a only).
+        assert_eq!(
+            encoded.attab.len(),
+            1,
+            "attab must contain exactly one atom (atom_a); got: {:?}",
+            encoded.attab
+        );
+    }
+
+    /// Brute-force helper used to discover the collision pair above.
+    /// Not run as a test (no `#[test]`); kept here for documentation.
+    #[allow(dead_code)]
+    fn find_collision_pair() -> Option<(String, String, usize)> {
+        let mut slots: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
+        for i in 0u32..10_000 {
+            let name = format!("atom_{}", i);
+            let slot = prime_2039_hash(name.as_bytes());
+            if let Some(prev) = slots.get(&slot) {
+                return Some((prev.clone(), name, slot));
+            }
+            slots.insert(slot, name);
+        }
+        None
     }
 
     /// `collect_atoms` must not collect atoms from `Export` (or `NewFun`,
