@@ -250,6 +250,24 @@ pub enum DistError {
         /// The raw status bytes received (after the `'s'` tag was stripped).
         got: Vec<u8>,
     },
+
+    /// The SEND opcode's Unused sentinel field was not `am_Empty` (empty atom).
+    ///
+    /// OTP's `dist.c:2532-2534` asserts (debug-only) that this position is
+    /// `am_Empty` -- the empty atom `''`.  We surface non-`am_Empty` values as
+    /// a typed error to catch protocol drift early: silently accepting an
+    /// unexpected shape here would be the fabrication antipattern named in
+    /// the CLAUDE.md pitfalls.
+    ///
+    /// Note: REG_SEND (ops 6/16) is explicitly excluded from this validation;
+    /// `dist.c:2472` documents that the cookie position is intentionally not
+    /// validated there.
+    SendUnusedNotEmpty {
+        /// The opcode (2 for SEND, 12 for SEND_TT).
+        op: u8,
+        /// A description of the term that was actually present.
+        got: rizer_etf::TermDescription,
+    },
 }
 
 /// Which Erlang identity type was expected at a control-tuple position.
@@ -406,6 +424,12 @@ impl fmt::Display for DistError {
                     "unexpected reply to 'alive' status in up_pending path: \
                      expected 'true' or 'false', got {:?}",
                     got
+                )
+            }
+            Self::SendUnusedNotEmpty { op, got } => {
+                write!(
+                    f,
+                    "SEND op {op}: Unused sentinel must be am_Empty (empty atom ''), got {got}"
                 )
             }
         }

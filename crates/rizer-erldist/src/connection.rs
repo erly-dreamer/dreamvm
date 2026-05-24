@@ -6,7 +6,9 @@
 
 use std::sync::Arc;
 
-use rizer_etf::{Term, decode_term, decode_term_resolving_cache_refs, encode_with_prefix};
+use rizer_etf::{
+    Term, decode_term, decode_term_resolving_cache_refs, describe_term, encode_with_prefix,
+};
 use rizer_symbols::{Atom, Pid, Ref};
 
 use crate::atom_cache::{
@@ -887,10 +889,28 @@ fn dispatch_op(
 
         // Op 2: SEND -- {2, Unused, ToPid} + payload
         // Op 12: SEND_TT -- {12, Unused, ToPid, Token} + payload
+        //
+        // elements[1] is the Unused sentinel.  OTP's dist.c:2532-2534 asserts
+        // (debug-only) that this position is `am_Empty` (the empty atom `''`).
+        // We surface non-am_Empty values as a typed error to catch protocol
+        // drift early -- silently accepting an unexpected shape here is the
+        // fabrication antipattern.
+        //
+        // REG_SEND (ops 6/16) is deliberately excluded: dist.c:2472 documents
+        // that the cookie position in REG_SEND is intentionally not validated.
         2 | 12 => {
             let expected_arity = if op == 2 { 3 } else { 4 };
             check_arity(op, elements, expected_arity)?;
-            // elements[1] is Unused (ignored)
+            // Validate that elements[1] is am_Empty (the empty atom '').
+            match &elements[1] {
+                Term::Atom(a) if a.as_str() == "" => {}
+                other => {
+                    return Err(DistError::SendUnusedNotEmpty {
+                        op,
+                        got: describe_term(other),
+                    });
+                }
+            }
             let to = extract_pid(&elements[2])?;
             let trace_token = if op == 12 {
                 Some(elements[3].clone())
@@ -929,11 +949,16 @@ fn dispatch_op(
 
         // Op 6: REG_SEND -- {6, FromPid, Unused, ToName} + payload
         // Op 16: REG_SEND_TT -- {16, FromPid, Unused, ToName, Token} + payload
+        //
+        // elements[2] is the Unused (cookie) position.  Unlike SEND (ops 2/12),
+        // this field is intentionally NOT validated: OTP dist.c:2472 explicitly
+        // documents "There is intentionally no testing of the cookie" here.
+        // We follow OTP's lead and leave it unvalidated.
         6 | 16 => {
             let expected_arity = if op == 6 { 4 } else { 5 };
             check_arity(op, elements, expected_arity)?;
             let from = extract_pid(&elements[1])?;
-            // elements[2] is Unused (ignored)
+            // elements[2] is Unused (cookie); intentionally not validated per dist.c:2472.
             let to_name = extract_atom(&elements[3])?;
             let trace_token = if op == 16 {
                 Some(elements[4].clone())

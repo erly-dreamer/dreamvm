@@ -471,7 +471,7 @@ fn send_decode() {
     let message = Term::Atom(make_atom("hello"));
     let control = Term::Tuple(vec![
         Term::SmallInteger(2),
-        Term::Nil, // Unused
+        Term::Atom(make_atom("")), // Unused sentinel: am_Empty (empty atom)
         Term::Pid(pid.clone()),
     ]);
     let frame = make_frame(&control, Some(&message));
@@ -513,6 +513,95 @@ fn send_encode() {
         }
         other => panic!("expected Send, got {other:?}"),
     }
+}
+
+/// SEND (op 2) with a non-empty atom in the Unused sentinel position must
+/// surface `DistError::SendUnusedNotEmpty`.
+///
+/// OTP's dist.c:2532-2534 asserts (debug-only) that this position is
+/// `am_Empty`; we surface violations as a typed error to catch protocol drift.
+#[test]
+fn send_unused_non_empty_atom_rejected() {
+    let pid = make_pid("a@host", 1, 0, 1);
+    let message = Term::Atom(make_atom("hello"));
+    let control = Term::Tuple(vec![
+        Term::SmallInteger(2),
+        Term::Atom(make_atom("some_atom")), // non-empty atom: must be rejected
+        Term::Pid(pid.clone()),
+    ]);
+    let frame = make_frame(&control, Some(&message));
+
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&frame);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        DistEvent::BadFrame {
+            source: rizer_erldist::DistError::SendUnusedNotEmpty { op, .. },
+        } => {
+            assert_eq!(*op, 2u8);
+        }
+        other => panic!("expected BadFrame(SendUnusedNotEmpty), got {other:?}"),
+    }
+    assert!(conn.is_failed());
+}
+
+/// SEND (op 2) with `am_Empty` (empty atom `''`) in the Unused sentinel
+/// decodes successfully.
+///
+/// This is the OTP-canonical shape: dist.c:1692 sets `sender_id = am_Empty`
+/// for the DOP_SEND path.
+#[test]
+fn send_unused_empty_atom_accepted() {
+    let pid = make_pid("a@host", 1, 0, 1);
+    let message = Term::Atom(make_atom("hello"));
+    let control = Term::Tuple(vec![
+        Term::SmallInteger(2),
+        Term::Atom(make_atom("")), // am_Empty: must be accepted
+        Term::Pid(pid.clone()),
+    ]);
+    let frame = make_frame(&control, Some(&message));
+
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&frame);
+    assert_eq!(events.len(), 1);
+    match msg_of(&events[0]) {
+        DistMessage::Send {
+            to, message: msg, ..
+        } => {
+            assert_eq!(to, &pid);
+            assert_eq!(msg, &message);
+        }
+        other => panic!("expected Send, got {other:?}"),
+    }
+}
+
+/// SEND (op 2) with `Term::Nil` (empty list) in the Unused sentinel must be
+/// rejected -- `Term::Nil` is not an atom.
+///
+/// Legacy decoders often put Nil there; the validation catches this.
+#[test]
+fn send_unused_nil_rejected() {
+    let pid = make_pid("a@host", 1, 0, 1);
+    let message = Term::Atom(make_atom("hello"));
+    let control = Term::Tuple(vec![
+        Term::SmallInteger(2),
+        Term::Nil, // empty list, NOT am_Empty: must be rejected
+        Term::Pid(pid.clone()),
+    ]);
+    let frame = make_frame(&control, Some(&message));
+
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&frame);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        DistEvent::BadFrame {
+            source: rizer_erldist::DistError::SendUnusedNotEmpty { op, .. },
+        } => {
+            assert_eq!(*op, 2u8);
+        }
+        other => panic!("expected BadFrame(SendUnusedNotEmpty), got {other:?}"),
+    }
+    assert!(conn.is_failed());
 }
 
 // ---------------------------------------------------------------------------
@@ -1811,7 +1900,7 @@ fn send_tt_round_trip() {
     // Decode direction: construct a _TT control tuple and feed it.
     let control = Term::Tuple(vec![
         Term::SmallInteger(12),
-        Term::Nil, // Unused
+        Term::Atom(make_atom("")), // Unused sentinel: am_Empty (empty atom)
         Term::Pid(pid.clone()),
         token.clone(),
     ]);
