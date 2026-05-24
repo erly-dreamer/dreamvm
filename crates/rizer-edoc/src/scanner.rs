@@ -6,13 +6,13 @@
 //!
 //! ## Comment-style classification
 //!
-//! rizer-edoc applies the common Erlang community convention for comment
-//! prefixes (OTP's edoc itself does not distinguish, processing all `%`
-//! comments uniformly via `edoc_extract:remove_percent_chars/1`):
+//! OTP processes all `%`-prefixed lines uniformly via
+//! `edoc_extract:remove_percent_chars/1` (lines 534-536): each leading `%`
+//! is replaced by a space, then `scan_lines` strips leading whitespace and
+//! looks for a tag marker. rizer-edoc mirrors this:
 //!
-//! - `%%%` -- triple-percent: module banner / source-control header. Skipped.
-//! - `%%` (not `%%%`) -- EDoc-eligible. Parsed for tag markers.
-//! - `%` (single) -- line-end annotation. Skipped.
+//! - `%`, `%%`, `%%%`, ... -- all EDoc-eligible; each leading `%` becomes a
+//!   space, then the result is scanned for `@<tag>` markers.
 //! - Code or blank line -- closes any open block.
 //!
 //! ## Tag-name characters (per `edoc_tags.erl` lines 149-171)
@@ -33,9 +33,10 @@ use crate::types::{DocSection, DocSections, EdocTag, TagName};
 /// Extract all EDoc comment blocks from `source`.
 ///
 /// Returns a `DocSections` containing only blocks with at least one EDoc tag,
-/// in source order. Comment blocks with no tag are skipped. Triple-`%` lines
-/// are ignored; single-`%` lines are ignored; non-comment lines close any
-/// open block.
+/// in source order. Comment blocks with no tag are skipped. Non-comment lines
+/// and blank lines close any open block. All `%`-prefixed lines are
+/// EDoc-eligible (each leading `%` is replaced by a space before scanning,
+/// matching OTP's `edoc_extract:remove_percent_chars/1`).
 pub fn extract_docs(source: &str) -> DocSections {
     let mut sections: Vec<DocSection> = Vec::new();
 
@@ -51,22 +52,19 @@ pub fn extract_docs(source: &str) -> DocSections {
         let line_no = (zero_idx + 1) as u32;
         let trimmed = line.trim_start();
 
-        if trimmed.starts_with("%%%") {
-            // Triple-% banner: close any open block.
-            if block_start.is_some() {
-                commit_block(
-                    &mut sections,
-                    block_start.take().unwrap(),
-                    block_end,
-                    &mut leading_body,
-                    &mut tags,
-                    &mut current_tag_idx,
-                );
-            }
-        } else if let Some(stripped) = trimmed.strip_prefix("%%") {
-            // EDoc-eligible comment line. Strip the `%%` prefix and any
-            // immediately following whitespace for content parsing.
-            let after_prefix = stripped.trim_start();
+        if trimmed.starts_with('%') {
+            // All %-prefixed lines are EDoc-eligible per OTP's
+            // `edoc_extract:remove_percent_chars/1` (lines 534-536): each
+            // leading `%` is replaced by a space, then `scan_lines` strips
+            // leading whitespace and looks for a tag marker. Count the leading
+            // `%` chars, advance past them, and let the existing parser handle
+            // the rest.
+            let percent_count = trimmed.bytes().take_while(|&b| b == b'%').count();
+            let after_percents = &trimmed[percent_count..];
+            // Each `%` would have become a space in OTP; stripping that leading
+            // whitespace (as OTP's scan_lines does) is equivalent to
+            // trim_start on the post-replacement string.
+            let after_prefix = after_percents.trim_start();
 
             if block_start.is_none() {
                 block_start = Some(line_no);
@@ -118,7 +116,7 @@ pub fn extract_docs(source: &str) -> DocSections {
                 }
             }
         } else {
-            // Non-`%%` line (single-%, code, blank): close any open block.
+            // Non-% line (code, blank): close any open block.
             if block_start.is_some() {
                 commit_block(
                     &mut sections,
@@ -211,15 +209,16 @@ fn parse_tag_marker(s: &str) -> Option<(TagName, &str)> {
     let rest = &s[name_end..];
 
     // The character after the name must be whitespace, colon, or end-of-line.
-    // After consuming the separator, OTP's `scan_tag_lines/7` greedily strips
-    // any further leading whitespace from the body's first line (lines 197-200
-    // of edoc_tags.erl), so we mirror that here.
+    // OTP's `scan_tag_2` (edoc_tags.erl:177-186) consumes exactly ONE separator
+    // character and passes the remainder verbatim to `scan_tag_lines`. Any
+    // further leading whitespace in the body belongs to the body text and must
+    // be preserved.
     let after_sep = match rest.chars().next() {
         None => rest, // end of line -- body is empty
         Some(' ') | Some('\t') | Some(':') => &rest[1..],
         _ => return None, // not a valid tag delimiter
     };
-    let body_start = after_sep.trim_start_matches([' ', '\t']);
+    let body_start = after_sep;
 
     let tag_name = resolve_tag_name(raw_name);
     Some((tag_name, body_start))

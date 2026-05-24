@@ -17,11 +17,21 @@ fn code_line_closes_block() {
 }
 
 #[test]
-fn triple_percent_closes_block() {
-    // %%% encountered mid-block closes it; the triple-% line itself is not EDoc.
+fn triple_percent_continues_block() {
+    // OTP's `remove_percent_chars/1` treats `%%%` the same as `%%`: each `%`
+    // becomes a space, leading whitespace stripped, then scanned for tags. A
+    // `%%%` line does NOT close an open block; it continues it.
+    // `%%% banner` has no tag marker, so its content (`"banner"`) is appended
+    // to the current tag's body as a continuation line.
     let src = "%% @doc first\n%%% banner\n%% @doc second\n";
     let sections = extract_docs(src);
-    assert_eq!(sections.sections.len(), 2);
+    assert_eq!(sections.sections.len(), 1);
+    let sec = &sections.sections[0];
+    assert_eq!(sec.tags.len(), 2);
+    assert_eq!(sec.tags[0].name, TagName::Doc);
+    assert_eq!(sec.tags[0].body, "first\nbanner");
+    assert_eq!(sec.tags[1].name, TagName::Doc);
+    assert_eq!(sec.tags[1].body, "second");
 }
 
 #[test]

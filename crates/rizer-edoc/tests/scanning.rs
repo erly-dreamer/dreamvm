@@ -47,14 +47,23 @@ fn multiline_doc_tag_body_joined_with_newline() {
 }
 
 #[test]
-fn triple_percent_banner_is_skipped() {
-    // A %%% line closes any open block (it's not EDoc).
+fn triple_percent_lines_are_edoc_eligible() {
+    // OTP's `remove_percent_chars/1` replaces each leading `%` with a space
+    // regardless of count. `%%% @author Nobody` produces `   @author Nobody`;
+    // after stripping leading whitespace the tag marker is found normally.
     let src = "%%% @author Nobody\n%%% @copyright 2024\n";
     let sections = extract_docs(src);
-    assert!(
-        sections.sections.is_empty(),
-        "triple-% lines must not produce sections: {sections:?}"
+    assert_eq!(
+        sections.sections.len(),
+        1,
+        "triple-% lines must produce a section: {sections:?}"
     );
+    let sec = &sections.sections[0];
+    assert_eq!(sec.tags.len(), 2);
+    assert_eq!(sec.tags[0].name, TagName::Author);
+    assert_eq!(sec.tags[0].body, "Nobody");
+    assert_eq!(sec.tags[1].name, TagName::Copyright);
+    assert_eq!(sec.tags[1].body, "2024");
 }
 
 #[test]
@@ -99,13 +108,15 @@ fn alias_todo_uppercase_normalises() {
 }
 
 #[test]
-fn leading_whitespace_stripped_from_body() {
-    // Per `edoc_tags:scan_tag_lines/7` lines 197-200, OTP greedily strips
-    // leading whitespace from the body's first line after the separator.
+fn leading_whitespace_preserved_in_body() {
+    // OTP's `scan_tag_2` (edoc_tags.erl:177-186) consumes exactly ONE
+    // separator character after the tag name and passes the rest verbatim.
+    // `%% @doc   body` — one space consumed as separator, two remaining spaces
+    // are part of the body and must be preserved.
     let src = "%% @doc   body with leading spaces\n";
     let sections = extract_docs(src);
     let body = &sections.sections[0].tags[0].body;
-    assert_eq!(body, "body with leading spaces");
+    assert_eq!(body, "  body with leading spaces");
 }
 
 #[test]
@@ -154,11 +165,21 @@ fn leading_body_before_first_tag() {
 }
 
 #[test]
-fn single_percent_lines_are_ignored() {
-    // A single-% line in the middle of a block closes it.
+fn single_percent_lines_are_edoc_eligible() {
+    // OTP's `remove_percent_chars/1` treats `%` the same as `%%` and `%%%`:
+    // the leading `%` becomes a space, then `scan_lines` strips it. A single-`%`
+    // line does NOT close an open block; it continues it.
     let src = "%% @doc block one\n% single percent\n%% @doc block two\n";
     let sections = extract_docs(src);
-    assert_eq!(sections.sections.len(), 2, "{sections:?}");
+    // All three lines form one block with two @doc tags; the `% single percent`
+    // line is a continuation appended to the first tag's body.
+    assert_eq!(sections.sections.len(), 1, "{sections:?}");
+    let sec = &sections.sections[0];
+    assert_eq!(sec.tags.len(), 2);
+    assert_eq!(sec.tags[0].name, TagName::Doc);
+    assert_eq!(sec.tags[0].body, "block one\nsingle percent");
+    assert_eq!(sec.tags[1].name, TagName::Doc);
+    assert_eq!(sec.tags[1].body, "block two");
 }
 
 #[test]
@@ -193,20 +214,23 @@ fn colon_separator_after_tag_name() {
 #[test]
 fn bare_todo_at_line_start_recognised_as_todo() {
     // Per `edoc_tags:scan_lines/4` line 142 in OTP: a `%%` line whose content
-    // starts with `TODO:` is equivalent to `@TODO`.
+    // starts with `TODO:` is equivalent to `@TODO`. The `:` is the separator;
+    // OTP's `scan_tag_2` consumes exactly one separator char and passes the
+    // rest verbatim, so the space after `:` is preserved in the body.
     let src = "%% TODO: clean this up\n";
     let sections = extract_docs(src);
     assert_eq!(sections.sections.len(), 1);
     let tag = &sections.sections[0].tags[0];
     assert_eq!(tag.name, TagName::Todo);
-    assert_eq!(tag.body, "clean this up");
+    assert_eq!(tag.body, " clean this up");
 }
 
 #[test]
 fn bare_todo_mid_block_starts_new_tag() {
     // Per `edoc_tags:scan_tag_lines/7` line 210: encountering `TODO:` while
     // collecting a previous tag's body closes the previous tag and starts a
-    // new TODO tag.
+    // new TODO tag. The `:` is the separator; the space after it is preserved
+    // in the body (OTP's `scan_tag_2` consumes exactly one separator char).
     let src = "%% @doc the doc body\n%% TODO: follow up\n";
     let sections = extract_docs(src);
     assert_eq!(sections.sections.len(), 1);
@@ -215,7 +239,19 @@ fn bare_todo_mid_block_starts_new_tag() {
     assert_eq!(sec.tags[0].name, TagName::Doc);
     assert_eq!(sec.tags[0].body, "the doc body");
     assert_eq!(sec.tags[1].name, TagName::Todo);
-    assert_eq!(sec.tags[1].body, "follow up");
+    assert_eq!(sec.tags[1].body, " follow up");
+}
+
+#[test]
+fn single_percent_produces_tag() {
+    // OTP's `remove_percent_chars/1` treats `%` identically to `%%`:
+    // `% @doc single` -> ` @doc single` -> tag marker found after trim.
+    let src = "% @doc single\n";
+    let sections = extract_docs(src);
+    assert_eq!(sections.sections.len(), 1, "{sections:?}");
+    let tag = &sections.sections[0].tags[0];
+    assert_eq!(tag.name, TagName::Doc);
+    assert_eq!(tag.body, "single");
 }
 
 #[test]

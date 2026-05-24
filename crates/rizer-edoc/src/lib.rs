@@ -56,10 +56,11 @@ pub use types::{DocSection, DocSections, EdocTag, TagName};
 ///
 /// # Comment style
 ///
-/// - `%%%` lines (triple-percent banners) are ignored.
-/// - `%%` lines are EDoc-eligible.
-/// - `%` (single) lines are ignored (line-end annotations).
-/// - Non-comment lines and blank lines close any open block.
+/// All `%`-prefixed lines are EDoc-eligible. OTP's
+/// `edoc_extract:remove_percent_chars/1` (lines 534-536) replaces each
+/// leading `%` with a space regardless of count, so `%`, `%%`, and `%%%`
+/// lines are processed identically. Non-comment lines and blank lines close
+/// any open block.
 ///
 /// # Aliases
 ///

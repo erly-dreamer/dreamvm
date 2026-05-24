@@ -167,19 +167,20 @@ is added in a future release (to match the format-crate pattern), an
 2. **Aliases normalised.** `@return` -> `Returns`,
    `@TODO` -> `Todo`. The canonical name is what the
    `TagName` enum carries.
-3. **Comment styles classified: `%%` parsed, `%` and `%%%`
-   skipped.** EDoc itself only walks `%%`-prefixed comments
-   (`edoc_lib.erl` `is_doc_comment/1`); we mirror that.
-   Single-`%` and triple-`%` comments are skipped (they
-   are line-end annotations / source-control banners,
-   never EDoc).
+3. **All `%`-prefixed lines are EDoc-eligible.** OTP's
+   `edoc_extract:remove_percent_chars/1` (lines 534-536)
+   replaces each leading `%` with a space regardless of
+   count; `scan_lines` then strips the resulting leading
+   whitespace and looks for tag markers. `%`, `%%`, and
+   `%%%` are processed identically.
 4. **Comment-block boundaries.** A "block" is a sequence
-   of consecutive `%%` lines with no intervening code,
-   blank line, or non-`%%` comment line. EDoc itself
-   uses this rule (`edoc_extract.erl::find_doc/_`).
+   of consecutive `%`-prefixed lines with no intervening code
+   or blank line. Non-comment lines and blank lines close the
+   open block. EDoc itself uses this rule
+   (`edoc_extract.erl::find_doc/_`).
 5. **Tag bodies preserve internal newlines.** A `@doc`
    spanning 5 lines surfaces as a 5-line body with `\n`
-   separators after the `%%` strip; consumers wanting
+   separators after the `%`-prefix strip; consumers wanting
    single-paragraph rendering join newlines themselves.
 6. **`Unknown` tag names preserved verbatim.** Consumer
    gets the raw name string; we do not normalise case
