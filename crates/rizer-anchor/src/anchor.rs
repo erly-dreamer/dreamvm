@@ -317,7 +317,6 @@ fn drive_install_pending<A: Adapter>(
         let remaining = deadline.saturating_duration_since(now);
         if remaining.is_zero() {
             return Err(AnchorError::OrphanedInstall {
-                likely_anchor_pid: None,
                 last_known_state: OrphanState::Unknown,
             });
         }
@@ -326,7 +325,6 @@ fn drive_install_pending<A: Adapter>(
             Err(_e) => {
                 // Adapter error during install -- treat as disconnect fired.
                 return Err(AnchorError::OrphanedInstall {
-                    likely_anchor_pid: None,
                     last_known_state: OrphanState::DisconnectFired,
                 });
             }
@@ -341,7 +339,6 @@ fn drive_install_pending<A: Adapter>(
         while let Some(out) = rpc.take_outbound() {
             if adapter.send(out).is_err() {
                 return Err(AnchorError::OrphanedInstall {
-                    likely_anchor_pid: None,
                     last_known_state: OrphanState::DisconnectFired,
                 });
             }
@@ -358,7 +355,6 @@ fn drive_install_pending<A: Adapter>(
             Status::Unknown => {
                 // Connection dropped before reply arrived.
                 return Err(AnchorError::OrphanedInstall {
-                    likely_anchor_pid: None,
                     last_known_state: OrphanState::DisconnectFired,
                 });
             }
@@ -369,13 +365,11 @@ fn drive_install_pending<A: Adapter>(
                     // already, but poll returned Pending meaning the entry is
                     // gone). Treat as disconnect.
                     return Err(AnchorError::OrphanedInstall {
-                        likely_anchor_pid: None,
                         last_known_state: OrphanState::DisconnectFired,
                     });
                 }
                 if Instant::now() >= deadline {
                     return Err(AnchorError::OrphanedInstall {
-                        likely_anchor_pid: None,
                         last_known_state: OrphanState::Unknown,
                     });
                 }

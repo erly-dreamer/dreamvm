@@ -248,7 +248,6 @@ pub enum AnchorError<E> {
     /// cleanup on disconnect) and is untracked from the
     /// Rust side. See *Install failure semantics*.
     OrphanedInstall {
-        likely_anchor_pid: Option<Pid>,
         last_known_state: OrphanState,
     },
 }
@@ -460,8 +459,7 @@ anchor process but *before* the Rust side has the
 `{ok, AnchorPid}`; if the reply path fails (adapter
 `Closed` mid-receive, reply timeout, malformed envelope),
 the Rust side returns
-`Err(AnchorError::OrphanedInstall { likely_anchor_pid,
-last_known_state })`.
+`Err(AnchorError::OrphanedInstall { last_known_state })`.
 
 The peer-side anchor process is *not* leaked. It called
 `monitor_node(LocalNodeName, true)` as the first thing its
@@ -483,11 +481,6 @@ receive timed out with no signal from the connection --
 the anchor is most likely still alive on the peer and
 will run cleanup whenever the connection eventually
 drops.
-
-`likely_anchor_pid` carries the spawned pid if it can be
-extracted from a partial reply (e.g. a reply was received
-but failed envelope validation in a recoverable way).
-`None` if the reply never landed in a parseable form.
 
 ### Recovery strategies
 

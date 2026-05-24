@@ -5,7 +5,6 @@
 
 use rizer_etf::Term;
 use rizer_rpc::SpawnNotNegotiated;
-use rizer_symbols::Pid;
 
 // ---------------------------------------------------------------------------
 // ActionFailure
@@ -105,9 +104,6 @@ pub enum AnchorError<E: std::error::Error + 'static> {
     /// doc.
     #[error("install completed on peer but reply was lost; orphan state: {last_known_state:?}")]
     OrphanedInstall {
-        /// Spawned pid, if it could be extracted from a partial reply.
-        /// `None` if the reply never arrived in a parseable form.
-        likely_anchor_pid: Option<Pid>,
         /// What the Rust side knows about the peer-side process state.
         last_known_state: OrphanState,
     },
