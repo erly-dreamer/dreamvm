@@ -77,9 +77,15 @@ pub fn parse_read_file_reply(term: Term, max_bytes: Option<usize>) -> Result<Vec
 /// - `Err(FileError::Posix { reason })` when OTP returned `{error, atom}`.
 /// - `Err(...)` on any other shape mismatch.
 ///
-/// OTP's `list_dir/1` in default (non-`+fnu`) mode returns filenames as
-/// charlists. The `+fnu` / `+fnui` flags cause OTP to return binaries for
-/// filenames that contain non-UTF8 bytes; that mode is not in scope for v0.1.
+/// OTP's `list_dir/1` always returns filenames as charlists; per
+/// `file.erl:61-63`, "When running in `utf8` mode, functions `list_dir/1`
+/// and `read_link/1` never return raw filenames" (a raw filename is a
+/// binary). Unconvertible entries surface as `{error, {no_translation,
+/// Binary}}` instead of being returned in-list. Binary in the filename
+/// position is handled by `decode_charlist_filename` -> `InvalidFilename`
+/// in case OTP ever changes shape; `list_dir_all/1` (returning raw
+/// filenames in-list) is a separate BIF not in this crate's scope for
+/// v0.1.
 ///
 /// Reference: `kernel/src/file.erl:1044-1045`.
 pub fn parse_list_dir_reply(term: Term) -> Result<Vec<String>, FileError> {
