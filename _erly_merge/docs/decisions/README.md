@@ -164,6 +164,42 @@ one that links the old.
   `rizer-types-stdlib`. No ADR-0008 oracle (not an OTP format);
   correctness via lattice-law property tests. Resolves roadmap open
   question #2.
+- [0028](0028-async-runtime-strategy.md) -- Tokio is first-
+  class at the I/O adapter, pool, client, and node tiers;
+  sans-io stays at foundation, protocol, and capability
+  codec tiers (narrowing ADR 0002). The `Adapter` trait
+  gains a sibling `AsyncAdapter` via `trait-variant`.
+  `rizer-node-tokio` is a rewrite, not a port. MSRV 1.75.
+- [0029](0029-capability-crate-triplet.md) -- Every
+  capability ships as three crates: sans-io codec
+  (`rizer-X`), blocking client (`rizer-X-blocking`), tokio
+  client (`rizer-X-tokio`). Broadens ADR 0017 workspace-wide.
+- [0030](0030-blocking-pool-design.md) -- The `Adapter`
+  trait gains a `Waker` associated type. Blocking pool runs
+  one worker thread per peer; coordinator wakes workers via
+  the adapter waker. Idle pool draws zero userspace CPU.
+- [0031](0031-host-crates-local-participation.md) -- Local
+  protocol participation lives in `-host` crates
+  (`rizer-pg-host-{blocking,tokio}` etc.). Layer 8. Hosts
+  use `with_node(&Node, ...)`; capability clients use
+  `Node::start_X` per ADR 0025.
+- [0032](0032-naming-convention.md) -- Adapter-suffix
+  everywhere: `rizer-X` (sans-io codec), `rizer-X-blocking`,
+  `rizer-X-tokio`, `rizer-X-host-{blocking,tokio}`. The
+  `-live` suffix is retired.
+
+### Concurrency direction (2026-05)
+
+The five ADRs that introduced first-class tokio support and
+the capability-triplet workspace shape:
+
+- ADR 0028 (async runtime strategy)
+- ADR 0029 (capability triplet)
+- ADR 0030 (blocking pool design)
+- ADR 0031 (host crates)
+- ADR 0032 (naming convention)
+
+Master design doc: `docs/design/06-concurrency-direction.md`.
 
 ## Format
 
