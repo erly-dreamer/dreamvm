@@ -260,7 +260,7 @@ fn analyze_procs_encodes_eprof_analyze_procs_empty_opts() {
 fn read_file_encodes_file_read_file_with_charlist_path() {
     // rizer-file encodes the path as a charlist (list of codepoint integers),
     // which is the canonical dist-safe form accepted by OTP's file_name/1
-    // coercion. The encoder takes &str; EPROF_LOG_PATH is ASCII so each
+    // coercion. The encoder takes &str; the path is ASCII so each
     // element is Term::Integer(byte as i32).
     let path = "/tmp/rizer_eprof_live.log";
     let env = encode_read_file_call(path);

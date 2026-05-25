@@ -92,9 +92,7 @@ pub use rizer_erldist_blocking::ConnectOptions;
 /// signatures may change without notice.
 #[doc(hidden)]
 pub mod _internals {
-    pub use crate::client::{
-        DEFAULT_RPC_TIMEOUT, EPROF_LOG_PATH, duration_to_ms, sample_sleep_timeout,
-    };
+    pub use crate::client::{DEFAULT_RPC_TIMEOUT, duration_to_ms, sample_sleep_timeout};
     pub use crate::wire::{
         RpcEnvelope, encode_analyze_call, encode_analyze_procs_call, encode_delete_file_call,
         encode_eprof_start_call, encode_eprof_stop_call, encode_erlang_processes_call,

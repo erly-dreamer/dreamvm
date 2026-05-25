@@ -37,19 +37,45 @@ pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 /// pattern will return well within `DEFAULT_RPC_TIMEOUT`.
 pub const ANALYZE_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Temp file path used for `eprof:log/1` + `file:read_file/1`.
+/// Produce a per-instance temp file path for `eprof:log/1` + `file:read_file/1`.
 ///
-/// eprof writes analysis output to this file; the live wrapper
-/// reads it back after `analyze/2` completes and parses the text
-/// locally with `rizer_eprof::parse`. The path is fixed per
-/// session -- tool builders run one profiling pass at a time.
+/// eprof writes analysis output to this file; the live wrapper reads it back
+/// after `analyze/2` completes and parses the text locally with
+/// `rizer_eprof::parse`. The file lives in /tmp, which is writable on all
+/// target platforms.
 ///
-/// The file lives in /tmp which is writable on all target platforms.
-/// A fixed name is used because: (a) constructing a unique remote
-/// path safely requires additional RPCs, (b) the path is known at
-/// connection construction time, and (c) eprof sessions are
-/// single-client (eprof is a singleton gen_server on the remote).
-pub const EPROF_LOG_PATH: &str = "/tmp/rizer_eprof_live.log";
+/// The path is per-instance and includes the sanitised peer node name
+/// (e.g. `/tmp/rizer_eprof_live_eproflivetest@localhost.log`). This
+/// prevents two `EprofLive` sessions connected to different remote nodes that
+/// share the same `/tmp` -- multi-node-on-one-host deployments and the realotp
+/// test setup both qualify -- from colliding: `eprof:log/1` overwrites the
+/// file; a racing `file:read_file/1` in another session would see the other
+/// session's output.
+///
+/// The peer node name is known at connection construction time (points (b) and
+/// (c) from the prior design, which actually favour per-peer uniqueness rather
+/// than a fixed name). The sanitiser replaces `/` with `_`; `@` and `.` are
+/// left as-is because they are filesystem-safe on all target platforms and
+/// keep the path human-readable.
+fn eprof_log_path(peer_name: &str) -> String {
+    format!("/tmp/rizer_eprof_live_{}.log", sanitize_for_path(peer_name))
+}
+
+/// Replace characters that could escape path semantics.
+///
+/// `/` is the only character that has path meaning; others (`:`, whitespace,
+/// control chars) are rare in valid OTP node names but are sanitised for
+/// safety. `@` and `.` are filesystem-safe on all target platforms and common
+/// in node names; they are left as-is.
+fn sanitize_for_path(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '/' | ':' | ' ' | '\t' | '\n' | '\r' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect()
+}
 
 /// A live connection to a remote BEAM node for call-time profiling via
 /// `eprof:start_profiling/1`, `eprof:stop_profiling/0`,
@@ -170,6 +196,15 @@ impl<A: Adapter> EprofLive<A> {
         self.0.close();
     }
 
+    /// Per-instance temp file path for `eprof:log/1` and `file:read_file/1`.
+    ///
+    /// Derived from the sanitised peer node name so two `EprofLive` sessions
+    /// connected to different remote nodes on the same host write to distinct
+    /// files. See module-level `eprof_log_path` for the sanitisation rules.
+    fn log_path(&self) -> String {
+        eprof_log_path(self.0.peer().name.as_str())
+    }
+
     /// Round-trip a zero-side-effect RPC (`erlang:node/0`) to verify the
     /// peer is reachable and the dist control plane is alive.
     ///
@@ -221,14 +256,16 @@ impl<A: Adapter> EprofLive<A> {
         extract_start_reply(reply)
     }
 
-    /// Redirect eprof output to a temp file via `eprof:log(Path)`.
+    /// Redirect eprof output to the per-instance temp file via `eprof:log(Path)`.
     ///
-    /// Must be called before `analyze`. The path is the same
-    /// `EPROF_LOG_PATH` constant used by `read_file`.
+    /// Must be called before `analyze`. The path is derived from the peer
+    /// node name via `log_path()` so sessions on different peers on the same
+    /// host write to distinct files.
     ///
     /// Reference: `eprof.erl` `log/1` (line 323).
     pub fn log(&mut self) -> Result<(), EprofLiveError> {
-        let reply = self.0.run_rpc(encode_log_call(EPROF_LOG_PATH.as_bytes()))?;
+        let path = self.log_path();
+        let reply = self.0.run_rpc(encode_log_call(path.as_bytes()))?;
         extract_ok_reply(reply, "eprof:log/1")
     }
 
@@ -296,10 +333,10 @@ impl<A: Adapter> EprofLive<A> {
     /// Collect call-time data via `eprof:analyze(total, [])`, read the
     /// resulting file, and parse it into an `EprofAnalysis`.
     ///
-    /// Must be called after `stop_profiling` and `log`. The analysis
-    /// is written to `EPROF_LOG_PATH` by eprof and retrieved via
-    /// `file:read_file/1`. Returns `NothingToAnalyze` when eprof
-    /// reports no data (no traced function was called).
+    /// Must be called after `stop_profiling` and `log`. The analysis is
+    /// written to the per-instance temp file (see `log_path`) by eprof and
+    /// retrieved via `file:read_file/1`. Returns `NothingToAnalyze` when
+    /// eprof reports no data (no traced function was called).
     ///
     /// The temp file is deleted after a successful parse. Deletion
     /// errors are ignored (best-effort cleanup).
@@ -365,8 +402,8 @@ impl<A: Adapter> EprofLive<A> {
     /// Run a controlled measurement window and return call-time data.
     ///
     /// This is the ergonomic entry point for the common profiling pattern:
-    /// 1. `eprof:start/0`                      -- ensure gen_server is running.
-    /// 2. `eprof:log(EPROF_LOG_PATH)`           -- redirect output to a temp file.
+    /// 1. `eprof:start/0`                          -- ensure gen_server is running.
+    /// 2. `eprof:log(log_path())`                  -- redirect output to a temp file.
     /// 3. `eprof:start_profiling(scope, pattern)` -- enable call-time tracing.
     /// 4. `timer:sleep(duration_ms)`            -- let the remote accumulate data.
     /// 5. `eprof:stop_profiling/0`              -- disable tracing (always).
@@ -434,9 +471,10 @@ impl<A: Adapter> EprofLive<A> {
         pattern: &EprofPattern,
         duration: Duration,
     ) -> Result<EprofAnalysis, EprofLiveError> {
-        // Step 2: redirect output to temp file.
+        // Step 2: redirect output to per-instance temp file.
+        let path = self.log_path();
         self.0
-            .run_rpc(encode_log_call(EPROF_LOG_PATH.as_bytes()))?
+            .run_rpc(encode_log_call(path.as_bytes()))?
             .pipe(|r| extract_ok_reply(r, "eprof:log/1"))?;
 
         // Step 3: start profiling (expands AllProcesses if needed).
@@ -499,17 +537,16 @@ impl<A: Adapter> EprofLive<A> {
         self.read_and_parse_log()
     }
 
-    /// Retrieve the temp log file and parse it.
+    /// Retrieve the per-instance temp log file and parse it.
     ///
     /// `file:delete` is sent unconditionally so the temp file does not
     /// leak on the remote even when the read RPC fails.
     fn read_and_parse_log(&mut self) -> Result<EprofAnalysis, EprofLiveError> {
-        let read_result = self.0.run_rpc(encode_read_file_call(EPROF_LOG_PATH));
+        let path = self.log_path();
+        let read_result = self.0.run_rpc(encode_read_file_call(&path));
 
         // Best-effort cleanup: delete the temp file regardless of read outcome.
-        let _ = self
-            .0
-            .run_rpc(encode_delete_file_call(EPROF_LOG_PATH.as_bytes()));
+        let _ = self.0.run_rpc(encode_delete_file_call(path.as_bytes()));
 
         let bytes = rizer_file::parse_read_file_reply(read_result?, None)
             .map_err(EprofLiveError::FileRead)?;
@@ -796,5 +833,75 @@ impl Pipe for Term {
         F: FnOnce(Self) -> T,
     {
         f(self)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use rizer_erldist::PeerInfo;
+    use rizer_otp_harness::mock::{MockAdapter, mock_peer_info, mock_rpc};
+    use rizer_symbols::NodeName;
+
+    use super::*;
+
+    /// Two instances with different peer names produce distinct log paths.
+    #[test]
+    fn log_path_differs_across_peer_names() {
+        let make_live = |peer_name: &str| {
+            let peer_info = PeerInfo {
+                name: NodeName::parse(peer_name).expect("valid node name"),
+                creation: 1,
+            };
+            let (adapter, _sent) = MockAdapter::new(vec![]);
+            EprofLive::with_adapter(adapter, mock_rpc(), peer_info)
+        };
+
+        let live_a = make_live("eproflivetest@localhost");
+        let live_b = make_live("eproflivetest2@localhost");
+
+        let path_a = live_a.log_path();
+        let path_b = live_b.log_path();
+
+        assert_ne!(path_a, path_b, "log paths must differ for different peers");
+        assert!(
+            path_a.contains("eproflivetest@localhost"),
+            "path should contain peer name: {path_a}"
+        );
+        assert!(
+            path_b.contains("eproflivetest2@localhost"),
+            "path should contain peer name: {path_b}"
+        );
+    }
+
+    /// `sanitize_for_path` maps the common node-name characters faithfully.
+    #[test]
+    fn sanitize_for_path_handles_node_name_characters() {
+        // `@` and `.` are left as-is; they are filesystem-safe.
+        assert_eq!(
+            sanitize_for_path("mynode@myhost.example.com"),
+            "mynode@myhost.example.com"
+        );
+        // `/` is replaced with `_`.
+        assert_eq!(sanitize_for_path("a/b"), "a_b");
+        // `:` is replaced with `_`.
+        assert_eq!(sanitize_for_path("a:b"), "a_b");
+        // Whitespace is replaced with `_`.
+        assert_eq!(sanitize_for_path("a b\tc"), "a_b_c");
+    }
+
+    /// The log path for the canonical mock peer is stable and human-readable.
+    #[test]
+    fn log_path_for_mock_peer_is_stable() {
+        let (adapter, _sent) = MockAdapter::new(vec![]);
+        let live = EprofLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+        // mock_peer_info() is "target@127.0.0.1".
+        assert_eq!(
+            live.log_path(),
+            "/tmp/rizer_eprof_live_target@127.0.0.1.log"
+        );
     }
 }
