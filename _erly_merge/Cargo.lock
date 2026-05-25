@@ -1919,6 +1919,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-cluster-tokio"
+version = "0.0.0"
+dependencies = [
+ "rizer-cluster",
+ "rizer-companion-beams",
+ "rizer-erldist",
+ "rizer-erldist-tokio",
+ "rizer-etf",
+ "rizer-global",
+ "rizer-net-kernel",
+ "rizer-otp-harness",
+ "rizer-rpc",
+ "rizer-symbols",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "rizer-code"
 version = "0.0.0"
 dependencies = [
@@ -1951,6 +1969,22 @@ version = "0.0.0"
 dependencies = [
  "proptest",
  "rizer-symbols",
+]
+
+[[package]]
+name = "rizer-code-tokio"
+version = "0.0.0"
+dependencies = [
+ "rizer-code",
+ "rizer-erldist",
+ "rizer-erldist-tokio",
+ "rizer-etf",
+ "rizer-otp-harness",
+ "rizer-rpc",
+ "rizer-rpc-tokio",
+ "rizer-symbols",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -2846,6 +2880,22 @@ dependencies = [
  "rizer-rpc-blocking",
  "rizer-symbols",
  "thiserror",
+]
+
+[[package]]
+name = "rizer-process-info-tokio"
+version = "0.0.0"
+dependencies = [
+ "rizer-erldist",
+ "rizer-erldist-tokio",
+ "rizer-etf",
+ "rizer-otp-harness",
+ "rizer-process-info",
+ "rizer-rpc",
+ "rizer-rpc-tokio",
+ "rizer-symbols",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]

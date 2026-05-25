@@ -1976,12 +1976,14 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-persistent-term-blocking", 5),
         ("rizer-code", 4),
         ("rizer-code-blocking", 5),
+        ("rizer-code-tokio", 5),
         ("rizer-port-info", 4),
         ("rizer-port-info-blocking", 5),
         ("rizer-file", 4),
         ("rizer-file-blocking", 5),
         ("rizer-process-info", 4),
         ("rizer-process-info-blocking", 5),
+        ("rizer-process-info-tokio", 5),
         ("rizer-system-info", 4),
         ("rizer-system-info-blocking", 5),
         // Layer 6: cluster introspection toolkit + anchor primitive.
@@ -1990,9 +1992,10 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-dist-pool-tokio", 6),
         ("rizer-cluster", 6),
         ("rizer-cluster-strategy", 6),
-        // Layer 7: HCR safety analyzer + cluster fan-out + node + cover-live + cluster-blocking.
+        // Layer 7: HCR safety analyzer + cluster fan-out + node + cover-live + cluster-blocking + cluster-tokio.
         ("rizer-cluster-fanout", 7),
         ("rizer-cluster-blocking", 7),
+        ("rizer-cluster-tokio", 7),
         ("rizer-cover-blocking", 7),
         ("rizer-cover-report", 5),
         ("rizer-hcr-safety", 7),
