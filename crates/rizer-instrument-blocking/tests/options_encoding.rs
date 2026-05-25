@@ -1,6 +1,6 @@
 //! Golden ETF options-encoding tests.
 //!
-//! Drives [`rizer_instrument_live::_internals::encode_allocations_call`] and
+//! Drives [`rizer_instrument_blocking::_internals::encode_allocations_call`] and
 //! [`encode_carriers_call`] for each defaulted-vs-set combination of
 //! [`AllocationsOptions`] / [`CarriersOptions`] and asserts the resulting
 //! `(Module, Function, Args)` triples are exactly what
@@ -8,12 +8,12 @@
 //!
 //! Per the scope doc: "no separate oracle file" -- format-decoder bias risk
 //! is owned upstream by `rizer-etf`. These tests verify the options-to-RPC
-//! mapping (the actual value-add of rizer-instrument-live), not ETF
+//! mapping (the actual value-add of rizer-instrument-blocking), not ETF
 //! round-trips.
 
 use rizer_etf::Term;
-use rizer_instrument_live::_internals::{encode_allocations_call, encode_carriers_call};
-use rizer_instrument_live::{AllocationFlags, AllocationsOptions, CarriersOptions};
+use rizer_instrument_blocking::_internals::{encode_allocations_call, encode_carriers_call};
+use rizer_instrument_blocking::{AllocationFlags, AllocationsOptions, CarriersOptions};
 use rizer_symbols::Atom;
 
 fn atom(s: &str) -> Atom {

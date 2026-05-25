@@ -1,8 +1,8 @@
-//! Real-OTP integration tests for `rizer-instrument-live`.
+//! Real-OTP integration tests for `rizer-instrument-blocking`.
 //!
 //! Tests self-skip via `OtpFixture::start` returning `None` when
 //! `epmd`/`erl` are absent. Run directly:
-//!   cargo test -p rizer-instrument-live --test realotp
+//!   cargo test -p rizer-instrument-blocking --test realotp
 //!
 //! Requires `epmd` and `erl` on PATH (from the `mise.toml`-pinned OTP
 //! toolchain). If either binary is absent the harness skips the test
@@ -16,30 +16,30 @@
 
 use std::time::Duration;
 
-use rizer_instrument_live::{
-    AllocationsOptions, CarriersOptions, InstrumentLive, InstrumentLiveError,
+use rizer_instrument_blocking::{
+    AllocationsOptions, CarriersOptions, InstrumentClient, InstrumentClientError,
 };
 use rizer_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep};
 
-fn connect_to_fixture(fixture: &OtpFixture) -> InstrumentLive {
+fn connect_to_fixture(fixture: &OtpFixture) -> InstrumentClient {
     fixture
         .connect_live_with_retry(
             "ilclient",
             Duration::from_secs(10),
-            |local, peer, cookie, opts| InstrumentLive::connect(local, peer, cookie, opts).ok(),
+            |local, peer, cookie, opts| InstrumentClient::connect(local, peer, cookie, opts).ok(),
             // `carriers` with default options is read-only and safe to use
             // as a sentinel; it doesn't require any special emu flags and
             // will not trigger the histogram-knob badarg path.
             |live| match live.carriers(&CarriersOptions::default()) {
                 Ok(_) => SentinelStep::Ready,
-                Err(InstrumentLiveError::NodeDown { .. })
-                | Err(InstrumentLiveError::RpcTimeout { .. })
-                | Err(InstrumentLiveError::UnexpectedReply { .. })
-                | Err(InstrumentLiveError::BadRpc { .. }) => SentinelStep::Transient,
+                Err(InstrumentClientError::NodeDown { .. })
+                | Err(InstrumentClientError::RpcTimeout { .. })
+                | Err(InstrumentClientError::UnexpectedReply { .. })
+                | Err(InstrumentClientError::BadRpc { .. }) => SentinelStep::Transient,
                 Err(e) => SentinelStep::Fatal(format!("carriers sentinel: {e:?}")),
             },
         )
-        .expect("warmed InstrumentLive within 10s")
+        .expect("warmed InstrumentClient within 10s")
 }
 
 /// Connect, call `allocations` with default options, assert at least one
@@ -91,7 +91,7 @@ fn allocations_and_carriers_default_options() {
 /// the BIF, which triggers `error(badarg)` inside `dispatch_gather`. OTP's
 /// `rpc:call/4` wraps the exception as `{badrpc, {'EXIT', badarg}}` via
 /// `rpcify_exception/1` (rpc.erl lines 540-563), so the live wrapper
-/// surfaces `InstrumentLiveError::BadRpc` with the EXIT tuple as the reason.
+/// surfaces `InstrumentClientError::BadRpc` with the EXIT tuple as the reason.
 #[test]
 fn allocations_zero_histogram_width_surfaces_badrpc() {
     let fixture = match OtpFixture::start(&OtpNodeSpec::new("instrumentbadargtest")) {
@@ -107,12 +107,12 @@ fn allocations_zero_histogram_width_surfaces_badrpc() {
     };
     let result = live.allocations(&opts);
     match result {
-        Err(InstrumentLiveError::BadRpc { call, reason }) => {
+        Err(InstrumentClientError::BadRpc { call, reason }) => {
             eprintln!("BadRpc call: {call:?}");
             eprintln!("BadRpc reason: {reason:?}");
         }
         other => {
-            panic!("expected Err(InstrumentLiveError::BadRpc {{ .. }}), got: {other:?}");
+            panic!("expected Err(InstrumentClientError::BadRpc {{ .. }}), got: {other:?}");
         }
     }
 

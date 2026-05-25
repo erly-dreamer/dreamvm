@@ -7,11 +7,11 @@ use rizer_etf::Term;
 use rizer_instrument::InstrumentError;
 use rizer_rpc::SpawnNotNegotiated;
 
-/// Errors returned by [`InstrumentLive`](crate::InstrumentLive).
+/// Errors returned by [`InstrumentClient`](crate::InstrumentClient).
 #[derive(Debug, thiserror::Error)]
-pub enum InstrumentLiveError {
+pub enum InstrumentClientError {
     /// Connect / dist-handshake failure during
-    /// [`InstrumentLive::connect`](crate::InstrumentLive::connect).
+    /// [`InstrumentClient::connect`](crate::InstrumentClient::connect).
     #[error("dist connect failed: {0}")]
     Connect(#[source] DistBlockingError),
 
@@ -99,7 +99,7 @@ pub enum InstrumentLiveError {
     ZeroCreation(rizer_rpc::ZeroCreation),
 }
 
-impl rizer_rpc_live::LiveError for InstrumentLiveError {
+impl rizer_rpc_live::LiveError for InstrumentClientError {
     fn from_connect(err: DistBlockingError) -> Self {
         Self::Connect(err)
     }
@@ -117,9 +117,9 @@ impl rizer_rpc_live::LiveError for InstrumentLiveError {
     }
 }
 
-impl From<SpawnNotNegotiated> for InstrumentLiveError {
+impl From<SpawnNotNegotiated> for InstrumentClientError {
     fn from(e: SpawnNotNegotiated) -> Self {
-        InstrumentLiveError::SpawnNotNegotiated(e)
+        InstrumentClientError::SpawnNotNegotiated(e)
     }
 }
 
@@ -133,7 +133,7 @@ mod tests {
 
     #[test]
     fn unexpected_reply_displays_call_name() {
-        let err = InstrumentLiveError::UnexpectedReply {
+        let err = InstrumentClientError::UnexpectedReply {
             call: "instrument:allocations",
             term: Box::new(Term::Atom(known_atom("nope"))),
         };
@@ -143,7 +143,7 @@ mod tests {
 
     #[test]
     fn not_enabled_displays_call_name() {
-        let err = InstrumentLiveError::NotEnabled {
+        let err = InstrumentClientError::NotEnabled {
             call: "instrument:allocations",
         };
         let msg = err.to_string();
@@ -153,7 +153,7 @@ mod tests {
     #[test]
     fn decode_wraps_upstream_source() {
         let source = InstrumentError::NotEnabled;
-        let err = InstrumentLiveError::Decode {
+        let err = InstrumentClientError::Decode {
             call: "instrument:carriers",
             source,
         };
@@ -163,7 +163,7 @@ mod tests {
 
     #[test]
     fn badrpc_displays_call_name_and_reason() {
-        let err = InstrumentLiveError::BadRpc {
+        let err = InstrumentClientError::BadRpc {
             call: "instrument:allocations",
             reason: Box::new(Term::Atom(known_atom("nodedown"))),
         };
@@ -173,13 +173,13 @@ mod tests {
 
     #[test]
     fn spawn_not_negotiated_from_impl() {
-        let err = InstrumentLiveError::from(SpawnNotNegotiated);
-        assert!(matches!(err, InstrumentLiveError::SpawnNotNegotiated(_)));
+        let err = InstrumentClientError::from(SpawnNotNegotiated);
+        assert!(matches!(err, InstrumentClientError::SpawnNotNegotiated(_)));
     }
 
     #[test]
     fn rpc_timeout_displays_call_name() {
-        let err = InstrumentLiveError::RpcTimeout {
+        let err = InstrumentClientError::RpcTimeout {
             call: "instrument:allocations",
         };
         assert!(err.to_string().contains("instrument:allocations"));
@@ -187,7 +187,7 @@ mod tests {
 
     #[test]
     fn node_down_displays_call_name() {
-        let err = InstrumentLiveError::NodeDown {
+        let err = InstrumentClientError::NodeDown {
             call: "instrument:carriers",
         };
         assert!(err.to_string().contains("instrument:carriers"));
@@ -204,7 +204,7 @@ mod tests {
         }
         impl std::error::Error for MockErr {}
 
-        let err = InstrumentLiveError::Adapter(Box::new(MockErr));
+        let err = InstrumentClientError::Adapter(Box::new(MockErr));
         assert!(err.to_string().contains("mock"));
     }
 }

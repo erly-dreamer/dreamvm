@@ -43,7 +43,7 @@ blocking` against a real BEAM node:
 - `rizer-system-info`
 - `rizer-app-runtime`
 - `rizer-trace-live`
-- `rizer-instrument-live`
+- `rizer-instrument-blocking`
 - `rizer-msacc-live`
 
 The crate is consumed exclusively as a `[dev-dependencies]`
@@ -530,7 +530,7 @@ each, with `cite` pointing at the implementation.
   consumer's `NodeDown` (or `XLiveError::Adapter`)
   routing. Used across `rizer-process-info`,
   `rizer-system-info`, `rizer-app-runtime`,
-  `rizer-trace-live`, `rizer-instrument-live`,
+  `rizer-trace-live`, `rizer-instrument-blocking`,
   `rizer-msacc-live`. Cite: `mock::MockAdapter`
   `Mode::DroppingAfterSend` arm.
 - **Scripted reply.** `MockAdapter::new(replies)` pops one
@@ -632,14 +632,14 @@ each, with `cite` pointing at the implementation.
     crate, not in `layer_map`).
 - Per-consumer adoption:
   - The realotp consumers (`rizer-cluster`,
-    `rizer-trace-live`, `rizer-instrument-live`,
+    `rizer-trace-live`, `rizer-instrument-blocking`,
     `rizer-msacc-live`, `rizer-process-info`,
     `rizer-system-info`, `rizer-app-runtime`) depend on this
     crate as a `[dev-dependencies]` entry.
   - The phase-9.5 wrapper crates that unit-tested with a
     recording mock (`rizer-process-info`, `rizer-system-info`,
     `rizer-app-runtime`, `rizer-trace-live`,
-    `rizer-instrument-live`, `rizer-msacc-live`) depend with
+    `rizer-instrument-blocking`, `rizer-msacc-live`) depend with
     `features = ["mock"]` and use `mock::MockAdapter` rather
     than inline duplicates.
   - The `s.starts_with("28")` literal in each realotp suite

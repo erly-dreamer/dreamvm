@@ -1092,7 +1092,7 @@ return the allocated `Mailbox` alongside the `Pid`:
 - `Node::start_file_blocking(&self) -> (FileClient, Pid)`
 - `Node::start_fprof_blocking(&self) -> (FprofClient, Pid)`
 - `Node::start_global_blocking(&self) -> (GlobalClient, Pid)`
-- `Node::start_instrument_live(&self) -> (InstrumentLive, Pid)`
+- `Node::start_instrument_blocking(&self) -> (InstrumentClient, Pid)`
 - `Node::start_msacc_live(&self) -> (MsaccLive, Pid)`
 - `Node::start_net_kernel_live(&self) -> (NetKernelLive, Pid)`
 - `Node::start_persistent_term_live(&self) -> (PersistentTermLive, Pid)`

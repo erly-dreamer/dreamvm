@@ -1,4 +1,4 @@
-# rizer-instrument-live
+# rizer-instrument-blocking
 
 Status: ready
 Release: v0.1
@@ -10,9 +10,9 @@ Peer-OTP: 21.0+ (per `instrument:allocations/0,1` and
 
 ## What this crate is
 
-A typed live wrapper over the OTP allocator-instrumentation
-BIFs. A tool builder calls `InstrumentLive::allocations(&opts)`
-or `InstrumentLive::carriers(&opts)` and gets back an
+A typed blocking wrapper over the OTP allocator-instrumentation
+BIFs. A tool builder calls `InstrumentClient::allocations(&opts)`
+or `InstrumentClient::carriers(&opts)` and gets back an
 [`Allocations`] or [`Carriers`] value -- the same typed shapes
 `rizer-instrument` produces from a saved-to-disk ETF file --
 without hand-assembling RPC envelopes or feeding raw bytes
@@ -39,7 +39,7 @@ across many sequential snapshots.
 This is the simplest of the phase-9.5 trigger-and-collect
 adapters and serves as the template the others follow:
 profiler-output static parsers (`rizer-{c,e,f}prof`,
-`rizer-msacc`) all get live counterparts that look like this
+`rizer-msacc`) all get blocking counterparts that look like this
 crate, and the runtime-only queries (`rizer-process-info`,
 `rizer-system-info`, `rizer-pg`, `rizer-global`,
 `rizer-net-kernel`, `rizer-supervisor`,
@@ -48,7 +48,7 @@ same shape but without the static-parser hop.
 
 Tool builders reach for this crate when they need:
 
-- A live observability dashboard that snapshots allocator
+- A blocking observability dashboard that snapshots allocator
   histograms on an interval (per-block-type heap pressure,
   per-NIF / per-driver attribution, carrier fragmentation).
 - A diagnostic harness that captures one or more snapshots
@@ -73,7 +73,7 @@ References:
 - `+M<S>atags` documentation (`erts/emulator/beman/erts_alloc.md`):
   per-allocator tagging configuration that controls which
   block types report histograms.
-- `rizer-trace-live` is the prior phase-9.5 crate; we adopt
+- `rizer-trace-live` is the prior phase-9.5 lifecycle crate; we adopt
   its `Adapter` trait pattern for testability and the same
   `connect()` / `peer()` / `close()` surface for the
   connection type.
@@ -86,9 +86,9 @@ structs, and a typed error.
 ### Crate-wide shape
 
 ```text
-pub struct InstrumentLive<A: Adapter = DistConnection> { /* private */ }
+pub struct InstrumentClient<A: Adapter = DistConnection> { /* private */ }
 
-impl InstrumentLive<DistConnection> {
+impl InstrumentClient<DistConnection> {
     /// Connect to a remote BEAM node and prepare for snapshots.
     /// Standalone constructor per ADR 0022 (fabricated self_pid).
     pub fn connect(
@@ -96,38 +96,38 @@ impl InstrumentLive<DistConnection> {
         peer: &NodeName,
         cookie: &str,
         options: &ConnectOptions,
-    ) -> Result<Self, InstrumentLiveError>;
+    ) -> Result<Self, InstrumentClientError>;
 
     /// Node-bound construction lives on the host crate per ADR 0025:
-    /// see `Node::start_instrument_live` in `rizer-node`. It borrows
+    /// see `Node::start_instrument_blocking` in `rizer-node`. It borrows
     /// a real local pid from the Node's ProcessRegistry, wires this
     /// client to the Node-owned adapter, and returns
-    /// `(InstrumentLive, Pid)`. The entry point cannot live on
-    /// `InstrumentLive` itself without violating the layer rule
+    /// `(InstrumentClient, Pid)`. The entry point cannot live on
+    /// `InstrumentClient` itself without violating the layer rule
     /// (rizer-node is layer 7, this crate is layer 5).
 }
 
-impl<A: Adapter> InstrumentLive<A> {
+impl<A: Adapter> InstrumentClient<A> {
     /// Snapshot `instrument:allocations/0,1` per `opts`.
     /// Returns the same typed shape `rizer_instrument::parse_allocations_term`
     /// produces from a saved ETF blob; surfaces the `{error, not_enabled}`
-    /// signal as [`InstrumentLiveError::NotEnabled`].
+    /// signal as [`InstrumentClientError::NotEnabled`].
     pub fn allocations(
         &mut self,
         opts: &AllocationsOptions,
-    ) -> Result<Allocations, InstrumentLiveError>;
+    ) -> Result<Allocations, InstrumentClientError>;
 
     /// Snapshot `instrument:carriers/0,1` per `opts`.
     pub fn carriers(
         &mut self,
         opts: &CarriersOptions,
-    ) -> Result<Carriers, InstrumentLiveError>;
+    ) -> Result<Carriers, InstrumentClientError>;
 
     /// Peer info / negotiated dist flags, mirrored from the underlying
     /// `DistConnection` for diagnostic output.
     pub fn peer(&self) -> &PeerInfo;
 
-    /// Explicit close. Equivalent to letting `InstrumentLive` drop;
+    /// Explicit close. Equivalent to letting `InstrumentClient` drop;
     /// a call-site marker only. Unlike `DistConnection::close`, this
     /// does not return adapter-level teardown errors (the wrapper
     /// holds no resources of its own).
@@ -189,7 +189,7 @@ shape (no `rizer-node` present; identity is fabricated) and one
 for the **Node-bound** shape (a hosting `rizer-node`'s
 `ProcessRegistry` is the source of truth for the local pid).
 
-- **Standalone** (`InstrumentLive::connect`). Synthesises a
+- **Standalone** (`InstrumentClient::connect`). Synthesises a
   fabricated `self_pid` against the supplied `HandshakeIdentity`.
   The pid is never registered with any peer, serves only as the
   originator-slot value the wire format demands, and inherits
@@ -197,7 +197,7 @@ for the **Node-bound** shape (a hosting `rizer-node`'s
   Mode-A initiator-only consumers with no `rizer-node` use this
   path. This is the only constructor shipping today.
 
-- **Node-bound** (`Node::start_instrument_live`, anticipated;
+- **Node-bound** (`Node::start_instrument_blocking`, anticipated;
   hosted on `rizer-node` per ADR 0025).
   When a consumer is running a `rizer_node::Node`, the
   Node-bound constructor borrows a real local pid from the
@@ -218,7 +218,7 @@ not branch on which constructor was used.
 
 ```text
 #[derive(Debug, thiserror::Error)]
-pub enum InstrumentLiveError {
+pub enum InstrumentClientError {
     /// Connect / dist-handshake failure during `connect`.
     Connect(DistBlockingError),
     /// Mid-call control-plane error from the underlying adapter.
@@ -251,12 +251,12 @@ pub enum InstrumentLiveError {
 ### Behavioural guarantees
 
 1. **Stateless on the remote.** Neither BIF mutates remote
-   state. There is no cleanup RPC; dropping `InstrumentLive`
+   state. There is no cleanup RPC; dropping `InstrumentClient`
    only closes the dist socket. A panicking consumer leaves
    no residue.
 2. **Reentrant in sequence.** Multiple sequential
    `allocations()` / `carriers()` calls on the same
-   `InstrumentLive` are supported. There is no
+   `InstrumentClient` are supported. There is no
    one-call-per-instance compile-time constraint (unlike
    `rizer-trace-live`), because there is no in-flight remote
    state to multiplex.
@@ -276,7 +276,7 @@ pub enum InstrumentLiveError {
 5. **Decode errors do not invalidate the connection.** A
    `Decode` error -- ETF that decoded but did not match the
    `rizer-instrument` shape -- ends the call but leaves
-   `InstrumentLive` usable. The next call starts cleanly.
+   `InstrumentClient` usable. The next call starts cleanly.
    Errors at the dist layer (`Adapter`, `Connect`,
    `NodeDown`) *do* invalidate the connection; the consumer
    must reconnect.
@@ -299,17 +299,17 @@ pub enum InstrumentLiveError {
   raw output.
 - **Aggregation across nodes.** "Snapshot allocations on
   every node in the cluster" composes `rizer-cluster` for
-  membership with one `InstrumentLive` per node. This crate
+  membership with one `InstrumentClient` per node. This crate
   stays single-node.
 - **Tagging configuration changes.** Toggling `+M<S>atags`
-  requires a node restart -- not something a live wrapper
+  requires a node restart -- not something a blocking wrapper
   can do. A consumer that detects `NotEnabled` reports it;
   this crate does not.
 - **Salsa, async.** ADR 0002 / 0003. Layer 5 (I/O-allowed,
   sync). An async wrapper lands as a sibling adapter when a
   consumer demands.
 - **Logging.** Foundation rule: return data, don't log.
-  Diagnostic info is in `InstrumentLiveError`.
+  Diagnostic info is in `InstrumentClientError`.
 
 ### Deferred (with engineering reason)
 
@@ -333,7 +333,7 @@ pub enum InstrumentLiveError {
   high-frequency snapshot workload that pressures wrapper
   overhead.
 - **Per-call read-timeout knob.** v0.1 uses a fixed
-  `DEFAULT_RPC_TIMEOUT` (5 seconds) matching trace-live.
+  `DEFAULT_RPC_TIMEOUT` (5 seconds) matching rizer-trace-live.
   *Engineering reason:* the same tuning case applies (slow
   nodes, large allocator-type sets); lands when a consumer
   surfaces a workload that needs to deviate.
@@ -347,20 +347,20 @@ pub enum InstrumentLiveError {
 
 ## Definition of done for v0.1
 
-- `InstrumentLive::connect`, `InstrumentLive::allocations`,
-  `InstrumentLive::carriers`, `InstrumentLive::peer`,
-  `InstrumentLive::close` implemented as documented.
+- `InstrumentClient::connect`, `InstrumentClient::allocations`,
+  `InstrumentClient::carriers`, `InstrumentClient::peer`,
+  `InstrumentClient::close` implemented as documented.
 - `Adapter` trait abstracting the dist control plane (mirrors
   `rizer-trace-live::Adapter`); `DistConnection` impl ships;
   test-only mock recorded in `tests/`.
 - `AllocationsOptions`, `CarriersOptions`, `AllocationFlags`,
-  `InstrumentLiveError` defined.
+  `InstrumentClientError` defined.
 - Layer 5 entry in `crates/xtask/src/main.rs::layer_map` with
   explicit edges to `rizer-rpc` (4),
   `rizer-erldist-blocking` (5, same-layer per ADR 0009),
   `rizer-instrument` (3), `rizer-symbols` (1), `rizer-etf` (2).
   No direct dep on `rizer-cookie` -- consumers wire it
-  themselves (matching trace-live).
+  themselves (matching rizer-trace-live).
 - Unit tests:
   - Options -> `instrument:allocations(Opts)` /
     `instrument:carriers(Opts)` argument encoding (golden ETF
@@ -377,7 +377,7 @@ pub enum InstrumentLiveError {
   - Mock-adapter test: a sequence of `allocations` ->
     `carriers` -> `allocations` against a recorded mock
     confirms RPC envelopes are sent in order and the same
-    `InstrumentLive` is reusable (Behavioural guarantee 2).
+    `InstrumentClient` is reusable (Behavioural guarantee 2).
 - Integration test against the mise-pinned OTP 28 toolchain:
   spawn an Erlang escript that boots a small named node,
   connect, call `allocations(default)`, assert at least one
@@ -482,7 +482,7 @@ logging. `Send` (the underlying adapters are `Send`); not
 3. **Auto-include the `EXIT` shape as a typed `BadArg` variant.**
    When `dispatch_gather` rejects bad histogram-knob values via
    `error(badarg)`, the wire reply lands as `{badrpc, {'EXIT', badarg}}`.
-   `is_badrpc` extracts the reason and `InstrumentLiveError::BadRpc`
+   `is_badrpc` extracts the reason and `InstrumentClientError::BadRpc`
    carries it verbatim; a future helper could further parse the EXIT shape
    into a `BadArg { call }` variant. Not earned at v0.1 because the
    verbatim reason term is informative enough for diagnostic logging.
@@ -490,17 +490,17 @@ logging. `Send` (the underlying adapters are `Send`); not
 ## Notes on design choices
 
 - **No session type, no `Drop` cleanup RPC.** Unlike
-  trace-live, both BIFs are read-only and stateless on the
+  rizer-trace-live, both BIFs are read-only and stateless on the
   remote. Methods are `&mut self`, return owned values, and
   Drop just closes the dist socket. The borrow on a
-  separate session struct exists in trace-live to enforce
+  separate session struct exists in rizer-trace-live to enforce
   one-tracer-at-a-time at compile time; no analogous
   invariant exists here.
 - **Connection-owning, not borrowing.** An alternative API
   would be free functions that take `&mut DistConnection`,
   letting consumers share one connection across multiple
   wrapper crates. v0.1 keeps the connection-owning shape
-  for symmetry with trace-live (the recurring phase-9.5
+  for symmetry with rizer-trace-live (the recurring phase-9.5
   pattern) and to keep the ergonomics simple. A
   shared-connection abstraction earns its place when a
   consumer surfaces the multi-wrapper composition need
@@ -520,7 +520,7 @@ logging. `Send` (the underlying adapters are `Send`); not
   the natural starting point (`Default`), and matches how
   other rizer crates (e.g. `rizer-erldist::DFlags`) shape
   flag-bag arguments.
-- **`InstrumentLiveError::Decode` wraps `InstrumentError`.**
+- **`InstrumentClientError::Decode` wraps `InstrumentError`.**
   The static parser already has a typed-error vocabulary
   (`InvalidShape`, `InvalidCount`, `Etf`, `NotEnabled`,
   ...). Rather than re-type those locally, we propagate the
@@ -535,7 +535,7 @@ logging. `Send` (the underlying adapters are `Send`); not
   envelope first. Instead the wrapper does a *pre-check*
   on the reply:
   - `{error, not_enabled}` -> short-circuit to
-    `InstrumentLiveError::NotEnabled` (the operationally-
+    `InstrumentClientError::NotEnabled` (the operationally-
     expected signal -- consumers want a typed variant
     independent of the static parser's shape decisions).
   - Anything that is not a 2-tuple starting with `ok` or
@@ -549,27 +549,27 @@ logging. `Send` (the underlying adapters are `Send`); not
     because the `{error, not_enabled}` shape is intercepted
     upstream.
   This shape recurs when adapting this crate's pattern to
-  another phase-9.5 live crate whose static parser also
+  another phase-9.5 blocking crate whose static parser also
   unwraps `{ok, _}` (the rule of thumb: pre-check for
   operationally-typed error shapes, otherwise pass through
   to the static parser unchanged).
-- **Layer 5 vs layer 6.** Same reasoning as trace-live:
+- **Layer 5 vs layer 6.** Same reasoning as rizer-trace-live:
   this crate owns a `DistConnection` directly and is
   adapter-flavoured. Layer 6 (`rizer-cluster`) is the
   analysis-and-toolkit tier that *consumes* adapters;
-  bumping `rizer-instrument-live` there would require a
+  bumping `rizer-instrument-blocking` there would require a
   trait abstraction over blocking and a future async dist
   adapter without gaining layering hygiene.
 
 ## Cross-references
 
-Foundation primitives this live crate composes with:
+Foundation primitives this blocking crate composes with:
 
 - **Adapter trait.** Canonical at `rizer-erldist` (sans-io
   tier, next to `DistMessage` / `DistEvent`); concrete impls
   in `rizer-erldist-blocking::DistConnection` (plaintext) and
   `rizer-erldist-tls-blocking::TlsDistConnection` (TLS). The
-  `A: Adapter` generic on `InstrumentLive` accepts either
+  `A: Adapter` generic on `InstrumentClient` accepts either
   transport without code change at the call site. (Earlier
   framing in this doc that referenced "mirrors
   `rizer-trace-live::Adapter`" pre-dates the trait moving to
@@ -582,10 +582,10 @@ Foundation primitives this live crate composes with:
   come from the `+M<S>atags` config baked into the remote
   emulator. The relevant cleanup story is upstream of this
   crate (the operator who set `+Muatags` chose to leave it
-  on). `rizer-anchor` is *not* needed for `InstrumentLive`
+  on). `rizer-anchor` is *not* needed for `InstrumentClient`
   as currently scoped; mentioned here only to spare future
   readers the search.
-- **Multi-peer.** Drive multiple `InstrumentLive` instances
+- **Multi-peer.** Drive multiple `InstrumentClient` instances
   from a `rizer-dist-pool::Pool` for cluster-wide
   allocator-state snapshots ("how is binary fragmentation
   trending across the cluster?").

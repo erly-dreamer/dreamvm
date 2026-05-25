@@ -1997,7 +1997,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "rizer-instrument-live"
+name = "rizer-instrument-blocking"
 version = "0.0.0"
 dependencies = [
  "rizer-epmd-blocking",

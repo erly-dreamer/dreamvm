@@ -91,7 +91,7 @@ members = [
     "crates/rizer-msacc",
     "crates/rizer-instrument",
     "crates/rizer-trace-live",
-    "crates/rizer-instrument-live",
+    "crates/rizer-instrument-blocking",
     "crates/rizer-msacc-live",
     "crates/rizer-cprof-blocking",
     "crates/rizer-eprof-blocking",

@@ -32,7 +32,7 @@ window, the choice between `sample` (windowed) and `stats`
 type that carries the dist control plane.
 
 This is the next phase-9.5 trigger-and-collect adapter after
-`rizer-instrument-live` and follows the same template:
+`rizer-instrument-blocking` and follows the same template:
 `Adapter` trait abstraction, `connect()` / `peer()` /
 `close()` surface, `Decode` error wrapping the upstream
 `MsaccError`, and no separate oracle file (ADR 0016 carve-
@@ -78,7 +78,7 @@ References:
     `msacc:stats/0`): the underlying BIF. Not wrapped
     directly because its raw form lacks the `'$type'`
     discriminator that `rizer-msacc`'s parser keys on.
-- `rizer-instrument-live` is the prior trigger-and-collect
+- `rizer-instrument-blocking` is the prior trigger-and-collect
   adapter; we adopt its shape unchanged and document
   msacc-specific choices in *Notes on design choices*.
 

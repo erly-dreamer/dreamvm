@@ -15,14 +15,16 @@ use std::rc::Rc;
 
 use rizer_erldist::DistMessage;
 use rizer_etf::Term;
-use rizer_instrument_live::{
-    AllocationsOptions, CarriersOptions, InstrumentLive, InstrumentLiveError,
+use rizer_instrument_blocking::{
+    AllocationsOptions, CarriersOptions, InstrumentClient, InstrumentClientError,
 };
 use rizer_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
 
-fn build_live(replies: Vec<Term>) -> (InstrumentLive<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
+fn build_live(
+    replies: Vec<Term>,
+) -> (InstrumentClient<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
     let (adapter, sent) = MockAdapter::new(replies);
-    let live = InstrumentLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let live = InstrumentClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     (live, sent)
 }
 
@@ -73,7 +75,7 @@ fn allocations_not_enabled_surfaces_typed_variant() {
     assert!(
         matches!(
             err,
-            InstrumentLiveError::NotEnabled {
+            InstrumentClientError::NotEnabled {
                 call: "instrument:allocations"
             }
         ),
@@ -90,7 +92,7 @@ fn allocations_bare_atom_reply_is_unexpected() {
     assert!(
         matches!(
             err,
-            InstrumentLiveError::UnexpectedReply {
+            InstrumentClientError::UnexpectedReply {
                 call: "instrument:allocations",
                 ..
             }
@@ -110,7 +112,7 @@ fn allocations_bad_inner_term_yields_decode_error() {
     assert!(
         matches!(
             err,
-            InstrumentLiveError::Decode {
+            InstrumentClientError::Decode {
                 call: "instrument:allocations",
                 ..
             }
@@ -137,7 +139,7 @@ fn carriers_not_enabled_surfaces_typed_variant() {
     assert!(
         matches!(
             err,
-            InstrumentLiveError::NotEnabled {
+            InstrumentClientError::NotEnabled {
                 call: "instrument:carriers"
             }
         ),
@@ -152,7 +154,7 @@ fn carriers_bare_atom_reply_is_unexpected() {
     assert!(
         matches!(
             err,
-            InstrumentLiveError::UnexpectedReply {
+            InstrumentClientError::UnexpectedReply {
                 call: "instrument:carriers",
                 ..
             }
@@ -169,7 +171,7 @@ fn carriers_bad_inner_term_yields_decode_error() {
     assert!(
         matches!(
             err,
-            InstrumentLiveError::Decode {
+            InstrumentClientError::Decode {
                 call: "instrument:carriers",
                 ..
             }
@@ -191,7 +193,7 @@ fn allocations_badrpc_nodedown_surfaces_badrpc_variant() {
         .allocations(&AllocationsOptions::default())
         .unwrap_err();
     match err {
-        InstrumentLiveError::BadRpc { call, reason } => {
+        InstrumentClientError::BadRpc { call, reason } => {
             assert_eq!(call, "instrument:allocations");
             // reason should be the `nodedown` atom.
             assert!(
@@ -214,7 +216,7 @@ fn allocations_badrpc_exit_tuple_surfaces_badrpc_variant() {
         .allocations(&AllocationsOptions::default())
         .unwrap_err();
     match err {
-        InstrumentLiveError::BadRpc { call, reason } => {
+        InstrumentClientError::BadRpc { call, reason } => {
             assert_eq!(call, "instrument:allocations");
             assert!(
                 matches!(*reason, Term::Tuple(_)),
@@ -231,7 +233,7 @@ fn carriers_badrpc_nodedown_surfaces_badrpc_variant() {
     let (mut live, _sent) = build_live(vec![term]);
     let err = live.carriers(&CarriersOptions::default()).unwrap_err();
     match err {
-        InstrumentLiveError::BadRpc { call, .. } => {
+        InstrumentClientError::BadRpc { call, .. } => {
             assert_eq!(call, "instrument:carriers");
         }
         other => panic!("expected BadRpc, got {other:?}"),
@@ -250,13 +252,13 @@ fn decode_error_does_not_prevent_subsequent_call() {
 
     let first = live.allocations(&AllocationsOptions::default());
     assert!(
-        matches!(first, Err(InstrumentLiveError::Decode { .. })),
+        matches!(first, Err(InstrumentClientError::Decode { .. })),
         "first call should fail with Decode"
     );
 
     let second = live.allocations(&AllocationsOptions::default());
     assert!(
         second.is_ok(),
-        "second call on same InstrumentLive should succeed; got {second:?}"
+        "second call on same InstrumentClient should succeed; got {second:?}"
     );
 }

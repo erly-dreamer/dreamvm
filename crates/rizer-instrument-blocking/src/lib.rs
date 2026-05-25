@@ -1,13 +1,13 @@
 //! Typed live wrapper over `instrument:allocations/0,1` and
 //! `instrument:carriers/0,1`.
 //!
-//! A tool builder calls [`InstrumentLive::allocations`] or
-//! [`InstrumentLive::carriers`] and gets back an [`Allocations`] or
+//! A tool builder calls [`InstrumentClient::allocations`] or
+//! [`InstrumentClient::carriers`] and gets back an [`Allocations`] or
 //! [`Carriers`] value -- the same typed shapes `rizer-instrument`
 //! produces from a saved ETF file -- without hand-assembling RPC
 //! envelopes or feeding raw bytes through the static parser.
 //!
-//! See `docs/crates/rizer-instrument-live.md` for full scope,
+//! See `docs/crates/rizer-instrument-blocking.md` for full scope,
 //! behavioural guarantees, performance budget, test strategy, and
 //! design notes.
 //!
@@ -17,9 +17,9 @@
 //! ## Quick start
 //!
 //! ```no_run
-//! use rizer_instrument_live::{
+//! use rizer_instrument_blocking::{
 //!     AllocationsOptions, CarriersOptions, ConnectOptions,
-//!     DFlags, HandshakeIdentity, HandshakeRole, InstrumentLive,
+//!     DFlags, HandshakeIdentity, HandshakeRole, InstrumentClient,
 //! };
 //! use rizer_symbols::NodeName;
 //!
@@ -30,7 +30,7 @@
 //!     DFlags::default(),
 //! );
 //! let peer = NodeName::parse("target@127.0.0.1").unwrap();
-//! let mut live = InstrumentLive::connect(
+//! let mut live = InstrumentClient::connect(
 //!     &local, &peer, "cookie", &ConnectOptions::default()
 //! ).unwrap();
 //!
@@ -50,8 +50,8 @@ mod client;
 mod error;
 mod options;
 
-pub use client::InstrumentLive;
-pub use error::InstrumentLiveError;
+pub use client::InstrumentClient;
+pub use error::InstrumentClientError;
 pub use options::{AllocationFlags, AllocationsOptions, CarriersOptions};
 pub use rizer_erldist_blocking::Adapter;
 

@@ -2,9 +2,9 @@
 //!
 //! Per the scope doc DoD:
 //! - `allocations` -> `carriers` -> `allocations` sequence on one
-//!   `InstrumentLive` records three RPC envelopes in order
+//!   `InstrumentClient` records three RPC envelopes in order
 //!   (Behavioural guarantee 2: reentrant in sequence).
-//! - Dropping `InstrumentLive` does not send any extra envelopes
+//! - Dropping `InstrumentClient` does not send any extra envelopes
 //!   (no cleanup RPC -- both BIFs are read-only).
 //! - After a `Decode` error, the next call still sends an envelope
 //!   (connection remains usable per Behavioural guarantee 5).
@@ -14,16 +14,16 @@ use std::rc::Rc;
 
 use rizer_erldist::DistMessage;
 use rizer_etf::Term;
-use rizer_instrument_live::{
-    AllocationsOptions, CarriersOptions, InstrumentLive, InstrumentLiveError,
+use rizer_instrument_blocking::{
+    AllocationsOptions, CarriersOptions, InstrumentClient, InstrumentClientError,
 };
 use rizer_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
 
 fn build_live_with_replies(
     replies: Vec<Term>,
-) -> (InstrumentLive<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
+) -> (InstrumentClient<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
     let (adapter, sent) = MockAdapter::new(replies);
-    let live = InstrumentLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let live = InstrumentClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     (live, sent)
 }
 
@@ -78,7 +78,7 @@ fn extract_call_target(msg: &DistMessage) -> (String, String) {
 // ---------------------------------------------------------------------------
 
 /// Behavioural guarantee 2: multiple sequential calls on the same
-/// `InstrumentLive` are supported. Three calls record three envelopes
+/// `InstrumentClient` are supported. Three calls record three envelopes
 /// in order.
 #[test]
 fn sequential_calls_send_three_envelopes_in_order() {
@@ -140,7 +140,7 @@ fn decode_error_connection_remains_usable() {
 
     let first = live.allocations(&AllocationsOptions::default());
     assert!(
-        matches!(first, Err(InstrumentLiveError::Decode { .. })),
+        matches!(first, Err(InstrumentClientError::Decode { .. })),
         "first call should fail with Decode, got {first:?}"
     );
 
@@ -155,7 +155,7 @@ fn decode_error_connection_remains_usable() {
     );
 }
 
-/// `Status::Unknown` -> `InstrumentLiveError::NodeDown` routing path.
+/// `Status::Unknown` -> `InstrumentClientError::NodeDown` routing path.
 /// `MockAdapter::dropping_after_send` records the outgoing call
 /// envelope, then on the next `poll` emits `DistEvent::Closed`.
 /// `Rpc::on_event` handles `Closed` by calling `on_disconnect()`
@@ -165,10 +165,10 @@ fn decode_error_connection_remains_usable() {
 #[test]
 fn channel_close_after_send_surfaces_as_nodedown() {
     let (adapter, _sent) = MockAdapter::dropping_after_send();
-    let mut live = InstrumentLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let mut live = InstrumentClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     let result = live.allocations(&AllocationsOptions::default());
     assert!(
-        matches!(result, Err(InstrumentLiveError::NodeDown { .. })),
+        matches!(result, Err(InstrumentClientError::NodeDown { .. })),
         "expected NodeDown after channel closure, got {result:?}"
     );
 }
