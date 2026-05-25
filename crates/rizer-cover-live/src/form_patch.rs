@@ -41,7 +41,7 @@ use rizer_erl_rewrite::{
     BranchKind, BumpArgsTemplate, BumpCall, Instrument, InstrumentContext, InstrumentSite, Pass,
 };
 use rizer_etf::{Term, TermDescription};
-use rizer_rpc::{PendingId, Rpc};
+use rizer_rpc::{PendingId, Rpc, is_badrpc};
 use rizer_symbols::Atom;
 
 use crate::error::CoverLiveError;
@@ -591,7 +591,12 @@ pub(crate) fn rpc_get_object_code<A: rizer_erldist::Adapter>(
         .send(msg)
         .map_err(|e| CoverLiveError::Adapter(e.to_string()))?;
     let reply = drive_pending(adapter, rpc, pending_id, timeout, "code:get_object_code/1")?;
-
+    if let Some(reason) = is_badrpc(&reply) {
+        return Err(CoverLiveError::UnexpectedReply {
+            context: "code:get_object_code/1",
+            term: rizer_etf::describe_term(reason),
+        });
+    }
     // Expected: {Module, Binary, Filename} (3-tuple), or the atom `error`.
     match &reply {
         Term::Tuple(elems) if elems.len() == 3 => match &elems[1] {
@@ -642,7 +647,12 @@ pub(crate) fn rpc_cover_instrument<A: rizer_erldist::Adapter>(
         timeout,
         "rizer_companion:cover_instrument/3",
     )?;
-
+    if let Some(reason) = is_badrpc(&reply) {
+        return Err(CoverLiveError::UnexpectedReply {
+            context: "rizer_companion:cover_instrument/3",
+            term: rizer_etf::describe_term(reason),
+        });
+    }
     match &reply {
         Term::Tuple(elems) if elems.len() == 2 => match (&elems[0], &elems[1]) {
             (Term::Atom(ok), Term::Atom(mod_atom)) if ok.as_str() == "ok" && mod_atom == module => {
@@ -695,7 +705,12 @@ pub(crate) fn rpc_cover_read<A: rizer_erldist::Adapter>(
         timeout,
         "rizer_companion:cover_read/2",
     )?;
-
+    if let Some(reason) = is_badrpc(&reply) {
+        return Err(CoverLiveError::UnexpectedReply {
+            context: "rizer_companion:cover_read/2",
+            term: rizer_etf::describe_term(reason),
+        });
+    }
     match &reply {
         Term::Tuple(elems) if elems.len() == 2 => match (&elems[0], &elems[1]) {
             (Term::Atom(ok), list) if ok.as_str() == "ok" => {
@@ -801,7 +816,12 @@ pub(crate) fn rpc_cover_uncover<A: rizer_erldist::Adapter>(
         timeout,
         "rizer_companion:cover_uncover/2",
     )?;
-
+    if let Some(reason) = is_badrpc(&reply) {
+        return Err(CoverLiveError::UnexpectedReply {
+            context: "rizer_companion:cover_uncover/2",
+            term: rizer_etf::describe_term(reason),
+        });
+    }
     match &reply {
         Term::Atom(ok) if ok.as_str() == "ok" => Ok(()),
         _ => Err(CoverLiveError::UnexpectedReply {
@@ -836,7 +856,12 @@ pub(crate) fn rpc_check_not_instrumented<A: rizer_erldist::Adapter>(
         .send(msg)
         .map_err(|e| CoverLiveError::Adapter(e.to_string()))?;
     let reply = drive_pending(adapter, rpc, pending_id, timeout, "persistent_term:get/2")?;
-
+    if let Some(reason) = is_badrpc(&reply) {
+        return Err(CoverLiveError::UnexpectedReply {
+            context: "persistent_term:get/2",
+            term: rizer_etf::describe_term(reason),
+        });
+    }
     match &reply {
         Term::Atom(undef) if undef.as_str() == "undefined" => Ok(()),
         _ => Err(CoverLiveError::AlreadyCovered {
@@ -884,6 +909,29 @@ pub(crate) fn rpc_elixir_debug_info<A: rizer_erldist::Adapter>(
         .send(msg)
         .map_err(|e| CoverLiveError::Adapter(e.to_string()))?;
     let reply = drive_pending(adapter, rpc, pending_id, timeout, "elixir_erl:debug_info/4")?;
+    // Handle {badrpc, Reason} before pattern-matching the success shape.
+    // The {badrpc, {'EXIT', {undef, _}}} case gets a specific error message
+    // (elixir_erl not loaded); all other badrpc shapes surface as
+    // UnexpectedReply so the envelope is not silently discarded.
+    if let Some(reason) = is_badrpc(&reply) {
+        let is_undef = matches!(reason, Term::Tuple(exit_elems)
+            if exit_elems.len() == 2
+                && matches!(&exit_elems[0], Term::Atom(a) if a.as_str() == "EXIT")
+                && matches!(&exit_elems[1], Term::Tuple(inner)
+                    if !inner.is_empty()
+                        && matches!(&inner[0], Term::Atom(a) if a.as_str() == "undef")));
+        return if is_undef {
+            Err(CoverLiveError::InstrumentationFailed {
+                module: module.clone(),
+                reason: "elixir_erl backend not available on peer (not an Elixir node?)".to_owned(),
+            })
+        } else {
+            Err(CoverLiveError::UnexpectedReply {
+                context: "elixir_erl:debug_info/4",
+                term: rizer_etf::describe_term(reason),
+            })
+        };
+    }
 
     if let Term::Tuple(elems) = &reply
         && elems.len() == 2
@@ -898,23 +946,6 @@ pub(crate) fn rpc_elixir_debug_info<A: rizer_erldist::Adapter>(
                         rizer_etf::describe_term(reason)
                     ),
                 });
-            }
-            // {badrpc, {'EXIT', {undef, _}}} -> elixir_erl not loaded on peer
-            (Term::Atom(badrpc), Term::Tuple(exit_elems))
-                if badrpc.as_str() == "badrpc"
-                    && exit_elems.len() == 2
-                    && matches!(&exit_elems[0], Term::Atom(a) if a.as_str() == "EXIT") =>
-            {
-                let is_undef = matches!(&exit_elems[1], Term::Tuple(reason_elems)
-                    if !reason_elems.is_empty()
-                        && matches!(&reason_elems[0], Term::Atom(a) if a.as_str() == "undef"));
-                if is_undef {
-                    return Err(CoverLiveError::InstrumentationFailed {
-                        module: module.clone(),
-                        reason: "elixir_erl backend not available on peer (not an Elixir node?)"
-                            .to_owned(),
-                    });
-                }
             }
             _ => {}
         }

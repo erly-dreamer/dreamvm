@@ -15,7 +15,7 @@ use rizer_cluster_fanout::{FleetError, FleetResult};
 use rizer_dist_pool::{FanOutResult, PeerState, Pool};
 use rizer_erldist::{Adapter, DistMessage};
 use rizer_etf::{Term, TermDescription};
-use rizer_rpc::{LocalCaller, PendingId, Rpc};
+use rizer_rpc::{LocalCaller, PendingId, Rpc, is_badrpc};
 use rizer_symbols::{Atom, NodeName, Pid};
 
 use crate::error::CoverLiveError;
@@ -332,6 +332,11 @@ where
     (successes, failures)
 }
 
+// rizer-no-badrpc-check: the `match` arms here are on config.anchor_policy
+// (an enum) and config.resolved_path (an enum), not on raw RPC reply Terms.
+// Each drive_pending result is immediately passed to a same-crate parse helper
+// (parse_coverage_support, parse_loaded_atoms, parse_set_coverage_mode) which
+// carries its own is_badrpc guard at the top of the decoder.
 fn begin_peer<A: Adapter>(
     rpc: &mut Rpc,
     adapter: &mut A,
@@ -480,6 +485,12 @@ fn update_anchor_actions_peer<A: Adapter>(
         timeout,
         "rizer_companion:update_anchor/2",
     )?;
+    if let Some(reason) = is_badrpc(&reply) {
+        return Err(CoverLiveError::UnexpectedReply {
+            context: "rizer_companion:update_anchor/2",
+            term: rizer_etf::describe_term(reason),
+        });
+    }
     match &reply {
         Term::Atom(a) if a.as_str() == "ok" => Ok(()),
         _ => Err(CoverLiveError::UnexpectedReply {
@@ -517,6 +528,9 @@ fn peer_reset<A: Adapter>(
     }
 }
 
+// rizer-no-badrpc-check: the `match` here is on the Result returned by
+// parse_get_coverage (same-crate native.rs), not on a raw RPC reply Term.
+// parse_get_coverage discriminates the {badrpc, _} envelope internally.
 fn native_snapshot<A: Adapter>(
     rpc: &mut Rpc,
     adapter: &mut A,
@@ -583,6 +597,12 @@ fn cleanup_anchor<A: Adapter>(
         timeout,
         "rizer_companion:cleanup_anchor/2",
     )?;
+    if let Some(reason) = is_badrpc(&reply) {
+        return Err(CoverLiveError::UnexpectedReply {
+            context: "rizer_companion:cleanup_anchor/2",
+            term: rizer_etf::describe_term(reason),
+        });
+    }
     match &reply {
         Term::Atom(a) if a.as_str() == "ok" => Ok(()),
         _ => Err(CoverLiveError::UnexpectedReply {
@@ -609,6 +629,12 @@ fn apply_module_filter(filter: &ModuleFilter, loaded: &[Atom]) -> Vec<Atom> {
 }
 
 fn parse_loaded_atoms(reply: Term) -> Result<Vec<Atom>, CoverLiveError> {
+    if let Some(reason) = is_badrpc(&reply) {
+        return Err(CoverLiveError::UnexpectedReply {
+            context: "erlang:loaded/0",
+            term: rizer_etf::describe_term(reason),
+        });
+    }
     let items = match &reply {
         Term::Nil => Vec::new(),
         Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => elements.clone(),

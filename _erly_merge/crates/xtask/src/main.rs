@@ -2477,10 +2477,10 @@ fn cmd_check_deferrals() -> Result<(), String> {
 //   such function body must reach `is_badrpc(` / `check_badrpc(` directly
 //   or via a same-file helper (transitive).
 //
-// Pass 2 (client.rs / session.rs inline RPC matchers):
+// Pass 2 (all src/*.rs inline RPC matchers):
 //   -live crates have no `src/decoding.rs`; their reply handling lives in
-//   `src/client.rs` or `src/session.rs`, often inline.  For every function
-//   (pub or private) in those files that:
+//   various src files (client.rs, session.rs, cluster.rs, form_patch.rs, ...).
+//   For every function (pub or private) in those files that:
 //     a) issues an RPC (`run_rpc(` / `drive_pending(`), AND
 //     b) does its own term matching in the same body (`match ` keyword),
 //   the function must reach `is_badrpc(` / `check_badrpc(` (direct or via
@@ -2501,6 +2501,113 @@ fn cmd_check_deferrals() -> Result<(), String> {
 //   braces.  False negatives (the check finds a call across a sloppy brace
 //   count) are acceptable; the dominant failure mode -- a decoder added with
 //   NO badrpc call at all -- is caught by the simplest scan.
+
+/// Collect all `*.rs` files under `src_dir` recursively.
+///
+/// Returns paths in an unspecified order; callers sort before processing so
+/// output is deterministic. Non-existent directories return an empty vec.
+fn collect_src_rs_files(src_dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(src_dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            out.extend(collect_src_rs_files(&path));
+        } else if path.extension().map(|e| e == "rs").unwrap_or(false) {
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// Blank out `#[cfg(test)] mod ... { ... }` blocks in a source file so the
+/// badrpc gate ignores functions inside them.
+///
+/// Test helper functions may call `run_rpc` / `drive_pending` against mock
+/// adapters without an `is_badrpc` guard, and that is legitimate.  The block
+/// content is replaced with spaces (newlines preserved so line structure
+/// remains intact for any position-based secondary analysis).
+///
+/// Detects the block by searching for `#[cfg(test)]` immediately followed
+/// (possibly after whitespace) by `mod `. Handles nested braces.
+fn strip_cfg_test_mods(src: &str) -> String {
+    // Collect the byte ranges to blank: Vec<(start, end)> in original coords.
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut blank_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    while i < len {
+        let Some(rel) = src[i..].find("#[cfg(test)]") else {
+            break;
+        };
+        let tag_start = i + rel;
+        let tag_end = tag_start + "#[cfg(test)]".len();
+        // Require `mod ` after optional whitespace.
+        let trimmed = src[tag_end..].trim_start();
+        if !trimmed.starts_with("mod ") {
+            i = tag_end;
+            continue;
+        }
+        // Find the opening `{` for this mod block (scan from tag_end).
+        let Some(brace_rel) = src[tag_end..].find('{') else {
+            break;
+        };
+        let brace_open = tag_end + brace_rel;
+        // Balanced-brace scan over the original bytes.
+        let mut depth = 0i32;
+        let mut j = brace_open;
+        let mut brace_close: Option<usize> = None;
+        let mut in_line_comment = false;
+        while j < len {
+            let b = bytes[j];
+            if in_line_comment {
+                if b == b'\n' {
+                    in_line_comment = false;
+                }
+                j += 1;
+                continue;
+            }
+            if b == b'/' && j + 1 < len && bytes[j + 1] == b'/' {
+                in_line_comment = true;
+                j += 2;
+                continue;
+            }
+            if b == b'{' {
+                depth += 1;
+            } else if b == b'}' {
+                depth -= 1;
+                if depth == 0 {
+                    brace_close = Some(j + 1);
+                    break;
+                }
+            }
+            j += 1;
+        }
+        if let Some(close_pos) = brace_close {
+            blank_ranges.push((tag_start, close_pos));
+            i = close_pos;
+        } else {
+            i = tag_end;
+        }
+    }
+    if blank_ranges.is_empty() {
+        return src.to_string();
+    }
+    // Build output: copy src, blanking the collected ranges.
+    let mut out = String::with_capacity(src.len());
+    let mut pos = 0usize;
+    for (start, end) in blank_ranges {
+        out.push_str(&src[pos..start]);
+        for c in src[start..end].chars() {
+            out.push(if c == '\n' { '\n' } else { ' ' });
+        }
+        pos = end;
+    }
+    out.push_str(&src[pos..]);
+    out
+}
 
 fn cmd_check_badrpc_discipline() -> Result<(), String> {
     let metadata = MetadataCommand::new()
@@ -2563,14 +2670,21 @@ fn cmd_check_badrpc_discipline() -> Result<(), String> {
             }
         }
 
-        // ----- Pass 2: client.rs / session.rs inline RPC matchers -----
-        for file_stem in &["client", "session"] {
-            let rpc_path = crate_dir.join(format!("src/{file_stem}.rs"));
-            if !rpc_path.exists() {
-                continue;
-            }
+        // ----- Pass 2: all src/*.rs inline RPC matchers -----
+        // Walk the src/ directory recursively. Scanning only client.rs and
+        // session.rs was the original heuristic; cluster.rs and other files
+        // outside the canonical names can carry the same pattern.
+        let src_dir = crate_dir.join("src");
+        let mut src_files = collect_src_rs_files(&src_dir);
+        src_files.sort();
+        for rpc_path in src_files {
+            let file_stem = rpc_path.file_stem().and_then(|s| s.to_str()).unwrap_or("?");
             let rpc_src = std::fs::read_to_string(&rpc_path)
                 .map_err(|e| format!("cannot read {}: {e}", rpc_path.display()))?;
+            // Strip #[cfg(test)] mod blocks before analysis: test code may
+            // legitimately use run_rpc / drive_pending without is_badrpc (mock
+            // setups, compile-only fixture helpers, etc.).
+            let rpc_src = strip_cfg_test_mods(&rpc_src);
             checked_rpc_files += 1;
             let all_bodies = all_fn_bodies(&rpc_src);
             for (fn_name, body) in rpc_issuer_bodies(&rpc_src) {
@@ -2596,7 +2710,7 @@ fn cmd_check_badrpc_discipline() -> Result<(), String> {
     if violations.is_empty() {
         eprintln!(
             "check-badrpc-discipline: ok ({checked_decoding_files} decoding.rs files, \
-             {checked_decoders} public decoders; {checked_rpc_files} client/session files, \
+             {checked_decoders} public decoders; {checked_rpc_files} src/*.rs files, \
              {checked_rpc_fns} RPC-issuing functions verified)"
         );
         Ok(())
@@ -2995,6 +3109,7 @@ mod badrpc_discipline_tests {
     use super::{
         all_fn_bodies, body_invokes_badrpc_transitively, cargo_toml_declares_rizer_rpc,
         is_decoder_name, preceding_line_exempts, public_decoder_bodies, rpc_issuer_bodies,
+        strip_cfg_test_mods,
     };
 
     #[test]
@@ -3427,6 +3542,68 @@ pub fn which_applications(&mut self) -> Result<Vec<App>, E> {
         let (_, body) = &bodies[0];
         // Body has run_rpc but no `match ` -- delegation-only, Pass 2 skips.
         assert!(!body.contains("match "));
+    }
+
+    // ----- Pass 2 broadening: strip_cfg_test_mods + subdir file coverage -----
+
+    #[test]
+    fn strip_cfg_test_mods_removes_test_block() {
+        // A `#[cfg(test)] mod tests { ... }` containing a drive_pending call
+        // should be blanked so the gate ignores it.
+        let src = concat!(
+            "fn real_fn(rpc: &mut Rpc) -> Result<(), E> {\n",
+            "    let reply = drive_pending(rpc, id, t, \"x\")?;\n",
+            "    match reply { _ => Ok(()) }\n",
+            "}\n",
+            "#[cfg(test)]\n",
+            "mod tests {\n",
+            "    fn test_helper(rpc: &mut Rpc) {\n",
+            "        let _ = drive_pending(rpc, id, t, \"x\");\n",
+            "        match () { _ => {} }\n",
+            "    }\n",
+            "}\n",
+        );
+        let stripped = strip_cfg_test_mods(src);
+        // real_fn must survive the strip.
+        assert!(stripped.contains("fn real_fn"));
+        // The test block content must be blanked (drive_pending call inside
+        // mod tests should not appear in the stripped output).
+        assert!(
+            !stripped.contains("test_helper"),
+            "test_helper should be blanked out:\n{stripped}"
+        );
+        // Newlines preserved: line count must match.
+        assert_eq!(
+            src.lines().count(),
+            stripped.lines().count(),
+            "line count must be preserved"
+        );
+    }
+
+    #[test]
+    fn strip_cfg_test_mods_ignores_non_mod_cfg_test() {
+        // `#[cfg(test)]` on a struct / fn (not a mod) must be left intact.
+        let src = concat!(
+            "#[cfg(test)]\n",
+            "fn cfg_test_fn() {\n",
+            "    let _ = drive_pending();\n",
+            "    match () { _ => {} }\n",
+            "}\n",
+        );
+        let stripped = strip_cfg_test_mods(src);
+        // The function is NOT inside a `mod tests` block; it should survive.
+        assert!(
+            stripped.contains("cfg_test_fn"),
+            "non-mod #[cfg(test)] item must not be stripped"
+        );
+    }
+
+    #[test]
+    fn strip_cfg_test_mods_leaves_clean_file_unchanged() {
+        // A file with no `#[cfg(test)] mod` block is returned as-is.
+        let src = "fn foo() -> u32 { 42 }\n";
+        let stripped = strip_cfg_test_mods(src);
+        assert_eq!(stripped, src);
     }
 }
 

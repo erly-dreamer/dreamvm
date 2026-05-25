@@ -109,6 +109,11 @@ impl<'a, A: Adapter> Anchor<'a, A> {
     /// If step 4's reply fails mid-flight (adapter closed, timeout),
     /// returns [`AnchorError::OrphanedInstall`] -- the peer-side process
     /// is alive and will run cleanup on disconnect.
+    // rizer-no-badrpc-check: the `match initial_probe` arm here matches on
+    // ProbeOutcome (a local enum), not on a raw RPC reply Term.  Every
+    // drive_pending result is immediately passed to a same-file decode helper
+    // (decode_otp_release, decode_load_binary) or to probe_companion_version,
+    // each of which carries its own badrpc guard via rizer-anchor::decoding.
     pub fn install(
         rpc: &'a mut Rpc,
         adapter: &'a mut A,
@@ -476,6 +481,11 @@ enum ProbeOutcome {
 /// `rpc:call/4` wraps in `{badrpc, {'EXIT', {undef, _}}}` per
 /// `rpc.erl::rpcify_exception/1`). Any other `BadRpc` shape
 /// (nodedown, system_limit, ...) propagates unchanged.
+// rizer-no-badrpc-check: the `match` here is on the Result of decode_version
+// (rizer-anchor::decoding), which carries check_badrpc at its top and
+// surfaces AnchorError::BadRpc on any {badrpc, _} shape.  The match arm for
+// AnchorError::BadRpc then calls is_badrpc_undef to split the undef case from
+// all others; non-undef BadRpc propagates as Err(AnchorError::BadRpc{..}).
 fn probe_companion_version<A: Adapter>(
     adapter: &mut A,
     rpc: &mut Rpc,
