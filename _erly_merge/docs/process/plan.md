@@ -34,8 +34,66 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Now: Concurrency buildout Wave 4 -- async capability clients
-(~17 `-tokio` crates).** Waves 0-3 are substantively landed:
+**Now: Concurrency buildout substantively complete (Waves 0-9 landed; Wave 10 deferred-with-trigger).**
+
+All ten waves of the concurrency buildout have been worked through.
+Waves 0-9 landed across ~70 commits; Wave 10 is "opportunistic"
+deferred-with-trigger items per the buildout plan and roadmap (each
+revisits when its trigger fires; nothing scheduled here).
+
+### Landed
+- **Wave 0 (docs PR)**: ADRs 0028-0032, design docs 06-08 + glossary,
+  capability-family-shape.md, buildout plan, stewardship / CLAUDE /
+  by-design / roadmap edits, MSRV 1.75.
+- **Wave 1 (rename sweep)**: 21 `-live` -> `-blocking` + dist-pool /
+  node -> `-blocking` + rpc-live absorbed into rpc-blocking.
+- **Wave 1.5 (shared pool types)**: `rizer-dist-pool-types`.
+- **Wave 2 (async adapter tier)**: `Adapter::waker` + `AsyncAdapter`
+  trait surface; `rizer-epmd-tokio`, `rizer-erldist-tokio`,
+  `rizer-erldist-tls-tokio`, `rizer-rpc-tokio`, `MockAsyncAdapter`.
+- **Wave 3 (async pool tier, partial)**: `rizer-dist-pool-tokio`.
+- **Wave 4 (async capability clients)**: 15 of 17 -tokio clients.
+- **Wave 5 (host tier 1 blocking)**: Node API extensions,
+  `rizer-genserver-blocking`, `rizer-supervisor-host-blocking`.
+- **Wave 6 (rizer-node-tokio rewrite, Mode A only)**: async node
+  substrate with initiator-only client support.
+- **Wave 7 (host tier 1 tokio)**: `rizer-genserver-tokio`,
+  `rizer-supervisor-host-tokio`.
+- **Wave 8 (host tier 2)**: pg-host, erpc-host, code-host (blocking + tokio).
+- **Wave 9 (host tier 3)**: global-host, io-host, net-kernel-host
+  (blocking + tokio).
+
+### Carried-forward follow-ups (gated, with engineering reasons)
+- **Wave 3**: `rizer-dist-pool-blocking` thread-per-peer re-architecture
+  (ADR 0030); `rizer-dist-pool-tokio-local` (Pattern G per-core).
+  Invasive consumer migration; follow-up wave.
+- **Wave 4**: `rizer-eprof-tokio` (Mutex-guard borrow-checker fix);
+  `rizer-cover-tokio` (lifecycle paths need async-anchor +
+  async-cluster-fanout that don't exist yet).
+- **Wave 2 / Wave 6**: async acceptor-path handshake bug in
+  `rizer-erldist-tokio` (`#[ignore]`'d test). Initiator path works;
+  Mode B/C on `rizer-node-tokio` is gated on this fix.
+- **Wave 8 / Wave 9 scope-reductions** documented per-crate:
+  global-host's cluster-wide lock-set protocol; io-host's extended
+  group-leader behaviour; erpc-host's alias-reply / abandon /
+  noconnection; code-host's load_module mutation; pg-host's
+  cluster-wide CRDT broadcast.
+
+### Wave 10 (opportunistic, deferred-with-trigger)
+Per `docs/process/concurrency-buildout-plan.md` Phase 10:
+- Pool multiplexing layout tuning.
+- `tokio-console` integration polish.
+- Single-threaded async pool variant refinements.
+Each revisits when its workload trigger fires.
+
+### Status
+
+The toolbox now ships a complete capability triplet (codec +
+`-blocking` + `-tokio`) for 15 capabilities, a tokio async adapter +
+pool + RPC driver tier, an async node substrate (Mode A), and host
+crates for the five locally-participating BEAM protocols (genserver,
+supervisor, pg, erpc, code, global, io, net-kernel) in both runtimes.
+The follow-ups are gated work, not in-scope drift.
 
 - **Wave 0 (docs PR):** ADRs 0028-0032, design docs 06-08 +
   glossary, capability-family-shape.md, buildout plan,
