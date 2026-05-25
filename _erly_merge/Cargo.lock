@@ -2109,6 +2109,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-cprof-tokio"
+version = "0.0.0"
+dependencies = [
+ "rizer-cprof",
+ "rizer-cprof-blocking",
+ "rizer-erldist",
+ "rizer-erldist-tokio",
+ "rizer-etf",
+ "rizer-otp-harness",
+ "rizer-rpc",
+ "rizer-rpc-tokio",
+ "rizer-symbols",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "rizer-crashdump"
 version = "0.0.0"
 dependencies = [

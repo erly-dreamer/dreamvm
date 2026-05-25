@@ -1950,6 +1950,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-msacc-blocking", 5),
         ("rizer-msacc-tokio", 5),
         ("rizer-cprof-blocking", 5),
+        ("rizer-cprof-tokio", 5),
         ("rizer-eprof-blocking", 5),
         ("rizer-fprof-blocking", 5),
         // ADR 0017: phase-9.5 BIF-query wrappers ship as sans-io codec
