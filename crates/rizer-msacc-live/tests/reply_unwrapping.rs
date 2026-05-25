@@ -255,6 +255,93 @@ fn sample_valid_flow_returns_msacc_data() {
 }
 
 // ---------------------------------------------------------------------------
+// BadRpc detection -- every reply handler must surface MsaccLiveError::BadRpc
+// before attempting shape-level decoding.
+//
+// OTP's rpc:call/4 wraps remote crashes and nodedown in {badrpc, Reason}
+// (rpc.erl::execute_call/3 lines 306-323 and rpcify_exception/1 lines
+// 550-563). Without first-check detection, a {badrpc, nodedown} tuple would
+// decode as UnexpectedReply -- discarding the typed reason.
+// ---------------------------------------------------------------------------
+
+fn badrpc(reason: Term) -> Term {
+    Term::Tuple(vec![atom_term("badrpc"), reason])
+}
+
+fn exit_tuple(reason: Term) -> Term {
+    Term::Tuple(vec![atom_term("EXIT"), reason])
+}
+
+#[test]
+fn available_badrpc_nodedown_surfaces_bad_rpc() {
+    let reply = badrpc(atom_term("nodedown"));
+    let (mut live, _sent) = build_live(vec![reply]);
+    let err = live.available().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            MsaccLiveError::BadRpc {
+                call: "msacc:available",
+                ..
+            }
+        ),
+        "expected BadRpc for available/nodedown, got {err:?}"
+    );
+}
+
+#[test]
+fn available_badrpc_exit_system_limit_preserves_reason() {
+    let reason = exit_tuple(atom_term("system_limit"));
+    let reply = badrpc(reason.clone());
+    let (mut live, _sent) = build_live(vec![reply]);
+    let err = live.available().unwrap_err();
+    let MsaccLiveError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc, got {err:?}");
+    };
+    assert_eq!(*got, reason);
+}
+
+#[test]
+fn sample_start_badrpc_timeout_surfaces_bad_rpc() {
+    let reply = badrpc(atom_term("timeout"));
+    let (mut live, _sent) = build_live(vec![reply]);
+    let err = live.sample(Duration::from_millis(1)).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            MsaccLiveError::BadRpc {
+                call: "msacc:start",
+                ..
+            }
+        ),
+        "expected BadRpc for sample/start/timeout, got {err:?}"
+    );
+}
+
+#[test]
+fn stats_badrpc_exit_badarg_surfaces_bad_rpc() {
+    // msacc:stats/0 crashes with {badarg, [...]} when microstate accounting
+    // was disabled at boot (msacc.erl:314-318); rpc:call/4 wraps the EXIT
+    // as {badrpc, {'EXIT', {badarg, [...]}}}.
+    let stack = Term::Nil; // abbreviated stack trace
+    let badarg = Term::Tuple(vec![atom_term("badarg"), stack]);
+    let reason = exit_tuple(badarg);
+    let reply = badrpc(reason.clone());
+    let (mut live, _sent) = build_live(vec![reply]);
+    let err = live.stats().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            MsaccLiveError::BadRpc {
+                call: "msacc:stats",
+                ..
+            }
+        ),
+        "expected BadRpc for stats/badrpc/badarg, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Decode error does not invalidate the connection (BG 5)
 // ---------------------------------------------------------------------------
 

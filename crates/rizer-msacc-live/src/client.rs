@@ -7,7 +7,7 @@ use rizer_erldist::PeerInfo;
 use rizer_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use rizer_etf::Term;
 use rizer_msacc::{MsaccData, parse_term};
-use rizer_rpc::Rpc;
+use rizer_rpc::{Rpc, is_badrpc};
 use rizer_rpc_live::{DEFAULT_RPC_TIMEOUT, LiveClient};
 use rizer_symbols::NodeName;
 
@@ -87,12 +87,19 @@ impl<A: Adapter> MsaccLive<A> {
     /// a stats call against a node where microstate accounting was disabled
     /// at boot.
     pub fn available(&mut self) -> Result<bool, MsaccLiveError> {
+        let call = "msacc:available";
         let reply = self.0.run_rpc(encode_available_call())?;
+        if let Some(reason) = is_badrpc(&reply) {
+            return Err(MsaccLiveError::BadRpc {
+                call,
+                reason: Box::new(reason.clone()),
+            });
+        }
         match &reply {
             Term::Atom(a) if a.as_str() == "true" => Ok(true),
             Term::Atom(a) if a.as_str() == "false" => Ok(false),
             _ => Err(MsaccLiveError::UnexpectedReply {
-                call: "msacc:available",
+                call,
                 term: Box::new(reply),
             }),
         }
@@ -124,11 +131,18 @@ impl<A: Adapter> MsaccLive<A> {
             sample_start_timeout(duration),
         )?;
 
+        let start_call = "msacc:start";
+        if let Some(reason) = is_badrpc(&start_reply) {
+            return Err(MsaccLiveError::BadRpc {
+                call: start_call,
+                reason: Box::new(reason.clone()),
+            });
+        }
         match &start_reply {
             Term::Atom(a) if a.as_str() == "true" => {}
             _ => {
                 return Err(MsaccLiveError::UnexpectedReply {
-                    call: "msacc:start",
+                    call: start_call,
                     term: Box::new(start_reply),
                 });
             }
@@ -162,20 +176,24 @@ impl<A: Adapter> MsaccLive<A> {
 /// (or `Nil` for an empty result) is `UnexpectedReply`. A list that fails
 /// `rizer_msacc::parse_term` maps to `Decode`.
 fn decode_stats_reply(reply: Term) -> Result<MsaccData, MsaccLiveError> {
+    let call = "msacc:stats";
+    if let Some(reason) = is_badrpc(&reply) {
+        return Err(MsaccLiveError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
     match &reply {
         Term::Nil => {}
         Term::List { tail, .. } if matches!(tail.as_ref(), Term::Nil) => {}
         _ => {
             return Err(MsaccLiveError::UnexpectedReply {
-                call: "msacc:stats",
+                call,
                 term: Box::new(reply),
             });
         }
     }
-    parse_term(reply).map_err(|source| MsaccLiveError::Decode {
-        call: "msacc:stats",
-        source,
-    })
+    parse_term(reply).map_err(|source| MsaccLiveError::Decode { call, source })
 }
 
 // ---------------------------------------------------------------------------
