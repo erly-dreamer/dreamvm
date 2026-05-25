@@ -63,7 +63,9 @@ fn state_name(s: &MsaccState) -> String {
         MsaccState::Emulator => "emulator".to_string(),
         MsaccState::Ets => "ets".to_string(),
         MsaccState::Gc => "gc".to_string(),
-        MsaccState::GcFullsweep => "gc_fullsweep".to_string(),
+        // OTP wire atom is "gc_full" (erl_msacc.h:119); the "gc_fullsweep"
+        // form is a type-spec doc artifact. Matches parse.rs:211-213.
+        MsaccState::GcFullsweep => "gc_full".to_string(),
         MsaccState::Nif => "nif".to_string(),
         MsaccState::Other => "other".to_string(),
         MsaccState::Port => "port".to_string(),
