@@ -96,6 +96,30 @@ fn channel_close_before_reply_maps_to_node_down() {
 }
 
 #[test]
+fn second_call_after_node_down_also_maps_to_node_down() {
+    // Once the first call surfaces NodeDown, every subsequent call on the
+    // same client must surface NodeDown too -- not the underlying adapter's
+    // "send after close" error. A wrapper matching on NodeDown to trigger
+    // reconnect logic relies on the shape being consistent across the call
+    // that first observed the close and every call after it.
+    let (adapter, _sent) = MockAdapter::dropping_after_send();
+    let mut client: LiveClient<MockAdapter, TestError> =
+        LiveClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+
+    let first = client.run_rpc(call("erlang:node"));
+    assert!(
+        matches!(first, Err(TestError::NodeDown("erlang:node"))),
+        "first call should surface NodeDown, got {first:?}"
+    );
+
+    let second = client.run_rpc(call("erlang:nodes"));
+    assert!(
+        matches!(second, Err(TestError::NodeDown("erlang:nodes"))),
+        "second call should also surface NodeDown, got {second:?}"
+    );
+}
+
+#[test]
 fn run_rpc_with_timeout_overrides_the_client_default() {
     // The client default is 5s, but the per-call timeout wins: a ticking
     // (never-replying) adapter trips the short per-call deadline.

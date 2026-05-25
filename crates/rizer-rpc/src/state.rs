@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use rizer_erldist::{
-    AltactTarget, DistEvent, DistMessage, MonitorTarget, SpawnOption, SpawnResult,
+    AltactTarget, DistEvent, DistMessage, MonitorTarget, NodeDownReason, SpawnOption, SpawnResult,
 };
 use rizer_etf::Term;
 use rizer_symbols::{Atom, Pid, Ref};
@@ -370,6 +370,19 @@ pub struct Rpc {
     ///
     /// Mutated via [`Rpc::set_default_gleader`].
     default_gleader: Option<Pid>,
+
+    /// `Some(reason)` once the underlying transport has emitted a
+    /// `DistEvent::Closed`. Set inside [`Rpc::on_event`] and never cleared
+    /// (the `Rpc` is single-use: the consumer drops it and reconnects).
+    ///
+    /// Driver loops check [`Rpc::close_reason`] before sending a fresh
+    /// request so subsequent calls on a once-closed connection surface
+    /// the same `NodeDown` shape as the call that first observed the close.
+    /// Without this, the first post-close call would surface as an
+    /// adapter-error `Closed` while the call that observed the close
+    /// surfaced as `NodeDown`, breaking any consumer matching on
+    /// `NodeDown` to drive reconnection logic.
+    close_reason: Option<NodeDownReason>,
 }
 
 impl Rpc {
@@ -456,6 +469,7 @@ impl Rpc {
             outbound: VecDeque::new(),
             noproc_atom: known_atom("noproc"),
             default_gleader: None,
+            close_reason: None,
         }
     }
 
@@ -978,7 +992,14 @@ impl Rpc {
     /// and the [`PendingId`] is returned. All other shapes are ignored;
     /// returns `None`.
     pub fn on_event(&mut self, event: &DistEvent) -> Option<PendingId> {
-        if let DistEvent::Closed { .. } = event {
+        if let DistEvent::Closed { reason } = event {
+            // Remember the close so subsequent driver-loop calls short-circuit
+            // to `NodeDown` instead of routing through an adapter-error path.
+            // Keep the first reason if we somehow see multiple closes -- the
+            // first one is the genuine cause.
+            if self.close_reason.is_none() {
+                self.close_reason = Some(*reason);
+            }
             let _ = self.on_disconnect();
             return None;
         }
@@ -1148,6 +1169,21 @@ impl Rpc {
                 Status::Unknown
             }
         }
+    }
+
+    /// Return the close reason if the channel has been observed closed.
+    ///
+    /// Driver loops check this before sending a fresh request: once a
+    /// `DistEvent::Closed { reason }` has been observed (either by an
+    /// explicit `on_event` call or because the adapter emitted one during
+    /// a previous round-trip), subsequent calls short-circuit to a
+    /// `NodeDown`-shaped error carrying this reason rather than routing
+    /// through an adapter-error path. That keeps the post-close error
+    /// shape consistent across the call that first observed the close
+    /// and every call after it -- consumers matching on `NodeDown` to
+    /// trigger reconnection logic see every post-close call.
+    pub fn close_reason(&self) -> Option<&NodeDownReason> {
+        self.close_reason.as_ref()
     }
 
     /// Drain all pending entries on connection close.

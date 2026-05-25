@@ -1191,6 +1191,36 @@ fn on_event_closed_on_empty_state_is_a_noop_with_unknown_for_unknown_ids() {
     assert!(pending.is_none());
 }
 
+#[test]
+fn close_reason_is_none_until_closed_event_observed() {
+    let r = rpc();
+    assert!(r.close_reason().is_none());
+}
+
+#[test]
+fn close_reason_is_set_after_closed_event_and_carries_reason() {
+    let mut r = rpc();
+    let _ = r.on_event(&DistEvent::Closed {
+        reason: NodeDownReason::NetTickTimeout,
+    });
+    assert_eq!(r.close_reason(), Some(&NodeDownReason::NetTickTimeout));
+}
+
+#[test]
+fn close_reason_keeps_first_reason_when_multiple_close_events_observed() {
+    // Adapters are documented to emit Closed exactly once, but defending
+    // against a misbehaving adapter is cheap and the first reason is the
+    // genuine cause -- subsequent ones are noise.
+    let mut r = rpc();
+    let _ = r.on_event(&DistEvent::Closed {
+        reason: NodeDownReason::NetTickTimeout,
+    });
+    let _ = r.on_event(&DistEvent::Closed {
+        reason: NodeDownReason::ConnectionClosed,
+    });
+    assert_eq!(r.close_reason(), Some(&NodeDownReason::NetTickTimeout));
+}
+
 // ---------------------------------------------------------------------------
 // Rpc::server_call -- wire shape and reply matching
 // ---------------------------------------------------------------------------

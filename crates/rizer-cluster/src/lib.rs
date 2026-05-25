@@ -168,6 +168,18 @@ impl<'a, A: Adapter> Session<'a, A> {
         parser: ReplyParser<T>,
         deadline: Instant,
     ) -> Result<T, SessionError<A::Error>> {
+        // Short-circuit on a once-closed connection so post-NodeDown calls
+        // surface the same `NodeDown` shape as the call that first observed
+        // the close. Without this, the adapter's `send` returns its own
+        // closed error and the consumer would see `Adapter(_)` for every
+        // call after the first, breaking reconnect logic that matches on
+        // `NodeDown`. See `rizer-rpc::Rpc::close_reason`.
+        if let Some(reason) = self.rpc.close_reason().copied() {
+            self.rpc.cancel(pending_id);
+            return Err(SessionError::NodeDown {
+                reason: Some(reason),
+            });
+        }
         self.adapter.send(msg).map_err(SessionError::Adapter)?;
 
         loop {

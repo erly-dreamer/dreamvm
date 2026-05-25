@@ -142,6 +142,32 @@ fn channel_close_surfaces_as_node_down() {
     );
 }
 
+/// After the channel has closed and the first post-close call surfaced
+/// `NodeDown`, *every* subsequent call must also surface `NodeDown` --
+/// not `Adapter(_)`. Consumers matching `NodeDown` to trigger reconnect
+/// logic would otherwise miss the second error: they would either
+/// crash on an unhandled `Adapter` variant or treat it as a transient
+/// transport blip. The fix lives in `Rpc::close_reason`, which
+/// `drive_with_deadline` checks before forwarding to `adapter.send`.
+#[test]
+fn second_call_after_node_down_also_surfaces_as_node_down() {
+    let mut rpc = test_rpc();
+    let (mut adapter, _sent) = MockAdapter::dropping_after_send();
+    let mut session = Session::new(&mut rpc, &mut adapter);
+
+    let first = session.process_list(Duration::from_secs(1));
+    assert!(
+        matches!(first, Err(SessionError::NodeDown { .. })),
+        "expected first call to surface NodeDown, got {first:?}"
+    );
+
+    let second = session.process_list(Duration::from_secs(1));
+    assert!(
+        matches!(second, Err(SessionError::NodeDown { .. })),
+        "expected second call to also surface NodeDown, got {second:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // loaded_applications wrapper
 // ---------------------------------------------------------------------------

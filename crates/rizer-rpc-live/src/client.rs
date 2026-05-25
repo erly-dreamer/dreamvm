@@ -129,6 +129,14 @@ impl<A: Adapter, E: LiveError> LiveClient<A, E> {
             args,
             label,
         } = env;
+        // Short-circuit on a once-closed connection so post-NodeDown calls
+        // surface the same `NodeDown` shape as the call that first observed
+        // the close. Without this, the adapter's `send` returns its own
+        // closed error and the consumer would see `Adapter(_)` for every
+        // call after the first.
+        if self.rpc.close_reason().is_some() {
+            return Err(E::from_node_down(label));
+        }
         let (pending_id, msg) = self.rpc.call(module, function, args);
         self.adapter
             .send(msg)
