@@ -1093,7 +1093,7 @@ return the allocated `Mailbox` alongside the `Pid`:
 - `Node::start_fprof_blocking(&self) -> (FprofClient, Pid)`
 - `Node::start_global_blocking(&self) -> (GlobalClient, Pid)`
 - `Node::start_instrument_blocking(&self) -> (InstrumentClient, Pid)`
-- `Node::start_msacc_live(&self) -> (MsaccLive, Pid)`
+- `Node::start_msacc_blocking(&self) -> (MsaccClient, Pid)`
 - `Node::start_net_kernel_live(&self) -> (NetKernelLive, Pid)`
 - `Node::start_persistent_term_live(&self) -> (PersistentTermLive, Pid)`
 - `Node::start_pg_live(&self) -> (PgLive, Pid)`
@@ -2519,7 +2519,7 @@ are tempting:
   be ceremony: the codec would have nothing meaningful to do
   (the wire shapes are owned by `rizer-erldist` two layers
   down). Matches the `rizer-anchor`, `rizer-trace-live`,
-  `rizer-msacc-live` lifecycle-crate shape.
+  `rizer-msacc-blocking` lifecycle-crate shape.
 - **`SpawnHandler` pluggable; default refuses with
   `system_limit`.** Foreign code execution is the consumer's
   policy decision, not ours. A node that wants to be a real

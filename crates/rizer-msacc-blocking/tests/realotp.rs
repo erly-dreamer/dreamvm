@@ -1,8 +1,8 @@
-//! Real-OTP integration tests for `rizer-msacc-live`.
+//! Real-OTP integration tests for `rizer-msacc-blocking`.
 //!
 //! Tests self-skip via `OtpFixture::start` returning `None` when
 //! `epmd`/`erl` are absent. Run directly:
-//!   cargo test -p rizer-msacc-live --test realotp
+//!   cargo test -p rizer-msacc-blocking --test realotp
 //!
 //! Requires `epmd` and `erl` on PATH (from the `mise.toml`-pinned OTP
 //! toolchain). If either binary is absent the harness skips the test
@@ -15,24 +15,24 @@
 
 use std::time::Duration;
 
-use rizer_msacc_live::{MsaccKind, MsaccLive, MsaccLiveError};
+use rizer_msacc_blocking::{MsaccClient, MsaccClientError, MsaccKind};
 use rizer_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep};
 
-fn connect_to_fixture(fixture: &OtpFixture) -> MsaccLive {
+fn connect_to_fixture(fixture: &OtpFixture) -> MsaccClient {
     fixture
         .connect_live_with_retry(
             "msaccclient",
             Duration::from_secs(10),
-            |local, peer, cookie, opts| MsaccLive::connect(local, peer, cookie, opts).ok(),
+            |local, peer, cookie, opts| MsaccClient::connect(local, peer, cookie, opts).ok(),
             |live| match live.available() {
                 Ok(_) => SentinelStep::Ready,
-                Err(MsaccLiveError::NodeDown { .. })
-                | Err(MsaccLiveError::RpcTimeout { .. })
-                | Err(MsaccLiveError::UnexpectedReply { .. }) => SentinelStep::Transient,
+                Err(MsaccClientError::NodeDown { .. })
+                | Err(MsaccClientError::RpcTimeout { .. })
+                | Err(MsaccClientError::UnexpectedReply { .. }) => SentinelStep::Transient,
                 Err(e) => SentinelStep::Fatal(format!("available sentinel: {e:?}")),
             },
         )
-        .expect("warmed MsaccLive within 10s")
+        .expect("warmed MsaccClient within 10s")
 }
 
 /// Connect, call `available()` (assert true), `sample(100ms)` (assert

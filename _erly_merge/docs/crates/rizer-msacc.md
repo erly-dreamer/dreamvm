@@ -239,8 +239,8 @@ parser does not range-check them.
 
 - **msacc runtime control.** `msacc:start/0,1`, `msacc:stop/0`,
   `msacc:reset/0`, `erlang:system_flag(microstate_accounting, _)`.
-  Read-only crate; control belongs to `rizer-msacc-live` (phase
-  9.5 candidate).
+  Read-only crate; control belongs to `rizer-msacc-blocking` (phase
+  9.5).
 - **Pretty-printing.** msacc's own `print/1,2,3` produces a
   tabular representation; that is presentation work and lives
   at the consumer.

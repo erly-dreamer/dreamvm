@@ -3,7 +3,7 @@
 //!
 //! Six crates (`rizer-process-info`, `rizer-system-info`,
 //! `rizer-app-runtime`, `rizer-trace-live`, `rizer-instrument-blocking`,
-//! `rizer-msacc-live`) each drove an `Adapter`-generic `Live`
+//! `rizer-msacc-blocking`) each drove an `Adapter`-generic `Live`
 //! connection type and unit-tested it with a `RecordingAdapter` that
 //! captured outgoing envelopes and returned canned reply terms. The
 //! shape was mechanical: extract the alias-reply tag from each

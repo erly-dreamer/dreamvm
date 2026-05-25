@@ -1,13 +1,13 @@
-//! Typed live wrapper over `msacc:available/0`, `msacc:start/1`
+//! Typed blocking wrapper over `msacc:available/0`, `msacc:start/1`
 //! (windowed sample), and `msacc:stats/0`.
 //!
-//! A tool builder calls [`MsaccLive::sample`] to run a controlled
+//! A tool builder calls [`MsaccClient::sample`] to run a controlled
 //! measurement window and get back an [`MsaccData`] value -- the same
 //! shape `rizer-msacc` produces from a saved-to-disk capture -- or
-//! [`MsaccLive::stats`] for an instantaneous read, without hand-assembling
+//! [`MsaccClient::stats`] for an instantaneous read, without hand-assembling
 //! RPC envelopes or feeding raw bytes through the static parser.
 //!
-//! See `docs/crates/rizer-msacc-live.md` for full scope, behavioural
+//! See `docs/crates/rizer-msacc-blocking.md` for full scope, behavioural
 //! guarantees, performance budget, test strategy, and design notes.
 //!
 //! Layer 5 per `crates/xtask/src/main.rs::layer_map`. Same-layer DAG
@@ -17,8 +17,8 @@
 //!
 //! ```no_run
 //! use std::time::Duration;
-//! use rizer_msacc_live::{
-//!     ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole, MsaccLive,
+//! use rizer_msacc_blocking::{
+//!     ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole, MsaccClient,
 //! };
 //! use rizer_symbols::NodeName;
 //!
@@ -29,19 +29,19 @@
 //!     DFlags::default(),
 //! );
 //! let peer = NodeName::parse("target@127.0.0.1").unwrap();
-//! let mut live = MsaccLive::connect(
+//! let mut client = MsaccClient::connect(
 //!     &local, &peer, "cookie", &ConnectOptions::default()
 //! ).unwrap();
 //!
-//! if live.available().unwrap() {
-//!     let data = live.sample(Duration::from_millis(100)).unwrap();
+//! if client.available().unwrap() {
+//!     let data = client.sample(Duration::from_millis(100)).unwrap();
 //!     println!("threads: {}", data.threads().len());
 //!
-//!     let snap = live.stats().unwrap();
+//!     let snap = client.stats().unwrap();
 //!     println!("threads (snap): {}", snap.threads().len());
 //! }
 //!
-//! live.close();
+//! client.close();
 //! ```
 
 #![forbid(unsafe_code)]
@@ -51,8 +51,8 @@ mod client;
 mod error;
 mod wire;
 
-pub use client::MsaccLive;
-pub use error::MsaccLiveError;
+pub use client::MsaccClient;
+pub use error::MsaccClientError;
 pub use rizer_erldist_blocking::Adapter;
 
 // Re-export rizer-msacc public types so consumers get the full typed

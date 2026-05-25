@@ -187,7 +187,7 @@ re-surfaces these variants and adds the four live-only variants
   `garbage_collect/0,1,2`, `process_flag/3`, etc. are
   process-scoped and out of this crate's domain.
 - **Trace / profiling control.** Lives in
-  `rizer-trace-live`, `rizer-msacc-live`, etc.
+  `rizer-trace-live`, `rizer-msacc-blocking`, etc.
 - **Logging.** Foundation rule.
 
 ### Deferred (with engineering reason)

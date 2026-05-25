@@ -9,7 +9,7 @@ description = "Peer-side cleanup-on-disconnect primitive for the rizer toolbox."
 # Layer 6 per crates/xtask/src/main.rs::layer_map. Lifecycle-oriented
 # single crate (ADR 0017 sans-io / -live split does NOT apply; the
 # value-add is the lifecycle contract with the peer-side anchor process,
-# not BIF wrapping). Matches rizer-trace-live and rizer-msacc-live.
+# not BIF wrapping). Matches rizer-trace-live and rizer-msacc-blocking.
 # See docs/crates/rizer-anchor.md for scope, behavioural guarantees,
 # install failure semantics, and design notes.
 

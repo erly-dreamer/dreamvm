@@ -1,4 +1,4 @@
-# rizer-msacc-live
+# rizer-msacc-blocking
 
 Status: ready
 Release: v0.1
@@ -9,10 +9,10 @@ range per `docs/stewardship/peer-otp-range.md`)
 
 ## What this crate is
 
-A typed live wrapper over OTP's microstate-accounting API. A
-tool builder calls `MsaccLive::sample(duration)` -- the BIF
+A typed blocking wrapper over OTP's microstate-accounting API. A
+tool builder calls `MsaccClient::sample(duration)` -- the BIF
 runs a measurement window and returns a normalised counter
-snapshot -- or `MsaccLive::stats()` for an instantaneous read,
+snapshot -- or `MsaccClient::stats()` for an instantaneous read,
 and gets back an [`MsaccData`] value with the same shape
 `rizer-msacc` produces from a saved-to-disk capture.
 
@@ -47,7 +47,7 @@ because msacc has no per-call lifecycle to multiplex (each
 
 Tool builders reach for this crate when they need:
 
-- A live observability widget that snapshots scheduler
+- A blocking observability widget that snapshots scheduler
   microstate distribution on demand ("are schedulers spending
   time waiting on GC, sleep, or doing real work?").
 - A profiling harness that runs a controlled measurement
@@ -82,6 +82,14 @@ References:
   adapter; we adopt its shape unchanged and document
   msacc-specific choices in *Notes on design choices*.
 
+This crate is the blocking client half of the `rizer-msacc` capability
+triplet (ADR 0029). The sans-io codec is `rizer-msacc`; the tokio sibling
+is `rizer-msacc-tokio` (Wave 4 work). All three share the same wire shape
+and method names.
+
+See `docs/stewardship/capability-family-shape.md` for the cross-crate shape
+conventions (entry points, BadRpc lifting, group-leader handling, test strategy).
+
 ## Scope
 
 A single connection type with three BIF wrappers (one
@@ -91,9 +99,9 @@ error.
 ### Crate-wide shape
 
 ```text
-pub struct MsaccLive<A: Adapter = DistConnection> { /* private */ }
+pub struct MsaccClient<A: Adapter = DistConnection> { /* private */ }
 
-impl MsaccLive<DistConnection> {
+impl MsaccClient<DistConnection> {
     /// Connect to a remote BEAM node and prepare for snapshots.
     /// Standalone constructor per ADR 0022 (fabricated self_pid).
     pub fn connect(
@@ -101,22 +109,22 @@ impl MsaccLive<DistConnection> {
         peer: &NodeName,
         cookie: &str,
         options: &ConnectOptions,
-    ) -> Result<Self, MsaccLiveError>;
+    ) -> Result<Self, MsaccClientError>;
 
     /// Node-bound construction lives on the host crate per ADR 0025:
-    /// see `Node::start_msacc_live` in `rizer-node`. It borrows a
+    /// see `Node::start_msacc_blocking` in `rizer-node`. It borrows a
     /// real local pid from the Node's ProcessRegistry, wires this
     /// client to the Node-owned adapter, and returns
-    /// `(MsaccLive, Pid)`. The entry point cannot live on
-    /// `MsaccLive` itself without violating the layer rule
+    /// `(MsaccClient, Pid)`. The entry point cannot live on
+    /// `MsaccClient` itself without violating the layer rule
     /// (rizer-node is layer 7, this crate is layer 5).
 }
 
-impl<A: Adapter> MsaccLive<A> {
+impl<A: Adapter> MsaccClient<A> {
     /// Probe `msacc:available/0`. Useful before `sample` /
     /// `stats` to avoid a stats call against a node where
     /// microstate accounting was disabled at boot.
-    pub fn available(&mut self) -> Result<bool, MsaccLiveError>;
+    pub fn available(&mut self) -> Result<bool, MsaccClientError>;
 
     /// Run a controlled measurement window via `msacc:start(Tmo)`
     /// and return the resulting `msacc:stats/0` snapshot.
@@ -125,19 +133,19 @@ impl<A: Adapter> MsaccLive<A> {
     /// 5s) plus `duration`. Returns `MsaccData` of kind
     /// [`MsaccKind::Data`].
     pub fn sample(&mut self, duration: Duration)
-        -> Result<MsaccData, MsaccLiveError>;
+        -> Result<MsaccData, MsaccClientError>;
 
     /// Read the current accounting data without starting a window
     /// (pure `msacc:stats/0`). Useful when accounting was already
     /// running on the remote and the consumer just wants a
     /// snapshot. Returns `MsaccData` of kind [`MsaccKind::Data`].
-    pub fn stats(&mut self) -> Result<MsaccData, MsaccLiveError>;
+    pub fn stats(&mut self) -> Result<MsaccData, MsaccClientError>;
 
     /// Peer info / negotiated dist flags, mirrored from the
     /// underlying `DistConnection` for diagnostic output.
     pub fn peer(&self) -> &PeerInfo;
 
-    /// Explicit close. Equivalent to letting `MsaccLive` drop;
+    /// Explicit close. Equivalent to letting `MsaccClient` drop;
     /// surfaced for symmetry with `rizer-erldist-blocking`.
     pub fn close(self);
 }
@@ -151,7 +159,7 @@ shape (no `rizer-node` present; identity is fabricated) and one
 for the **Node-bound** shape (a hosting `rizer-node`'s
 `ProcessRegistry` is the source of truth for the local pid).
 
-- **Standalone** (`MsaccLive::connect`). Synthesises a
+- **Standalone** (`MsaccClient::connect`). Synthesises a
   fabricated `self_pid` against the supplied `HandshakeIdentity`.
   The pid is never registered with any peer, serves only as the
   originator-slot value the wire format demands, and inherits
@@ -159,7 +167,7 @@ for the **Node-bound** shape (a hosting `rizer-node`'s
   Mode-A initiator-only consumers with no `rizer-node` use this
   path. This is the only constructor shipping today.
 
-- **Node-bound** (`Node::start_msacc_live`, anticipated; hosted
+- **Node-bound** (`Node::start_msacc_blocking`, anticipated; hosted
   on `rizer-node` per ADR 0025). When a
   consumer is running a `rizer_node::Node`, the Node-bound
   constructor borrows a real local pid from the Node's
@@ -180,7 +188,7 @@ does not branch on which constructor was used.
 
 ```text
 #[derive(Debug, thiserror::Error)]
-pub enum MsaccLiveError {
+pub enum MsaccClientError {
     /// Connect / dist-handshake failure during `connect`.
     Connect(DistBlockingError),
     /// Mid-call control-plane error from the underlying adapter.
@@ -213,7 +221,7 @@ pub enum MsaccLiveError {
    A `sample` that returns `Ok` *or* `Err` after the call
    reaches the remote leaves microstate accounting in the
    same enabled / disabled state it was in before the call
-   (the BIF's design, not ours). Drop on `MsaccLive` only
+   (the BIF's design, not ours). Drop on `MsaccClient` only
    closes the dist socket; no cleanup RPC. *(The Err-after-
    the-call-reaches-remote path is predicted from the OTP
    BIF's documented `stop,reset,start,sleep,stop` shape;
@@ -248,10 +256,10 @@ pub enum MsaccLiveError {
    blocking budget reflects "BEAM-side window + reasonable
    network slack" rather than "5s minus window."
 4. **Reentrant in sequence.** Multiple sequential calls on
-   the same `MsaccLive` are supported with no shared state.
+   the same `MsaccClient` are supported with no shared state.
    No compile-time one-call-per-instance constraint.
 5. **Decode errors do not invalidate the connection.** A
-   `Decode` error ends the call but leaves `MsaccLive`
+   `Decode` error ends the call but leaves `MsaccClient`
    usable. Errors at the dist layer (`Adapter`, `Connect`,
    `NodeDown`) *do* invalidate the connection.
 6. **Two-step envelope handling** (matches instrument-live):
@@ -304,17 +312,17 @@ pub enum MsaccLiveError {
   surface.
 - **Multi-node fan-out.** "Sample msacc on every node in the
   cluster" composes `rizer-cluster` for membership with one
-  `MsaccLive` per node. This crate stays single-node.
-- **Salsa, async.** ADR 0002 / 0003. Layer 5 (I/O-allowed,
-  sync). An async wrapper lands as a sibling adapter when a
-  consumer demands.
+  `MsaccClient` per node. This crate stays single-node.
+- **Salsa.** ADR 0003. Foundation crates only.
+- **Tokio runtime -- handled by the sibling crate `rizer-msacc-tokio` per
+  ADR 0028. This crate is blocking-only.**
 - **Logging.** Foundation rule: return data, don't log.
 
 ### Deferred (with engineering reason)
 
 - **Standalone `start` / `stop` / `reset` primitives with
   per-instance lifecycle ownership.** A future API where
-  `MsaccLive::start()` returns a `MsaccSession<'a>` whose
+  `MsaccClient::start()` returns a `MsaccSession<'a>` whose
   Drop calls `stop()`. *Engineering reason:* the global
   system flag means lifecycle ownership has to handle "two
   consumers connected to the same node, only one of them
@@ -331,8 +339,9 @@ pub enum MsaccLiveError {
   resets implicitly inside its window). *Engineering reason:*
   this requires `reset()` exposure that the standalone
   lifecycle deferral covers. Lands with that work.
-- **`rizer-msacc-live-async`.** Async sibling adapter. ADR
-  0002 deferral; lands when an async consumer demands.
+- **`rizer-msacc-tokio`.** Async sibling. Planned Wave 4
+  work per ADR 0028 / ADR 0029 (the capability triplet); not
+  deferred.
 - **Criterion benchmarks.** Per ADR 0015. The hot path is
   per-call ETF decode owned by `rizer-etf` and
   `rizer-msacc`; the wrapper's overhead is one RPC envelope
@@ -345,12 +354,12 @@ pub enum MsaccLiveError {
 
 ## Definition of done for v0.1
 
-- `MsaccLive::connect`, `MsaccLive::available`,
-  `MsaccLive::sample`, `MsaccLive::stats`, `MsaccLive::peer`,
-  `MsaccLive::close` implemented as documented.
+- `MsaccClient::connect`, `MsaccClient::available`,
+  `MsaccClient::sample`, `MsaccClient::stats`, `MsaccClient::peer`,
+  `MsaccClient::close` implemented as documented.
 - `Adapter` trait copied from instrument-live (production
   `DistConnection` impl, test mock recorded under `tests/`).
-- `MsaccLiveError` defined with all listed variants.
+- `MsaccClientError` defined with all listed variants.
 - Layer 5 entry in `crates/xtask/src/main.rs::layer_map`
   with explicit edges to `rizer-rpc` (4),
   `rizer-erldist-blocking` (5, same-layer per ADR 0009),
@@ -374,7 +383,7 @@ pub enum MsaccLiveError {
     `InvalidWindow`, `SpawnNotNegotiated`, `RpcTimeout`, `NodeDown`,
     `Adapter`).
   - Mock-adapter test: `available -> sample -> stats`
-    sequence on one `MsaccLive` records four RPC envelopes
+    sequence on one `MsaccClient` records four RPC envelopes
     in order (available, start, stats-from-sample, stats);
     Drop sends no extra envelopes.
 - Integration test against the mise-pinned OTP 28 toolchain:
@@ -454,7 +463,7 @@ tokio, no async-std, no salsa, no logging. `Send`; not
    `stats` with a typed `NotAvailable` error?** **Decided:
    no.** No `NotAvailable` variant; the wrapper does not
    pre-check `available()` on behalf of the consumer. Per
-   `docs/stewardship/resilience.md`, the live wrapper returns
+   `docs/stewardship/resilience.md`, the blocking wrapper returns
    data and surfaces the dist transport's typed errors --
    baking the policy "treat disabled accounting as
    `NotAvailable`" would commit this crate to a remote
@@ -479,7 +488,7 @@ tokio, no async-std, no salsa, no logging. `Send`; not
    client-side.
 4. **Cross-instance `sample` interleaving.** Behavioural
    guarantee 4 covers reentrant-in-sequence on a single
-   `MsaccLive`. `sample` issues two RPCs (`msacc:start(Tmo)`
+   `MsaccClient`. `sample` issues two RPCs (`msacc:start(Tmo)`
    then `msacc:stats/0`); two callers running `sample`
    concurrently against the same node could see their start
    windows overlap. The BIF's `stop, reset, start, sleep,
@@ -531,7 +540,7 @@ Foundation primitives this live crate composes with:
   next to `DistMessage` / `DistEvent`); concrete impls in
   `rizer-erldist-blocking::DistConnection` (plaintext) and
   `rizer-erldist-tls-blocking::TlsDistConnection` (TLS). The
-  `A: Adapter` generic on `MsaccLive` accepts either transport
+  `A: Adapter` generic on `MsaccClient` accepts either transport
   without code change at the call site. (Earlier framing in this
   doc that referenced "Adapter trait copied from instrument-live"
   pre-dates the trait moving to `rizer-erldist`; the canonical
@@ -545,7 +554,7 @@ Foundation primitives this live crate composes with:
   enabled. Pair the start with `rizer-anchor` so a remote
   anchor process trapping EXIT runs `msacc:stop()` when the
   dist channel drops.
-- **Multi-peer.** Drive multiple `MsaccLive` instances from a
+- **Multi-peer.** Drive multiple `MsaccClient` instances from a
   `rizer-dist-pool::Pool` for cluster-wide microstate snapshots.
 - **Discovery + fan-out.** `rizer-cluster-strategy` for peer
   discovery; `rizer-cluster-fanout` for "snapshot scheduler

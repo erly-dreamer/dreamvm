@@ -329,7 +329,7 @@ and typed error enum; the `-live` sibling owns the
 connection-driving client. Pattern preserves the sans-io
 property of consumers like `rizer-cluster` by construction at
 the dep-graph level. Lifecycle-oriented `-live` crates
-(`rizer-trace-live`, `rizer-msacc-live`, `rizer-anchor`,
+(`rizer-trace-live`, `rizer-msacc-blocking`, `rizer-anchor`,
 `rizer-cover-blocking`) stay single-crate per ADR 0017's
 "split when the seam is load-bearing" rule.
 
@@ -437,15 +437,15 @@ phase, and its status.
   `rizer-eprof`, `rizer-cprof`, `rizer-project-probe`,
   `rizer-cover`, `rizer-msacc`, `rizer-instrument`,
   `rizer-dialect`.
-- **Phase 9.5 -- live runtime adapters.** Live profiler
+- **Phase 9.5 -- live runtime adapters.** Blocking profiler
   adapters: `rizer-cprof-blocking`, `rizer-eprof-blocking`,
-  `rizer-fprof-blocking`, `rizer-msacc-live`,
+  `rizer-fprof-blocking`, `rizer-msacc-blocking`,
   `rizer-instrument-blocking`, `rizer-trace-live`. ADR-0017
-  sans-io / -live pairs (shipped):
+  sans-io / -blocking pairs (shipped):
   `rizer-process-info`(+live), `rizer-system-info`(+live),
   `rizer-app-runtime`(+live), `rizer-pg`(+live),
-  `rizer-global`(+live), `rizer-net-kernel`(+live),
-  `rizer-supervisor`(+live), `rizer-persistent-term`(+live),
+  `rizer-global`(+live), `rizer-net-kernel`(+blocking),
+  `rizer-supervisor`(+live), `rizer-persistent-term`(+blocking),
   `rizer-sys`(+live).
 - **Phase 10 -- static analysis (partial).**
   `rizer-diagnostics`, `rizer-callgraph`, `rizer-xref`
@@ -548,7 +548,7 @@ when the crate actually lands. Scope docs at
 | `rizer-cprof-blocking`             | 5    | 9.5   | ready (v0.1) |
 | `rizer-eprof-blocking`             | 5    | 9.5   | ready (v0.1) |
 | `rizer-fprof-blocking`         | 5    | 9.5   | ready (v0.1) |
-| `rizer-msacc-live`             | 5    | 9.5   | ready (v0.1) |
+| `rizer-msacc-blocking`         | 5    | 9.5   | ready (v0.1) |
 | `rizer-instrument-blocking`    | 5    | 9.5   | ready (v0.1) |
 | `rizer-trace-live`             | 5    | 9.5   | ready (v0.1) |
 | `rizer-process-info` + `-live` | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |

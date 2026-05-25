@@ -1,4 +1,4 @@
-//! Error type for the live msacc wrapper.
+//! Error type for the blocking msacc wrapper.
 
 use std::error::Error as StdError;
 
@@ -7,11 +7,11 @@ use rizer_etf::Term;
 use rizer_msacc::MsaccError;
 use rizer_rpc::SpawnNotNegotiated;
 
-/// Errors returned by [`MsaccLive`](crate::MsaccLive).
+/// Errors returned by [`MsaccClient`](crate::MsaccClient).
 #[derive(Debug, thiserror::Error)]
-pub enum MsaccLiveError {
+pub enum MsaccClientError {
     /// Connect / dist-handshake failure during
-    /// [`MsaccLive::connect`](crate::MsaccLive::connect).
+    /// [`MsaccClient::connect`](crate::MsaccClient::connect).
     #[error("dist connect failed: {0}")]
     Connect(#[source] DistBlockingError),
 
@@ -95,7 +95,7 @@ pub enum MsaccLiveError {
     ZeroCreation(rizer_rpc::ZeroCreation),
 }
 
-impl rizer_rpc_live::LiveError for MsaccLiveError {
+impl rizer_rpc_live::LiveError for MsaccClientError {
     fn from_connect(err: DistBlockingError) -> Self {
         Self::Connect(err)
     }
@@ -113,9 +113,9 @@ impl rizer_rpc_live::LiveError for MsaccLiveError {
     }
 }
 
-impl From<SpawnNotNegotiated> for MsaccLiveError {
+impl From<SpawnNotNegotiated> for MsaccClientError {
     fn from(e: SpawnNotNegotiated) -> Self {
-        MsaccLiveError::SpawnNotNegotiated(e)
+        MsaccClientError::SpawnNotNegotiated(e)
     }
 }
 
@@ -129,7 +129,7 @@ mod tests {
 
     #[test]
     fn unexpected_reply_displays_call_name() {
-        let err = MsaccLiveError::UnexpectedReply {
+        let err = MsaccClientError::UnexpectedReply {
             call: "msacc:available",
             term: Box::new(Term::Atom(known_atom("nope"))),
         };
@@ -142,7 +142,7 @@ mod tests {
         let source = MsaccError::InvalidShape {
             detail: "test".to_string(),
         };
-        let err = MsaccLiveError::Decode {
+        let err = MsaccClientError::Decode {
             call: "msacc:stats",
             source,
         };
@@ -152,20 +152,20 @@ mod tests {
 
     #[test]
     fn invalid_window_displays_message() {
-        let err = MsaccLiveError::InvalidWindow("sample requires a non-zero window");
+        let err = MsaccClientError::InvalidWindow("sample requires a non-zero window");
         let msg = err.to_string();
         assert!(msg.contains("non-zero"), "{msg}");
     }
 
     #[test]
     fn spawn_not_negotiated_from_impl() {
-        let err = MsaccLiveError::from(SpawnNotNegotiated);
-        assert!(matches!(err, MsaccLiveError::SpawnNotNegotiated(_)));
+        let err = MsaccClientError::from(SpawnNotNegotiated);
+        assert!(matches!(err, MsaccClientError::SpawnNotNegotiated(_)));
     }
 
     #[test]
     fn rpc_timeout_displays_call_name() {
-        let err = MsaccLiveError::RpcTimeout {
+        let err = MsaccClientError::RpcTimeout {
             call: "msacc:available",
         };
         assert!(err.to_string().contains("msacc:available"));
@@ -173,7 +173,7 @@ mod tests {
 
     #[test]
     fn node_down_displays_call_name() {
-        let err = MsaccLiveError::NodeDown {
+        let err = MsaccClientError::NodeDown {
             call: "msacc:stats",
         };
         assert!(err.to_string().contains("msacc:stats"));
@@ -190,7 +190,7 @@ mod tests {
         }
         impl std::error::Error for MockErr {}
 
-        let err = MsaccLiveError::Adapter(Box::new(MockErr));
+        let err = MsaccClientError::Adapter(Box::new(MockErr));
         assert!(err.to_string().contains("mock adapter err"));
     }
 }

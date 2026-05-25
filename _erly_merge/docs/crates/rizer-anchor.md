@@ -77,7 +77,7 @@ CLAUDE.md's "phase-9.5 crates whose value-add is *lifecycle*
 stay single-crate" guidance. ADR 0017's sans-io / -live split
 does not apply -- the value-add is the lifecycle contract with
 the peer-side process, not BIF wrapping. The same shape sits
-alongside `rizer-trace-live` and `rizer-msacc-live`.
+alongside `rizer-trace-live` and `rizer-msacc-blocking`.
 
 Anchor is a generic building block for any Rust-side process
 that wants peer-side cleanup-on-disconnect semantics, not just
@@ -988,7 +988,7 @@ alternatives are tempting:
   codec would have nothing to do (the wire shapes are
   the companion's protocol, which the live half drives
   end-to-end). The single-crate lifecycle pattern
-  matches `rizer-trace-live` and `rizer-msacc-live`.
+  matches `rizer-trace-live` and `rizer-msacc-blocking`.
 - **Orphan anchor is a safety feature, not a bug.** When
   `install`'s reply path fails after the companion has
   spawned the peer-side process, the natural temptation

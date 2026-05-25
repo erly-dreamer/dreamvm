@@ -1,16 +1,18 @@
 //! Golden ETF argument-encoding tests.
 //!
-//! Drives [`rizer_msacc_live::_internals::encode_available_call`],
+//! Drives [`rizer_msacc_blocking::_internals::encode_available_call`],
 //! [`encode_start_call`], and [`encode_stats_call`] and asserts the
 //! resulting `(Module, Function, Args)` triples are exactly what the
 //! corresponding BIFs expect.
 //!
 //! Per the scope doc: "no separate oracle file" -- format-decoder bias
 //! risk is owned upstream by `rizer-etf`. These tests verify the
-//! call-to-RPC mapping (the actual value-add of rizer-msacc-live).
+//! call-to-RPC mapping (the actual value-add of rizer-msacc-blocking).
 
 use rizer_etf::Term;
-use rizer_msacc_live::_internals::{encode_available_call, encode_start_call, encode_stats_call};
+use rizer_msacc_blocking::_internals::{
+    encode_available_call, encode_start_call, encode_stats_call,
+};
 use rizer_symbols::Atom;
 
 fn atom(s: &str) -> Atom {

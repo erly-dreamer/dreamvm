@@ -16,7 +16,7 @@
 
 use std::time::Duration;
 
-use rizer_msacc_live::_internals::{DEFAULT_RPC_TIMEOUT, duration_to_ms, sample_start_timeout};
+use rizer_msacc_blocking::_internals::{DEFAULT_RPC_TIMEOUT, duration_to_ms, sample_start_timeout};
 
 // ---------------------------------------------------------------------------
 // duration_to_ms ceiling rounding

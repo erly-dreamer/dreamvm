@@ -18,12 +18,12 @@ use std::time::Duration;
 
 use rizer_erldist::DistMessage;
 use rizer_etf::Term;
-use rizer_msacc_live::{MsaccLive, MsaccLiveError};
+use rizer_msacc_blocking::{MsaccClient, MsaccClientError};
 use rizer_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
 
-fn build_live(replies: Vec<Term>) -> (MsaccLive<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
+fn build_live(replies: Vec<Term>) -> (MsaccClient<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
     let (adapter, sent) = MockAdapter::new(replies);
-    let live = MsaccLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let live = MsaccClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     (live, sent)
 }
 
@@ -78,7 +78,7 @@ fn available_integer_reply_is_unexpected() {
     assert!(
         matches!(
             err,
-            MsaccLiveError::UnexpectedReply {
+            MsaccClientError::UnexpectedReply {
                 call: "msacc:available",
                 ..
             }
@@ -95,7 +95,7 @@ fn available_tuple_reply_is_unexpected() {
     assert!(
         matches!(
             err,
-            MsaccLiveError::UnexpectedReply {
+            MsaccClientError::UnexpectedReply {
                 call: "msacc:available",
                 ..
             }
@@ -116,7 +116,7 @@ fn sample_start_not_true_yields_unexpected_reply() {
     assert!(
         matches!(
             err,
-            MsaccLiveError::UnexpectedReply {
+            MsaccClientError::UnexpectedReply {
                 call: "msacc:start",
                 ..
             }
@@ -132,7 +132,7 @@ fn sample_start_integer_reply_yields_unexpected_reply() {
     assert!(
         matches!(
             err,
-            MsaccLiveError::UnexpectedReply {
+            MsaccClientError::UnexpectedReply {
                 call: "msacc:start",
                 ..
             }
@@ -169,7 +169,7 @@ fn stats_malformed_atom_reply_is_unexpected() {
     assert!(
         matches!(
             err,
-            MsaccLiveError::UnexpectedReply {
+            MsaccClientError::UnexpectedReply {
                 call: "msacc:stats",
                 ..
             }
@@ -187,7 +187,7 @@ fn stats_tuple_reply_is_unexpected() {
     assert!(
         matches!(
             err,
-            MsaccLiveError::UnexpectedReply {
+            MsaccClientError::UnexpectedReply {
                 call: "msacc:stats",
                 ..
             }
@@ -210,7 +210,7 @@ fn stats_improper_list_reply_is_unexpected() {
     assert!(
         matches!(
             err,
-            MsaccLiveError::UnexpectedReply {
+            MsaccClientError::UnexpectedReply {
                 call: "msacc:stats",
                 ..
             }
@@ -232,7 +232,7 @@ fn stats_list_with_malformed_thread_map_yields_decode() {
     assert!(
         matches!(
             err,
-            MsaccLiveError::Decode {
+            MsaccClientError::Decode {
                 call: "msacc:stats",
                 ..
             }
@@ -255,7 +255,7 @@ fn sample_valid_flow_returns_msacc_data() {
 }
 
 // ---------------------------------------------------------------------------
-// BadRpc detection -- every reply handler must surface MsaccLiveError::BadRpc
+// BadRpc detection -- every reply handler must surface MsaccClientError::BadRpc
 // before attempting shape-level decoding.
 //
 // OTP's rpc:call/4 wraps remote crashes and nodedown in {badrpc, Reason}
@@ -280,7 +280,7 @@ fn available_badrpc_nodedown_surfaces_bad_rpc() {
     assert!(
         matches!(
             err,
-            MsaccLiveError::BadRpc {
+            MsaccClientError::BadRpc {
                 call: "msacc:available",
                 ..
             }
@@ -295,7 +295,7 @@ fn available_badrpc_exit_system_limit_preserves_reason() {
     let reply = badrpc(reason.clone());
     let (mut live, _sent) = build_live(vec![reply]);
     let err = live.available().unwrap_err();
-    let MsaccLiveError::BadRpc { reason: got, .. } = err else {
+    let MsaccClientError::BadRpc { reason: got, .. } = err else {
         panic!("expected BadRpc, got {err:?}");
     };
     assert_eq!(*got, reason);
@@ -309,7 +309,7 @@ fn sample_start_badrpc_timeout_surfaces_bad_rpc() {
     assert!(
         matches!(
             err,
-            MsaccLiveError::BadRpc {
+            MsaccClientError::BadRpc {
                 call: "msacc:start",
                 ..
             }
@@ -332,7 +332,7 @@ fn stats_badrpc_exit_badarg_surfaces_bad_rpc() {
     assert!(
         matches!(
             err,
-            MsaccLiveError::BadRpc {
+            MsaccClientError::BadRpc {
                 call: "msacc:stats",
                 ..
             }
@@ -359,13 +359,13 @@ fn decode_error_does_not_prevent_subsequent_call() {
 
     let first = live.stats();
     assert!(
-        matches!(first, Err(MsaccLiveError::Decode { .. })),
+        matches!(first, Err(MsaccClientError::Decode { .. })),
         "first call should fail with Decode, got {first:?}"
     );
 
     let second = live.stats();
     assert!(
         second.is_ok(),
-        "second call on same MsaccLive should succeed; got {second:?}"
+        "second call on same MsaccClient should succeed; got {second:?}"
     );
 }

@@ -1940,7 +1940,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-xref", 5),
         ("rizer-trace-live", 5),
         ("rizer-instrument-blocking", 5),
-        ("rizer-msacc-live", 5),
+        ("rizer-msacc-blocking", 5),
         ("rizer-cprof-blocking", 5),
         ("rizer-eprof-blocking", 5),
         ("rizer-fprof-blocking", 5),

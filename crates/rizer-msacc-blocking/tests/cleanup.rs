@@ -1,7 +1,7 @@
 //! Mock-adapter lifecycle and sequencing tests.
 //!
 //! Per the scope doc DoD:
-//! - `available -> sample -> stats` sequence on one `MsaccLive` records
+//! - `available -> sample -> stats` sequence on one `MsaccClient` records
 //!   four envelopes in order (available, start, stats-from-sample, stats).
 //! - Drop sends nothing (no cleanup RPC needed).
 //! - After a `Decode` error in `stats`, a subsequent `available` still
@@ -13,14 +13,14 @@ use std::time::Duration;
 
 use rizer_erldist::DistMessage;
 use rizer_etf::Term;
-use rizer_msacc_live::{MsaccLive, MsaccLiveError};
+use rizer_msacc_blocking::{MsaccClient, MsaccClientError};
 use rizer_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
 
 fn build_live_with_replies(
     replies: Vec<Term>,
-) -> (MsaccLive<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
+) -> (MsaccClient<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
     let (adapter, sent) = MockAdapter::new(replies);
-    let live = MsaccLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let live = MsaccClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     (live, sent)
 }
 
@@ -140,7 +140,7 @@ fn decode_error_connection_remains_usable_for_available() {
 
     let first = live.stats();
     assert!(
-        matches!(first, Err(MsaccLiveError::Decode { .. })),
+        matches!(first, Err(MsaccClientError::Decode { .. })),
         "first call should fail with Decode, got {first:?}"
     );
 
@@ -163,7 +163,7 @@ fn invalid_window_zero_duration_sends_no_envelope() {
     let (mut live, sent) = build_live_with_replies(vec![]);
     let err = live.sample(Duration::ZERO).unwrap_err();
     assert!(
-        matches!(err, MsaccLiveError::InvalidWindow(_)),
+        matches!(err, MsaccClientError::InvalidWindow(_)),
         "expected InvalidWindow, got {err:?}"
     );
     assert!(
@@ -172,7 +172,7 @@ fn invalid_window_zero_duration_sends_no_envelope() {
     );
 }
 
-/// `Status::Unknown` -> `MsaccLiveError::NodeDown` routing path.
+/// `Status::Unknown` -> `MsaccClientError::NodeDown` routing path.
 /// `MockAdapter::dropping_after_send` records the outgoing call
 /// envelope, then on the next `poll` emits `DistEvent::Closed`.
 /// `Rpc::on_event` handles `Closed` by calling `on_disconnect()`
@@ -182,10 +182,10 @@ fn invalid_window_zero_duration_sends_no_envelope() {
 #[test]
 fn channel_close_after_send_surfaces_as_nodedown() {
     let (adapter, _sent) = MockAdapter::dropping_after_send();
-    let mut live = MsaccLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let mut live = MsaccClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     let result = live.available();
     assert!(
-        matches!(result, Err(MsaccLiveError::NodeDown { .. })),
+        matches!(result, Err(MsaccClientError::NodeDown { .. })),
         "expected NodeDown after channel closure, got {result:?}"
     );
 }

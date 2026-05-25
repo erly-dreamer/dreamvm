@@ -1,4 +1,4 @@
-//! `MsaccLive` connection type and BIF wrappers.
+//! `MsaccClient` connection type and BIF wrappers.
 
 use std::time::Duration;
 
@@ -11,7 +11,7 @@ use rizer_rpc::{Rpc, is_badrpc};
 use rizer_rpc_live::{DEFAULT_RPC_TIMEOUT, LiveClient};
 use rizer_symbols::NodeName;
 
-use crate::error::MsaccLiveError;
+use crate::error::MsaccClientError;
 use crate::wire::{encode_available_call, encode_start_call, encode_stats_call};
 
 /// A live connection to a remote BEAM node that snapshots microstate
@@ -22,10 +22,10 @@ use crate::wire::{encode_available_call, encode_start_call, encode_stats_call};
 /// the RPC correlation state machine, and the per-call timeout); this type
 /// adds the typed msacc query surface. Generic over the control-plane
 /// adapter so tests can substitute a recording mock; production code uses
-/// the default [`DistConnection`] adapter via [`MsaccLive::connect`].
-pub struct MsaccLive<A: Adapter = DistConnection>(LiveClient<A, MsaccLiveError>);
+/// the default [`DistConnection`] adapter via [`MsaccClient::connect`].
+pub struct MsaccClient<A: Adapter = DistConnection>(LiveClient<A, MsaccClientError>);
 
-impl MsaccLive<DistConnection> {
+impl MsaccClient<DistConnection> {
     /// Connect to a remote BEAM node and prepare for snapshots.
     ///
     /// Performs the full EPMD lookup + dist handshake via
@@ -36,24 +36,24 @@ impl MsaccLive<DistConnection> {
         peer: &NodeName,
         cookie: &str,
         options: &ConnectOptions,
-    ) -> Result<Self, MsaccLiveError> {
+    ) -> Result<Self, MsaccClientError> {
         LiveClient::connect(local, peer, cookie, options).map(Self)
     }
 }
 
-impl<A: Adapter> MsaccLive<A> {
-    /// Build a `MsaccLive` from caller-supplied parts.
+impl<A: Adapter> MsaccClient<A> {
+    /// Build a `MsaccClient` from caller-supplied parts.
     ///
     /// Test-only entry point used to drive the lifecycle through a
     /// recording mock adapter; production code calls
-    /// [`MsaccLive::connect`].
+    /// [`MsaccClient::connect`].
     #[doc(hidden)]
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         Self(LiveClient::with_adapter(adapter, rpc, peer_info))
     }
 
     /// The per-call RPC timeout (the round-trip deadline each query waits
-    /// for a reply before returning [`MsaccLiveError::RpcTimeout`]).
+    /// for a reply before returning [`MsaccClientError::RpcTimeout`]).
     /// Defaults to 5s. For `sample(duration)` the effective deadline is
     /// this value plus `duration`.
     pub fn rpc_timeout(&self) -> Duration {
@@ -74,7 +74,7 @@ impl<A: Adapter> MsaccLive<A> {
         self.0.peer()
     }
 
-    /// Explicit close. Equivalent to letting `MsaccLive` drop;
+    /// Explicit close. Equivalent to letting `MsaccClient` drop;
     /// surfaced for symmetry with `rizer-erldist-blocking::DistConnection`.
     pub fn close(self) {
         self.0.close();
@@ -86,11 +86,11 @@ impl<A: Adapter> MsaccLive<A> {
     /// node, `false` otherwise. Useful before `sample` / `stats` to avoid
     /// a stats call against a node where microstate accounting was disabled
     /// at boot.
-    pub fn available(&mut self) -> Result<bool, MsaccLiveError> {
+    pub fn available(&mut self) -> Result<bool, MsaccClientError> {
         let call = "msacc:available";
         let reply = self.0.run_rpc(encode_available_call())?;
         if let Some(reason) = is_badrpc(&reply) {
-            return Err(MsaccLiveError::BadRpc {
+            return Err(MsaccClientError::BadRpc {
                 call,
                 reason: Box::new(reason.clone()),
             });
@@ -98,7 +98,7 @@ impl<A: Adapter> MsaccLive<A> {
         match &reply {
             Term::Atom(a) if a.as_str() == "true" => Ok(true),
             Term::Atom(a) if a.as_str() == "false" => Ok(false),
-            _ => Err(MsaccLiveError::UnexpectedReply {
+            _ => Err(MsaccClientError::UnexpectedReply {
                 call,
                 term: Box::new(reply),
             }),
@@ -113,10 +113,10 @@ impl<A: Adapter> MsaccLive<A> {
     /// Returns [`MsaccData`] of kind [`MsaccKind::Data`].
     ///
     /// `duration` must be non-zero; `Duration::ZERO` is rejected with
-    /// [`MsaccLiveError::InvalidWindow`] without sending any RPC.
-    pub fn sample(&mut self, duration: Duration) -> Result<MsaccData, MsaccLiveError> {
+    /// [`MsaccClientError::InvalidWindow`] without sending any RPC.
+    pub fn sample(&mut self, duration: Duration) -> Result<MsaccData, MsaccClientError> {
         if duration.is_zero() {
-            return Err(MsaccLiveError::InvalidWindow(
+            return Err(MsaccClientError::InvalidWindow(
                 "sample requires a non-zero window",
             ));
         }
@@ -133,7 +133,7 @@ impl<A: Adapter> MsaccLive<A> {
 
         let start_call = "msacc:start";
         if let Some(reason) = is_badrpc(&start_reply) {
-            return Err(MsaccLiveError::BadRpc {
+            return Err(MsaccClientError::BadRpc {
                 call: start_call,
                 reason: Box::new(reason.clone()),
             });
@@ -141,7 +141,7 @@ impl<A: Adapter> MsaccLive<A> {
         match &start_reply {
             Term::Atom(a) if a.as_str() == "true" => {}
             _ => {
-                return Err(MsaccLiveError::UnexpectedReply {
+                return Err(MsaccClientError::UnexpectedReply {
                     call: start_call,
                     term: Box::new(start_reply),
                 });
@@ -159,7 +159,7 @@ impl<A: Adapter> MsaccLive<A> {
     /// Useful when accounting was already running on the remote and the
     /// consumer just wants a snapshot. Returns [`MsaccData`] of kind
     /// [`MsaccKind::Data`].
-    pub fn stats(&mut self) -> Result<MsaccData, MsaccLiveError> {
+    pub fn stats(&mut self) -> Result<MsaccData, MsaccClientError> {
         let reply = self.0.run_rpc(encode_stats_call())?;
         decode_stats_reply(reply)
     }
@@ -175,10 +175,10 @@ impl<A: Adapter> MsaccLive<A> {
 /// directly -- no `{ok, _}` envelope. Anything that is not a proper list
 /// (or `Nil` for an empty result) is `UnexpectedReply`. A list that fails
 /// `rizer_msacc::parse_term` maps to `Decode`.
-fn decode_stats_reply(reply: Term) -> Result<MsaccData, MsaccLiveError> {
+fn decode_stats_reply(reply: Term) -> Result<MsaccData, MsaccClientError> {
     let call = "msacc:stats";
     if let Some(reason) = is_badrpc(&reply) {
-        return Err(MsaccLiveError::BadRpc {
+        return Err(MsaccClientError::BadRpc {
             call,
             reason: Box::new(reason.clone()),
         });
@@ -187,13 +187,13 @@ fn decode_stats_reply(reply: Term) -> Result<MsaccData, MsaccLiveError> {
         Term::Nil => {}
         Term::List { tail, .. } if matches!(tail.as_ref(), Term::Nil) => {}
         _ => {
-            return Err(MsaccLiveError::UnexpectedReply {
+            return Err(MsaccClientError::UnexpectedReply {
                 call,
                 term: Box::new(reply),
             });
         }
     }
-    parse_term(reply).map_err(|source| MsaccLiveError::Decode { call, source })
+    parse_term(reply).map_err(|source| MsaccClientError::Decode { call, source })
 }
 
 // ---------------------------------------------------------------------------
@@ -217,7 +217,7 @@ pub fn sample_start_timeout(duration: Duration) -> Duration {
 ///
 /// `as_millis` truncates, which would silently turn a sub-millisecond
 /// window into a 0 ms `msacc:start(0)` call -- a useless measurement
-/// that bypasses the [`MsaccLiveError::InvalidWindow`] guard. Ceiling
+/// that bypasses the [`MsaccClientError::InvalidWindow`] guard. Ceiling
 /// rounding keeps `sample(any_nonzero_duration)` consistent with the
 /// guard's intent.
 pub fn duration_to_ms(d: Duration) -> u64 {
