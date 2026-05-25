@@ -212,12 +212,15 @@ pub enum NodeEvent {
     /// surfaces the request to the consumer so it can update its own process
     /// state as needed.
     ///
-    /// OTP encode side: `dist.c:1832-1839`. OTP signal delivery on receive:
-    /// `dist.c:2881` (`ERTS_PSQ_GROUP_LEADER`).
+    /// OTP encode side: `dist.c:1831-1838` (`erts_dsig_send_group_leader`).
+    /// OTP decode / signal delivery: `dist.c:2871-2882` (`DOP_GROUP_LEADER`
+    /// handler; `tuple[2]` = new group leader, `tuple[3]` = updated process).
     IncomingGroupLeader {
-        /// The process requesting the group leader change.
+        /// The new group leader pid (wire position 1 / `tuple[2]` at
+        /// `dist.c:2877`).
         from: Pid,
-        /// The process whose group leader is being updated.
+        /// The process whose group leader is being updated (wire position 2 /
+        /// `tuple[3]` at `dist.c:2878`).
         to: Pid,
     },
 }

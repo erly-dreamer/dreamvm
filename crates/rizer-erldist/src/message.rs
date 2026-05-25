@@ -191,12 +191,18 @@ pub enum DistMessage {
 
     /// Set the group leader of a process. Op 7.
     ///
-    /// Wire shape: `{7, FromPid, ToPid}` (3-tuple).
-    /// Reference: `erl_dist_protocol.md` `GROUP_LEADER`.
+    /// Wire shape: `{7, Leader, Member}` (3-tuple): `Leader` (position 1) is
+    /// the new group leader pid; `Member` (position 2) is the process whose
+    /// group leader is being updated.
+    ///
+    /// OTP encode: `dist.c:1831-1838` (`erts_dsig_send_group_leader`).
+    /// OTP decode: `dist.c:2871-2882` (`DOP_GROUP_LEADER` handler;
+    /// `from = tuple[2]` = leader, `to = tuple[3]` = member).
     GroupLeader {
-        /// The process requesting the group leader change.
+        /// The new group leader pid (`tuple[2]` at `dist.c:2877`).
         from: Pid,
-        /// The process whose group leader is being set.
+        /// The process whose group leader is being updated (`tuple[3]` at
+        /// `dist.c:2878`).
         to: Pid,
     },
 
