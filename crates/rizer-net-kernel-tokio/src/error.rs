@@ -1,0 +1,244 @@
+//! Error type for the async `net_kernel` tokio wrapper.
+//!
+//! Mirrors `rizer-net-kernel-blocking::NetKernelClientError`, replacing
+//! `DistBlockingError` with `DistTokioError` and the `BlockingError`
+//! impl with `From<DriveError<A::Error>>` required by `AsyncClient`.
+
+use std::error::Error as StdError;
+
+use rizer_etf::Term;
+use rizer_net_kernel::{NetKernelError, TermDescription};
+use rizer_rpc_tokio::DriveError;
+
+// ---------------------------------------------------------------------------
+// NetKernelClientError
+// ---------------------------------------------------------------------------
+
+/// Errors returned by [`NetKernelClient`](crate::NetKernelClient).
+#[derive(Debug, thiserror::Error)]
+pub enum NetKernelClientError {
+    /// Connect / dist-handshake failure during
+    /// [`NetKernelClient::connect`](crate::NetKernelClient::connect).
+    #[error("dist connect failed: {0}")]
+    Connect(#[source] rizer_erldist_tokio::DistTokioError),
+
+    /// Mid-call control-plane error from the underlying [`AsyncAdapter`].
+    ///
+    /// [`AsyncAdapter`]: rizer_erldist::AsyncAdapter
+    #[error("control-plane adapter failed: {0}")]
+    Adapter(#[source] Box<dyn StdError + Send + Sync>),
+
+    /// The remote node wrapped the reply in a `{badrpc, Reason}` envelope.
+    ///
+    /// Lifted from `rizer_net_kernel::NetKernelError::BadRpc`; see that type
+    /// for the full OTP source reference.
+    #[error("remote RPC error in {call}: {{badrpc, {reason:?}}}")]
+    BadRpc {
+        /// The remote call that returned the badrpc envelope.
+        call: &'static str,
+        /// The reason term from `{badrpc, Reason}`. Boxed so this variant
+        /// stays the same size as the others.
+        reason: Box<Term>,
+    },
+
+    /// RPC reply was an unexpected shape.
+    #[error("unexpected reply to {call}: {term:?}")]
+    UnexpectedReply {
+        /// The remote call whose reply was malformed.
+        call: &'static str,
+        /// The reply term as received. Boxed so error variants stay small.
+        term: Box<Term>,
+    },
+
+    /// A required key was absent from the `get_state` map reply.
+    #[error("missing required key `{key}` in {call} reply")]
+    MissingStateKey {
+        /// The remote call whose reply was missing a key.
+        call: &'static str,
+        /// The key name that was absent.
+        key: &'static str,
+    },
+
+    /// An enum-valued field in the `get_state` map held an unrecognised atom.
+    #[error("unrecognised value for field `{field}` in {call}: {got:?}")]
+    DecodeState {
+        /// The remote call that produced the unrecognised value.
+        call: &'static str,
+        /// Which field held the unrecognised value.
+        field: &'static str,
+        /// A description of the offending term.
+        got: TermDescription,
+    },
+
+    /// Round-trip exceeded the per-call timeout.
+    #[error("rpc round-trip timed out for {call}")]
+    RpcTimeout {
+        /// The remote call we were waiting for.
+        call: &'static str,
+    },
+
+    /// Dist channel closed before the reply arrived.
+    #[error("dist channel went down before {call} completed")]
+    NodeDown {
+        /// The remote call we were waiting for.
+        call: &'static str,
+    },
+
+    /// The caller-supplied [`HandshakeIdentity`] carried `creation == 0`,
+    /// which is not a valid distribution-tier caller identity (ADR 0012).
+    ///
+    /// [`HandshakeIdentity`]: rizer_erldist::HandshakeIdentity
+    #[error("handshake identity has zero creation: {0}")]
+    ZeroCreation(rizer_rpc::ZeroCreation),
+
+    /// The async driver task exited unexpectedly while the call was in flight.
+    #[error("async driver task ended unexpectedly during {call}")]
+    DriverGone {
+        /// The remote call we were waiting for.
+        call: &'static str,
+    },
+}
+
+// ---------------------------------------------------------------------------
+// From<DriveError<E>> -- required by AsyncClient<A, NetKernelClientError>
+// ---------------------------------------------------------------------------
+
+impl<E> From<DriveError<E>> for NetKernelClientError
+where
+    E: StdError + Send + Sync + 'static,
+{
+    fn from(e: DriveError<E>) -> Self {
+        match e {
+            DriveError::Timeout(_) => Self::RpcTimeout { call: "<unknown>" },
+            DriveError::NodeDown(_) => Self::NodeDown { call: "<unknown>" },
+            DriveError::Adapter(e) => Self::Adapter(Box::new(e)),
+            DriveError::DriverGone => Self::DriverGone { call: "<unknown>" },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// From<NetKernelError>
+// ---------------------------------------------------------------------------
+
+impl From<NetKernelError> for NetKernelClientError {
+    fn from(e: NetKernelError) -> Self {
+        match e {
+            NetKernelError::BadRpc { call, reason } => Self::BadRpc { call, reason },
+            NetKernelError::UnexpectedReply { call, term } => Self::UnexpectedReply { call, term },
+            NetKernelError::MissingStateKey { call, key } => Self::MissingStateKey { call, key },
+            NetKernelError::DecodeState { call, field, got } => {
+                Self::DecodeState { call, field, got }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rizer_net_kernel::NetKernelError;
+    use rizer_otp_harness::mock_async::MockAsyncError;
+
+    #[test]
+    fn rpc_timeout_displays_call_name() {
+        let err = NetKernelClientError::RpcTimeout {
+            call: "net_kernel:nodename",
+        };
+        assert!(err.to_string().contains("net_kernel:nodename"));
+    }
+
+    #[test]
+    fn node_down_displays_call_name() {
+        let err = NetKernelClientError::NodeDown {
+            call: "net_kernel:get_state",
+        };
+        assert!(err.to_string().contains("net_kernel:get_state"));
+    }
+
+    #[test]
+    fn adapter_error_wraps_box() {
+        #[derive(Debug)]
+        struct MockErr;
+        impl std::fmt::Display for MockErr {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "mock adapter failure")
+            }
+        }
+        impl std::error::Error for MockErr {}
+
+        let err = NetKernelClientError::Adapter(Box::new(MockErr));
+        assert!(err.to_string().contains("mock adapter failure"));
+    }
+
+    #[test]
+    fn from_net_kernel_error_lifts_bad_rpc() {
+        use rizer_etf::Term;
+        use rizer_symbols::Atom;
+        let reason = Box::new(Term::Atom(Atom::from_utf8(b"nodedown").unwrap()));
+        let codec_err = NetKernelError::BadRpc {
+            call: "net_kernel:nodename",
+            reason: reason.clone(),
+        };
+        let live_err: NetKernelClientError = codec_err.into();
+        assert!(
+            matches!(
+                live_err,
+                NetKernelClientError::BadRpc {
+                    call: "net_kernel:nodename",
+                    ..
+                }
+            ),
+            "expected BadRpc, got {live_err:?}"
+        );
+    }
+
+    #[test]
+    fn from_net_kernel_error_flattens_unexpected_reply() {
+        use rizer_etf::Term;
+        use rizer_symbols::Atom;
+        let codec_err = NetKernelError::UnexpectedReply {
+            call: "net_kernel:nodename",
+            term: Box::new(Term::Atom(Atom::from_utf8(b"weird").unwrap())),
+        };
+        let live_err: NetKernelClientError = codec_err.into();
+        assert!(
+            matches!(live_err, NetKernelClientError::UnexpectedReply { .. }),
+            "expected UnexpectedReply, got {live_err:?}"
+        );
+    }
+
+    #[test]
+    fn from_drive_error_timeout_maps_to_rpc_timeout() {
+        use std::time::Duration;
+        let err: NetKernelClientError =
+            DriveError::<MockAsyncError>::Timeout(Duration::from_secs(1)).into();
+        assert!(
+            matches!(err, NetKernelClientError::RpcTimeout { .. }),
+            "expected RpcTimeout, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn from_drive_error_node_down_maps_to_node_down() {
+        use rizer_rpc_tokio::ClosedReason;
+        let err: NetKernelClientError =
+            DriveError::<MockAsyncError>::NodeDown(ClosedReason::ConnectionClosed).into();
+        assert!(
+            matches!(err, NetKernelClientError::NodeDown { .. }),
+            "expected NodeDown, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn connect_error_displays_source_message() {
+        use rizer_erldist_tokio::DistTokioError;
+        let err = NetKernelClientError::Connect(DistTokioError::Closed);
+        let msg = err.to_string();
+        assert!(msg.contains("dist connect failed"), "{msg}");
+    }
+}
