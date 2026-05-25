@@ -1,8 +1,8 @@
-//! Real-OTP integration tests for `rizer-net-kernel-live`.
+//! Real-OTP integration tests for `rizer-net-kernel-blocking`.
 //!
 //! Tests self-skip via `OtpFixture::start` returning `None` when
 //! `epmd`/`erl` are absent. Run directly:
-//!   cargo test -p rizer-net-kernel-live --test realotp
+//!   cargo test -p rizer-net-kernel-blocking --test realotp
 //!
 //! Requires `epmd` and `erl` on PATH (from the `mise.toml`-pinned OTP
 //! toolchain). If either binary is absent the harness skips the test
@@ -19,29 +19,29 @@
 
 use std::time::Duration;
 
-use rizer_net_kernel_live::{
-    AllowedNodes, NetKernelLive, NetKernelLiveError, NetTicktime, NodeName, StartedKind,
+use rizer_net_kernel_blocking::{
+    AllowedNodes, NetKernelClient, NetKernelClientError, NetTicktime, NodeName, StartedKind,
 };
 use rizer_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep};
 
-fn connect_to_fixture(fixture: &OtpFixture) -> NetKernelLive {
+fn connect_to_fixture(fixture: &OtpFixture) -> NetKernelClient {
     fixture
         .connect_live_with_retry(
             "nkclient",
             Duration::from_secs(10),
-            |local, peer, cookie, opts| NetKernelLive::connect(local, peer, cookie, opts).ok(),
+            |local, peer, cookie, opts| NetKernelClient::connect(local, peer, cookie, opts).ok(),
             |live| match live.nodename() {
                 Ok(NodeName::Named(_)) => SentinelStep::Ready,
                 // Ignored means net_kernel gen_server is momentarily unavailable;
                 // treat as transient during startup.
                 Ok(NodeName::Ignored) => SentinelStep::Transient,
-                Err(NetKernelLiveError::UnexpectedReply { .. })
-                | Err(NetKernelLiveError::NodeDown { .. })
-                | Err(NetKernelLiveError::RpcTimeout { .. }) => SentinelStep::Transient,
+                Err(NetKernelClientError::UnexpectedReply { .. })
+                | Err(NetKernelClientError::NodeDown { .. })
+                | Err(NetKernelClientError::RpcTimeout { .. }) => SentinelStep::Transient,
                 Err(e) => SentinelStep::Fatal(format!("nodename sentinel: {e:?}")),
             },
         )
-        .expect("warmed NetKernelLive within 10s")
+        .expect("warmed NetKernelClient within 10s")
 }
 
 /// End-to-end test: `nodename` / `get_state` / `get_net_ticktime` against a

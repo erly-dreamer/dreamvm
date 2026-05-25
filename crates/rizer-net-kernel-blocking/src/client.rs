@@ -1,4 +1,4 @@
-//! `NetKernelLive` connection type and BIF wrappers.
+//! `NetKernelClient` connection type and BIF wrappers.
 
 use std::time::Duration;
 
@@ -14,7 +14,7 @@ use rizer_rpc::Rpc;
 use rizer_rpc_live::LiveClient;
 use rizer_symbols::NodeName;
 
-use crate::error::NetKernelLiveError;
+use crate::error::NetKernelClientError;
 
 pub(crate) use rizer_net_kernel::{DistState, NetTicktime};
 
@@ -27,10 +27,10 @@ pub(crate) use rizer_net_kernel::{DistState, NetTicktime};
 /// the RPC correlation state machine, and the per-call timeout); this type
 /// adds the typed `net_kernel` query surface. Generic over the control-plane
 /// adapter so tests can substitute a recording mock; production code uses the
-/// default [`DistConnection`] adapter via [`NetKernelLive::connect`].
-pub struct NetKernelLive<A: Adapter = DistConnection>(LiveClient<A, NetKernelLiveError>);
+/// default [`DistConnection`] adapter via [`NetKernelClient::connect`].
+pub struct NetKernelClient<A: Adapter = DistConnection>(LiveClient<A, NetKernelClientError>);
 
-impl NetKernelLive<DistConnection> {
+impl NetKernelClient<DistConnection> {
     /// Connect to a remote BEAM node and prepare for `net_kernel` queries.
     ///
     /// Performs the full EPMD lookup + dist handshake via
@@ -41,24 +41,24 @@ impl NetKernelLive<DistConnection> {
         peer: &NodeName,
         cookie: &str,
         options: &ConnectOptions,
-    ) -> Result<Self, NetKernelLiveError> {
+    ) -> Result<Self, NetKernelClientError> {
         LiveClient::connect(local, peer, cookie, options).map(Self)
     }
 }
 
-impl<A: Adapter> NetKernelLive<A> {
-    /// Build a `NetKernelLive` from caller-supplied parts.
+impl<A: Adapter> NetKernelClient<A> {
+    /// Build a `NetKernelClient` from caller-supplied parts.
     ///
     /// Test-only entry point used to drive the lifecycle through a
     /// recording mock adapter; production code calls
-    /// [`NetKernelLive::connect`].
+    /// [`NetKernelClient::connect`].
     #[doc(hidden)]
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         Self(LiveClient::with_adapter(adapter, rpc, peer_info))
     }
 
     /// The per-call RPC timeout (the round-trip deadline each query waits
-    /// for a reply before returning [`NetKernelLiveError::RpcTimeout`]).
+    /// for a reply before returning [`NetKernelClientError::RpcTimeout`]).
     /// Defaults to 5s.
     pub fn rpc_timeout(&self) -> Duration {
         self.0.rpc_timeout()
@@ -76,7 +76,7 @@ impl<A: Adapter> NetKernelLive<A> {
         self.0.peer()
     }
 
-    /// Explicit close. Equivalent to letting `NetKernelLive` drop;
+    /// Explicit close. Equivalent to letting `NetKernelClient` drop;
     /// surfaced for symmetry with `rizer-erldist-blocking::DistConnection`.
     pub fn close(self) {
         self.0.close();
@@ -94,7 +94,7 @@ impl<A: Adapter> NetKernelLive<A> {
     /// Reference: `lib/kernel/src/net_kernel.erl::nodename/0` line 282;
     /// `handle_call(nodename, ...)` lines 1242-1243;
     /// `request/1` lines 745-758; `retry_request_maybe/1` lines 760-771.
-    pub fn nodename(&mut self) -> Result<NetKernelNodeName, NetKernelLiveError> {
+    pub fn nodename(&mut self) -> Result<NetKernelNodeName, NetKernelClientError> {
         let reply = self.0.run_rpc(encode_nodename_call())?;
         parse_nodename_reply(reply, "net_kernel:nodename").map_err(Into::into)
     }
@@ -108,7 +108,7 @@ impl<A: Adapter> NetKernelLive<A> {
     ///
     /// Reference: `lib/kernel/src/net_kernel.erl::get_state/0` lines 328-339;
     /// spec lines 324-327.
-    pub fn get_state(&mut self) -> Result<DistState, NetKernelLiveError> {
+    pub fn get_state(&mut self) -> Result<DistState, NetKernelClientError> {
         let reply = self.0.run_rpc(encode_get_state_call())?;
         parse_get_state_reply(reply, "net_kernel:get_state").map_err(Into::into)
     }
@@ -123,7 +123,7 @@ impl<A: Adapter> NetKernelLive<A> {
     ///
     /// Reference: `lib/kernel/src/net_kernel.erl::get_net_ticktime/0`
     /// lines 465-466; spec lines 462-464.
-    pub fn get_net_ticktime(&mut self) -> Result<NetTicktime, NetKernelLiveError> {
+    pub fn get_net_ticktime(&mut self) -> Result<NetTicktime, NetKernelClientError> {
         let reply = self.0.run_rpc(encode_get_net_ticktime_call())?;
         parse_get_net_ticktime_reply(reply, "net_kernel:get_net_ticktime").map_err(Into::into)
     }
@@ -144,7 +144,7 @@ impl<A: Adapter> NetKernelLive<A> {
     ///
     /// Reference: `lib/kernel/src/net_kernel.erl::allowed/0` line 276;
     /// spec lines 274-275; `handle_call(allowed, ...)` lines 1222-1223.
-    pub fn allowed(&mut self) -> Result<AllowedNodes, NetKernelLiveError> {
+    pub fn allowed(&mut self) -> Result<AllowedNodes, NetKernelClientError> {
         let reply = self.0.run_rpc(encode_allowed_call())?;
         parse_allowed_reply(reply, "net_kernel:allowed").map_err(Into::into)
     }

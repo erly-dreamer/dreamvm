@@ -1,12 +1,12 @@
-//! Live client for the OTP `net_kernel` query surface.
+//! Blocking client for the OTP `net_kernel` query surface.
 //!
 //! Pairs with the sans-io codec in `rizer-net-kernel` per ADR 0017: the
 //! codec owns the wire shapes and decoders; this crate owns the
 //! connection-driving client. A tool builder calls
-//! [`NetKernelLive::connect`] and gets typed values back without
+//! [`NetKernelClient::connect`] and gets typed values back without
 //! hand-assembling RPC envelopes or per-reply term decoding.
 //!
-//! See `docs/crates/rizer-net-kernel-live.md` for full scope, behavioural
+//! See `docs/crates/rizer-net-kernel-blocking.md` for full scope, behavioural
 //! guarantees, performance budget, test strategy, and design notes.
 //!
 //! Layer 5 per `crates/xtask/src/main.rs::layer_map`. Same-layer DAG
@@ -15,7 +15,7 @@
 //! ## Quick start
 //!
 //! ```no_run
-//! use rizer_net_kernel_live::{NetKernelLive, ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole};
+//! use rizer_net_kernel_blocking::{NetKernelClient, ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole};
 //! use rizer_symbols::NodeName;
 //!
 //! let local = HandshakeIdentity::new(
@@ -25,23 +25,23 @@
 //!     DFlags::default(),
 //! );
 //! let peer = NodeName::parse("target@127.0.0.1").unwrap();
-//! let mut live = NetKernelLive::connect(&local, &peer, "cookie", &ConnectOptions::default()).unwrap();
+//! let mut client = NetKernelClient::connect(&local, &peer, "cookie", &ConnectOptions::default()).unwrap();
 //!
-//! let node = live.nodename().unwrap();
-//! if let rizer_net_kernel_live::NodeName::Named(a) = node {
+//! let node = client.nodename().unwrap();
+//! if let rizer_net_kernel_blocking::NodeName::Named(a) = node {
 //!     eprintln!("remote node: {}", a.as_str());
 //! }
 //!
-//! let state = live.get_state().unwrap();
+//! let state = client.get_state().unwrap();
 //! eprintln!("started: {:?}", state.started);
 //!
-//! let ticktime = live.get_net_ticktime().unwrap();
+//! let ticktime = client.get_net_ticktime().unwrap();
 //! eprintln!("ticktime: {:?}", ticktime);
 //!
-//! let allowed = live.allowed().unwrap();
+//! let allowed = client.allowed().unwrap();
 //! eprintln!("allowed: {:?}", allowed);
 //!
-//! live.close();
+//! client.close();
 //! ```
 
 #![forbid(unsafe_code)]
@@ -50,11 +50,11 @@
 mod client;
 mod error;
 
-pub use client::NetKernelLive;
-pub use error::NetKernelLiveError;
+pub use client::NetKernelClient;
+pub use error::NetKernelClientError;
 pub use rizer_erldist_blocking::Adapter;
 
-// Re-export the sans-io sibling's public surface so live-client consumers
+// Re-export the sans-io sibling's public surface so blocking-client consumers
 // do not need a second dep just to name the codec types. Per ADR 0017's
 // API-stability commitment.
 pub use rizer_net_kernel::{

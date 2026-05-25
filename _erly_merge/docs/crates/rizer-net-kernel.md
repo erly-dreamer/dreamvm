@@ -35,7 +35,7 @@ no I/O, no connection management, no `Adapter`.
 
 Two consumer profiles compose against this surface:
 
-- **Live**: `rizer-net-kernel-live::NetKernelLive` owns a
+- **Blocking**: `rizer-net-kernel-blocking::NetKernelClient` owns a
   `rizer-erldist-blocking` adapter, calls these encoders, drives the
   RPC round trip, and feeds the reply through these decoders. Tool
   builders that want a synchronous client use that crate.
@@ -217,9 +217,9 @@ pub enum NetKernelError {
 }
 ```
 
-The live wrapping (`rizer-net-kernel-live::NetKernelLiveError`) re-surfaces
-all three variants verbatim and adds four live-only variants (`Connect`,
-`Adapter`, `RpcTimeout`, `NodeDown`). `From<NetKernelError>` lets live
+The blocking wrapping (`rizer-net-kernel-blocking::NetKernelClientError`) re-surfaces
+all three variants verbatim and adds four blocking-only variants (`Connect`,
+`Adapter`, `RpcTimeout`, `NodeDown`). `From<NetKernelError>` lets blocking
 methods `?`-propagate.
 
 The former `RpcEncode` variant is gone: `Rpc::new` is infallible
@@ -249,9 +249,9 @@ cannot fail.
 
 ### Out of domain
 
-- **Live drive loop.** `NetKernelLive`, `connect`, `peer`, `close`,
-  and the four live-only error variants live in
-  `rizer-net-kernel-live`. ADR 0017 split that surface out so the
+- **Blocking drive loop.** `NetKernelClient`, `connect`, `peer`, `close`,
+  and the four blocking-only error variants live in
+  `rizer-net-kernel-blocking`. ADR 0017 split that surface out so the
   sans-io property is preserved by construction.
 - **Mutating / lifecycle operations.** `net_kernel:start/1,2`,
   `stop/0`, `connect_node/1`, `disconnect/1`, `setopts/2`,
@@ -308,8 +308,8 @@ cannot fail.
     `{ok, [n1, n2]}` -> Restricted multi, `ignored` -> Ignored,
     non-ok tuple -> UnexpectedReply, bare integer -> UnexpectedReply,
     non-atom in node list -> UnexpectedReply).
-- Real-fixture / differential oracle: live-side integration tests in
-  `rizer-net-kernel-live::tests::realotp` validate end-to-end against
+- Real-fixture / differential oracle: blocking-side integration tests in
+  `rizer-net-kernel-blocking::tests::realotp` validate end-to-end against
   an OTP node (including `allowed/0`); per ADR 0016 the codec itself
   does not need a separate committed-oracle file at v0.1.
 - Layer 4 entry in `crates/xtask/src/main.rs::layer_map`; same-layer
@@ -345,13 +345,13 @@ not panics. No DoS hardening, no adversarial-input expectations.
 - **Unit tests of decoders** (`tests/decoding.rs`): construct reply
   `Term` values directly and call `parse_*_reply` functions; assert typed
   results and per-error-variant shape. Sans-io; no `Adapter`, no
-  `NetKernelLive`. All four BIFs covered including `allowed/0`'s
+  `NetKernelClient`. All four BIFs covered including `allowed/0`'s
   three reply shapes (Open, Restricted, Ignored) and malformed inputs.
-- **Live-driven invariants** (in `rizer-net-kernel-live::tests::
+- **Blocking-driven invariants** (in `rizer-net-kernel-blocking::tests::
   lifecycle` / `reply_unwrapping`): mock-adapter tests cover lifecycle
   invariants and reply-shape envelopes for each BIF, including
   `allowed()`.
-- **Real-OTP integration** (in `rizer-net-kernel-live::tests::realotp`):
+- **Real-OTP integration** (in `rizer-net-kernel-blocking::tests::realotp`):
   end-to-end against an `OtpFixture` ephemeral node, covering all four
   BIFs. Per ADR 0016, no separate codec oracle.
 - **Round-trip property tests** (`tests/proptest_round_trip.rs`): 4

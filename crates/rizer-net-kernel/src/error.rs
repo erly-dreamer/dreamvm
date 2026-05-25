@@ -1,9 +1,9 @@
 //! Error type for the sans-io `net_kernel` codec.
 //!
 //! Per ADR 0017, the sans-io error captures the codec-side failure modes
-//! (decoder shape mismatches, missing required map keys). The live drive
+//! (decoder shape mismatches, missing required map keys). The blocking drive
 //! loop's failure modes (Connect, Adapter, RpcTimeout, NodeDown) live in
-//! `rizer_net_kernel_live::NetKernelLiveError`, which wraps this type via
+//! `rizer_net_kernel_blocking::NetKernelClientError`, which wraps this type via
 //! `From<NetKernelError>`.
 
 use rizer_etf::Term;
@@ -19,9 +19,9 @@ pub use rizer_etf::TermDescription;
 /// Covers the failure modes that surface without I/O: the `{badrpc, Reason}`
 /// remote-crash envelope (`BadRpc`), decoder-shape mismatches
 /// (`UnexpectedReply`), missing required map keys (`MissingStateKey`), and
-/// unknown enum discriminants (`DecodeState`). The live-drive-loop failures
+/// unknown enum discriminants (`DecodeState`). The blocking-drive-loop failures
 /// (Connect, Adapter, RpcTimeout, NodeDown) live in
-/// `rizer_net_kernel_live::NetKernelLiveError`, which wraps this type.
+/// `rizer_net_kernel_blocking::NetKernelClientError`, which wraps this type.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum NetKernelError {
     /// The remote node wrapped the reply in a `{badrpc, Reason}` envelope.

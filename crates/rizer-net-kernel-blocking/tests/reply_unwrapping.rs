@@ -14,18 +14,19 @@
 use rizer_etf::Term;
 use rizer_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
 
-use rizer_net_kernel_live::{
-    AllowedNodes, DistState, NetKernelLive, NetKernelLiveError, NetTicktime, NodeName, StartedKind,
+use rizer_net_kernel_blocking::{
+    AllowedNodes, DistState, NetKernelClient, NetKernelClientError, NetTicktime, NodeName,
+    StartedKind,
 };
 
-fn build_live(replies: Vec<Term>) -> NetKernelLive<MockAdapter> {
+fn build_live(replies: Vec<Term>) -> NetKernelClient<MockAdapter> {
     let (adapter, _sent) = MockAdapter::new(replies);
-    NetKernelLive::with_adapter(adapter, mock_rpc(), mock_peer_info())
+    NetKernelClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
 }
 
-fn build_failing_live() -> NetKernelLive<MockAdapter> {
+fn build_failing_live() -> NetKernelClient<MockAdapter> {
     let (adapter, _sent) = MockAdapter::failing();
-    NetKernelLive::with_adapter(adapter, mock_rpc(), mock_peer_info())
+    NetKernelClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
 }
 
 // ---------------------------------------------------------------------------
@@ -123,7 +124,7 @@ fn nodename_non_atom_reply_is_unexpected_reply() {
     let mut live = build_live(vec![reply]);
     let err = live.nodename().unwrap_err();
     assert!(
-        matches!(err, NetKernelLiveError::UnexpectedReply { .. }),
+        matches!(err, NetKernelClientError::UnexpectedReply { .. }),
         "expected UnexpectedReply, got {err:?}"
     );
 }
@@ -135,7 +136,7 @@ fn get_state_non_map_reply_is_unexpected_reply() {
     let mut live = build_live(vec![reply]);
     let err = live.get_state().unwrap_err();
     assert!(
-        matches!(err, NetKernelLiveError::UnexpectedReply { .. }),
+        matches!(err, NetKernelClientError::UnexpectedReply { .. }),
         "expected UnexpectedReply, got {err:?}"
     );
 }
@@ -147,7 +148,7 @@ fn get_net_ticktime_bad_reply_is_unexpected_reply() {
     let mut live = build_live(vec![reply]);
     let err = live.get_net_ticktime().unwrap_err();
     assert!(
-        matches!(err, NetKernelLiveError::UnexpectedReply { .. }),
+        matches!(err, NetKernelClientError::UnexpectedReply { .. }),
         "expected UnexpectedReply, got {err:?}"
     );
 }
@@ -204,7 +205,7 @@ fn allowed_bad_reply_is_unexpected_reply() {
     let mut live = build_live(vec![reply]);
     let err = live.allowed().unwrap_err();
     assert!(
-        matches!(err, NetKernelLiveError::UnexpectedReply { .. }),
+        matches!(err, NetKernelClientError::UnexpectedReply { .. }),
         "expected UnexpectedReply, got {err:?}"
     );
 }
@@ -219,7 +220,7 @@ fn adapter_send_error_surfaces_as_adapter_variant() {
     let mut live = build_failing_live();
     let err = live.nodename().unwrap_err();
     assert!(
-        matches!(err, NetKernelLiveError::Adapter(_)),
+        matches!(err, NetKernelClientError::Adapter(_)),
         "expected Adapter error, got {err:?}"
     );
 }
@@ -233,7 +234,7 @@ fn rpc_timeout_surfaces_on_no_reply() {
     live.set_rpc_timeout(std::time::Duration::from_millis(50));
     let err = live.nodename().unwrap_err();
     assert!(
-        matches!(err, NetKernelLiveError::RpcTimeout { .. }),
+        matches!(err, NetKernelClientError::RpcTimeout { .. }),
         "expected RpcTimeout, got {err:?}"
     );
 }
@@ -241,7 +242,7 @@ fn rpc_timeout_surfaces_on_no_reply() {
 /// `NodeDown` variant displays the call name.
 #[test]
 fn node_down_error_displays_call_name() {
-    let err = NetKernelLiveError::NodeDown {
+    let err = NetKernelClientError::NodeDown {
         call: "net_kernel:nodename",
     };
     let msg = err.to_string();

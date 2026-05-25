@@ -1,4 +1,4 @@
-# rizer-net-kernel-live
+# rizer-net-kernel-blocking
 
 Status: ready (ADR 0017 pair)
 Release: v0.1
@@ -8,39 +8,47 @@ Peer-OTP: 26.0+ (inherits from `rizer-net-kernel`)
 
 ## What this crate is
 
-The live client half of ADR 0017's sans-io / -live pair for the OTP
+The blocking client half of ADR 0017's sans-io / -blocking pair for the OTP
 `net_kernel` module. Pairs with `rizer-net-kernel` (the sans-io codec,
 layer 4); this crate owns the connection-driving wrapper:
 
-- `NetKernelLive<A: Adapter>` -- a connection-owning client generic over
+- `NetKernelClient<A: Adapter>` -- a connection-owning client generic over
   the `rizer-erldist::Adapter` trait (re-exported via
   `rizer-erldist-blocking`).
-- `NetKernelLive::connect(local, peer, cookie, options)` -- performs
+- `NetKernelClient::connect(local, peer, cookie, options)` -- performs
   the EPMD lookup + dist handshake + local-caller synthesis, returning a
   ready-to-use client. The **standalone** constructor per ADR 0022;
   fabricates a `self_pid`.
 - **Node-bound construction** lives on the host crate as
-  [`Node::start_net_kernel_live`](rizer-node.md), per ADR 0025.
-  The Node-bound entry point cannot live on `NetKernelLive`
+  [`Node::start_net_kernel_blocking`](rizer-node.md), per ADR 0025.
+  The Node-bound entry point cannot live on `NetKernelClient`
   itself without violating the layer rule (`rizer-node` is layer 7,
-  this crate is layer 5); `Node::start_net_kernel_live` borrows a
+  this crate is layer 5); `Node::start_net_kernel_blocking` borrows a
   real local pid from the Node's `ProcessRegistry`, wires this
   client to the Node-owned adapter, and returns
-  `(NetKernelLive, Pid)` so the consumer can `recv` on the
+  `(NetKernelClient, Pid)` so the consumer can `recv` on the
   mailbox. See *Identity sources* below.
 - Three typed methods, one per BIF (`nodename`, `get_state`,
   `get_net_ticktime`), each of which encodes its arguments via the
   sans-io sibling's encoder, drives the RPC round trip, and decodes the
   reply via the sibling's decoder.
-- `NetKernelLiveError` -- the live error type, with nine variants
+- `NetKernelClientError` -- the blocking error type, with nine variants
   covering both codec-side failures (re-surfaced via
-  `From<NetKernelError>`) and live-only failures (`Connect`, `Adapter`,
+  `From<NetKernelError>`) and blocking-only failures (`Connect`, `Adapter`,
   `RpcTimeout`, `NodeDown`, `ZeroCreation`). Includes `BadRpc` lifted
   from the codec so remote crash envelopes are visible at the top level.
 
 Per ADR 0017, the sans-io codec is `rizer-net-kernel`. Tool builders
 that want only the encoders / decoders without the I/O stack compose
 against that crate directly.
+
+This crate is the blocking client half of the `rizer-net-kernel` capability
+triplet (ADR 0029). The sans-io codec is `rizer-net-kernel`; the tokio sibling
+is `rizer-net-kernel-tokio` (Wave 4 work). All three share the same wire shape
+and method names.
+
+See `docs/stewardship/capability-family-shape.md` for the cross-crate shape
+conventions (entry points, BadRpc lifting, group-leader handling, test strategy).
 
 Reference: `lib/kernel/src/net_kernel.erl`.
 
@@ -52,7 +60,7 @@ shape (no `rizer-node` present; identity is fabricated) and one
 for the **Node-bound** shape (a hosting `rizer-node`'s
 `ProcessRegistry` is the source of truth for the local pid).
 
-- **Standalone** (`NetKernelLive::connect`). The constructor
+- **Standalone** (`NetKernelClient::connect`). The constructor
   above synthesises a fabricated `self_pid` against the
   supplied `LocalCaller`. The pid is never registered with any
   peer, serves only as the originator-slot value the wire
@@ -61,7 +69,7 @@ for the **Node-bound** shape (a hosting `rizer-node`'s
   consumers with no `rizer-node` use this path. This is the
   only constructor shipping today.
 
-- **Node-bound** (`Node::start_net_kernel_live`, anticipated;
+- **Node-bound** (`Node::start_net_kernel_blocking`, anticipated;
   hosted on `rizer-node` per ADR 0025).
   When a consumer is running a `rizer_node::Node`, the
   Node-bound constructor borrows a real local pid from the
@@ -90,14 +98,14 @@ not duplicated here: the codec doc is the authority.
 
 What this crate adds on top of the codec:
 
-- The `NetKernelLive` type and its `connect` constructor.
-- The three live methods that drive each BIF round trip through an
+- The `NetKernelClient` type and its `connect` constructor.
+- The three blocking methods that drive each BIF round trip through an
   `Adapter`.
-- The four live-only `NetKernelLiveError` variants (`Connect`,
+- The four blocking-only `NetKernelClientError` variants (`Connect`,
   `Adapter`, `RpcTimeout`, `NodeDown`) plus `BadRpc` lifted from the
   codec for top-level visibility.
 - `From<NetKernelError>` so codec errors flatten naturally into the
-  live error during `?` propagation.
+  blocking error during `?` propagation.
 
 ## Out of scope
 
@@ -112,14 +120,14 @@ What this crate adds on top of the codec:
 - **Subscription / monitoring.** `monitor_nodes/1,2` push events require
   a different abstraction (event loop or async receive). Out of domain
   for this synchronous RPC wrapper.
+- **Tokio runtime -- handled by the sibling crate `rizer-net-kernel-tokio` per
+  ADR 0028. This crate is blocking-only.**
 
 ### Deferred (with engineering reason)
 
-- **Async drive loop.** The `Adapter` trait is generic over
-  blocking-vs-async; a future async backend would land as a sibling
-  adapter. *Engineering reason:* a consumer profile that needs
-  non-blocking I/O has not surfaced. The blocking shape is sufficient
-  for the current cluster-toolkit consumers.
+- **`rizer-net-kernel-tokio`.** Async sibling. Planned Wave 4
+  work per ADR 0028 / ADR 0029 (the capability triplet); not
+  deferred.
 
 ## Definition of done for v0.1
 
@@ -154,7 +162,7 @@ Benchmarks not earned (deferred-with-trigger per ADR 0015).
 ## Test strategy
 
 - **Mock-adapter unit / lifecycle tests** (`tests/lifecycle.rs`,
-  `tests/reply_unwrapping.rs`): drive each live method through
+  `tests/reply_unwrapping.rs`): drive each blocking method through
   `rizer_otp_harness::mock::MockAdapter` with canned replies; assert
   lifecycle invariants and reply-shape envelopes. Pure decoder
   edge-cases live next to the codec in
@@ -174,8 +182,8 @@ Benchmarks not earned (deferred-with-trigger per ADR 0015).
 
 `Send + Sync` (all fields are `Send + Sync`; no interior
 mutability). All BIF methods take `&mut self`, so shared access
-across threads requires wrapping in `Arc<Mutex<NetKernelLive>>` --
-but moving a `NetKernelLive` to another thread is safe. Matches the
+across threads requires wrapping in `Arc<Mutex<NetKernelClient>>` --
+but moving a `NetKernelClient` to another thread is safe. Matches the
 rest of the phase-9.5 live family.
 
 ## Open questions
@@ -185,9 +193,9 @@ rest of the phase-9.5 live family.
    currently builds one `XLive` per family. A shared-connection
    abstraction earns its place when a consumer surfaces multi-wrapper
    composition; not earned at v0.1.
-2. **`nodes_info/0` live method.** If the codec crate adds
+2. **`nodes_info/0` blocking method.** If the codec crate adds
    `nodes_info` support (see the codec's Deferred section), a
-   corresponding live method would land here. The codec defers first;
+   corresponding blocking method would land here. The codec defers first;
    this crate inherits the deferral.
 
 ## Notes on design choices
@@ -195,7 +203,7 @@ rest of the phase-9.5 live family.
 - **Connection-owning, not borrowing.** Same call as the rest of the
   phase-9.5 live family. v0.1 keeps the connection-owning shape for
   symmetry.
-- **Error wrapping over flattening.** `NetKernelLiveError` has its own
+- **Error wrapping over flattening.** `NetKernelClientError` has its own
   variants (`UnexpectedReply`, `MissingStateKey`, `DecodeState`) that
   mirror the codec's `NetKernelError` rather than carrying a
   `Codec(NetKernelError)` wrapper. `From<NetKernelError>` flattens at
@@ -212,10 +220,10 @@ Foundation primitives this live crate composes with:
 - **Adapter trait.** Canonical at `rizer-erldist` (sans-io tier, next to
   `DistMessage` / `DistEvent`); concrete impls in
   `rizer-erldist-blocking::DistConnection` (plaintext) and
-  `rizer-erldist-tls-blocking::TlsDistConnection` (TLS). `NetKernelLive`
+  `rizer-erldist-tls-blocking::TlsDistConnection` (TLS). `NetKernelClient`
   is generic over the trait, so either transport works without code
   change at the call site.
-- **Multi-peer.** Drive multiple `NetKernelLive` instances from a
+- **Multi-peer.** Drive multiple `NetKernelClient` instances from a
   `rizer-dist-pool::Pool` for cluster-wide `nodename` / `get_state` /
   `get_net_ticktime` queries. Each peer gets its own live wrapper
   sharing the pool's connection lifecycle.

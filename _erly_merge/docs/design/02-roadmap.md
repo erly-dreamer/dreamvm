@@ -556,7 +556,7 @@ when the crate actually lands. Scope docs at
 | `rizer-app-runtime` + `-live`  | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
 | `rizer-pg` + `-live`           | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
 | `rizer-global` + `-live`       | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
-| `rizer-net-kernel` + `-live`   | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
+| `rizer-net-kernel` + `-blocking` | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
 | `rizer-supervisor` + `-live`   | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair, widened with destructive verbs) |
 | `rizer-persistent-term` + `-live` | 4+5 | 9.5  | ready (v0.1, ADR 0017 pair) |
 | `rizer-sys` + `-live`          | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair, widened with destructive verbs) |

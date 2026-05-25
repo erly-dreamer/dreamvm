@@ -1094,7 +1094,7 @@ return the allocated `Mailbox` alongside the `Pid`:
 - `Node::start_global_blocking(&self) -> (GlobalClient, Pid)`
 - `Node::start_instrument_blocking(&self) -> (InstrumentClient, Pid)`
 - `Node::start_msacc_blocking(&self) -> (MsaccClient, Pid)`
-- `Node::start_net_kernel_live(&self) -> (NetKernelLive, Pid)`
+- `Node::start_net_kernel_blocking(&self) -> (NetKernelClient, Pid)`
 - `Node::start_persistent_term_live(&self) -> (PersistentTermLive, Pid)`
 - `Node::start_pg_live(&self) -> (PgLive, Pid)`
 - `Node::start_port_info_live(&self) -> (PortInfoLive, Pid)`

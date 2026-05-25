@@ -21,8 +21,8 @@
 //!   short-circuited -- extras are ignored, decoder returns the Stopped state.
 //!
 //! Per ADR 0017's test-allocation discipline, these tests are pure-function
-//! sans-io; no `Adapter`, no `NetKernelLive`. Lifecycle, reply-envelope
-//! unwrapping, and real-OTP integration tests live in `rizer-net-kernel-live`.
+//! sans-io; no `Adapter`, no `NetKernelClient`. Lifecycle, reply-envelope
+//! unwrapping, and real-OTP integration tests live in `rizer-net-kernel-blocking`.
 
 use rizer_etf::{BigInt, Sign, Term};
 use rizer_net_kernel::{

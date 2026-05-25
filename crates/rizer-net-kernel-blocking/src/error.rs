@@ -1,7 +1,7 @@
-//! Error type for the live `net_kernel` wrapper.
+//! Error type for the blocking `net_kernel` wrapper.
 //!
 //! Wraps `rizer_net_kernel::NetKernelError` (the sans-io codec error)
-//! and adds the four live-drive-loop failure modes: `Connect`, `Adapter`,
+//! and adds the four blocking-drive-loop failure modes: `Connect`, `Adapter`,
 //! `RpcTimeout`, `NodeDown`. Per ADR 0017's API-stability commitment, the
 //! variant set mirrors the pre-split shape; `From<NetKernelError>` flattens
 //! decoder errors into the matching variants so call sites can
@@ -14,14 +14,14 @@ use rizer_etf::Term;
 use rizer_net_kernel::{NetKernelError, TermDescription};
 
 // ---------------------------------------------------------------------------
-// NetKernelLiveError
+// NetKernelClientError
 // ---------------------------------------------------------------------------
 
-/// Errors returned by [`NetKernelLive`](crate::NetKernelLive).
+/// Errors returned by [`NetKernelClient`](crate::NetKernelClient).
 #[derive(Debug, thiserror::Error)]
-pub enum NetKernelLiveError {
+pub enum NetKernelClientError {
     /// Connect / dist-handshake failure during
-    /// [`NetKernelLive::connect`](crate::NetKernelLive::connect).
+    /// [`NetKernelClient::connect`](crate::NetKernelClient::connect).
     #[error("dist connect failed: {0}")]
     Connect(#[source] DistBlockingError),
 
@@ -94,7 +94,7 @@ pub enum NetKernelLiveError {
     ZeroCreation(rizer_rpc::ZeroCreation),
 }
 
-impl rizer_rpc_live::LiveError for NetKernelLiveError {
+impl rizer_rpc_live::LiveError for NetKernelClientError {
     fn from_connect(err: DistBlockingError) -> Self {
         Self::Connect(err)
     }
@@ -112,7 +112,7 @@ impl rizer_rpc_live::LiveError for NetKernelLiveError {
     }
 }
 
-impl From<NetKernelError> for NetKernelLiveError {
+impl From<NetKernelError> for NetKernelClientError {
     fn from(e: NetKernelError) -> Self {
         match e {
             NetKernelError::BadRpc { call, reason } => Self::BadRpc { call, reason },
@@ -138,7 +138,7 @@ mod tests {
 
     #[test]
     fn rpc_timeout_displays_call_name() {
-        let err = NetKernelLiveError::RpcTimeout {
+        let err = NetKernelClientError::RpcTimeout {
             call: "net_kernel:nodename",
         };
         assert!(err.to_string().contains("net_kernel:nodename"));
@@ -146,7 +146,7 @@ mod tests {
 
     #[test]
     fn node_down_displays_call_name() {
-        let err = NetKernelLiveError::NodeDown {
+        let err = NetKernelClientError::NodeDown {
             call: "net_kernel:get_state",
         };
         assert!(err.to_string().contains("net_kernel:get_state"));
@@ -163,7 +163,7 @@ mod tests {
         }
         impl std::error::Error for MockErr {}
 
-        let err = NetKernelLiveError::Adapter(Box::new(MockErr));
+        let err = NetKernelClientError::Adapter(Box::new(MockErr));
         assert!(err.to_string().contains("mock adapter failure"));
     }
 
@@ -174,11 +174,11 @@ mod tests {
             call: "net_kernel:nodename",
             reason: reason.clone(),
         };
-        let live_err: NetKernelLiveError = codec_err.into();
+        let live_err: NetKernelClientError = codec_err.into();
         assert!(
             matches!(
                 live_err,
-                NetKernelLiveError::BadRpc {
+                NetKernelClientError::BadRpc {
                     call: "net_kernel:nodename",
                     ..
                 }
@@ -193,9 +193,9 @@ mod tests {
             call: "net_kernel:get_state",
             term: Box::new(atom_term("weird")),
         };
-        let live_err: NetKernelLiveError = codec_err.into();
+        let live_err: NetKernelClientError = codec_err.into();
         assert!(
-            matches!(live_err, NetKernelLiveError::UnexpectedReply { .. }),
+            matches!(live_err, NetKernelClientError::UnexpectedReply { .. }),
             "expected UnexpectedReply, got {live_err:?}"
         );
     }
@@ -206,9 +206,9 @@ mod tests {
             call: "net_kernel:nodename",
             term: Box::new(atom_term("badrpc")),
         };
-        let live_err: NetKernelLiveError = codec_err.into();
+        let live_err: NetKernelClientError = codec_err.into();
         match live_err {
-            NetKernelLiveError::UnexpectedReply { call, .. } => {
+            NetKernelClientError::UnexpectedReply { call, .. } => {
                 assert_eq!(call, "net_kernel:nodename");
             }
             other => panic!("expected UnexpectedReply, got {other:?}"),
@@ -221,11 +221,11 @@ mod tests {
             call: "net_kernel:get_state",
             key: "started",
         };
-        let live_err: NetKernelLiveError = codec_err.into();
+        let live_err: NetKernelClientError = codec_err.into();
         assert!(
             matches!(
                 live_err,
-                NetKernelLiveError::MissingStateKey { key: "started", .. }
+                NetKernelClientError::MissingStateKey { key: "started", .. }
             ),
             "expected MissingStateKey(started), got {live_err:?}"
         );
@@ -238,13 +238,13 @@ mod tests {
             field: "started",
             got: rizer_etf::describe_term(&Term::SmallInteger(1)),
         };
-        let live_err: NetKernelLiveError = codec_err.into();
-        assert!(matches!(live_err, NetKernelLiveError::DecodeState { .. }));
+        let live_err: NetKernelClientError = codec_err.into();
+        assert!(matches!(live_err, NetKernelClientError::DecodeState { .. }));
     }
 
     #[test]
     fn connect_error_displays_source_message() {
-        let err = NetKernelLiveError::Connect(DistBlockingError::Closed);
+        let err = NetKernelClientError::Connect(DistBlockingError::Closed);
         let msg = err.to_string();
         assert!(msg.contains("dist connect failed"), "{msg}");
     }

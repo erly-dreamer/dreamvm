@@ -2,15 +2,15 @@
 //!
 //! Per the scope doc DoD:
 //! - A sequence of `nodename -> get_state -> get_net_ticktime` on one
-//!   `NetKernelLive` records three RPC envelopes in order with the correct
+//!   `NetKernelClient` records three RPC envelopes in order with the correct
 //!   (module, function) pair each time (reentrant in sequence).
-//! - Dropping `NetKernelLive` does not send any extra envelopes.
+//! - Dropping `NetKernelClient` does not send any extra envelopes.
 //! - After an `UnexpectedReply` decode error, the next call still sends a
 //!   fresh envelope (connection remains usable).
 //! - A `MockAdapter::failing()` adapter surfaces as
-//!   `NetKernelLiveError::Adapter`.
+//!   `NetKernelClientError::Adapter`.
 //! - `MockAdapter::dropping_after_send` surfaces as
-//!   `NetKernelLiveError::NodeDown` (`Status::Unknown -> NodeDown` path).
+//!   `NetKernelClientError::NodeDown` (`Status::Unknown -> NodeDown` path).
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -19,19 +19,19 @@ use rizer_erldist::DistMessage;
 use rizer_etf::Term;
 use rizer_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
 
-use rizer_net_kernel_live::{NetKernelLive, NetKernelLiveError};
+use rizer_net_kernel_blocking::{NetKernelClient, NetKernelClientError};
 
 fn build_live_with_replies(
     replies: Vec<Term>,
-) -> (NetKernelLive<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
+) -> (NetKernelClient<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
     let (adapter, sent) = MockAdapter::new(replies);
-    let live = NetKernelLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let live = NetKernelClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     (live, sent)
 }
 
-fn build_failing_live() -> (NetKernelLive<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
+fn build_failing_live() -> (NetKernelClient<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
     let (adapter, sent) = MockAdapter::failing();
-    let live = NetKernelLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let live = NetKernelClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     (live, sent)
 }
 
@@ -145,7 +145,7 @@ fn decode_error_connection_remains_usable() {
 
     let first = live.nodename();
     assert!(
-        matches!(first, Err(NetKernelLiveError::BadRpc { .. })),
+        matches!(first, Err(NetKernelClientError::BadRpc { .. })),
         "first call should fail with BadRpc, got {first:?}"
     );
 
@@ -161,13 +161,13 @@ fn decode_error_connection_remains_usable() {
     );
 }
 
-/// `MockAdapter::failing()` surfaces as `NetKernelLiveError::Adapter`.
+/// `MockAdapter::failing()` surfaces as `NetKernelClientError::Adapter`.
 #[test]
 fn send_failure_surfaces_as_adapter_variant() {
     let (mut live, _) = build_failing_live();
     let err = live.nodename().unwrap_err();
     assert!(
-        matches!(err, NetKernelLiveError::Adapter(_)),
+        matches!(err, NetKernelClientError::Adapter(_)),
         "expected Adapter error, got {err:?}"
     );
 }
@@ -180,29 +180,29 @@ fn peer_returns_constructed_peer_info() {
     assert_eq!(peer.name.as_str(), "target@127.0.0.1");
 }
 
-/// `get_state` send failure also surfaces as `NetKernelLiveError::Adapter`.
+/// `get_state` send failure also surfaces as `NetKernelClientError::Adapter`.
 #[test]
 fn get_state_send_failure_surfaces_as_adapter_variant() {
     let (mut live, _) = build_failing_live();
     let err = live.get_state().unwrap_err();
     assert!(
-        matches!(err, NetKernelLiveError::Adapter(_)),
+        matches!(err, NetKernelClientError::Adapter(_)),
         "expected Adapter error, got {err:?}"
     );
 }
 
-/// `get_net_ticktime` send failure also surfaces as `NetKernelLiveError::Adapter`.
+/// `get_net_ticktime` send failure also surfaces as `NetKernelClientError::Adapter`.
 #[test]
 fn get_net_ticktime_send_failure_surfaces_as_adapter_variant() {
     let (mut live, _) = build_failing_live();
     let err = live.get_net_ticktime().unwrap_err();
     assert!(
-        matches!(err, NetKernelLiveError::Adapter(_)),
+        matches!(err, NetKernelClientError::Adapter(_)),
         "expected Adapter error, got {err:?}"
     );
 }
 
-/// `Status::Unknown -> NetKernelLiveError::NodeDown` routing path.
+/// `Status::Unknown -> NetKernelClientError::NodeDown` routing path.
 /// `MockAdapter::dropping_after_send` records the outgoing call
 /// envelope, then on the next `poll` emits `DistEvent::Closed`.
 /// `Rpc::on_event` handles `Closed` by calling `on_disconnect()`
@@ -212,10 +212,10 @@ fn get_net_ticktime_send_failure_surfaces_as_adapter_variant() {
 #[test]
 fn channel_close_after_send_surfaces_as_nodedown() {
     let (adapter, _sent) = MockAdapter::dropping_after_send();
-    let mut live = NetKernelLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let mut live = NetKernelClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     let result = live.nodename();
     assert!(
-        matches!(result, Err(NetKernelLiveError::NodeDown { .. })),
+        matches!(result, Err(NetKernelClientError::NodeDown { .. })),
         "expected NodeDown after channel closure, got {result:?}"
     );
 }
