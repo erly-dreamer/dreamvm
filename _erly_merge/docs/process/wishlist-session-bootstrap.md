@@ -320,7 +320,7 @@ existing read-only sibling fresh).
 5. The wishlist source: the rizer-tools project's upstream-wishlist
    doc for the rizer-node operator tool.
 6. ADRs 0005, 0008, 0017, 0022. ADR-0024 once it lands.
-7. `docs/stewardship/live-family-shape.md`,
+7. `docs/stewardship/capability-family-shape.md`,
    `docs/stewardship/scope-and-completeness.md`.
 8. The two existing scope docs being extended:
    `docs/crates/rizer-sys.md`, `docs/crates/rizer-supervisor.md`.

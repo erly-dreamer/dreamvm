@@ -62,14 +62,13 @@ below are the authority on each axis when an axis is in play.
   the canonical reference pinned in `mise.toml`. Per-crate-tier
   policy, lower-bound default (most recent maintained LTS),
   and the `Peer-OTP:` scope-doc declaration.
-- `live-family-shape.md` -- the recurring shape every phase-9.5
-  live-family crate (`rizer-trace-live`,
-  `rizer-{c,e,f}prof-live`, `rizer-msacc-live`,
-  `rizer-instrument-live`, the runtime-only query crates)
-  follows: trigger-and-collect vs lifecycle-and-stream
-  pattern, common deps, common out-of-scope, common cleanup
-  guarantee classes. Saves each scope doc from re-deriving the
-  cross-cutting structure.
+- `capability-family-shape.md` (renamed from `live-family-shape.md`)
+  -- the recurring shape every capability-family crate triplet
+  (sans-io codec + `-blocking` + `-tokio`) follows per ADR 0029:
+  trigger-and-collect vs lifecycle-and-stream pattern, entry
+  points, common deps, common out-of-scope, BadRpc lifting, and
+  cleanup guarantee classes. Saves each scope doc from re-deriving
+  the cross-cutting structure.
 - `triage.md` -- consolidated routing logic for evaluating
   proposed work. The underlying docs remain the authority on
   each axis.

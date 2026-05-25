@@ -87,7 +87,7 @@ and adds live-layer failure modes. Six variants:
 - `BadRpc { call, reason: Box<Term> }` -- the remote node returned a
   `{badrpc, Reason}` envelope. Lifted top-level from
   `CodeError::BadRpc` for consumer-uniform retry logic across the
-  `-live` family (see `docs/stewardship/live-family-shape.md`).
+  `-live` family (see `docs/stewardship/capability-family-shape.md`).
 - `Codec(CodeError)` -- transparent; codec-side decode failure for any
   non-BadRpc codec error.
 - `RpcTimeout { call }` -- round-trip exceeded the 5-second budget.

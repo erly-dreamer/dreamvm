@@ -297,7 +297,7 @@ pub enum MsaccLiveError {
   defaults to rizer-rpc's synthesised `self_pid` (a dead
   pid) and the call would hang forever; the crate would
   need to adopt the `bootstrap_default_gleader` pattern
-  (see `docs/stewardship/live-family-shape.md` *Group-leader
+  (see `docs/stewardship/capability-family-shape.md` *Group-leader
   handling at connect time*). Parsing the typed `MsaccData`
   client-side avoids the bug class entirely; that is the
   load-bearing reason to keep `print*` out of this crate's

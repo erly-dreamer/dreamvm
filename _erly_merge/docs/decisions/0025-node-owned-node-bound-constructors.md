@@ -282,7 +282,7 @@ wish depends on the `Node::start_X` surface, not on a per-crate
   entry that rules out option 2.
 - **`docs/crates/rizer-node.md`** -- the host crate that gains
   the `start_X` surface.
-- **`docs/stewardship/live-family-shape.md`** -- the shared
+- **`docs/stewardship/capability-family-shape.md`** -- the shared
   shape every `-live` crate follows; gains the Node-bound
   cross-reference clarification in the scope-doc sweep.
 

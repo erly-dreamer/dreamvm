@@ -148,7 +148,7 @@ template-propagated classes surface; prune ones that stop recurring.
    **Swept clean (174 cited OTP basenames):** `api_funs`/`xref_parser.erl`
    was the only OTP-citation fabrication and is already removed; the
    sweep found no siblings. One stale *internal* reference was fixed
-   (`experiment_final.erl` in `live-family-shape.md`, which named a
+   (`experiment_final.erl` in `capability-family-shape.md`, which named a
    trace-live oracle fixture that does not exist; the real fixtures are
    `dbg-lifecycle-{process,ip-port}-tracer.erl`). Re-sweep when a batch
    of new OTP-cited crates lands.

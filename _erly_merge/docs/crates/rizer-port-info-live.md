@@ -30,7 +30,7 @@ crate owns the connection-driving wrapper:
   `Connect`, `Adapter`, `RpcTimeout`, `NodeDown`, `PortDead`,
   `ZeroCreation`. `BadRpc` is lifted to a top-level variant per the
   canonical `-live` family pattern (see
-  `docs/stewardship/live-family-shape.md`); other codec variants flow
+  `docs/stewardship/capability-family-shape.md`); other codec variants flow
   through `Codec(_)`.
 
 Per ADR 0017, the sans-io codec is `rizer-port-info`. Tool builders

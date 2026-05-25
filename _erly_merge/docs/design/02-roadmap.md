@@ -261,7 +261,7 @@ design contract.
   ```
 
   Lives in `rizer-sys-live` (and analogues in
-  `rizer-supervisor-live`) per the live-family-shape doc, not as
+  `rizer-supervisor-live`) per the capability-family-shape doc, not as
   a new crate. **Trigger:** an incident-response or rollout tool
   pays the boilerplate cost across enough call sites that the
   wrapper earns its place. Until then, the primitive composition

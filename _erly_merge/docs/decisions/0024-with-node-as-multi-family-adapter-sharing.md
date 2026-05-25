@@ -111,7 +111,7 @@ The three entry points and their domains:
 2. **`XLive::with_adapter(adapter, rpc, peer_info) -> XLive`**
    -- caller-built adapter, fabricated identity. The shape
    ADR 0017 originally framed as a test / escape hatch. Per
-   the live-family-shape doc pass that lands alongside this
+   the capability-family-shape doc pass that lands alongside this
    ADR (the rizer-tools project's TLS-capable-connect wishlist
    entry), the documented
    role widens: this is also the first-class entry point for
@@ -205,7 +205,7 @@ crate's status:
 
 - **The `Adapter` trait stays at the sans-io tier.** TLS
   remains out-of-scope for embedding inside `-live` crates per
-  `live-family-shape.md`. The seam between transport choice
+  `capability-family-shape.md`. The seam between transport choice
   and `-live` client lives at the `Adapter` trait, where
   ADR 0017 placed it.
 
@@ -296,10 +296,10 @@ crate's status:
 - **ADR 0023** -- consumer-controlled deferred replies for
   `SpawnHandler`; orthogonal but in the same Node-design
   family.
-- **`docs/stewardship/live-family-shape.md`** -- the shape
+- **`docs/stewardship/capability-family-shape.md`** -- the shape
   every `-live` crate follows. Gains an *Entry points*
   reference and a `with_adapter`-for-TLS clarification in the
-  live-family-shape doc pass that lands alongside this ADR.
+  capability-family-shape doc pass that lands alongside this ADR.
 - **`docs/crates/rizer-node.md`** -- the Node scope doc;
   carries the `ProcessRegistry::allocate_client_pid()` and
   adapter-borrow primitives this ADR builds on.

@@ -880,7 +880,7 @@ session, by design).
   Load-bearing reason this crate does **not** need the
   `bootstrap_default_gleader` pattern that `rizer-eprof-live`
   and `rizer-fprof-live` adopt (see
-  `docs/stewardship/live-family-shape.md` *Group-leader
+  `docs/stewardship/capability-family-shape.md` *Group-leader
   handling at connect time*). The dbg server inherits the
   rex worker's `group_leader()` exactly the way eprof and
   fprof do -- our synthesised `self_pid` becomes its GL.
