@@ -170,7 +170,7 @@ impl<A: Adapter> SupervisorLive<A> {
     /// `{ok, Child}` 2-tuple form. OTP's typed error reasons
     /// (`running`, `restarting`, `not_found`) and any term-shaped
     /// start-link failures surface via
-    /// `SupervisorLiveError::Codec(SupervisorError::ChildMutationFailed)`.
+    /// `SupervisorLiveError::ChildMutationFailed { reason }`.
     ///
     /// Reference: `lib/stdlib/src/supervisor.erl::restart_child/2`.
     pub fn restart_child(
@@ -189,7 +189,7 @@ impl<A: Adapter> SupervisorLive<A> {
     /// Terminates a running child by id. Returns `Ok(())` on the
     /// documented `ok` reply. Typed error reasons (`not_found`,
     /// `simple_one_for_one`) surface via
-    /// `SupervisorLiveError::Codec(SupervisorError::ChildMutationFailed)`.
+    /// `SupervisorLiveError::ChildMutationFailed { reason }`.
     ///
     /// Reference: `lib/stdlib/src/supervisor.erl::terminate_child/2`.
     pub fn terminate_child(&mut self, sup_ref: Term, id: Term) -> Result<(), SupervisorLiveError> {
@@ -205,7 +205,7 @@ impl<A: Adapter> SupervisorLive<A> {
     /// (call `terminate_child` first). Returns `Ok(())` on the
     /// documented `ok` reply. Typed error reasons (`running`,
     /// `restarting`, `not_found`, `simple_one_for_one`) surface via
-    /// `SupervisorLiveError::Codec(SupervisorError::ChildMutationFailed)`.
+    /// `SupervisorLiveError::ChildMutationFailed { reason }`.
     ///
     /// Reference: `lib/stdlib/src/supervisor.erl::delete_child/2`.
     pub fn delete_child(&mut self, sup_ref: Term, id: Term) -> Result<(), SupervisorLiveError> {

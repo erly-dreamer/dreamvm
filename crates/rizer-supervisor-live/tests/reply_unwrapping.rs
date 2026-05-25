@@ -217,3 +217,242 @@ fn node_down_error_displays_call_name() {
         "NodeDown should display the call name: {msg}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// restart_child
+// ---------------------------------------------------------------------------
+
+/// `restart_child` with `{ok, Pid}` returns `RestartChildOk` with child=Some.
+#[test]
+fn restart_child_ok_pid_returns_restart_child_ok() {
+    use rizer_supervisor::RestartChildOk;
+    let pid = make_pid();
+    let reply = Term::Tuple(vec![atom_term("ok"), Term::Pid(pid.clone())]);
+    let mut live = build_live(vec![reply]);
+    let result = live
+        .restart_child(atom_term("sup"), atom_term("my_child"))
+        .expect("restart_child ok");
+    assert_eq!(
+        result,
+        RestartChildOk {
+            child: Some(pid),
+            info: None
+        }
+    );
+}
+
+/// `restart_child` with `{error, not_found}` surfaces as `ChildMutationFailed`.
+#[test]
+fn restart_child_not_found_surfaces_child_mutation_failed() {
+    use rizer_supervisor::ChildMutationReason;
+    let reply = Term::Tuple(vec![atom_term("error"), atom_term("not_found")]);
+    let mut live = build_live(vec![reply]);
+    let err = live
+        .restart_child(atom_term("sup"), atom_term("no_such_child"))
+        .unwrap_err();
+    match err {
+        SupervisorLiveError::ChildMutationFailed { reason, .. } => {
+            assert_eq!(reason, ChildMutationReason::NotFound);
+        }
+        other => panic!("expected ChildMutationFailed, got {other:?}"),
+    }
+}
+
+/// `restart_child` with a bare atom (not ok/error) surfaces as `UnexpectedReply`.
+#[test]
+fn restart_child_malformed_reply_is_unexpected_reply() {
+    let reply = atom_term("not_a_tuple");
+    let mut live = build_live(vec![reply]);
+    let err = live
+        .restart_child(atom_term("sup"), atom_term("child"))
+        .unwrap_err();
+    assert!(
+        matches!(err, SupervisorLiveError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+/// `restart_child` with `{badrpc, nodedown}` surfaces as `BadRpc`.
+#[test]
+fn restart_child_badrpc_surfaces_bad_rpc() {
+    let reply = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
+    let mut live = build_live(vec![reply]);
+    let err = live
+        .restart_child(atom_term("sup"), atom_term("child"))
+        .unwrap_err();
+    assert!(
+        matches!(err, SupervisorLiveError::BadRpc { .. }),
+        "expected BadRpc, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// terminate_child
+// ---------------------------------------------------------------------------
+
+/// `terminate_child` with `ok` returns `Ok(())`.
+#[test]
+fn terminate_child_ok_returns_unit() {
+    let reply = atom_term("ok");
+    let mut live = build_live(vec![reply]);
+    live.terminate_child(atom_term("sup"), atom_term("my_child"))
+        .expect("terminate_child ok");
+}
+
+/// `terminate_child` with `{error, not_found}` surfaces as `ChildMutationFailed`.
+#[test]
+fn terminate_child_not_found_surfaces_child_mutation_failed() {
+    use rizer_supervisor::ChildMutationReason;
+    let reply = Term::Tuple(vec![atom_term("error"), atom_term("not_found")]);
+    let mut live = build_live(vec![reply]);
+    let err = live
+        .terminate_child(atom_term("sup"), atom_term("no_such_child"))
+        .unwrap_err();
+    match err {
+        SupervisorLiveError::ChildMutationFailed { reason, .. } => {
+            assert_eq!(reason, ChildMutationReason::NotFound);
+        }
+        other => panic!("expected ChildMutationFailed, got {other:?}"),
+    }
+}
+
+/// `terminate_child` with a non-atom/non-tuple reply surfaces as `UnexpectedReply`.
+#[test]
+fn terminate_child_malformed_reply_is_unexpected_reply() {
+    let reply = Term::SmallInteger(42);
+    let mut live = build_live(vec![reply]);
+    let err = live
+        .terminate_child(atom_term("sup"), atom_term("child"))
+        .unwrap_err();
+    assert!(
+        matches!(err, SupervisorLiveError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// delete_child
+// ---------------------------------------------------------------------------
+
+/// `delete_child` with `ok` returns `Ok(())`.
+#[test]
+fn delete_child_ok_returns_unit() {
+    let reply = atom_term("ok");
+    let mut live = build_live(vec![reply]);
+    live.delete_child(atom_term("sup"), atom_term("my_child"))
+        .expect("delete_child ok");
+}
+
+/// `delete_child` with `{error, running}` surfaces as `ChildMutationFailed`.
+#[test]
+fn delete_child_running_surfaces_child_mutation_failed() {
+    use rizer_supervisor::ChildMutationReason;
+    let reply = Term::Tuple(vec![atom_term("error"), atom_term("running")]);
+    let mut live = build_live(vec![reply]);
+    let err = live
+        .delete_child(atom_term("sup"), atom_term("active_child"))
+        .unwrap_err();
+    match err {
+        SupervisorLiveError::ChildMutationFailed { reason, .. } => {
+            assert_eq!(reason, ChildMutationReason::Running);
+        }
+        other => panic!("expected ChildMutationFailed, got {other:?}"),
+    }
+}
+
+/// `delete_child` with a malformed reply surfaces as `UnexpectedReply`.
+#[test]
+fn delete_child_malformed_reply_is_unexpected_reply() {
+    let reply = atom_term("not_ok_or_error");
+    let mut live = build_live(vec![reply]);
+    let err = live
+        .delete_child(atom_term("sup"), atom_term("child"))
+        .unwrap_err();
+    assert!(
+        matches!(err, SupervisorLiveError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// start_child
+// ---------------------------------------------------------------------------
+
+/// `start_child` with `{ok, Pid}` returns `StartChildResult::Started`.
+#[test]
+fn start_child_ok_pid_returns_started() {
+    use rizer_supervisor::StartChildResult;
+    let pid = make_pid();
+    let reply = Term::Tuple(vec![atom_term("ok"), Term::Pid(pid.clone())]);
+    let mut live = build_live(vec![reply]);
+    let result = live
+        .start_child(atom_term("sup"), atom_term("child_spec"))
+        .expect("start_child ok");
+    assert_eq!(result, StartChildResult::Started { child: Some(pid) });
+}
+
+/// `start_child` with `{error, already_present}` returns `AlreadyPresent`.
+#[test]
+fn start_child_already_present_returns_already_present() {
+    use rizer_supervisor::StartChildResult;
+    let reply = Term::Tuple(vec![atom_term("error"), atom_term("already_present")]);
+    let mut live = build_live(vec![reply]);
+    let result = live
+        .start_child(atom_term("sup"), atom_term("child_spec"))
+        .expect("start_child already_present is a typed result, not an error");
+    assert_eq!(result, StartChildResult::AlreadyPresent);
+}
+
+/// `start_child` with `{badrpc, nodedown}` surfaces as `BadRpc`.
+#[test]
+fn start_child_badrpc_surfaces_bad_rpc() {
+    let reply = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
+    let mut live = build_live(vec![reply]);
+    let err = live
+        .start_child(atom_term("sup"), atom_term("child_spec"))
+        .unwrap_err();
+    assert!(
+        matches!(err, SupervisorLiveError::BadRpc { .. }),
+        "expected BadRpc, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// get_callback_module
+// ---------------------------------------------------------------------------
+
+/// `get_callback_module` with a bare atom returns that atom.
+#[test]
+fn get_callback_module_ok_atom_returns_atom() {
+    use rizer_symbols::Atom;
+    let reply = atom_term("my_sup_callback");
+    let mut live = build_live(vec![reply]);
+    let result = live
+        .get_callback_module(make_pid())
+        .expect("get_callback_module");
+    assert_eq!(result, Atom::from_utf8(b"my_sup_callback").unwrap());
+}
+
+/// `get_callback_module` with a non-atom reply surfaces as `UnexpectedReply`.
+#[test]
+fn get_callback_module_non_atom_reply_is_unexpected_reply() {
+    let reply = Term::Tuple(vec![atom_term("ok"), atom_term("my_sup")]);
+    let mut live = build_live(vec![reply]);
+    let err = live.get_callback_module(make_pid()).unwrap_err();
+    assert!(
+        matches!(err, SupervisorLiveError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+/// `get_callback_module` with `{badrpc, nodedown}` surfaces as `BadRpc`.
+#[test]
+fn get_callback_module_badrpc_surfaces_bad_rpc() {
+    let reply = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
+    let mut live = build_live(vec![reply]);
+    let err = live.get_callback_module(make_pid()).unwrap_err();
+    assert!(
+        matches!(err, SupervisorLiveError::BadRpc { .. }),
+        "expected BadRpc, got {err:?}"
+    );
+}
