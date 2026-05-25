@@ -12,6 +12,14 @@ shape spectrum (`01-architecture.md`) and the `erly-` / `rizer-` split
 framing (`00-overview.md`) name the audience; this doc names the
 patterns that audience reaches for.
 
+See also:
+- `06-concurrency-direction.md` -- master concurrency strategy:
+  sans-io / blocking / tokio runtime-axis tiering.
+- `07-concurrency-patterns.md` -- 8 consumer-facing patterns
+  (Pattern A through H) with a decision tree.
+- `08-cluster-member-walkthrough.md` -- end-to-end example of the
+  most complex shape (Pattern H, full cluster member).
+
 ## Graceful shutdown coordination
 
 A long-running consumer of the foundation tier needs a defined
@@ -27,7 +35,7 @@ the following sequence:
 4. Pool::tick() one final time to drain pending events; then drop
    the Pool. Per-peer connections close cleanly via DistConnection's
    Drop impl (sends pending writes + closes socket).
-5. Node::shutdown() if running rizer-node (Mode B/C). The acceptor
+5. Node::shutdown() if running rizer-node-blocking (Mode B/C). The acceptor
    stops; all subscribed mailboxes receive a terminal NodeDown event;
    peer registry drained.
 6. Process exits.
@@ -75,6 +83,14 @@ impl ShutdownCoordinator {
 The foundation does not provide this coordinator type. Each consumer
 composes its services into one; the foundation supplies the
 primitives.
+
+**Tokio variant.** The same six-step sequence applies to the tokio
+runtime stack. The blocking variant uses `crossbeam_channel` and
+`JoinHandle::join` for step coordination; the tokio variant uses
+`tokio::sync::oneshot` / `tokio::sync::broadcast` and
+`JoinHandle::abort` (with an abort-timeout guard). The observable
+shutdown guarantee is the same in both cases: peer connections close
+cleanly and anchors are notified before process exit.
 
 ## Deployment shapes
 
@@ -128,13 +144,15 @@ structured logs / whatever the deployment uses.
 
 The event surface across the foundation:
 
-- **`rizer-dist-pool::PoolEvent`.** `PeerUp` / `PeerDown` /
+- **`rizer-dist-pool-blocking::PoolEvent` (or `rizer-dist-pool-tokio::PoolEvent`).** `PeerUp` / `PeerDown` /
   `ReconnectAttempt` / `ReconnectFailed` / `ReconnectGaveUp`.
-- **`rizer-erldist-blocking::DistConnectionEvent`.**
+- **`rizer-erldist-blocking::DistConnectionEvent`
+  (or `rizer-erldist-tokio::DistConnectionEvent`).**
   `HandshakeBegin` / `HandshakeComplete` / `TickSent` / `TickReceived`
   / `BackpressureWarning` / `BackpressureRecovered` /
-  `PeerNotResponding` / `PeerClosed`.
-- **`rizer-node::NodeEvent`.** `PeerConnected` / `PeerDisconnected`
+  `PeerNotResponding` / `PeerClosed`. The tokio sibling emits
+  symmetric event surfaces with matching variant names.
+- **`rizer-node-blocking::NodeEvent` (or `rizer-node-tokio::NodeEvent`).** `PeerConnected` / `PeerDisconnected`
   / `InboundHandshakeFailed` / `SpawnRequest` / `NetKernelQuery` /
   `GlobalProtocol` / `MailboxBackpressureEngaged` /
   `MailboxBackpressureReleased` / `SubscriptionKilled` /
@@ -151,7 +169,7 @@ Consumer's observability adapter:
 1. Subscribe to PoolEvents (Pool::poll_events on tick).
 2. Subscribe to DistConnectionEvents per peer
    (DistConnection::lifecycle_events).
-3. Subscribe to NodeEvents if running rizer-node.
+3. Subscribe to NodeEvents if running rizer-node-blocking or rizer-node-tokio.
 4. Periodically read DistConnectionStats for each peer.
 5. Translate each event / stat into the metrics or tracing system
    of choice.
@@ -190,7 +208,7 @@ event fan-out is preferable to N parallel pools.
 
 ## Resource limits
 
-`rizer-node` does not impose hard limits on the number of
+`rizer-node-blocking` does not impose hard limits on the number of
 subscriptions, named processes, or in-flight RPCs. A misbehaving
 consumer can exhaust memory before the OS or the orchestrator
 notices. A production deployment configures its own limits.
@@ -198,12 +216,12 @@ notices. A production deployment configures its own limits.
 Current shape:
 
 - **Max subscriptions per Node.** Consumer-configurable in a future
-  release; currently unlimited. Deferred per the `rizer-node` scope
-  doc.
+  release; currently unlimited. Deferred per the `rizer-node-blocking`
+  scope doc.
 - **Max in-flight RPCs per Rpc state machine.** Same; deferred.
 - **Mailbox memory.** Covered today by
   `MailboxOverflowPolicy::Backpressure` or
-  `MailboxOverflowPolicy::KillSubscription`, per the `rizer-node`
+  `MailboxOverflowPolicy::KillSubscription`, per the `rizer-node-blocking`
   scope doc. The policy is per-mailbox; consumers pick.
 
 The deferred items have explicit engineering reasons in the scope

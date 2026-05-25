@@ -32,16 +32,17 @@ framework for what to invest in lives in `03-axes-of-growth.md`.
 BEAM languages. It is salsa-end-to-end, sync, single-application.
 The disciplines that earned diarizer its quality (layered
 architecture, ADRs, real fixtures, scope honesty) transfer
-directly. The architectural choices (salsa coupling, async ban,
-single canonical IR) do not.
+directly. The architectural choices (salsa coupling, sans-io-at-all-tiers
+discipline, single canonical IR) do not.
 
 `rizer` builds out a parallel ecosystem with foundation crates
 that don't presume:
 
 - which incremental engine the application uses (salsa is opt-in
   via adapter crates, ADR 0003).
-- which runtime the application uses (protocols are sans-io,
-  ADR 0002).
+- which runtime the application uses (protocols and codecs are
+  sans-io per ADR 0002 / 0028; tokio is first-class at the
+  adapter, pool, client, and node tiers).
 - which IR the application uses (multiple representations are
   supported when consumers need them).
 
@@ -147,11 +148,12 @@ sequencing. The tier sketch below is for orientation.
 - `rizer-explorer`: cluster CLI (validation app).
 - `rizer-rollout` (anticipated): safe staged deployment.
 
-### Salsa and async adapters
+### Salsa adapters
 
-Adapter crates with `-salsa` or `-tokio` suffixes land per
-ADR 0002 / ADR 0003 when a real consumer needs them. None are
-on the roadmap.
+Adapter crates with a `-salsa` suffix land per ADR 0003 when a
+real consumer needs them. Tokio adapter crates (`-tokio` suffix)
+are now first-class per ADR 0028 and are on the roadmap from
+Wave 2 onward. See `06-concurrency-direction.md`.
 
 ## Order of work
 
@@ -183,7 +185,9 @@ The canonical non-goals list lives in
 
 The summary of "we will decline this": backwards compatibility
 before 1.0; crates.io publication before a real second
-consumer; universal coverage of OTP; async runtime in foundation
-or protocol crates; DoS-proofness; consuming Dialyzer PLTs;
+consumer; universal coverage of OTP; async runtime in foundation,
+protocol, or codec crates (tokio is welcome at the adapter /
+pool / client / node tiers per ADR 0028); DoS-proofness;
+consuming Dialyzer PLTs;
 shelling out to Erlang for analysis (project-layout introspection
 is a separate axis).

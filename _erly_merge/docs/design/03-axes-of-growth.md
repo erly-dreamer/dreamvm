@@ -315,6 +315,26 @@ into `rizer-erl-ast`'s scope was successfully resisted: the
 scope doc out-of-scopes type inference and subtyping with
 explicit pointers to phases 6 and 10. The brake worked.
 
+## Runtime axis
+
+A new crate at I/O-adapter tier or above belongs to either
+the blocking or tokio runtime. Sans-io tiers are runtime-
+neutral. When proposing a new capability or host:
+
+- Codec / state machine: sans-io. No suffix.
+- Client crate: ships as `-blocking` AND `-tokio` siblings
+  per ADR 0029.
+- Pool / node / host: ships in both runtime variants per
+  ADR 0028 + ADR 0031.
+
+Single-runtime proposals (e.g. "build only `rizer-X-tokio`,
+skip the `-blocking` sibling") are weighed against the
+consumer-profile asymmetry: short-lived tools and CLIs need
+blocking; high-perf services and observers need tokio. Pre-
+emptive single-runtime choices are usually wrong; ship both
+or defer the second runtime with an explicit deferral
+rationale.
+
 ## When to revisit this doc
 
 - When a proposed crate does not fit any of the eight axes.

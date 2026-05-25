@@ -18,13 +18,19 @@ canonical shape for static analysers, observability daemons, custom
 RPC clients, deployment tooling.
 
 Stack: `rizer-erldist` (sans-io codec) + `rizer-erldist-blocking`
-(transport adapter) + `rizer-rpc` + `rizer-dist-pool` (multi-peer
+or `rizer-erldist-tokio` (transport adapter) + `rizer-rpc` +
+`rizer-dist-pool-blocking` or `rizer-dist-pool-tokio` (multi-peer
 management) + `rizer-cluster` (typed introspection) +
 `rizer-cluster-fanout` (multi-node queries) + `rizer-anchor` (cleanup
 on disconnect).
 
-`rizer-node` is NOT needed for Mode A. A long-running Rust service that
-only initiates connections still benefits from the full stack.
+- Mode A (initiator-only): served by `rizer-erldist-blocking`
+  + `rizer-rpc-blocking` (sync) OR `rizer-erldist-tokio` +
+  `rizer-rpc-tokio` (async).
+
+`rizer-node-blocking` is NOT needed for Mode A. A long-running Rust
+service that only initiates connections still benefits from the full
+stack.
 
 ### Hidden cluster member (Mode B)
 
@@ -34,8 +40,11 @@ Doesn't appear in `nodes()`; doesn't participate in `global` or
 `net_kernel` cluster-wide protocols. Suitable for ephemeral debugging
 tools that attach to running clusters.
 
-Stack: Mode A stack + `rizer-node` (listener + peer registry + mailbox
-abstraction) configured with `NodeMode::Hidden`.
+- Mode B/C (visible node): served by `rizer-node-blocking`
+  (sync) OR `rizer-node-tokio` (async, a rewrite per ADR 0028).
+
+Stack: Mode A stack + `rizer-node-blocking` (listener + peer registry +
+mailbox abstraction) configured with `NodeMode::Hidden`.
 
 ### Visible real node (Mode C)
 
@@ -119,7 +128,7 @@ rizer-core-erlang      rizer-project                <- layer 3: Core Erlang AST 
    rizer-typesig  rizer-dataflow  rizer-rules
    rizer-checker
    rizer-<base>-salsa adapters                      <- per ADR 0003
-   rizer-<base>-tokio adapters                      <- per ADR 0002
+   rizer-<base>-tokio adapters                      <- per ADR 0028
 ```
 
 Tier numbers are conventional; the layer-map source is the
@@ -234,3 +243,21 @@ runtime, an incremental engine, or a framework:
 
 Adapter crates are written when a real consumer asks for them,
 not speculatively.
+
+## Runtime axis (added by ADR 0028)
+
+Cross-cutting the layer axis, every crate above the
+capability codec tier has a runtime variant:
+
+- **Sans-io tiers** (foundation, protocol, capability codec):
+  single column. Same crate serves both sync and async
+  consumers. No runtime dep.
+- **Above the codec**: parallel `-blocking` and `-tokio`
+  columns. Capability clients, pools, nodes, host crates all
+  ship in both flavours.
+
+Diagram in `docs/design/06-concurrency-direction.md`.
+
+The runtime axis is independent of the layer axis. A crate
+is positioned by both: layer tells you what depends on what;
+runtime tells you which sync / async stack it inhabits.

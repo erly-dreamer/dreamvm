@@ -732,3 +732,166 @@ commitment when the relevant work begins.
   priorities.
 - When an open question gets answered, link the answering
   ADR or scope doc and remove it from the list.
+
+---
+
+## Concurrency buildout (next major effort)
+
+Per ADR 0028-0032. Foundation buildout is largely complete;
+the concurrency direction is the next major effort. Master
+strategy: `06-concurrency-direction.md`. Sequencing rationale
+and detailed wave descriptions: `roadmap/new-crates-and-tiers.md`
+(in the draft directory) and below.
+
+| Wave | New crates | Renames | Notes |
+|---|---|---|---|
+| 0 | 0 | 0 | Docs only (this doc) |
+| 1 | 0 | ~17 | Pure rename sweep per ADR 0032 |
+| 2 | 4 | 0 | Async adapter + EPMD + RPC |
+| 3 | 1-2 | 0 | Async pool |
+| 4 | ~17 | 0 | Async clients |
+| 5 | 2 | 0 | Host tier 1 (blocking) |
+| 6 | 1 | 0 | Async node rewrite |
+| 7 | 2 | 0 | Host tier 1 (tokio) |
+| 8 | 6 | 0 | Host tier 2 (both runtimes) |
+| 9 | 6 | 0 | Host tier 3 (both runtimes) |
+| 10 | 0-3 | 0 | Deferred opportunistic |
+
+### Wave 0 -- docs (complete)
+
+Stewardship updates, ADRs 0028-0032, design docs 06-08 + glossary.
+No code changes.
+
+### Wave 1 -- naming sweep
+
+No new crates. Rename per ADR 0032. Every `-live` crate
+already has a sans-io codec sibling; the sweep is pure rename.
+
+Renames:
+- `rizer-dist-pool` -> `rizer-dist-pool-blocking`
+- `rizer-node` -> `rizer-node-blocking`
+- Every `rizer-*-live` -> `rizer-*-blocking`
+
+### Wave 1.5 -- shared pool types
+
+**`rizer-dist-pool-types`** (layer 4, sans-io). Holds
+`PoolConfig`, `PoolEvent`, `PeerDownReason`, `PeerSnapshot`,
+`PeerState`, `ReconnectPolicy`, `FanOutResult`, `FanOutError`,
+`SkipReason`, `PoolError`, `ConnectError`, `ShutdownResult`.
+Extracted so the blocking and tokio pool crates are siblings
+rather than one depending on the other for shared type
+definitions.
+
+### Wave 2 -- async adapter tier
+
+Four new crates + harness surface:
+
+- **`rizer-epmd-tokio`** -- tokio EPMD client.
+- **`rizer-erldist-tokio`** -- tokio `AsyncAdapter` over
+  `tokio::net::TcpStream`. Inherits the differential oracle
+  of `rizer-erldist` per ADR 0016.
+- **`rizer-erldist-tls-tokio`** -- TLS variant using
+  `tokio-rustls`.
+- **`rizer-rpc-tokio`** -- async RPC driver; per-peer background
+  task driving `Rpc::on_event`.
+- **`rizer-otp-harness`** async surface -- `MockAsyncAdapter`
+  behind a `mock-tokio` feature (not a new crate).
+
+### Wave 3 -- async pool tier
+
+- **`rizer-dist-pool-tokio`** -- task-per-peer pool over
+  `AsyncAdapter`. Public API mirrors `rizer-dist-pool-blocking`.
+  Cancellation-safe across all public APIs.
+- **`rizer-dist-pool-tokio-local`** (deferred; see Wave 10) --
+  single-threaded variant for `LocalSet` / per-core consumers.
+
+### Wave 4 -- async capability client tier
+
+For every capability codec, add a `-tokio` client (one per
+existing blocking sibling). Mechanical; parallelisable across
+agents.
+
+Approximate list: `rizer-cluster-tokio`, `rizer-supervisor-tokio`,
+`rizer-pg-tokio`, `rizer-global-tokio`, `rizer-net-kernel-tokio`,
+`rizer-app-runtime-tokio`, `rizer-code-tokio`,
+`rizer-process-info-tokio`, `rizer-system-info-tokio`,
+`rizer-trace-tokio`, `rizer-msacc-tokio`, `rizer-statistics-tokio`,
+`rizer-persistent-term-tokio`, `rizer-cover-tokio`,
+`rizer-cprof-tokio`, `rizer-eprof-tokio`, `rizer-fprof-tokio`.
+
+### Wave 5 -- host tier 1 (blocking)
+
+Builds on `rizer-node-blocking`. Surfaces Node API extensions
+(handler registration, sys-message routing); the API surface
+stabilises here before the tokio node rewrite.
+
+- **`rizer-genserver-blocking`** -- gen_server callback model.
+  Trait `init` / `handle_call` / `handle_cast` / `handle_info`
+  / `terminate`. Routes incoming gen_call envelopes; replies
+  via `reply_gen_call`. Includes `spawn_genserver` helper.
+- **`rizer-supervisor-host-blocking`** -- local supervisor tree
+  on top of `rizer-node-blocking`. Restart strategies,
+  intensity, child types, shutdown timeouts.
+
+### Wave 6 -- `rizer-node-tokio`
+
+Tokio implementation of the Mode-B / Mode-C Rust-side BEAM
+node. **This is a rewrite, not a port**: `rizer-node-blocking`
+uses `Rc<RefCell<NodeCore>>` (it's `!Send`); the tokio variant
+requires either `Arc<Mutex<NodeCore>>` or the actor pattern.
+Choice made against the API surface settled in Wave 5.
+
+### Wave 7 -- host tier 1 (tokio)
+
+- **`rizer-genserver-tokio`** -- same callback model as the
+  blocking sibling against `rizer-node-tokio`.
+- **`rizer-supervisor-host-tokio`** -- same restart machinery
+  against `rizer-node-tokio`.
+
+### Wave 8 -- host tier 2 (both runtimes)
+
+- **`rizer-pg-host-{blocking,tokio}`** -- local pg scope
+  participant; implements OTP's modern `pg` protocol (CRDT-style
+  broadcast; scope doc pins OTP version range, the protocol
+  changed in OTP 23).
+- **`rizer-erpc-host-{blocking,tokio}`** -- incoming erpc spawn
+  requests; alias-reply pattern, reply-mode flags.
+- **`rizer-code-host-{blocking,tokio}`** -- respond to peer-side
+  `code:which_module_is_loaded`, `code:get_object_code`,
+  `code:load_module` etc.
+
+### Wave 9 -- host tier 3 (both runtimes)
+
+- **`rizer-global-host-{blocking,tokio}`** -- local participation
+  in the `global` name registry (lock-set protocol; substantially
+  heavier than pg).
+- **`rizer-io-host-{blocking,tokio}`** -- handle io_protocol
+  messages targeting our group leader.
+- **`rizer-net-kernel-host-{blocking,tokio}`** -- respond to peer
+  `net_kernel:nodename`, `get_state`, `get_net_ticktime`, `allowed`.
+
+### Wave 10 -- opportunistic / deferred
+
+Items from above with deferred-with-trigger status:
+- `rizer-dist-pool-tokio` `Multiplexed` layout (trigger: workload
+  demonstrating `TaskPerPeer` overhead dominance).
+- `rizer-dist-pool-tokio` `tokio-console` integration (behind a
+  `console` feature; trigger: consumer debuggability need).
+- `rizer-dist-pool-tokio-local` single-threaded variant (trigger:
+  consumer needs `LocalSet` / per-core architecture).
+
+### Sequencing constraints
+
+- Wave 0 lands first (docs / direction).
+- Wave 1 (rename sweep) is mechanical; can be parallelised
+  across agents.
+- Wave 2 requires `rizer-erldist`'s `AsyncAdapter` trait to land
+  (included in Wave 2).
+- Waves 3 and 4 run mostly in parallel after Wave 2.
+- Wave 5 requires Wave 1 settled (`rizer-node-blocking` renamed)
+  and surfaces Node API extensions.
+- Wave 6 (`rizer-node-tokio` rewrite) requires Wave 5's API
+  surface to be stable.
+- Wave 7 requires Wave 6.
+- Waves 8 and 9 require Waves 5-7.
+- Wave 10 is opportunistic; revisit when triggers fire.
