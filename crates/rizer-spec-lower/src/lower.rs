@@ -205,9 +205,9 @@ fn lower_binary(ctx: &TypeCtx, base_size: &TypeExpr, unit: &TypeExpr) -> Type {
 }
 
 /// A function type. `fun()` -> `function_any()`; `fun((...) -> R)` (arity
-/// wildcarded) loses the return type and lowers to `function_any()`
-/// (the lattice has no any-arity-with-known-return encoding); a fixed
-/// `fun((A, B) -> R)` lowers to a precise `Function([A, B], R)`.
+/// wildcarded) lowers to `function_any_arity(R)`, preserving the return
+/// type per OTP's `erl_types.erl::t_fun(Range) -> ?function(?any, Range)`;
+/// a fixed `fun((A, B) -> R)` lowers to a precise `Function([A, B], R)`.
 fn lower_fun(
     ctx: &TypeCtx,
     spec: &FunctionTypeShape,
@@ -216,7 +216,10 @@ fn lower_fun(
 ) -> Type {
     match spec {
         FunctionTypeShape::Any => ctx.function_any(),
-        FunctionTypeShape::AnyArity { .. } => ctx.function_any(),
+        FunctionTypeShape::AnyArity { result } => {
+            let range = lower(ctx, result, scope, local);
+            ctx.function_any_arity(range)
+        }
         FunctionTypeShape::Fixed { args, result } => {
             let domain = args.iter().map(|a| lower(ctx, a, scope, local)).collect();
             let range = lower(ctx, result, scope, local);
@@ -1090,16 +1093,10 @@ mod tests {
     }
 
     #[test]
-    fn fun_any_and_any_arity_lower_to_function_any() {
+    fn fun_any_lowers_to_function_any() {
         let ctx = TypeCtx::new();
         let any_fun = TypeExpr::Fun {
             spec: FunctionTypeShape::Any,
-            anno: Anno::default(),
-        };
-        let any_arity = TypeExpr::Fun {
-            spec: FunctionTypeShape::AnyArity {
-                result: Box::new(builtin("integer")),
-            },
             anno: Anno::default(),
         };
         assert!(same(
@@ -1107,11 +1104,30 @@ mod tests {
             lower_type_expr(&ctx, &any_fun, &empty_scope()),
             ctx.function_any()
         ));
-        assert!(same(
-            &ctx,
-            lower_type_expr(&ctx, &any_arity, &empty_scope()),
-            ctx.function_any()
-        ));
+    }
+
+    #[test]
+    fn any_arity_fun_lowers_to_function_any_arity_preserving_range() {
+        // `fun((...) -> integer())` lowers to the FunctionAnyArity variant
+        // with the integer range preserved -- matching OTP's
+        // `erl_types.erl::t_fun(Range) -> ?function(?any, Range)`. Pre-fix
+        // it collapsed to `function_any()` and the range was lost; the
+        // recent audit decline (rizer-spec-lower F-0002) tracked this.
+        let ctx = TypeCtx::new();
+        let any_arity = TypeExpr::Fun {
+            spec: FunctionTypeShape::AnyArity {
+                result: Box::new(builtin("integer")),
+            },
+            anno: Anno::default(),
+        };
+        let got = lower_type_expr(&ctx, &any_arity, &empty_scope());
+        let expected = ctx.function_any_arity(ctx.integer());
+        assert!(same(&ctx, got, expected));
+        // Subtype of fun() since FunctionAnyArity is narrower than FunctionAny.
+        assert!(is_subtype(&ctx, got, ctx.function_any()));
+        // The "lost range" case is the inverse: function_any() is NOT a
+        // subtype of fun((...) -> integer()).
+        assert!(!is_subtype(&ctx, ctx.function_any(), got));
     }
 
     // ---- Binary -----------------------------------------------------

@@ -110,6 +110,9 @@ fn substitute_atom(
                 .collect(),
             substitute_inner(ctx, *range, subst, memo),
         ),
+        A::FunctionAnyArity(range) => {
+            A::FunctionAnyArity(substitute_inner(ctx, *range, subst, memo))
+        }
         A::Map(shape) => A::Map(substitute_map_shape(ctx, shape, subst, memo)),
         A::UserType(r, args) => A::UserType(
             r.clone(),
@@ -315,6 +318,7 @@ fn substitute_atom_opaques(
                 .collect(),
             rec(ctx, *range, memo, visiting),
         ),
+        A::FunctionAnyArity(range) => A::FunctionAnyArity(rec(ctx, *range, memo, visiting)),
         A::Map(shape) => A::Map(MapShape {
             required: shape
                 .required

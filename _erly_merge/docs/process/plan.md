@@ -188,19 +188,17 @@ serializable-projection pattern in diarizer) flipped a real blocker:
   model (`FileCoverage` gains a `clauses: Vec<ClauseCount>` field with
   per-clause counts) and update the adapter to propagate. Cheap
   follow-up; deferred until a renderer asks for it.
-- **`FunctionAnyArityWithReturn(range)` lattice variant (rizer-types
-  + rizer-spec-lower).** Surfaced by an audit-round soft decline
-  (`false-positives.md`: "rizer-spec-lower: AnyArity fun discards the
-  return type"). OTP's `fun((...) -> R)` preserves the return type
-  (`erl_types.erl::t_fun(Range)`); rizer's lowerer collapses it to
-  `function_any()` because no lattice encoding exists. Adding the
-  variant is a contained chunk that wants its own design pass: the
-  variant is conceptually an infinite union over arities, so the BDD
-  emptiness check (Frisch's algorithm in `leaf.rs`), the intersection
-  arms in `apply.rs`, and the subtype rules need coordinated updates
-  with new test cases. The lowerer change is a one-line swap once the
-  variant lands. Worth pulling into *Now* before any spec-diff /
-  type-aware tooling that consumes function-return information.
+- **`FunctionAnyArity(range)` lattice variant added.** Resolves the
+  audit-round soft decline (`false-positives.md`: "rizer-spec-lower:
+  AnyArity fun discards the return type"). Lattice now models
+  `fun((...) -> R)` as a distinct atom kind with its own subtype /
+  intersection rules in `bdd/apply.rs` and emptiness logic in
+  `bdd/leaf.rs::check_function_kind`. Semantics follow Castagna /
+  dialyzer (`t_fun(Range) -> ?function(?any, Range)`): the variant
+  is contravariant on the implicit `any` domain and covariant on the
+  range. `lower_fun` routes `FunctionTypeShape::AnyArity` through
+  `ctx.function_any_arity`; range info is preserved through to
+  pretty-print and subtype decisions.
 
 ## Eventually
 

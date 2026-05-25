@@ -235,6 +235,25 @@ fn atom_implies_pos(outer: &AtomKind, inner: &AtomKind) -> Option<bool> {
             }
         }
 
+        // FunctionAnyArity is conceptually the union over all arities of
+        // arrows with that range. So:
+        //   - any-arity-with-range <: FunctionAny: always.
+        //   - FunctionAny <:? any-arity-with-range: only if range is any();
+        //     `function_any_arity` collapses that case to FunctionAny at
+        //     construction, so any FunctionAnyArity we see here has a
+        //     non-any range, and the answer is `false`.
+        //   - concrete Function([D], R) <:? FunctionAnyArity(R'): defer
+        //     (depends on R <: R'); the leaf machinery decides.
+        //   - FunctionAnyArity(_) <: Function([D], R'): always false
+        //     (any-arity contains arrows of arities other than |D|).
+        //   - FunctionAnyArity(R1) <:? FunctionAnyArity(R2): defer
+        //     (depends on R1 <: R2).
+        (A::FunctionAnyArity(_), A::FunctionAny) => Some(true),
+        (A::FunctionAny, A::FunctionAnyArity(_)) => Some(false),
+        (A::Function(_, _), A::FunctionAnyArity(_)) => None,
+        (A::FunctionAnyArity(_), A::Function(_, _)) => Some(false),
+        (A::FunctionAnyArity(_), A::FunctionAnyArity(_)) => None,
+
         (A::EmptyList, A::ProperList(_)) => Some(true),
         (A::ProperList(_), A::EmptyList) => None,
         (A::EmptyList, A::Cons(_, _)) | (A::Cons(_, _), A::EmptyList) => Some(false),
@@ -309,7 +328,7 @@ fn atom_top_kind(a: &AtomKind) -> Option<AtomTopKind> {
         A::Tuple(_) | A::TupleAny => AtomTopKind::Tuple,
         A::EmptyList | A::Cons(_, _) | A::ProperList(_) => AtomTopKind::List,
         A::Map(_) => AtomTopKind::Map,
-        A::Function(_, _) | A::FunctionAny => AtomTopKind::Function,
+        A::Function(_, _) | A::FunctionAny | A::FunctionAnyArity(_) => AtomTopKind::Function,
         A::Pid => AtomTopKind::Pid,
         A::Port => AtomTopKind::Port,
         A::Reference => AtomTopKind::Reference,
@@ -630,6 +649,32 @@ fn merge_same_kind_atoms(ctx: &TypeCtx, a: &AtomKind, b: &AtomKind) -> Option<Ty
         (A::FunctionAny, A::FunctionAny) => Some(ctx.function_any()),
         (A::FunctionAny, A::Function(_, _)) => Some(ctx.positive_atom(b.clone())),
         (A::Function(_, _), A::FunctionAny) => Some(ctx.positive_atom(a.clone())),
+        // FunctionAnyArity ∩ FunctionAny = FunctionAnyArity (more specific).
+        (A::FunctionAny, A::FunctionAnyArity(_)) => Some(ctx.positive_atom(b.clone())),
+        (A::FunctionAnyArity(_), A::FunctionAny) => Some(ctx.positive_atom(a.clone())),
+        // FunctionAnyArity(R1) ∩ FunctionAnyArity(R2) = FunctionAnyArity(R1 ∩ R2).
+        (A::FunctionAnyArity(r1), A::FunctionAnyArity(r2)) => {
+            let r = bdd_and(ctx, *r1, *r2);
+            if ctx.is_false(r) {
+                // R becomes empty; the lattice has no inhabitant of
+                // FunctionAnyArity(none) that matters here (every
+                // function still exists, but the type's witness set
+                // collapses for subtype purposes -- keep precise R).
+                Some(ctx.function_any_arity(r))
+            } else {
+                Some(ctx.function_any_arity(r))
+            }
+        }
+        // FunctionAnyArity(R1) ∩ Function([D], R2) = Function([D], R1 ∩ R2).
+        // The concrete arity wins; the range narrows to the intersection.
+        (A::FunctionAnyArity(r1), A::Function(d, r2)) => {
+            let r = bdd_and(ctx, *r1, *r2);
+            Some(ctx.function(d.clone(), r))
+        }
+        (A::Function(d, r1), A::FunctionAnyArity(r2)) => {
+            let r = bdd_and(ctx, *r1, *r2);
+            Some(ctx.function(d.clone(), r))
+        }
 
         (A::Bitstring { .. }, A::Bitstring { .. }) => None,
 

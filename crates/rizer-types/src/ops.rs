@@ -247,6 +247,7 @@ fn is_rigid_leaf_atom(atom: &AtomKind) -> bool {
         | AtomKind::Cons(_, _)
         | AtomKind::Map(_)
         | AtomKind::Function(_, _)
+        | AtomKind::FunctionAnyArity(_)
         | AtomKind::UserType(_, _)
         | AtomKind::Opaque(_, _) => false,
     }
@@ -279,7 +280,9 @@ fn top_kind_of(a: &AtomKind) -> TopKind {
         AtomKind::Tuple(_) | AtomKind::TupleAny => TopKind::Tuple,
         AtomKind::EmptyList | AtomKind::Cons(_, _) | AtomKind::ProperList(_) => TopKind::List,
         AtomKind::Map(_) => TopKind::Map,
-        AtomKind::Function(_, _) | AtomKind::FunctionAny => TopKind::Function,
+        AtomKind::Function(_, _) | AtomKind::FunctionAny | AtomKind::FunctionAnyArity(_) => {
+            TopKind::Function
+        }
         AtomKind::Pid => TopKind::Pid,
         AtomKind::Port => TopKind::Port,
         AtomKind::Reference => TopKind::Reference,

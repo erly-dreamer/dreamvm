@@ -280,6 +280,105 @@ fn function_contravariant_subtype() {
     assert!(ops::is_subtype(&ctx, narrow, ctx.function_any()));
 }
 
+// --- FunctionAnyArity (`fun((...) -> R)`) --------------------------------
+
+#[test]
+fn function_any_arity_with_any_range_collapses_to_function_any() {
+    // `function_any_arity(any())` is exactly `function_any()`; the
+    // constructor collapses to avoid two representations of the same type.
+    let ctx = TypeCtx::new();
+    let any = ctx.any();
+    assert_eq!(ctx.function_any_arity(any), ctx.function_any());
+}
+
+#[test]
+fn function_any_arity_is_subtype_of_function_any() {
+    let ctx = TypeCtx::new();
+    let int = ctx.integer();
+    let any_arity_int = ctx.function_any_arity(int);
+    assert!(ops::is_subtype(&ctx, any_arity_int, ctx.function_any()));
+    // Strict: function_any() is NOT a subtype of fun((...) -> integer()).
+    assert!(!ops::is_subtype(&ctx, ctx.function_any(), any_arity_int));
+}
+
+#[test]
+fn concrete_function_with_any_domain_is_subtype_of_function_any_arity() {
+    // The Castagna set-theoretic encoding of `fun((...) -> R)` (matching
+    // dialyzer's `t_fun(Range) -> ?function(?any, Range)`) is the arrow
+    // `(any -> R)`: functions that accept ANY input and return R. So a
+    // concrete arrow `(any -> R)` IS a subtype of `fun((...) -> R)`, but
+    // narrower-domain arrows like `(int -> R)` are NOT (they don't
+    // accept non-int inputs, so they are not in the all-accepting set).
+    //
+    // This matches dialyzer's behaviour and preserves Castagna's
+    // contravariant-input subtyping. Consumers needing the looser
+    // "OTP-spec-intent" semantics (any concrete-arity function with
+    // range R should fit `fun((...) -> R)`) implement that as a separate
+    // check on top of the lattice primitives.
+    let ctx = TypeCtx::new();
+    let int = ctx.integer();
+    let any = ctx.any();
+    let any_arity_int = ctx.function_any_arity(int);
+    // (any -> int) <: fun((...) -> int): YES (same arrow at arity 1).
+    let any_to_int = ctx.function(vec![any], int);
+    assert!(ops::is_subtype(&ctx, any_to_int, any_arity_int));
+    // (int -> int) is NOT a subtype: contravariant domain narrows.
+    let int_to_int = ctx.function(vec![int], int);
+    assert!(!ops::is_subtype(&ctx, int_to_int, any_arity_int));
+}
+
+#[test]
+fn function_any_arity_subtype_by_range_inclusion() {
+    let ctx = TypeCtx::new();
+    let int = ctx.integer();
+    let any = ctx.any();
+    // fun((...) -> int) <: fun((...) -> any()): range widens.
+    let int_arity = ctx.function_any_arity(int);
+    let any_arity = ctx.function_any_arity(any);
+    assert!(ops::is_subtype(&ctx, int_arity, any_arity));
+    // ...but the reverse only holds when ranges are equal (collapses to FunctionAny).
+}
+
+#[test]
+fn function_any_arity_is_not_subtype_of_concrete_function() {
+    let ctx = TypeCtx::new();
+    let int = ctx.integer();
+    let any_arity_int = ctx.function_any_arity(int);
+    // fun((...) -> int) is NOT a subtype of (int -> int): any-arity
+    // contains arrows at arities other than 1.
+    let one_arg = ctx.function(vec![int], int);
+    assert!(!ops::is_subtype(&ctx, any_arity_int, one_arg));
+}
+
+#[test]
+fn function_any_arity_intersection_with_concrete_narrows_range() {
+    // FunctionAnyArity(R1) ∩ Function([D], R2) = Function([D], R1 ∩ R2).
+    let ctx = TypeCtx::new();
+    let int = ctx.integer();
+    let any = ctx.any();
+    let any_arity_int = ctx.function_any_arity(int);
+    let one_arg_any = ctx.function(vec![any], any);
+    let intersected = ops::inf(&ctx, any_arity_int, one_arg_any);
+    // The intersection is a concrete arrow `(any -> int)` (range narrowed).
+    let expected = ctx.function(vec![any], int);
+    assert!(ops::is_subtype(&ctx, intersected, expected));
+    assert!(ops::is_subtype(&ctx, expected, intersected));
+}
+
+#[test]
+fn function_any_arity_intersection_narrows_ranges() {
+    // FunctionAnyArity(R1) ∩ FunctionAnyArity(R2) = FunctionAnyArity(R1 ∩ R2).
+    let ctx = TypeCtx::new();
+    let int = ctx.integer();
+    let bin = ctx.binary();
+    let union_int_bin = ops::sup(&ctx, int, bin);
+    let any_arity_union = ctx.function_any_arity(union_int_bin);
+    let any_arity_int = ctx.function_any_arity(int);
+    let intersected = ops::inf(&ctx, any_arity_union, any_arity_int);
+    assert!(ops::is_subtype(&ctx, intersected, any_arity_int));
+    assert!(ops::is_subtype(&ctx, any_arity_int, intersected));
+}
+
 // --- Negation -------------------------------------------------------------
 
 #[test]

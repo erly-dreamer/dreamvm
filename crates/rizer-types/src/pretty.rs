@@ -121,6 +121,7 @@ fn walk_atom_for_cycles(
             }
             walk_for_cycles(ctx, *range, active, binders);
         }
+        AtomKind::FunctionAnyArity(range) => walk_for_cycles(ctx, *range, active, binders),
         AtomKind::UserType(_, args) | AtomKind::Opaque(_, args) => {
             for a in args {
                 walk_for_cycles(ctx, *a, active, binders);
@@ -308,6 +309,11 @@ impl<'ctx> Printer<'ctx> {
                 self.out.push(')');
             }
             AtomKind::FunctionAny => self.out.push_str("fun()"),
+            AtomKind::FunctionAnyArity(range) => {
+                self.out.push_str("fun((...) -> ");
+                self.write(*range);
+                self.out.push(')');
+            }
             AtomKind::Pid => self.out.push_str("pid()"),
             AtomKind::Port => self.out.push_str("port()"),
             AtomKind::Reference => self.out.push_str("reference()"),

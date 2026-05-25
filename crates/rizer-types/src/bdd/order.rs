@@ -40,12 +40,13 @@ const RANK_LIST: u32 = 8;
 const RANK_MAP: u32 = 9;
 const RANK_FUNCTION: u32 = 10;
 const RANK_FUNCTION_ANY: u32 = 11;
-const RANK_PID: u32 = 12;
-const RANK_PORT: u32 = 13;
-const RANK_REFERENCE: u32 = 14;
-const RANK_PARAM: u32 = 15;
-const RANK_USER_TYPE: u32 = 16;
-const RANK_OPAQUE: u32 = 17;
+const RANK_FUNCTION_ANY_ARITY: u32 = 12;
+const RANK_PID: u32 = 13;
+const RANK_PORT: u32 = 14;
+const RANK_REFERENCE: u32 = 15;
+const RANK_PARAM: u32 = 16;
+const RANK_USER_TYPE: u32 = 17;
+const RANK_OPAQUE: u32 = 18;
 
 fn kind_rank(a: &AtomKind) -> u32 {
     use AtomKind as A;
@@ -63,6 +64,7 @@ fn kind_rank(a: &AtomKind) -> u32 {
         A::Map(_) => RANK_MAP,
         A::Function(_, _) => RANK_FUNCTION,
         A::FunctionAny => RANK_FUNCTION_ANY,
+        A::FunctionAnyArity(_) => RANK_FUNCTION_ANY_ARITY,
         A::Pid => RANK_PID,
         A::Port => RANK_PORT,
         A::Reference => RANK_REFERENCE,
@@ -100,6 +102,7 @@ fn cmp_within_kind(a: &AtomKind, b: &AtomKind) -> Ordering {
             cmp_type_slice(d1, d2).then_with(|| cmp_type(*r1, *r2))
         }
         (A::FunctionAny, A::FunctionAny) => Ordering::Equal,
+        (A::FunctionAnyArity(r1), A::FunctionAnyArity(r2)) => cmp_type(*r1, *r2),
         (A::Pid, A::Pid) => Ordering::Equal,
         (A::Port, A::Port) => Ordering::Equal,
         (A::Reference, A::Reference) => Ordering::Equal,

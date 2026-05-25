@@ -458,39 +458,196 @@ fn check_function_kind(
     current_module: Option<&ModuleRef>,
 ) -> bool {
     use std::collections::BTreeMap;
+
+    // Bucket atoms by kind. `FunctionAnyArity(R)` doesn't fit Castagna's
+    // Frisch framework as a virtual arrow because in set-theoretic
+    // semantics `(none -> R)` collapses to "all 1-arity functions"
+    // (vacuous quantification on domain). We treat it as a separate
+    // discriminator with its own subtype rules, applied alongside the
+    // per-arity Frisch check.
     let mut pos_by_arity: BTreeMap<usize, Vec<(&Vec<Type>, Type)>> = BTreeMap::new();
     let mut has_function_any_pos = false;
+    let mut pos_any_arity_ranges: Vec<Type> = Vec::new();
     for p in &line.positive {
         match p {
             AtomKind::Function(d, r) => pos_by_arity.entry(d.len()).or_default().push((d, *r)),
             AtomKind::FunctionAny => has_function_any_pos = true,
+            AtomKind::FunctionAnyArity(r) => pos_any_arity_ranges.push(*r),
             _ => {}
         }
     }
 
-    let has_function_any_neg = line
-        .negative
-        .iter()
-        .any(|n| matches!(n, AtomKind::FunctionAny));
-    if has_function_any_neg && (!pos_by_arity.is_empty() || has_function_any_pos) {
+    let mut has_function_any_neg = false;
+    let mut neg_any_arity_ranges: Vec<Type> = Vec::new();
+    let mut neg_by_arity: BTreeMap<usize, Vec<(&Vec<Type>, Type)>> = BTreeMap::new();
+    for n in &line.negative {
+        match n {
+            AtomKind::FunctionAny => has_function_any_neg = true,
+            AtomKind::Function(d, r) => neg_by_arity.entry(d.len()).or_default().push((d, *r)),
+            AtomKind::FunctionAnyArity(r) => neg_any_arity_ranges.push(*r),
+            _ => {}
+        }
+    }
+
+    let any_positive =
+        !pos_by_arity.is_empty() || has_function_any_pos || !pos_any_arity_ranges.is_empty();
+
+    // Early-true rule: if neg includes FunctionAny and there is any
+    // positive function constraint, the line is empty (FunctionAny is the
+    // top of the function lattice -- subtracting it removes everything).
+    if has_function_any_neg && any_positive {
         return true;
     }
 
-    let mut neg_by_arity: BTreeMap<usize, Vec<(&Vec<Type>, Type)>> = BTreeMap::new();
-    for n in &line.negative {
-        if let AtomKind::Function(d, r) = n {
-            neg_by_arity.entry(d.len()).or_default().push((d, *r));
+    // The value's range must satisfy (⋂ pos_any_arity_ranges) on the pos
+    // side. Compute the combined range constraint; if the pos has
+    // FunctionAnyArity contributions, this is the effective "range ceiling"
+    // that any value in the line must respect.
+    let any_ty = ctx.any();
+    let pos_range_ceiling = if pos_any_arity_ranges.is_empty() {
+        any_ty
+    } else {
+        let mut r = any_ty;
+        for v in &pos_any_arity_ranges {
+            r = crate::bdd::apply::bdd_and(ctx, r, *v);
         }
-    }
+        r
+    };
 
+    // For concrete pos arrows: when there are pos_any_arity_ranges, every
+    // concrete arrow's range must be a subtype of the ceiling. The Frisch
+    // check at the arity bucket will see this naturally (intersection
+    // with the ceiling-range), so we tighten the per-arity range slot.
+    // We do this by adding to the neg side a virtual arrow `(any^k ->
+    // ¬ceiling)`: any value in pos with a range outside the ceiling is
+    // excluded.
+    // Actually simpler: we directly check whether the concrete arrow's
+    // range is fully inside the ceiling for emptiness reasoning.
+
+    // Per-arity sweep on the concrete-arrow buckets. Returns immediately
+    // with "non-empty" the moment any bucket admits a witness. If every
+    // bucket empties, fall through to the FunctionAny / FunctionAnyArity
+    // residue check.
+    let mut all_buckets_empty = true;
     for (arity, pos_arrows) in &pos_by_arity {
         let neg_arrows: Vec<(&Vec<Type>, Type)> =
             neg_by_arity.get(arity).cloned().unwrap_or_default();
-        if frisch_arrows_empty(ctx, pos_arrows, &neg_arrows, assumptions, current_module) {
-            return true;
+
+        // Build the arrows for Frisch with ranges narrowed by the
+        // pos_range_ceiling when pos_any_arity_ranges contributes.
+        let pos_owned: Vec<(Vec<Type>, Type)> = pos_arrows
+            .iter()
+            .map(|(d, r)| {
+                let narrowed = if pos_any_arity_ranges.is_empty() {
+                    *r
+                } else {
+                    crate::bdd::apply::bdd_and(ctx, *r, pos_range_ceiling)
+                };
+                ((*d).clone(), narrowed)
+            })
+            .collect();
+        let pos_refs: Vec<(&Vec<Type>, Type)> = pos_owned.iter().map(|(d, r)| (d, *r)).collect();
+
+        // For neg, FunctionAnyArity(R_neg) at this arity contributes a
+        // neg constraint covering "values whose range is in R_neg" at
+        // arity k. In Castagna terms this is `(any^k -> R_neg)` (the
+        // arrow whose domain accepts everything and range is bounded).
+        let mut neg_owned: Vec<(Vec<Type>, Type)> =
+            Vec::with_capacity(neg_arrows.len() + neg_any_arity_ranges.len());
+        for (d, r) in &neg_arrows {
+            neg_owned.push(((*d).clone(), *r));
+        }
+        for r in &neg_any_arity_ranges {
+            neg_owned.push((vec![any_ty; *arity], *r));
+        }
+        let neg_refs: Vec<(&Vec<Type>, Type)> = neg_owned.iter().map(|(d, r)| (d, *r)).collect();
+
+        if !frisch_arrows_empty(ctx, &pos_refs, &neg_refs, assumptions, current_module) {
+            all_buckets_empty = false;
+            // Continue checking other buckets so the loop body's borrow
+            // pattern stays simple; the final return uses this flag.
         }
     }
+    if !all_buckets_empty {
+        return false;
+    }
+
+    // Per-arity buckets are all empty (or absent). If pos has FunctionAny
+    // or FunctionAnyArity, the value can live at arities outside the
+    // pos_by_arity buckets too -- check that separately. If pos has only
+    // concrete arrows that emptied, the line is empty.
+    if pos_by_arity.is_empty() && !has_function_any_pos && pos_any_arity_ranges.is_empty() {
+        // No positive function constraints at all; the function-kind
+        // contribution is unconstrained -- defer to the outer cross-kind
+        // shape (caller's check).
+        return false;
+    }
+    if !pos_by_arity.is_empty() && !has_function_any_pos && pos_any_arity_ranges.is_empty() {
+        // Pos had concrete arrows only, all buckets emptied. Line empty.
+        return true;
+    }
+
+    if has_function_any_pos {
+        // pos has FunctionAny: value is some function, ANY arity. Without
+        // has_function_any_neg (already handled), the neg cannot cover an
+        // unbounded family of arities. The pos_range_ceiling (from any
+        // FunctionAnyArity also in pos) further narrows the value's
+        // range. The value exists at arities NOT in neg_by_arity, where
+        // only neg_any_arity_ranges can constrain it.
+        //
+        // At those "free" arities, the value is in (pos_range_ceiling)
+        // minus (⋃ neg_any_arity_ranges constrained values).
+        //
+        // For a witness to exist: pos_range_ceiling minus (⋃ neg ranges) is
+        // non-empty.
+        if neg_any_arity_ranges.is_empty() {
+            return false;
+        }
+        let mut neg_r_union = ctx.none();
+        for r in &neg_any_arity_ranges {
+            neg_r_union = crate::bdd::apply::bdd_or(ctx, neg_r_union, *r);
+        }
+        let diff = bdd_diff(ctx, pos_range_ceiling, neg_r_union);
+        if !is_empty_with_assumptions(ctx, diff, assumptions, current_module) {
+            return false;
+        }
+        return true;
+    }
+
+    if !pos_any_arity_ranges.is_empty() {
+        // pos has only FunctionAnyArity, no FunctionAny, no concrete arrows.
+        // The value is some-arity function with range in pos_range_ceiling.
+        // Empty iff every such function is covered by neg. Negs cover via:
+        //   - neg_any_arity_ranges: covers values whose range is in any of
+        //     them, at every arity.
+        //   - neg concrete: covers a specific arity bucket only.
+        //
+        // For a witness to exist, we need an arity NOT in neg_by_arity
+        // where pos_range_ceiling minus (⋃ neg_any_arity_ranges) is non-empty.
+        // Since arities are unbounded (always some k not in neg_by_arity),
+        // the question reduces to: pos_range_ceiling minus (⋃ neg ranges)
+        // is non-empty?
+        let mut neg_r_union = ctx.none();
+        for r in &neg_any_arity_ranges {
+            neg_r_union = crate::bdd::apply::bdd_or(ctx, neg_r_union, *r);
+        }
+        let diff = bdd_diff(ctx, pos_range_ceiling, neg_r_union);
+        if !is_empty_with_assumptions(ctx, diff, assumptions, current_module) {
+            return false;
+        }
+        return true;
+    }
+
+    // No positive function constraints. Negative-only lines decide
+    // emptiness via the outer cross-kind shape; defer.
     false
+}
+
+/// `a \ b` -- difference via `a ∩ ¬b`. Helper for the FunctionAnyArity
+/// range checks where we ask "is some part of a outside b?".
+fn bdd_diff(ctx: &TypeCtx, a: Type, b: Type) -> Type {
+    let nb = crate::bdd::apply::bdd_not(ctx, b);
+    crate::bdd::apply::bdd_and(ctx, a, nb)
 }
 
 /// Frisch tally rule for `(⋂ pos) \ (⋃ neg)`.
@@ -1360,7 +1517,7 @@ fn top_kind(a: &AtomKind) -> Option<TopKind> {
         A::Tuple(_) | A::TupleAny => TopKind::Tuple,
         A::EmptyList | A::Cons(_, _) | A::ProperList(_) => TopKind::List,
         A::Map(_) => TopKind::Map,
-        A::Function(_, _) | A::FunctionAny => TopKind::Function,
+        A::Function(_, _) | A::FunctionAny | A::FunctionAnyArity(_) => TopKind::Function,
         A::Pid => TopKind::Pid,
         A::Port => TopKind::Port,
         A::Reference => TopKind::Reference,
@@ -1389,6 +1546,7 @@ fn atom_subset(a: &AtomKind, b: &AtomKind) -> bool {
         (A::EmptyList, A::ProperList(_)) => true,
 
         (A::Function(_, _), A::FunctionAny) => true,
+        (A::FunctionAnyArity(_), A::FunctionAny) => true,
 
         (A::Bitstring { unit: u1, base: b1 }, A::Bitstring { unit: u2, base: b2 }) => {
             bitstring_subset(*u1, *b1, *u2, *b2)

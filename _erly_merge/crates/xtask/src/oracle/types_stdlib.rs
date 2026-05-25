@@ -765,6 +765,9 @@ fn emit_atom(ctx: &TypeCtx, atom: &AtomKind) -> Result<String, String> {
             )
         }
         AtomKind::FunctionAny => "ctx.function_any()".to_string(),
+        AtomKind::FunctionAnyArity(range) => {
+            format!("ctx.function_any_arity({})", emit_type(ctx, *range)?)
+        }
         AtomKind::Pid => "ctx.pid()".to_string(),
         AtomKind::Port => "ctx.port()".to_string(),
         AtomKind::Reference => "ctx.reference()".to_string(),

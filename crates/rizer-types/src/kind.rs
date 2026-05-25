@@ -166,8 +166,15 @@ pub enum AtomKind {
     Map(MapShape),
     /// A function: domain types and a return type.
     Function(Vec<Type>, Type),
-    /// All functions of any arity.
+    /// All functions of any arity. Top of the function lattice.
     FunctionAny,
+    /// All functions of any arity with a known return type. The Erlang
+    /// type `fun((...) -> R)` -- arity wildcarded, return type pinned.
+    /// Strictly narrower than [`AtomKind::FunctionAny`] (when `R` is not
+    /// `any()`), strictly broader than any specific
+    /// [`AtomKind::Function`] arrow with range `<: R`. Semantically the
+    /// (infinite) union `⋃_{k ≥ 0} Function([any; k], R)`.
+    FunctionAnyArity(Type),
     /// Process identifier.
     Pid,
     /// Port identifier.

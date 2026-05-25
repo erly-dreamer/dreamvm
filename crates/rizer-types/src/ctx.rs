@@ -429,6 +429,24 @@ impl TypeCtx {
         self.positive_atom(AtomKind::FunctionAny)
     }
 
+    /// A function of any arity with a known return type: `fun((...) -> R)`.
+    ///
+    /// Strictly narrower than [`Self::function_any`] when `range` is not
+    /// `any()`. The lattice models this as a distinct atomic kind rather
+    /// than the (infinite) union `⋃_{k ≥ 0} Function([any; k], range)` it
+    /// semantically is; subtype and intersection rules are defined
+    /// directly in the BDD machinery.
+    ///
+    /// Normalisation: when `range == any()` this is exactly
+    /// [`Self::function_any`], so we collapse to that to avoid two
+    /// representations of the same type.
+    pub fn function_any_arity(&self, range: Type) -> Type {
+        if range == self.any() {
+            return self.function_any();
+        }
+        self.positive_atom(AtomKind::FunctionAnyArity(range))
+    }
+
     /// `pid()`.
     pub fn pid(&self) -> Type {
         self.positive_atom(AtomKind::Pid)
