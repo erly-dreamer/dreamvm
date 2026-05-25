@@ -408,7 +408,7 @@ fn definition_line_extracted_from_meta() {
     let def = simple_def("run", 0, "def", 42);
     let meta = minimal_metadata("Elixir.Test", vec![def], vec![], atom("nil"));
     let dbgi = parse_module(meta, nil_term(), atom_sym("elixir_v1")).unwrap();
-    assert_eq!(dbgi.definitions[0].line, 42);
+    assert_eq!(dbgi.definitions[0].line, Some(42));
 }
 
 #[test]
@@ -564,5 +564,216 @@ fn callback_without_macro_prefix_has_is_macro_false() {
     assert!(
         !dbgi.callbacks[0].is_macro,
         "@callback should have is_macro = false"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Fix 2: extract_atom_from_pairs uses the actual key parameter in MissingKey
+// ---------------------------------------------------------------------------
+
+#[test]
+fn struct_missing_field_key_reports_correct_key_name() {
+    // A struct field descriptor map that is missing the :field key entirely.
+    // Before Fix 2 this would surface MissingKey { key: "field" } via the
+    // hardcoded string. After Fix 2 it passes through the key parameter.
+    // Exercised by omitting the "field" key from a struct field map.
+    let field_no_field_key = Term::Map(vec![
+        (atom("default"), atom("nil")),
+        (atom("required"), atom("false")),
+        // :field key is intentionally absent
+    ]);
+    let struct_val = list(vec![field_no_field_key]);
+    let meta = minimal_metadata("Elixir.Test", vec![], vec![], struct_val);
+    let result = parse_module(meta, nil_term(), atom_sym("elixir_v1"));
+    assert!(
+        matches!(result, Err(DbgiError::MissingKey { key: "field" })),
+        "missing :field key should report key='field', got {result:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Fix 3: meta_line returns None for generated code with no :line key
+// ---------------------------------------------------------------------------
+
+#[test]
+fn definition_with_no_line_in_meta_has_none_line() {
+    // A definition whose meta list carries no :line key.
+    // Before Fix 3 this would produce line = 0 (sentinel). After Fix 3 it
+    // produces line = None.
+    let def_no_line = tuple(vec![
+        tuple(vec![atom("generated"), u32_term(0)]),
+        atom("def"),
+        nil_term(), // empty meta -- no :line key
+        list(vec![tuple(vec![
+            nil_term(), // clause meta: also empty
+            nil_term(),
+            nil_term(),
+            atom("ok"),
+        ])]),
+    ]);
+    let meta = minimal_metadata("Elixir.Test", vec![def_no_line], vec![], atom("nil"));
+    let dbgi = parse_module(meta, nil_term(), atom_sym("elixir_v1")).unwrap();
+    assert_eq!(dbgi.definitions.len(), 1);
+    assert_eq!(
+        dbgi.definitions[0].line, None,
+        "definition with no :line key should have line = None"
+    );
+    assert_eq!(
+        dbgi.definitions[0].clauses[0].line, None,
+        "clause with no :line key should have line = None"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Fix 4: optional_callbacks cross-reference sets is_optional
+// ---------------------------------------------------------------------------
+
+#[test]
+fn optional_callbacks_form_marks_callback_as_optional() {
+    // Per elixir_erl.erl:484-487 Elixir emits:
+    //   {attribute, Line, optional_callbacks, [{Name, Arity}, ...]}
+    // alongside the :callback absforms. The cross-reference pass should set
+    // Callback.is_optional = true for any callback whose {name, arity} appears
+    // in an optional_callbacks form.
+    let cb_form = tuple(vec![
+        atom("attribute"),
+        u32_term(5),
+        atom("callback"),
+        tuple(vec![tuple(vec![atom("handle"), u32_term(2)]), nil_term()]),
+    ]);
+    let optional_form = tuple(vec![
+        atom("attribute"),
+        u32_term(6),
+        atom("optional_callbacks"),
+        list(vec![tuple(vec![atom("handle"), u32_term(2)])]),
+    ]);
+    let meta = minimal_metadata("Elixir.Test", vec![], vec![], atom("nil"));
+    let dbgi = parse_module(
+        meta,
+        list(vec![cb_form, optional_form]),
+        atom_sym("elixir_v1"),
+    )
+    .unwrap();
+    assert_eq!(dbgi.callbacks.len(), 1);
+    let cb = &dbgi.callbacks[0];
+    assert_eq!(cb.name.as_str(), "handle");
+    assert!(
+        cb.is_optional,
+        "callback listed in optional_callbacks should have is_optional = true"
+    );
+}
+
+#[test]
+fn callback_not_in_optional_callbacks_has_is_optional_false() {
+    // A callback whose {name, arity} does NOT appear in any optional_callbacks
+    // form should have is_optional = false.
+    let cb_form = tuple(vec![
+        atom("attribute"),
+        u32_term(5),
+        atom("callback"),
+        tuple(vec![
+            tuple(vec![atom("required_cb"), u32_term(1)]),
+            nil_term(),
+        ]),
+    ]);
+    // optional_callbacks names a different callback: no overlap.
+    let optional_form = tuple(vec![
+        atom("attribute"),
+        u32_term(6),
+        atom("optional_callbacks"),
+        list(vec![tuple(vec![atom("other_cb"), u32_term(1)])]),
+    ]);
+    let meta = minimal_metadata("Elixir.Test", vec![], vec![], atom("nil"));
+    let dbgi = parse_module(
+        meta,
+        list(vec![cb_form, optional_form]),
+        atom_sym("elixir_v1"),
+    )
+    .unwrap();
+    assert_eq!(dbgi.callbacks.len(), 1);
+    let cb = &dbgi.callbacks[0];
+    assert!(
+        !cb.is_optional,
+        "callback not in optional_callbacks should have is_optional = false"
+    );
+}
+
+#[test]
+fn no_optional_callbacks_form_leaves_all_callbacks_non_optional() {
+    // When there are no optional_callbacks forms at all, every callback has
+    // is_optional = false.
+    let cb_form = tuple(vec![
+        atom("attribute"),
+        u32_term(3),
+        atom("callback"),
+        tuple(vec![tuple(vec![atom("do_thing"), u32_term(0)]), nil_term()]),
+    ]);
+    let meta = minimal_metadata("Elixir.Test", vec![], vec![], atom("nil"));
+    let dbgi = parse_module(meta, list(vec![cb_form]), atom_sym("elixir_v1")).unwrap();
+    assert_eq!(dbgi.callbacks.len(), 1);
+    assert!(
+        !dbgi.callbacks[0].is_optional,
+        "callback should have is_optional = false when no optional_callbacks form present"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Fix 5: extract_bool_from_pairs fails loud on non-boolean values
+// ---------------------------------------------------------------------------
+
+#[test]
+fn struct_field_with_non_boolean_required_returns_unexpected_shape() {
+    // A struct field descriptor map where :required is set to a non-boolean
+    // atom. Before Fix 5 this silently treated any non-"true" as false.
+    // After Fix 5 it surfaces UnexpectedShape.
+    let field_bad_required = Term::Map(vec![
+        (atom("field"), atom("myfield")),
+        (atom("default"), atom("nil")),
+        (atom("required"), atom("maybe")), // not true or false
+    ]);
+    let struct_val = list(vec![field_bad_required]);
+    let meta = minimal_metadata("Elixir.Test", vec![], vec![], struct_val);
+    let result = parse_module(meta, nil_term(), atom_sym("elixir_v1"));
+    assert!(
+        matches!(result, Err(DbgiError::UnexpectedShape { .. })),
+        "non-boolean :required value should return UnexpectedShape, got {result:?}"
+    );
+}
+
+#[test]
+fn struct_field_with_required_true_is_enforce_key() {
+    // Sanity-check: :required = true atom still works after Fix 5 change to Result.
+    let field_required_true = Term::Map(vec![
+        (atom("field"), atom("important")),
+        (atom("default"), atom("nil")),
+        (atom("required"), atom("true")),
+    ]);
+    let struct_val = list(vec![field_required_true]);
+    let meta = minimal_metadata("Elixir.Test", vec![], vec![], struct_val);
+    let dbgi = parse_module(meta, nil_term(), atom_sym("elixir_v1")).unwrap();
+    let s = dbgi.struct_def.as_ref().expect("struct should be present");
+    assert!(
+        s.enforce_keys.iter().any(|k| k.as_str() == "important"),
+        "field with required=true should be in enforce_keys"
+    );
+}
+
+#[test]
+fn struct_field_with_required_false_is_not_enforce_key() {
+    // :required = false atom: should NOT be in enforce_keys.
+    let field_required_false = Term::Map(vec![
+        (atom("field"), atom("optional_field")),
+        (atom("default"), atom("nil")),
+        (atom("required"), atom("false")),
+    ]);
+    let struct_val = list(vec![field_required_false]);
+    let meta = minimal_metadata("Elixir.Test", vec![], vec![], struct_val);
+    let dbgi = parse_module(meta, nil_term(), atom_sym("elixir_v1")).unwrap();
+    let s = dbgi.struct_def.as_ref().expect("struct should be present");
+    assert!(
+        !s.enforce_keys
+            .iter()
+            .any(|k| k.as_str() == "optional_field"),
+        "field with required=false should NOT be in enforce_keys"
     );
 }

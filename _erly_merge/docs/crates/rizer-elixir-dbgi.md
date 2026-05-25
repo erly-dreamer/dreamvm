@@ -102,9 +102,10 @@ References:
 pub fn parse_module(metadata: Term, specs: Term, version: Atom)
     -> Result<ElixirDbgi, DbgiError>;
 
+// All 13 keys from elixir_module.erl:209-223 are surfaced.
 pub struct ElixirDbgi {
-    pub module: Atom,        // e.g. Elixir.A.B.C
-    pub version: Atom,        // :elixir_v1
+    pub module: Atom,              // e.g. Elixir.A.B.C
+    pub version: Atom,             // :elixir_v1
     pub definitions: Vec<Definition>,
     pub attributes: Vec<Attribute>,
     pub struct_def: Option<StructDef>,
@@ -112,6 +113,31 @@ pub struct ElixirDbgi {
     pub types: Vec<TypeDef>,
     pub callbacks: Vec<Callback>,
     pub compile_opts: Term,
+    // Additional ModuleMap keys (elixir_module.erl:212-222):
+    pub anno: Term,                // erl_anno opaque; raw term
+    pub file: Option<String>,      // absolute source file path
+    pub relative_file: Option<String>,
+    pub deprecated: Vec<DeprecatedEntry>,
+    pub defines_behaviour: bool,
+    pub impls: Vec<Term>,          // 7-tuple items; complex shape, raw
+    pub after_verify: Vec<AfterVerifyEntry>,
+    pub unreachable: Vec<FunArity>,
+}
+
+pub struct DeprecatedEntry {
+    pub name: Atom,
+    pub arity: u32,
+    pub reason: String,
+}
+
+pub struct AfterVerifyEntry {
+    pub module: Atom,
+    pub function: Atom,
+}
+
+pub struct FunArity {
+    pub name: Atom,
+    pub arity: u32,
 }
 
 pub struct Definition {
@@ -119,7 +145,7 @@ pub struct Definition {
     pub arity: u32,
     pub kind: DefinitionKind,
     pub clauses: Vec<Clause>,
-    pub line: u32,
+    pub line: Option<u32>,         // None for generated code
     pub source_file: Option<String>,
 }
 
@@ -137,7 +163,7 @@ pub struct Clause {
     pub guards: Term,
     /// Body expression as raw Term.
     pub body: Term,
-    pub line: u32,
+    pub line: Option<u32>,         // None for generated code
 }
 
 pub struct Attribute {
@@ -160,7 +186,7 @@ pub struct StructField {
 pub struct Spec {
     pub name: Atom,
     pub arity: u32,
-    pub spec: Term,            // typed-grammar parse deferred
+    pub spec: Term,                // typed-grammar parse deferred
     pub line: u32,
 }
 
@@ -183,6 +209,9 @@ pub struct Callback {
     // so detection is unambiguous. name/arity are surfaced verbatim
     // (MACRO-transform, 2) -- no demangling at this tier.
     pub is_macro: bool,
+    // Set by cross-referencing optional_callbacks attribute forms
+    // (elixir_erl.erl:484-487: {attribute, Line, optional_callbacks, [{N,A}]}).
+    pub is_optional: bool,
     pub line: u32,
 }
 
@@ -265,15 +294,6 @@ Detailed during pickup. Headline guarantees:
   compile time; we surface what the Dbgi chunk records, which
   is the final state. Consumers wanting the original source-
   written attribute use rizer-exdoc.
-- **`:optional_callbacks` cross-reference** -- the
-  `:optional_callbacks` attribute lists which callbacks a
-  behaviour permits to be omitted; it is a module-level
-  attribute separate from the per-callback absforms and
-  requires a cross-ref pass over the attributes list.
-  *Engineering reason:* the per-callback `MACRO-` prefix
-  encoding (macro vs. non-macro axis) is the primary
-  per-callback signal; the optional-callbacks cross-ref
-  earns its place when a consumer surfaces the need.
 
 ## Definition of done for v0.1
 

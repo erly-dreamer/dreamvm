@@ -9,8 +9,8 @@ use crate::decode_helpers::{
 };
 use crate::error::{DbgiError, TermDescription};
 use crate::types::{
-    Attribute, Callback, Clause, Definition, DefinitionKind, ElixirDbgi, Spec, StructDef,
-    StructField, TypeDef, TypeVisibility,
+    AfterVerifyEntry, Attribute, Callback, Clause, Definition, DefinitionKind, DeprecatedEntry,
+    ElixirDbgi, FunArity, Spec, StructDef, StructField, TypeDef, TypeVisibility,
 };
 
 // ---------------------------------------------------------------------------
@@ -69,16 +69,63 @@ pub fn parse_module(metadata: Term, specs: Term, version: Atom) -> Result<Elixir
 
     let compile_opts = map_require(&pairs, "compile_opts")?.clone();
 
-    let version_atom = {
-        // We already validated this is "elixir_v1" above.
-        version
+    // Additional ModuleMap keys (elixir_module.erl:212-222).
+
+    let anno = map_get(&pairs, "anno").cloned().unwrap_or(Term::Nil);
+
+    let file = map_get(&pairs, "file").and_then(decode_binary_or_charlist_path);
+
+    let relative_file = map_get(&pairs, "relative_file").and_then(decode_binary_or_charlist_path);
+
+    let deprecated = {
+        match map_get(&pairs, "deprecated") {
+            Some(t) => decode_deprecated_list(t.clone())?,
+            None => Vec::new(),
+        }
     };
 
-    let (decoded_specs, decoded_types, decoded_callbacks) = decode_specs_term(specs)?;
+    let defines_behaviour = {
+        match map_get(&pairs, "defines_behaviour") {
+            Some(Term::Atom(a)) => a.as_str() == "true",
+            _ => false,
+        }
+    };
+
+    let impls = {
+        match map_get(&pairs, "impls") {
+            Some(t) => decode_term_list(t.clone())?,
+            None => Vec::new(),
+        }
+    };
+
+    let after_verify = {
+        match map_get(&pairs, "after_verify") {
+            Some(t) => decode_after_verify_list(t.clone())?,
+            None => Vec::new(),
+        }
+    };
+
+    let unreachable = {
+        match map_get(&pairs, "unreachable") {
+            Some(t) => decode_fun_arity_list(t.clone())?,
+            None => Vec::new(),
+        }
+    };
+
+    let (decoded_specs, decoded_types, mut decoded_callbacks, optional_set) =
+        decode_specs_term(specs)?;
+
+    // Fix 4: cross-reference optional_callbacks into Callback.is_optional.
+    for cb in &mut decoded_callbacks {
+        let key = (cb.name.as_str().to_owned(), cb.arity);
+        if optional_set.contains(&key) {
+            cb.is_optional = true;
+        }
+    }
 
     Ok(ElixirDbgi {
         module,
-        version: version_atom,
+        version,
         definitions,
         attributes,
         struct_def,
@@ -86,6 +133,14 @@ pub fn parse_module(metadata: Term, specs: Term, version: Atom) -> Result<Elixir
         types: decoded_types,
         callbacks: decoded_callbacks,
         compile_opts,
+        anno,
+        file,
+        relative_file,
+        deprecated,
+        defines_behaviour,
+        impls,
+        after_verify,
+        unreachable,
     })
 }
 
@@ -241,7 +296,7 @@ fn decode_struct_def(term: Term) -> Result<StructDef, DbgiError> {
                 let field_name = extract_atom_from_pairs(&pairs, "field", "struct field:field")?;
                 let default = extract_term_from_pairs(&pairs, "default")
                     .ok_or(DbgiError::MissingKey { key: "default" })?;
-                let required = extract_bool_from_pairs(&pairs, "required");
+                let required = extract_bool_from_pairs(&pairs, "required")?;
 
                 if required {
                     enforce_keys.push(field_name.clone());
@@ -269,7 +324,7 @@ fn decode_struct_def(term: Term) -> Result<StructDef, DbgiError> {
 /// Extract an atom-valued key from a map pair list.
 fn extract_atom_from_pairs(
     pairs: &[(Term, Term)],
-    key: &str,
+    key: &'static str,
     context: &'static str,
 ) -> Result<Atom, DbgiError> {
     for (k, v) in pairs {
@@ -285,7 +340,7 @@ fn extract_atom_from_pairs(
             };
         }
     }
-    Err(DbgiError::MissingKey { key: "field" })
+    Err(DbgiError::MissingKey { key })
 }
 
 /// Extract an arbitrary-term value from a map pair list.
@@ -301,29 +356,54 @@ fn extract_term_from_pairs(pairs: &[(Term, Term)], key: &str) -> Option<Term> {
     })
 }
 
-/// Extract a boolean atom from a map pair list; returns false if absent or
-/// not a boolean atom.
-fn extract_bool_from_pairs(pairs: &[(Term, Term)], key: &str) -> bool {
+/// Extract a boolean atom from a map pair list.
+///
+/// - Key absent: `Ok(false)` (sensible default -- struct `required` defaults to
+///   false for fields not in `@enforce_keys`).
+/// - Key present, value atom `true`: `Ok(true)`.
+/// - Key present, value atom `false`: `Ok(false)`.
+/// - Key present, value is not `true` or `false` atom: `Err(UnexpectedShape)`.
+///
+/// Per the resilience discipline: silently treating all non-`"true"` values
+/// as `false` masks malformed input. This variant fails loud on any non-boolean
+/// atom (or a non-atom value) so malformed struct field descriptors surface
+/// as typed errors rather than silent data fabrication.
+fn extract_bool_from_pairs(pairs: &[(Term, Term)], key: &'static str) -> Result<bool, DbgiError> {
     for (k, v) in pairs {
         if let Term::Atom(a) = k
             && a.as_str() == key
-            && let Term::Atom(b) = v
         {
-            return b.as_str() == "true";
+            return match v {
+                Term::Atom(b) if b.as_str() == "true" => Ok(true),
+                Term::Atom(b) if b.as_str() == "false" => Ok(false),
+                other => Err(DbgiError::UnexpectedShape {
+                    reason: "boolean field: expected atom true or false",
+                    payload: describe(other),
+                }),
+            };
         }
     }
-    false
+    Ok(false)
 }
 
 // ---------------------------------------------------------------------------
 // Specs term decoder
 // ---------------------------------------------------------------------------
 
-/// Decoded output of the specs list: `(specs, types, callbacks)`.
+/// Decoded output of the specs list: `(specs, types, callbacks, optional_callbacks_set)`.
+///
+/// The `optional_callbacks_set` carries the `{name, arity}` pairs gathered
+/// from any `optional_callbacks` attribute forms in the specs list. The caller
+/// uses this set to mark matching `Callback` entries as `is_optional = true`.
 ///
 /// Factored out as a type alias to keep the `decode_specs_term` signature
-/// readable (clippy::type_complexity would fire on an inline triple).
-type DecodedSpecs = (Vec<Spec>, Vec<TypeDef>, Vec<Callback>);
+/// readable (clippy::type_complexity would fire on an inline 4-tuple).
+type DecodedSpecs = (
+    Vec<Spec>,
+    Vec<TypeDef>,
+    Vec<Callback>,
+    std::collections::HashSet<(String, u32)>,
+);
 
 /// Decode the `specs` term (a list of Erlang absform attribute forms).
 ///
@@ -336,8 +416,11 @@ type DecodedSpecs = (Vec<Spec>, Vec<TypeDef>, Vec<Callback>);
 /// - `:spec` -> `Spec` (name/arity from `{{name, arity}, exprs}`)
 /// - `:type` -> `TypeDef` with visibility derived from `export_type` forms
 /// - `:opaque` -> `TypeDef` with `TypeVisibility::Opaque`
-/// - `:callback` -> `Callback`
+/// - `:callback` -> `Callback` (with `is_optional = false`; the caller applies
+///   the optional-callbacks cross-reference using the returned set)
 /// - `:export_type` -> consumed for visibility determination; not a `TypeDef`
+/// - `:optional_callbacks` -> collected into the returned `HashSet`; the
+///   caller uses this to set `Callback.is_optional = true` by cross-reference.
 ///
 /// **Type visibility rule:** Elixir compiles both `@type` and `@typep` to
 /// `{attribute, Line, :type, ...}` absforms. Distinguishing them requires the
@@ -350,9 +433,11 @@ type DecodedSpecs = (Vec<Spec>, Vec<TypeDef>, Vec<Callback>);
 fn decode_specs_term(term: Term) -> Result<DecodedSpecs, DbgiError> {
     let forms = expect_list(term, "specs forms list")?;
 
-    // First pass: collect exported type {name, arity} pairs from export_type forms.
-    // export_type payload is a keyword list [{name, arity}, ...].
+    // First pass: collect exported type {name, arity} pairs from export_type
+    // forms, and optional_callbacks {name, arity} pairs.
     let mut exported_types: std::collections::HashSet<(String, u32)> =
+        std::collections::HashSet::new();
+    let mut optional_callbacks: std::collections::HashSet<(String, u32)> =
         std::collections::HashSet::new();
     for form in &forms {
         if let Term::Tuple(elems) = form
@@ -360,9 +445,19 @@ fn decode_specs_term(term: Term) -> Result<DecodedSpecs, DbgiError> {
             && let Term::Atom(tag) = &elems[0]
             && tag.as_str() == "attribute"
             && let Term::Atom(kind) = &elems[2]
-            && kind.as_str() == "export_type"
         {
-            collect_export_type_names(&elems[3], &mut exported_types);
+            match kind.as_str() {
+                "export_type" => {
+                    collect_export_type_names(&elems[3], &mut exported_types);
+                }
+                "optional_callbacks" => {
+                    // Per elixir_erl.erl:484-487:
+                    // {attribute, Line, optional_callbacks, [{Name, Arity}, ...]}
+                    // Same list-of-{name,arity} shape as export_type.
+                    collect_export_type_names(&elems[3], &mut optional_callbacks);
+                }
+                _ => {}
+            }
         }
     }
 
@@ -414,20 +509,15 @@ fn decode_specs_term(term: Term) -> Result<DecodedSpecs, DbgiError> {
                 "callback" => {
                     callbacks.push(decode_callback(payload, line)?);
                 }
-                // export_type: consumed in pass 1; skip here.
-                "export_type" => {}
-                // optional_callbacks: a separate module attribute for the
-                // "which callbacks are optional" cross-ref; deferred (requires
-                // a cross-ref pass over a module-level attribute separate from
-                // the per-callback macro/non-macro axis). Skip explicitly.
-                "optional_callbacks" => {}
+                // export_type and optional_callbacks: consumed in pass 1.
+                "export_type" | "optional_callbacks" => {}
                 // Any other unknown kind: skip (forward-compat).
                 _ => {}
             }
         }
     }
 
-    Ok((specs, types, callbacks))
+    Ok((specs, types, callbacks, optional_callbacks))
 }
 
 /// Collect `{name, arity}` pairs from an `export_type` payload.
@@ -456,6 +546,208 @@ fn collect_export_type_names(payload: &Term, out: &mut std::collections::HashSet
             out.insert((name.as_str().to_owned(), arity));
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// ModuleMap supplementary decoders
+// ---------------------------------------------------------------------------
+
+/// Decode a binary or charlist path term into a UTF-8 `String`.
+///
+/// The Elixir compiler's `:file` and `:relative_file` keys can be either a
+/// binary (`Term::Binary`) or an Erlang charlist (`Term::List` of integers),
+/// depending on the BEAM toolchain version and bootstrap mode.
+fn decode_binary_or_charlist_path(term: &Term) -> Option<String> {
+    match term {
+        Term::Binary(bytes) => String::from_utf8(bytes.clone()).ok(),
+        Term::List { elements, tail } if matches!(**tail, Term::Nil) => {
+            // Charlist: list of codepoint integers.
+            let chars: Option<Vec<char>> = elements
+                .iter()
+                .map(|e| match e {
+                    Term::SmallInteger(n) => char::from_u32(u32::from(*n)),
+                    Term::Integer(n) if *n >= 0 => u32::try_from(*n).ok().and_then(char::from_u32),
+                    _ => None,
+                })
+                .collect();
+            chars.map(|cs| cs.into_iter().collect())
+        }
+        Term::Nil => None, // empty list = no path
+        _ => None,
+    }
+}
+
+/// Decode the `deprecated` list from the module map.
+///
+/// Wire shape: list of `{{name_atom, arity_int}, reason_binary}` tuples.
+/// Produced by `get_deprecated(DataBag)` in `elixir_module.erl:556-557`.
+fn decode_deprecated_list(term: Term) -> Result<Vec<DeprecatedEntry>, DbgiError> {
+    let items = expect_list(term, "deprecated list")?;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        match item {
+            Term::Tuple(elems) if elems.len() == 2 => {
+                // First element: {name, arity}
+                let na_desc = describe(&elems[0]);
+                let (name, arity) = match &elems[0] {
+                    Term::Tuple(na) if na.len() == 2 => {
+                        let name = match &na[0] {
+                            Term::Atom(a) => a.clone(),
+                            other => {
+                                return Err(DbgiError::UnexpectedShape {
+                                    reason: "deprecated entry: name not an atom",
+                                    payload: describe(other),
+                                });
+                            }
+                        };
+                        let arity = match &na[1] {
+                            Term::SmallInteger(n) => u32::from(*n),
+                            Term::Integer(n) if *n >= 0 => {
+                                u32::try_from(*n).map_err(|_| DbgiError::UnexpectedShape {
+                                    reason: "deprecated entry: arity overflow",
+                                    payload: TermDescription::Integer((*n).into()),
+                                })?
+                            }
+                            other => {
+                                return Err(DbgiError::UnexpectedShape {
+                                    reason: "deprecated entry: arity not a non-negative integer",
+                                    payload: describe(other),
+                                });
+                            }
+                        };
+                        (name, arity)
+                    }
+                    _ => {
+                        return Err(DbgiError::UnexpectedShape {
+                            reason: "deprecated entry: first element not a {name,arity} tuple",
+                            payload: na_desc,
+                        });
+                    }
+                };
+                // Second element: reason binary
+                let reason = match &elems[1] {
+                    Term::Binary(bytes) => String::from_utf8(bytes.clone()).unwrap_or_default(),
+                    other => {
+                        return Err(DbgiError::UnexpectedShape {
+                            reason: "deprecated entry: reason not a binary",
+                            payload: describe(other),
+                        });
+                    }
+                };
+                out.push(DeprecatedEntry {
+                    name,
+                    arity,
+                    reason,
+                });
+            }
+            other => {
+                return Err(DbgiError::UnexpectedShape {
+                    reason: "deprecated list element not a 2-tuple",
+                    payload: describe(&other),
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Decode the `after_verify` list from the module map.
+///
+/// Wire shape: list of `{module_atom, fun_atom}` 2-tuples.
+/// Collected via `bag_lookup_element(DataBag, {accumulate, after_verify}, 2)`
+/// in `elixir_module.erl:187`.
+fn decode_after_verify_list(term: Term) -> Result<Vec<AfterVerifyEntry>, DbgiError> {
+    let items = expect_list(term, "after_verify list")?;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        match item {
+            Term::Tuple(elems) if elems.len() == 2 => {
+                let module = match &elems[0] {
+                    Term::Atom(a) => a.clone(),
+                    other => {
+                        return Err(DbgiError::UnexpectedShape {
+                            reason: "after_verify entry: module not an atom",
+                            payload: describe(other),
+                        });
+                    }
+                };
+                let function = match &elems[1] {
+                    Term::Atom(a) => a.clone(),
+                    other => {
+                        return Err(DbgiError::UnexpectedShape {
+                            reason: "after_verify entry: function not an atom",
+                            payload: describe(other),
+                        });
+                    }
+                };
+                out.push(AfterVerifyEntry { module, function });
+            }
+            other => {
+                return Err(DbgiError::UnexpectedShape {
+                    reason: "after_verify list element not a 2-tuple",
+                    payload: describe(&other),
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Decode the `unreachable` list from the module map.
+///
+/// Wire shape: list of `{name_atom, arity_int}` 2-tuples.
+/// Computed by `Elixir.Module.Types:infer/8` in `elixir_module.erl:194-202`.
+fn decode_fun_arity_list(term: Term) -> Result<Vec<FunArity>, DbgiError> {
+    let items = expect_list(term, "unreachable list")?;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        match item {
+            Term::Tuple(elems) if elems.len() == 2 => {
+                let name = match &elems[0] {
+                    Term::Atom(a) => a.clone(),
+                    other => {
+                        return Err(DbgiError::UnexpectedShape {
+                            reason: "unreachable entry: name not an atom",
+                            payload: describe(other),
+                        });
+                    }
+                };
+                let arity = match &elems[1] {
+                    Term::SmallInteger(n) => u32::from(*n),
+                    Term::Integer(n) if *n >= 0 => {
+                        u32::try_from(*n).map_err(|_| DbgiError::UnexpectedShape {
+                            reason: "unreachable entry: arity overflow",
+                            payload: TermDescription::Integer((*n).into()),
+                        })?
+                    }
+                    other => {
+                        return Err(DbgiError::UnexpectedShape {
+                            reason: "unreachable entry: arity not a non-negative integer",
+                            payload: describe(other),
+                        });
+                    }
+                };
+                out.push(FunArity { name, arity });
+            }
+            other => {
+                return Err(DbgiError::UnexpectedShape {
+                    reason: "unreachable list element not a 2-tuple",
+                    payload: describe(&other),
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Decode a raw term list from a module-map value.
+///
+/// Used for the `impls` key whose entries are complex 7-tuples whose internal
+/// shape is implementation-coupled (`{{name, arity}, context, defaults, kind,
+/// line, file, value}`; see `Module.compile_impl/7` in `module.ex`). The list
+/// items are surfaced as raw `Term` values; consumers walk them directly.
+fn decode_term_list(term: Term) -> Result<Vec<Term>, DbgiError> {
+    expect_list(term, "term list")
 }
 
 /// Decode a `{attribute, Line, spec, {{Name, Arity}, Exprs}}` payload.
@@ -660,6 +952,9 @@ fn decode_callback(payload: Term, line: u32) -> Result<Callback, DbgiError> {
                         arity,
                         spec: elems[1].clone(),
                         is_macro,
+                        // is_optional is set false here; the caller in
+                        // parse_module applies the optional_callbacks cross-ref.
+                        is_optional: false,
                         line,
                     })
                 }

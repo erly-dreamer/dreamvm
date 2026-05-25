@@ -137,9 +137,11 @@ pub(crate) fn expect_tuple(
 
 /// Extract a line number from a clause meta property list `[{key, val}, ...]`.
 ///
-/// Scans for the first `{:line, integer}` pair. Returns 0 if not found
-/// (the clause meta is allowed to omit the line in generated code).
-pub(crate) fn meta_line(meta: &[Term]) -> u32 {
+/// Scans for the first `{:line, integer}` pair. Returns `None` when no `:line`
+/// key is present (generated code may omit it). Elixir always uses 1-indexed
+/// lines, so `Some(0)` never appears in practice -- `None` is the honest
+/// sentinel for "no line information."
+pub(crate) fn meta_line(meta: &[Term]) -> Option<u32> {
     for entry in meta {
         if let Term::Tuple(kv) = entry
             && kv.len() == 2
@@ -147,13 +149,13 @@ pub(crate) fn meta_line(meta: &[Term]) -> u32 {
             && k.as_str() == "line"
         {
             match &kv[1] {
-                Term::SmallInteger(n) => return u32::from(*n),
-                Term::Integer(n) if *n >= 0 => return u32::try_from(*n).unwrap_or(0),
+                Term::SmallInteger(n) => return Some(u32::from(*n)),
+                Term::Integer(n) if *n >= 0 => return Some(u32::try_from(*n).unwrap_or(0)),
                 _ => {}
             }
         }
     }
-    0
+    None
 }
 
 /// Extract the `:file` value from a clause meta property list.

@@ -32,6 +32,6 @@ mod types;
 pub use error::{DbgiError, TermDescription};
 pub use parse::{parse_module, probe};
 pub use types::{
-    Attribute, Callback, Clause, Definition, DefinitionKind, ElixirDbgi, Spec, StructDef,
-    StructField, TypeDef, TypeVisibility,
+    AfterVerifyEntry, Attribute, Callback, Clause, Definition, DefinitionKind, DeprecatedEntry,
+    ElixirDbgi, FunArity, Spec, StructDef, StructField, TypeDef, TypeVisibility,
 };

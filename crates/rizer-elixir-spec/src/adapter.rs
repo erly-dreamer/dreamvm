@@ -527,6 +527,7 @@ mod tests {
             arity,
             spec: exprs,
             is_macro,
+            is_optional: false,
             line: 1,
         }
     }
