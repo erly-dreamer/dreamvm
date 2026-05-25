@@ -7,7 +7,7 @@ use rizer_symbols::{Atom, Pid, Ref};
 /// Wire shape per `gen.erl:240-282`:
 /// `{'$gen_call', {FromPid, Tag}, Request}` where `Tag` is either a bare
 /// monitor `Reference` (local path) or `[alias | Mref]` (remote path, OTP 24+).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct GenCallEnvelope {
     /// The caller's pid.
     pub from_pid: Pid,
@@ -18,7 +18,7 @@ pub struct GenCallEnvelope {
 }
 
 /// The tag embedded in a `'$gen_call'` envelope.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum GenCallTag {
     /// Local path: bare monitor reference.
     Mref(Ref),

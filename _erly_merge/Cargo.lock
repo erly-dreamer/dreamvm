@@ -2570,6 +2570,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-genserver-blocking"
+version = "0.0.0"
+dependencies = [
+ "rizer-etf",
+ "rizer-node-blocking",
+ "rizer-otp-harness",
+ "rizer-symbols",
+ "thiserror",
+]
+
+[[package]]
 name = "rizer-gleam-cache"
 version = "0.0.0"
 dependencies = [

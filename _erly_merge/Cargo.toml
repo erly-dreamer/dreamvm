@@ -62,6 +62,7 @@ members = [
     "crates/rizer-net-kernel-blocking",
     "crates/rizer-net-kernel-tokio",
     "crates/rizer-node-blocking",
+    "crates/rizer-genserver-blocking",
     "crates/rizer-persistent-term",
     "crates/rizer-persistent-term-blocking",
     "crates/rizer-persistent-term-tokio",
