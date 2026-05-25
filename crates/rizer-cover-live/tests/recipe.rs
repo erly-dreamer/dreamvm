@@ -197,7 +197,7 @@ fn watch_next_snapshot_yields_a_snapshot() {
 
     assert_eq!(snap.modules.len(), 1);
     assert_eq!(snap.modules[0].module.as_str(), "my_worker");
-    assert!(snap.modules[0].functions[0].clauses[0].hit);
+    assert_eq!(snap.modules[0].functions[0].hit, Some(true));
 
     let msgs = sent.borrow();
     // 3 begin + 1 watcher snapshot.

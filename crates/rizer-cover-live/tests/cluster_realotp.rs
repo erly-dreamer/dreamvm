@@ -537,10 +537,14 @@ fn three_node_survey_all_succeed() {
                         .collect::<Vec<_>>()
                 )
             });
-        let has_hits = cov_mod
-            .functions
-            .iter()
-            .any(|fc| fc.clauses.iter().any(|c| c.hit));
+        // Native function-counters mode populates `hit` / `call_count` at
+        // the function level; per-clause data is empty (no clause dimension
+        // in OTP's BIF). Either route is honoured here.
+        let has_hits = cov_mod.functions.iter().any(|fc| {
+            fc.hit == Some(true)
+                || fc.call_count.unwrap_or(0) > 0
+                || fc.clauses.iter().any(|c| c.hit)
+        });
         assert!(
             has_hits,
             "peer {node}: expected hits in covworker coverage after 3 calls; cov_mod={cov_mod:?}"

@@ -16,7 +16,7 @@ use rizer_symbols::Atom;
 
 use crate::error::CoverLiveError;
 use crate::types::{
-    ClauseCoverage, CoverageMode, CoverageSnapshot, FunctionCoverage, LineCoverage, ModuleCoverage,
+    CoverageMode, CoverageSnapshot, FunctionCoverage, LineCoverage, ModuleCoverage,
 };
 
 // ---------------------------------------------------------------------------
@@ -298,8 +298,10 @@ fn is_exit_badarg(term: &Term) -> bool {
 ///   `{{FName :: atom(), Arity :: integer()}, V}` where V is a boolean atom
 ///   (`true` / `false`) for `Function` mode or an integer count for
 ///   `FunctionCounters` mode. OTP reports function-level granularity; there
-///   is no per-clause breakdown. We emit one `ClauseCoverage { clause_index:
-///   0, .. }` per function as the documented stand-in.
+///   is no per-clause breakdown. The decoded value lands on
+///   `FunctionCoverage::{hit, call_count}` (with `clauses` empty) so the
+///   model carries the same shape OTP emits, with no fabricated clause
+///   dimension.
 /// - Line level (`Line` / `LineCounters` mode):
 ///   `{Line :: integer(), V}` where V is a boolean or integer count. The line
 ///   key is a bare integer, NOT `{FName, Arity, Line}`. OTP line coverage is
@@ -319,8 +321,11 @@ fn decode_coverage_list(
 
     match mode {
         CoverageMode::Function | CoverageMode::FunctionCounters => {
-            // Each item: {{FName, Arity}, V}  where V = boolean | integer
-            let mut func_map: Vec<(Atom, u32, Vec<ClauseCoverage>)> = Vec::new();
+            // Each item: {{FName, Arity}, V}  where V = boolean | integer.
+            // OTP reports per-function (no clause dimension), so the data
+            // lands on `FunctionCoverage::{hit, call_count}` and `clauses`
+            // stays empty.
+            let mut functions: Vec<FunctionCoverage> = Vec::new();
             for item in &items {
                 let Term::Tuple(kv) = item else {
                     return Err(CoverLiveError::UnexpectedReply {
@@ -334,28 +339,18 @@ fn decode_coverage_list(
                         term: rizer_etf::describe_term(item),
                     });
                 }
-                let (fname, arity) = decode_fa_key(&kv[0])?;
+                let (function, arity) = decode_fa_key(&kv[0])?;
                 let (hit, call_count) = decode_bool_or_count(&kv[1], mode)?;
-                let clause = ClauseCoverage {
-                    clause_index: 0,
-                    hit,
-                    call_count,
-                };
-                ensure_function_flat(&mut func_map, fname, arity);
-                func_map.last_mut().unwrap().2.push(clause);
-            }
-            let functions = func_map
-                .into_iter()
-                .map(|(function, arity, clauses)| FunctionCoverage {
+                functions.push(FunctionCoverage {
                     function,
                     arity,
-                    hit: None,
-                    call_count: None,
-                    clauses,
+                    hit: Some(hit),
+                    call_count,
+                    clauses: Vec::new(),
                     line_coverage: Vec::new(),
                     branch_coverage: Vec::new(),
-                })
-                .collect();
+                });
+            }
             Ok(ModuleCoverage {
                 module,
                 file: None,
@@ -415,12 +410,6 @@ fn decode_coverage_list(
                  decode_coverage_list is reached on the native path"
             )
         }
-    }
-}
-
-fn ensure_function_flat(map: &mut Vec<(Atom, u32, Vec<ClauseCoverage>)>, fname: Atom, arity: u32) {
-    if !map.iter().any(|(f, a, _)| f == &fname && *a == arity) {
-        map.push((fname, arity, Vec::new()));
     }
 }
 
@@ -735,9 +724,12 @@ mod tests {
         let f = &snap.modules[0].functions[0];
         assert_eq!(f.function.as_str(), "my_fun");
         assert_eq!(f.arity, 0);
-        assert_eq!(f.clauses.len(), 1);
-        assert!(f.clauses[0].hit, "true => hit");
-        assert_eq!(f.clauses[0].call_count, None);
+        // Native function mode reports per-function data; the new
+        // function-level `hit` / `call_count` slots carry it and `clauses`
+        // stays empty (no per-clause dimension in the OTP BIF).
+        assert!(f.clauses.is_empty());
+        assert_eq!(f.hit, Some(true), "true => hit");
+        assert_eq!(f.call_count, None);
     }
 
     #[test]
@@ -764,8 +756,9 @@ mod tests {
         .unwrap();
         assert_eq!(snap.modules.len(), 1);
         let f = &snap.modules[0].functions[0];
-        assert!(f.clauses[0].hit, "count=3 => hit");
-        assert_eq!(f.clauses[0].call_count, Some(3));
+        assert!(f.clauses.is_empty());
+        assert_eq!(f.hit, Some(true), "count=3 => hit");
+        assert_eq!(f.call_count, Some(3));
     }
 
     #[test]

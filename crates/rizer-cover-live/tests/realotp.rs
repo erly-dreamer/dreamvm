@@ -259,10 +259,8 @@ fn native_function_mode_begin_snapshot_reset_end() {
                 .iter()
                 .find(|m| m.module.as_str() == "covworker")
                 .ok_or("covworker not in snapshot1")?;
-            let has_hits = cov_mod
-                .functions
-                .iter()
-                .any(|fc| fc.clauses.iter().any(|c| c.hit));
+            // Native Function mode: per-function hit, no per-clause data.
+            let has_hits = cov_mod.functions.iter().any(|fc| fc.hit == Some(true));
             if !has_hits {
                 return Err(format!(
                     "expected function hits after 3 calls; cov_mod: {cov_mod:?}"
@@ -276,11 +274,10 @@ fn native_function_mode_begin_snapshot_reset_end() {
             let snap2 = session
                 .snapshot(TIMEOUT)
                 .map_err(|e| format!("snapshot2: {e:?}"))?;
-            let still_hits = snap2.modules.iter().any(|mc| {
-                mc.functions
-                    .iter()
-                    .any(|fc| fc.clauses.iter().any(|c| c.hit))
-            });
+            let still_hits = snap2
+                .modules
+                .iter()
+                .any(|mc| mc.functions.iter().any(|fc| fc.hit == Some(true)));
             if still_hits {
                 return Err("expected zero hits after reset".to_owned());
             }
@@ -293,10 +290,7 @@ fn native_function_mode_begin_snapshot_reset_end() {
                 .iter()
                 .find(|m| m.module.as_str() == "covworker")
                 .ok_or("covworker not in final snapshot")?;
-            let final_hits = final_mod
-                .functions
-                .iter()
-                .any(|fc| fc.clauses.iter().any(|c| c.hit));
+            let final_hits = final_mod.functions.iter().any(|fc| fc.hit == Some(true));
             if !final_hits {
                 return Err("expected hits in final snapshot after 2 post-reset calls".to_owned());
             }
@@ -367,11 +361,11 @@ fn native_function_counters_mode_snapshot_has_call_counts() {
                 .iter()
                 .find(|f| f.function.as_str() == "go" && f.arity == 0)
                 .ok_or("go/0 not in snapshot")?;
-            let clause = go_fn.clauses.first().ok_or("go/0 has no clause coverage")?;
-            if clause.call_count != Some(3) {
+            // Native FunctionCounters: function-level call_count, no clauses.
+            if go_fn.call_count != Some(3) {
                 return Err(format!(
                     "expected call_count == Some(3) for go/0, got {:?}",
-                    clause.call_count
+                    go_fn.call_count
                 ));
             }
 

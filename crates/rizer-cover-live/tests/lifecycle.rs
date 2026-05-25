@@ -243,7 +243,10 @@ fn snapshot_sends_get_coverage_per_module() {
     assert_eq!(snap.modules.len(), 1);
     assert_eq!(snap.modules[0].module.as_str(), "my_worker");
     assert_eq!(snap.modules[0].functions.len(), 1);
-    assert!(snap.modules[0].functions[0].clauses[0].hit);
+    // Function mode populates `hit` at the function level (no per-clause
+    // dimension in OTP's native function BIF).
+    assert_eq!(snap.modules[0].functions[0].hit, Some(true));
+    assert!(snap.modules[0].functions[0].clauses.is_empty());
 }
 
 #[test]
