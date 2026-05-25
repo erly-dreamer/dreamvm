@@ -69,18 +69,27 @@ status to ready):**
 capability codec, add a `-tokio` client matching the `-blocking`
 sibling. Priority order per buildout plan.
 
-**Wave 4 landed so far (5 of ~17):**
+**Wave 4 landed so far (12 of ~17):**
 - `rizer-supervisor-tokio`
 - `rizer-pg-tokio`
 - `rizer-global-tokio`
 - `rizer-net-kernel-tokio`
 - `rizer-app-runtime-tokio`
+- `rizer-cluster-tokio` (rolls its own ClusterClient like the
+  blocking sibling)
+- `rizer-code-tokio`
+- `rizer-process-info-tokio`
+- `rizer-system-info-tokio`
+- `rizer-msacc-tokio`
+- `rizer-persistent-term-tokio`
+- `rizer-cprof-tokio`
 
-**Wave 4 remaining:** cluster (rolls its own `ClusterClient` per
-the blocking sibling), code, process-info, system-info, msacc,
-persistent-term, cover, cprof, eprof, fprof, trace, instrument.
-Each ~200-400 LOC mechanical wrapping; parallelisable across
-subagents in batches of 2-3 (above that, context exhaustion).
+**Wave 4 remaining (5):** eprof (Gleader-discipline; one attempted
+buildout left borrow-checker errors with the `tokio::sync::Mutex`
+guard double-`&mut` pattern -- needs careful re-attempt), fprof
+(same Gleader discipline), trace (lifecycle-shaped), instrument,
+cover (capstone -- needs async-anchor + async-cluster-fanout that
+do not yet exist; lifecycle-shaped session surface).
 
 Done criteria: a `rizer-X-tokio` crate exists for every codec that
 has a `rizer-X-blocking` consumer; `just preflight` green; status
