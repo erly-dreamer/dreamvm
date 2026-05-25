@@ -24,7 +24,7 @@ reply shapes, and the codec error type. Pure functions over
 
 Two consumer profiles compose against this surface:
 
-- **Live**: `rizer-global-live::GlobalLive` owns a
+- **Blocking**: `rizer-global-blocking::GlobalClient` owns a
   `rizer-erldist-blocking` adapter, calls these encoders, drives
   the RPC round trip, and feeds the reply through these
   decoders. Tool builders that want a synchronous client use
@@ -95,10 +95,10 @@ pub enum GlobalError {
 }
 ```
 
-The live wrapping (`rizer-global-live::GlobalLiveError`)
-re-surfaces both variants verbatim and adds four live-only
+The blocking wrapping (`rizer-global-blocking::GlobalClientError`)
+re-surfaces both variants verbatim and adds four blocking-only
 variants (`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`).
-`From<GlobalError> for GlobalLiveError` lets live methods
+`From<GlobalError> for GlobalClientError` lets blocking methods
 `?`-propagate.
 
 `BadRpc` fires first, before shape-checking begins, whenever the
@@ -149,9 +149,9 @@ deletes. Dropped before ship.
 
 ### Out of domain
 
-- **Live drive loop.** `GlobalLive`, `connect`, `peer`, `close`,
-  and the four live-only error variants live in
-  `rizer-global-live`. ADR 0017 split that surface out so the
+- **Blocking drive loop.** `GlobalClient`, `connect`, `peer`, `close`,
+  and the four blocking-only error variants live in
+  `rizer-global-blocking`. ADR 0017 split that surface out so the
   sans-io property is preserved by construction.
 - **Mutating `global` operations.** `register_name/2,3`,
   `unregister_name/1`, `re_register_name/2,3`,
@@ -193,9 +193,9 @@ deletes. Dropped before ship.
   round-trip cost for tools that look up dozens of names at a
   time. *Engineering reason:* OTP exposes no batched
   `whereis_name` BIF; emulating one would compose at the
-  live-client tier (multiple `whereis_name` calls overlapped
+  blocking-client tier (multiple `whereis_name` calls overlapped
   through a single adapter), not the codec tier. Lands at
-  `rizer-global-live` if a consumer needs it; not earned at
+  `rizer-global-blocking` if a consumer needs it; not earned at
   v0.1.
 
 ## Definition of done for v0.1
@@ -208,8 +208,8 @@ deletes. Dropped before ship.
 - Decoder unit tests cover happy + malformed paths
   (`tests/decoding.rs`), including the `undefined`-atom
   `whereis_name` path.
-- Real-fixture / differential oracle: live-side integration
-  tests in `rizer-global-live::tests::realotp` validate the
+- Real-fixture / differential oracle: blocking-side integration
+  tests in `rizer-global-blocking::tests::realotp` validate the
   end-to-end shape against an OTP node; per ADR 0016 the
   codec itself does not need a separate committed-oracle file
   at v0.1.
@@ -248,15 +248,15 @@ expectations.
 - **Unit tests of decoders** (`tests/decoding.rs`): construct
   reply `Term` values directly and call `parse_*_reply`
   functions; assert typed results and per-error-variant shape.
-  Sans-io; no `Adapter`, no `GlobalLive`.
+  Sans-io; no `Adapter`, no `GlobalClient`.
 - **Unit tests of encoders** (`tests/encoding.rs`): call
   `encode_*_call` and assert the `(module, function, args)`
   shape directly. Sans-io.
-- **Live-driven invariants** (in `rizer-global-live::
+- **Blocking-driven invariants** (in `rizer-global-blocking::
   tests::lifecycle` / `reply_unwrapping`): mock-adapter tests
   cover lifecycle invariants and reply-shape envelopes for
   each BIF.
-- **Real-OTP integration** (in `rizer-global-live::tests::
+- **Real-OTP integration** (in `rizer-global-blocking::tests::
   realotp`): end-to-end against an `OtpFixture` ephemeral
   node. The realotp test registers a known name globally,
   queries `whereis_name` and `registered_names`, and asserts

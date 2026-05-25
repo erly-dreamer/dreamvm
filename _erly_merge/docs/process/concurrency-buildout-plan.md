@@ -78,7 +78,7 @@ the `-blocking` suffix:
 21 `-live` crates verified at sweep start: `rizer-app-runtime-blocking`,
 `rizer-cluster-live`, `rizer-code-blocking`, `rizer-cover-blocking`,
 `rizer-cprof-blocking`, `rizer-eprof-blocking`, `rizer-file-blocking`,
-`rizer-fprof-blocking`, `rizer-global-live`, `rizer-instrument-live`,
+`rizer-fprof-blocking`, `rizer-global-blocking`, `rizer-instrument-live`,
 `rizer-msacc-live`, `rizer-net-kernel-live`,
 `rizer-persistent-term-live`, `rizer-pg-live`,
 `rizer-port-info-live`, `rizer-process-info-live`,

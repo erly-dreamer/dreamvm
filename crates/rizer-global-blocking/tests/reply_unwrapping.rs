@@ -17,16 +17,16 @@ use rizer_otp_harness::mock::{
 };
 use rizer_symbols::Pid;
 
-use rizer_global_live::{GlobalLive, GlobalLiveError};
+use rizer_global_blocking::{GlobalClient, GlobalClientError};
 
-fn build_live(replies: Vec<Term>) -> GlobalLive<MockAdapter> {
+fn build_live(replies: Vec<Term>) -> GlobalClient<MockAdapter> {
     let (adapter, _sent) = MockAdapter::new(replies);
-    GlobalLive::with_adapter(adapter, mock_rpc(), mock_peer_info())
+    GlobalClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
 }
 
-fn build_failing_live() -> GlobalLive<MockAdapter> {
+fn build_failing_live() -> GlobalClient<MockAdapter> {
     let (adapter, _sent) = MockAdapter::failing();
-    GlobalLive::with_adapter(adapter, mock_rpc(), mock_peer_info())
+    GlobalClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
 }
 
 fn make_pid() -> Pid {
@@ -112,7 +112,7 @@ fn registered_names_non_list_reply_is_unexpected_reply() {
     let mut live = build_live(vec![reply]);
     let err = live.registered_names().unwrap_err();
     assert!(
-        matches!(err, GlobalLiveError::UnexpectedReply { .. }),
+        matches!(err, GlobalClientError::UnexpectedReply { .. }),
         "expected UnexpectedReply, got {err:?}"
     );
 }
@@ -126,7 +126,7 @@ fn whereis_name_bad_reply_is_unexpected_reply() {
     let mut live = build_live(vec![reply]);
     let err = live.whereis_name(atom_term("x")).unwrap_err();
     assert!(
-        matches!(err, GlobalLiveError::UnexpectedReply { .. }),
+        matches!(err, GlobalClientError::UnexpectedReply { .. }),
         "expected UnexpectedReply, got {err:?}"
     );
 }
@@ -138,7 +138,7 @@ fn whereis_name_other_atom_reply_is_unexpected_reply() {
     let mut live = build_live(vec![reply]);
     let err = live.whereis_name(atom_term("x")).unwrap_err();
     assert!(
-        matches!(err, GlobalLiveError::UnexpectedReply { .. }),
+        matches!(err, GlobalClientError::UnexpectedReply { .. }),
         "expected UnexpectedReply, got {err:?}"
     );
 }
@@ -153,7 +153,7 @@ fn adapter_send_error_surfaces_as_adapter_variant() {
     let mut live = build_failing_live();
     let err = live.registered_names().unwrap_err();
     assert!(
-        matches!(err, GlobalLiveError::Adapter(_)),
+        matches!(err, GlobalClientError::Adapter(_)),
         "expected Adapter error, got {err:?}"
     );
 }
@@ -167,7 +167,7 @@ fn rpc_timeout_surfaces_on_no_reply() {
     live.set_rpc_timeout(std::time::Duration::from_millis(50));
     let err = live.registered_names().unwrap_err();
     assert!(
-        matches!(err, GlobalLiveError::RpcTimeout { .. }),
+        matches!(err, GlobalClientError::RpcTimeout { .. }),
         "expected RpcTimeout, got {err:?}"
     );
 }
@@ -175,7 +175,7 @@ fn rpc_timeout_surfaces_on_no_reply() {
 /// `NodeDown` variant displays the call name.
 #[test]
 fn node_down_error_displays_call_name() {
-    let err = GlobalLiveError::NodeDown {
+    let err = GlobalClientError::NodeDown {
         call: "global:registered_names",
     };
     let msg = err.to_string();

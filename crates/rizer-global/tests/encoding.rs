@@ -4,8 +4,8 @@
 //! `RpcEnvelope`. Args lists are pattern-matched to confirm element shape.
 //!
 //! Per ADR 0017's test-allocation discipline, these tests are pure-function
-//! sans-io; no `Adapter`, no `GlobalLive`. Lifecycle and real-OTP integration
-//! tests live in `rizer-global-live`.
+//! sans-io; no `Adapter`, no `GlobalClient`. Lifecycle and real-OTP integration
+//! tests live in `rizer-global-blocking`.
 
 use rizer_etf::Term;
 use rizer_global::{RpcEnvelope, encode_registered_names_call, encode_whereis_name_call};

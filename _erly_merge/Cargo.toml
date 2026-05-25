@@ -44,7 +44,7 @@ members = [
     "crates/rizer-pg",
     "crates/rizer-pg-live",
     "crates/rizer-global",
-    "crates/rizer-global-live",
+    "crates/rizer-global-blocking",
     "crates/rizer-supervisor",
     "crates/rizer-supervisor-live",
     "crates/rizer-sys",

@@ -1,4 +1,4 @@
-//! `GlobalLive` connection type and BIF wrappers.
+//! `GlobalClient` connection type and BIF wrappers.
 
 use std::time::Duration;
 
@@ -14,7 +14,7 @@ use rizer_rpc::Rpc;
 use rizer_rpc_live::LiveClient;
 use rizer_symbols::{NodeName, Pid};
 
-use crate::error::GlobalLiveError;
+use crate::error::GlobalClientError;
 
 /// A live connection to a remote BEAM node for querying `global` name
 /// registrations.
@@ -26,10 +26,10 @@ use crate::error::GlobalLiveError;
 /// the RPC correlation state machine, and the per-call timeout); this type
 /// adds the typed `global` query surface. Generic over the control-plane
 /// adapter so tests can substitute a recording mock; production code uses the
-/// default [`DistConnection`] adapter via [`GlobalLive::connect`].
-pub struct GlobalLive<A: Adapter = DistConnection>(LiveClient<A, GlobalLiveError>);
+/// default [`DistConnection`] adapter via [`GlobalClient::connect`].
+pub struct GlobalClient<A: Adapter = DistConnection>(LiveClient<A, GlobalClientError>);
 
-impl GlobalLive<DistConnection> {
+impl GlobalClient<DistConnection> {
     /// Connect to a remote BEAM node and prepare for `global` queries.
     ///
     /// Performs the full EPMD lookup + dist handshake via
@@ -40,24 +40,24 @@ impl GlobalLive<DistConnection> {
         peer: &NodeName,
         cookie: &str,
         options: &ConnectOptions,
-    ) -> Result<Self, GlobalLiveError> {
+    ) -> Result<Self, GlobalClientError> {
         LiveClient::connect(local, peer, cookie, options).map(Self)
     }
 }
 
-impl<A: Adapter> GlobalLive<A> {
-    /// Build a `GlobalLive` from caller-supplied parts.
+impl<A: Adapter> GlobalClient<A> {
+    /// Build a `GlobalClient` from caller-supplied parts.
     ///
     /// Test-only entry point used to drive the lifecycle through a
     /// recording mock adapter; production code calls
-    /// [`GlobalLive::connect`].
+    /// [`GlobalClient::connect`].
     #[doc(hidden)]
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         Self(LiveClient::with_adapter(adapter, rpc, peer_info))
     }
 
     /// The per-call RPC timeout (the round-trip deadline each query waits
-    /// for a reply before returning [`GlobalLiveError::RpcTimeout`]).
+    /// for a reply before returning [`GlobalClientError::RpcTimeout`]).
     /// Defaults to 5s.
     pub fn rpc_timeout(&self) -> Duration {
         self.0.rpc_timeout()
@@ -75,7 +75,7 @@ impl<A: Adapter> GlobalLive<A> {
         self.0.peer()
     }
 
-    /// Explicit close. Equivalent to letting `GlobalLive` drop;
+    /// Explicit close. Equivalent to letting `GlobalClient` drop;
     /// surfaced for symmetry with `rizer-erldist-blocking::DistConnection`.
     pub fn close(self) {
         self.0.close();
@@ -92,7 +92,7 @@ impl<A: Adapter> GlobalLive<A> {
     ///
     /// Reference: `lib/kernel/src/global.erl::registered_names/0` spec,
     /// lines 531-535.
-    pub fn registered_names(&mut self) -> Result<Vec<Term>, GlobalLiveError> {
+    pub fn registered_names(&mut self) -> Result<Vec<Term>, GlobalClientError> {
         let reply = self.0.run_rpc(encode_registered_names_call())?;
         parse_registered_names_reply(reply, "global:registered_names").map_err(Into::into)
     }
@@ -109,7 +109,7 @@ impl<A: Adapter> GlobalLive<A> {
     ///
     /// Reference: `lib/kernel/src/global.erl::whereis_name/1` spec,
     /// lines 380-383.
-    pub fn whereis_name(&mut self, name: Term) -> Result<Option<Pid>, GlobalLiveError> {
+    pub fn whereis_name(&mut self, name: Term) -> Result<Option<Pid>, GlobalClientError> {
         let reply = self.0.run_rpc(encode_whereis_name_call(name))?;
         parse_whereis_name_reply(reply, "global:whereis_name").map_err(Into::into)
     }

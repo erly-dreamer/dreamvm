@@ -7,7 +7,7 @@
 //! Per ADR 0017's test-allocation discipline, decoder edge-case tests live
 //! in the codec crate and call `parse_*_reply` directly with hand-built
 //! `Term` values. Lifecycle, reply-envelope unwrapping, and real-OTP
-//! integration tests live in `rizer-global-live`.
+//! integration tests live in `rizer-global-blocking`.
 
 use rizer_etf::Term;
 use rizer_global::{GlobalError, parse_registered_names_reply, parse_whereis_name_reply};

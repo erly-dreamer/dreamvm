@@ -1,9 +1,9 @@
 //! Error type for the sans-io `global` codec.
 //!
 //! Per ADR 0017, the sans-io error captures the codec-side failure modes
-//! (decoder shape mismatches, encode-side RPC failures). The live drive
+//! (decoder shape mismatches, encode-side RPC failures). The blocking drive
 //! loop's failure modes (Connect, Adapter, RpcTimeout, NodeDown) live in
-//! `rizer_global_live::GlobalLiveError`, which wraps this type via
+//! `rizer_global_blocking::GlobalClientError`, which wraps this type via
 //! `From<GlobalError>`.
 
 use rizer_etf::Term;
@@ -16,9 +16,9 @@ use rizer_etf::Term;
 ///
 /// Covers the failure modes that surface without I/O: the `{badrpc, Reason}`
 /// remote-crash envelope (`BadRpc`) and decoder-shape mismatches
-/// (`UnexpectedReply`). The live-drive-loop failures (Connect, Adapter,
-/// RpcTimeout, NodeDown) live in `rizer_global_live::GlobalLiveError`, which
-/// wraps this type.
+/// (`UnexpectedReply`). The blocking-drive-loop failures (Connect, Adapter,
+/// RpcTimeout, NodeDown) live in `rizer_global_blocking::GlobalClientError`,
+/// which wraps this type.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum GlobalError {
     /// The remote node wrapped the reply in a `{badrpc, Reason}` envelope.

@@ -3,10 +3,10 @@
 //! Pairs with the sans-io codec in `rizer-global` per ADR 0017: the codec
 //! owns the wire shapes and decoders; this crate owns the
 //! connection-driving client. A tool builder calls
-//! [`GlobalLive::connect`] and gets typed values back without hand-assembling
+//! [`GlobalClient::connect`] and gets typed values back without hand-assembling
 //! RPC envelopes or per-reply term decoding.
 //!
-//! See `docs/crates/rizer-global-live.md` for full scope, behavioural
+//! See `docs/crates/rizer-global-blocking.md` for full scope, behavioural
 //! guarantees, performance budget, test strategy, and design notes.
 //!
 //! Layer 5 per `crates/xtask/src/main.rs::layer_map`. Same-layer DAG
@@ -15,7 +15,7 @@
 //! ## Quick start
 //!
 //! ```no_run
-//! use rizer_global_live::{GlobalLive, ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole};
+//! use rizer_global_blocking::{GlobalClient, ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole};
 //! use rizer_symbols::{Atom, NodeName};
 //! use rizer_etf::Term;
 //!
@@ -26,7 +26,7 @@
 //!     DFlags::default(),
 //! );
 //! let peer = NodeName::parse("target@127.0.0.1").unwrap();
-//! let mut live = GlobalLive::connect(&local, &peer, "cookie", &ConnectOptions::default()).unwrap();
+//! let mut live = GlobalClient::connect(&local, &peer, "cookie", &ConnectOptions::default()).unwrap();
 //!
 //! let names = live.registered_names().unwrap();
 //! for n in &names {
@@ -46,8 +46,8 @@
 mod client;
 mod error;
 
-pub use client::GlobalLive;
-pub use error::GlobalLiveError;
+pub use client::GlobalClient;
+pub use error::GlobalClientError;
 pub use rizer_erldist_blocking::Adapter;
 
 // Re-export the sans-io sibling's public surface so live-client consumers

@@ -1,14 +1,14 @@
 //! Mock-adapter lifecycle tests.
 //!
 //! Per the scope doc DoD:
-//! - A sequence of `registered_names -> whereis_name` on one `GlobalLive`
+//! - A sequence of `registered_names -> whereis_name` on one `GlobalClient`
 //!   records two RPC envelopes in order with the correct (module, function)
 //!   pair each time (reentrant in sequence).
-//! - Dropping `GlobalLive` does not send any extra envelopes.
+//! - Dropping `GlobalClient` does not send any extra envelopes.
 //! - After an `UnexpectedReply` decode error, the next call still sends a
 //!   fresh envelope (connection remains usable).
 //! - A `MockAdapter::failing()` adapter surfaces as
-//!   `GlobalLiveError::Adapter`.
+//!   `GlobalClientError::Adapter`.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -17,19 +17,19 @@ use rizer_erldist::DistMessage;
 use rizer_etf::Term;
 use rizer_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
 
-use rizer_global_live::{GlobalLive, GlobalLiveError};
+use rizer_global_blocking::{GlobalClient, GlobalClientError};
 
 fn build_live_with_replies(
     replies: Vec<Term>,
-) -> (GlobalLive<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
+) -> (GlobalClient<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
     let (adapter, sent) = MockAdapter::new(replies);
-    let live = GlobalLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let live = GlobalClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     (live, sent)
 }
 
-fn build_failing_live() -> (GlobalLive<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
+fn build_failing_live() -> (GlobalClient<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
     let (adapter, sent) = MockAdapter::failing();
-    let live = GlobalLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let live = GlobalClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     (live, sent)
 }
 
@@ -126,7 +126,7 @@ fn decode_error_connection_remains_usable() {
 
     let first = live.registered_names();
     assert!(
-        matches!(first, Err(GlobalLiveError::BadRpc { .. })),
+        matches!(first, Err(GlobalClientError::BadRpc { .. })),
         "first call should fail with BadRpc, got {first:?}"
     );
 
@@ -142,13 +142,13 @@ fn decode_error_connection_remains_usable() {
     );
 }
 
-/// `MockAdapter::failing()` surfaces as `GlobalLiveError::Adapter`.
+/// `MockAdapter::failing()` surfaces as `GlobalClientError::Adapter`.
 #[test]
 fn send_failure_surfaces_as_adapter_variant() {
     let (mut live, _) = build_failing_live();
     let err = live.registered_names().unwrap_err();
     assert!(
-        matches!(err, GlobalLiveError::Adapter(_)),
+        matches!(err, GlobalClientError::Adapter(_)),
         "expected Adapter error, got {err:?}"
     );
 }
@@ -161,18 +161,18 @@ fn peer_returns_constructed_peer_info() {
     assert_eq!(peer.name.as_str(), "target@127.0.0.1");
 }
 
-/// `whereis_name` send failure also surfaces as `GlobalLiveError::Adapter`.
+/// `whereis_name` send failure also surfaces as `GlobalClientError::Adapter`.
 #[test]
 fn whereis_name_send_failure_surfaces_as_adapter_variant() {
     let (mut live, _) = build_failing_live();
     let err = live.whereis_name(atom_term("my_server")).unwrap_err();
     assert!(
-        matches!(err, GlobalLiveError::Adapter(_)),
+        matches!(err, GlobalClientError::Adapter(_)),
         "expected Adapter error, got {err:?}"
     );
 }
 
-/// `Status::Unknown` -> `GlobalLiveError::NodeDown` routing path.
+/// `Status::Unknown` -> `GlobalClientError::NodeDown` routing path.
 /// `MockAdapter::dropping_after_send` records the outgoing call
 /// envelope, then on the next `poll` emits `DistEvent::Closed`.
 /// `Rpc::on_event` handles `Closed` by calling `on_disconnect()`
@@ -182,10 +182,10 @@ fn whereis_name_send_failure_surfaces_as_adapter_variant() {
 #[test]
 fn channel_close_after_send_surfaces_as_nodedown() {
     let (adapter, _sent) = MockAdapter::dropping_after_send();
-    let mut live = GlobalLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let mut live = GlobalClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     let result = live.registered_names();
     assert!(
-        matches!(result, Err(GlobalLiveError::NodeDown { .. })),
+        matches!(result, Err(GlobalClientError::NodeDown { .. })),
         "expected NodeDown after channel closure, got {result:?}"
     );
 }

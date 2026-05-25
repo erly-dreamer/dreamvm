@@ -1,8 +1,8 @@
-//! Real-OTP integration tests for `rizer-global-live`.
+//! Real-OTP integration tests for `rizer-global-blocking`.
 //!
 //! Tests self-skip via `OtpFixture::start` returning `None` when
 //! `epmd`/`erl` are absent. Run directly:
-//!   cargo test -p rizer-global-live --test realotp
+//!   cargo test -p rizer-global-blocking --test realotp
 //!
 //! Requires `epmd` and `erl` on PATH (from the `mise.toml`-pinned OTP
 //! toolchain). If either binary is absent the harness skips the test
@@ -25,7 +25,7 @@
 use std::time::Duration;
 
 use rizer_etf::Term;
-use rizer_global_live::{GlobalLive, GlobalLiveError};
+use rizer_global_blocking::{GlobalClient, GlobalClientError};
 use rizer_otp_harness::{OtpFixture, OtpNodeSpec, PollStep, SentinelStep, poll_until};
 use rizer_symbols::Atom;
 
@@ -40,21 +40,21 @@ const TEST_NAME: &str = "my_global_name";
 const BOOT_EVAL: &str =
     "Pid = spawn(fun() -> receive _ -> ok end end), global:register_name(my_global_name, Pid).";
 
-fn connect_to_fixture(fixture: &OtpFixture) -> GlobalLive {
+fn connect_to_fixture(fixture: &OtpFixture) -> GlobalClient {
     fixture
         .connect_live_with_retry(
             "globalclient",
             Duration::from_secs(10),
-            |local, peer, cookie, opts| GlobalLive::connect(local, peer, cookie, opts).ok(),
+            |local, peer, cookie, opts| GlobalClient::connect(local, peer, cookie, opts).ok(),
             |live| match live.registered_names() {
                 Ok(_) => SentinelStep::Ready,
-                Err(GlobalLiveError::NodeDown { .. })
-                | Err(GlobalLiveError::RpcTimeout { .. })
-                | Err(GlobalLiveError::UnexpectedReply { .. }) => SentinelStep::Transient,
+                Err(GlobalClientError::NodeDown { .. })
+                | Err(GlobalClientError::RpcTimeout { .. })
+                | Err(GlobalClientError::UnexpectedReply { .. }) => SentinelStep::Transient,
                 Err(e) => SentinelStep::Fatal(format!("registered_names sentinel: {e:?}")),
             },
         )
-        .expect("warmed GlobalLive within 10s")
+        .expect("warmed GlobalClient within 10s")
 }
 
 fn atom(s: &str) -> Atom {
@@ -76,7 +76,7 @@ fn atom(s: &str) -> Atom {
 /// Any other error variant (Adapter, RpcTimeout, NodeDown) propagates
 /// immediately since it indicates an infrastructure fault, not a
 /// transient race.
-fn wait_for_test_name(live: &mut GlobalLive, budget: Duration) {
+fn wait_for_test_name(live: &mut GlobalClient, budget: Duration) {
     let target = TEST_NAME;
     poll_until(
         || match live.registered_names() {
@@ -90,7 +90,7 @@ fn wait_for_test_name(live: &mut GlobalLive, budget: Duration) {
                     PollStep::NotYet
                 }
             }
-            Err(GlobalLiveError::UnexpectedReply { .. }) => PollStep::NotYet,
+            Err(GlobalClientError::UnexpectedReply { .. }) => PollStep::NotYet,
             Err(e) => PollStep::Fatal(format!("unexpected live error: {e:?}")),
         },
         budget,

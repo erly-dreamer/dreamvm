@@ -1,6 +1,6 @@
 //! ETF encoding for `global` BIF RPC envelopes.
 //!
-//! One entry point per public `GlobalLive` method:
+//! One entry point per public `GlobalClient` method:
 //!
 //! - [`encode_registered_names_call`] -- `global:registered_names()`
 //! - [`encode_whereis_name_call`] -- `global:whereis_name(Name)`

@@ -13,14 +13,14 @@ use rizer_etf::Term;
 use rizer_global::GlobalError;
 
 // ---------------------------------------------------------------------------
-// GlobalLiveError
+// GlobalClientError
 // ---------------------------------------------------------------------------
 
-/// Errors returned by [`GlobalLive`](crate::GlobalLive).
+/// Errors returned by [`GlobalClient`](crate::GlobalClient).
 #[derive(Debug, thiserror::Error)]
-pub enum GlobalLiveError {
+pub enum GlobalClientError {
     /// Connect / dist-handshake failure during
-    /// [`GlobalLive::connect`](crate::GlobalLive::connect).
+    /// [`GlobalClient::connect`](crate::GlobalClient::connect).
     #[error("dist connect failed: {0}")]
     Connect(#[source] DistBlockingError),
 
@@ -74,7 +74,7 @@ pub enum GlobalLiveError {
     ZeroCreation(rizer_rpc::ZeroCreation),
 }
 
-impl rizer_rpc_live::LiveError for GlobalLiveError {
+impl rizer_rpc_live::LiveError for GlobalClientError {
     fn from_connect(err: DistBlockingError) -> Self {
         Self::Connect(err)
     }
@@ -92,7 +92,7 @@ impl rizer_rpc_live::LiveError for GlobalLiveError {
     }
 }
 
-impl From<GlobalError> for GlobalLiveError {
+impl From<GlobalError> for GlobalClientError {
     fn from(e: GlobalError) -> Self {
         match e {
             GlobalError::BadRpc { call, reason } => Self::BadRpc { call, reason },
@@ -111,7 +111,7 @@ mod tests {
 
     #[test]
     fn rpc_timeout_displays_call_name() {
-        let err = GlobalLiveError::RpcTimeout {
+        let err = GlobalClientError::RpcTimeout {
             call: "global:registered_names",
         };
         assert!(err.to_string().contains("global:registered_names"));
@@ -119,7 +119,7 @@ mod tests {
 
     #[test]
     fn node_down_displays_call_name() {
-        let err = GlobalLiveError::NodeDown {
+        let err = GlobalClientError::NodeDown {
             call: "global:whereis_name",
         };
         assert!(err.to_string().contains("global:whereis_name"));
@@ -136,7 +136,7 @@ mod tests {
         }
         impl std::error::Error for MockErr {}
 
-        let err = GlobalLiveError::Adapter(Box::new(MockErr));
+        let err = GlobalClientError::Adapter(Box::new(MockErr));
         assert!(err.to_string().contains("mock adapter failure"));
     }
 
@@ -147,9 +147,9 @@ mod tests {
             call: "global:registered_names",
             term: Box::new(atom_term("badrpc")),
         };
-        let live_err: GlobalLiveError = codec_err.into();
+        let live_err: GlobalClientError = codec_err.into();
         match live_err {
-            GlobalLiveError::UnexpectedReply { call, .. } => {
+            GlobalClientError::UnexpectedReply { call, .. } => {
                 assert_eq!(call, "global:registered_names");
             }
             other => panic!("expected UnexpectedReply, got {other:?}"),
@@ -164,11 +164,11 @@ mod tests {
             call: "global:registered_names",
             reason: reason.clone(),
         };
-        let live_err: GlobalLiveError = codec_err.into();
+        let live_err: GlobalClientError = codec_err.into();
         assert!(
             matches!(
                 live_err,
-                GlobalLiveError::BadRpc {
+                GlobalClientError::BadRpc {
                     call: "global:registered_names",
                     ..
                 }
@@ -184,16 +184,16 @@ mod tests {
             call: "global:whereis_name",
             term: Box::new(atom_term("weird")),
         };
-        let live_err: GlobalLiveError = codec_err.into();
+        let live_err: GlobalClientError = codec_err.into();
         assert!(
-            matches!(live_err, GlobalLiveError::UnexpectedReply { .. }),
+            matches!(live_err, GlobalClientError::UnexpectedReply { .. }),
             "expected UnexpectedReply, got {live_err:?}"
         );
     }
 
     #[test]
     fn connect_error_displays_source_message() {
-        let err = GlobalLiveError::Connect(DistBlockingError::Closed);
+        let err = GlobalClientError::Connect(DistBlockingError::Closed);
         let msg = err.to_string();
         assert!(msg.contains("dist connect failed"), "{msg}");
     }

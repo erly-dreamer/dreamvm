@@ -1197,7 +1197,7 @@ pub enum PollStep<T> {
 ///             PollStep::Found(())
 ///         }
 ///         Ok(_) => PollStep::NotYet,
-///         Err(GlobalLiveError::UnexpectedReply { .. }) => PollStep::NotYet,
+///         Err(GlobalClientError::UnexpectedReply { .. }) => PollStep::NotYet,
 ///         Err(e) => PollStep::Fatal(format!("{e:?}")),
 ///     },
 ///     Duration::from_secs(5),
