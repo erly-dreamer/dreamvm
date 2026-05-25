@@ -41,11 +41,9 @@ use crate::error::ElixirSpecError;
 /// Returns `Err(ElixirSpecError)` on any parse failure or unexpected
 /// shape. Never fabricates `any()`/`nil` for unrecognised forms.
 ///
-/// # Deferred
-///
-/// `SpecDb::optional_callbacks` is empty until `rizer-elixir-dbgi`
-/// surfaces the `:optional_callbacks` attribute. See the crate-level
-/// docs and `docs/crates/rizer-elixir-spec.md`.
+/// `SpecDb::optional_callbacks` is populated from `Callback.is_optional`
+/// as set by `rizer-elixir-dbgi` via the `:optional_callbacks` attribute
+/// cross-reference.
 pub fn parse(dbgi: &ElixirDbgi) -> Result<SpecDb, ElixirSpecError> {
     let module = ModuleRef::from_atom(&dbgi.module);
 
@@ -67,8 +65,13 @@ pub fn parse(dbgi: &ElixirDbgi) -> Result<SpecDb, ElixirSpecError> {
         types.insert(type_ref, decl);
     }
 
+    let mut optional_callbacks: BTreeSet<FunctionRef> = BTreeSet::new();
+
     for callback in &dbgi.callbacks {
         let (fref, cb_entry) = parse_callback(callback, &module)?;
+        if callback.is_optional {
+            optional_callbacks.insert(fref.clone());
+        }
         callbacks.insert(fref, cb_entry);
     }
 
@@ -77,9 +80,7 @@ pub fn parse(dbgi: &ElixirDbgi) -> Result<SpecDb, ElixirSpecError> {
         specs,
         types,
         callbacks,
-        // Deferred: rizer-elixir-dbgi does not yet surface the
-        // :optional_callbacks attribute. Lands when dbgi adds it.
-        optional_callbacks: BTreeSet::new(),
+        optional_callbacks,
         exported_types,
     })
 }
@@ -909,6 +910,108 @@ mod tests {
                 })
             ),
             "should be ParseFailed(macrocallback)"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // optional_callbacks wiring
+    // -----------------------------------------------------------------------
+
+    // Build a dbgi Callback with explicit is_optional.
+    fn dbgi_callback_optional(
+        name: &str,
+        arity: u32,
+        is_macro: bool,
+        is_optional: bool,
+        exprs: Term,
+    ) -> rizer_elixir_dbgi::Callback {
+        rizer_elixir_dbgi::Callback {
+            name: atom(name),
+            arity,
+            spec: exprs,
+            is_macro,
+            is_optional,
+            line: 1,
+        }
+    }
+
+    /// Build a minimal `ElixirDbgi` for unit tests: only `module` and
+    /// `callbacks` are meaningful; everything else is empty / inert.
+    fn minimal_dbgi(
+        module_name: &str,
+        callbacks: Vec<rizer_elixir_dbgi::Callback>,
+    ) -> rizer_elixir_dbgi::ElixirDbgi {
+        rizer_elixir_dbgi::ElixirDbgi {
+            module: atom(module_name),
+            version: atom("elixir_v1"),
+            definitions: vec![],
+            attributes: vec![],
+            struct_def: None,
+            specs: vec![],
+            types: vec![],
+            callbacks,
+            compile_opts: Term::Nil,
+            anno: Term::SmallInteger(1),
+            file: None,
+            relative_file: None,
+            deprecated: vec![],
+            defines_behaviour: true,
+            impls: vec![],
+            after_verify: vec![],
+            unreachable: vec![],
+        }
+    }
+
+    #[test]
+    fn optional_callbacks_populated_from_is_optional() {
+        // Behaviour with two callbacks: opt_cb/1 is optional, req_cb/0 is not.
+        let fun_one_arg = term_fun_type(
+            anno_int(20),
+            vec![term_integer_type(anno_int(20))],
+            term_boolean_type(anno_int(20)),
+        );
+        let fun_no_arg = term_fun_type(anno_int(21), vec![], term_atom_type(anno_int(21)));
+
+        let cb_optional =
+            dbgi_callback_optional("opt_cb", 1, false, true, proper_list(vec![fun_one_arg]));
+        let cb_required =
+            dbgi_callback_optional("req_cb", 0, false, false, proper_list(vec![fun_no_arg]));
+
+        let dbgi = minimal_dbgi("Elixir.MyOptBehaviour", vec![cb_optional, cb_required]);
+        let db = parse(&dbgi).expect("parse must succeed");
+
+        let module = ModuleRef::from_atom(&atom("Elixir.MyOptBehaviour"));
+        let opt_ref = FunctionRef::new(module.clone(), atom("opt_cb"), 1);
+        let req_ref = FunctionRef::new(module, atom("req_cb"), 0);
+
+        assert!(
+            db.optional_callbacks.contains(&opt_ref),
+            "opt_cb/1 should be in optional_callbacks"
+        );
+        assert!(
+            !db.optional_callbacks.contains(&req_ref),
+            "req_cb/0 must NOT be in optional_callbacks"
+        );
+        // Both callbacks are still in the callbacks map.
+        assert!(db.callbacks.contains_key(&opt_ref));
+        assert!(db.callbacks.contains_key(&req_ref));
+    }
+
+    #[test]
+    fn optional_callbacks_empty_when_none_marked() {
+        // No callback has is_optional = true; the set must be empty.
+        let fun_term = term_fun_type(
+            anno_int(30),
+            vec![term_integer_type(anno_int(30))],
+            term_atom_type(anno_int(30)),
+        );
+        let cb = dbgi_callback("plain_cb", 1, false, proper_list(vec![fun_term]));
+
+        let dbgi = minimal_dbgi("Elixir.PlainBehaviour", vec![cb]);
+        let db = parse(&dbgi).expect("parse must succeed");
+        assert!(
+            db.optional_callbacks.is_empty(),
+            "no optional callbacks expected"
         );
     }
 }

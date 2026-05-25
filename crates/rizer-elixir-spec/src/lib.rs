@@ -29,8 +29,6 @@
 //!
 //! # Deferred
 //!
-//! - `SpecDb::optional_callbacks` stays empty until `rizer-elixir-dbgi`
-//!   surfaces the `:optional_callbacks` attribute cross-ref.
 //! - `TypeDecl::params` is populated by walking `{var,...}` occurrences
 //!   in the definition body in first-appearance order; declaration order
 //!   is not preserved because `rizer-elixir-dbgi` does not retain the
