@@ -18,6 +18,7 @@ pub trait SystemMessageHandler: Send + Sync {
 ///
 /// Wire shape per `sys.erl:748-758`:
 /// `{system, {FromPid, Tag}, Request}`.
+#[derive(Debug)]
 pub enum SystemMessage {
     /// `sys:get_state/1,2`.
     GetState,

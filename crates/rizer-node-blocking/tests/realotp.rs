@@ -33,10 +33,9 @@ use std::time::{Duration, Instant};
 use rizer_epmd_blocking::ConnectOptions as EpmdConnectOptions;
 use rizer_etf::Term;
 use rizer_node_blocking::{
-    GenCallEnvelope, GlobalStrategy, MailboxEvent, MailboxOptions, MailboxOverflowPolicy,
-    NetKernelStrategy, Node, NodeConfig, NodeEvent, NodeMode, NodePeerHandle, PeerDirection,
-    SendTarget, SpawnDecision, SpawnHandler, SpawnRequest, SpawnResponse, SystemMessage,
-    SystemMessageHandler,
+    GlobalStrategy, MailboxEvent, MailboxOptions, MailboxOverflowPolicy, NetKernelStrategy, Node,
+    NodeConfig, NodeEvent, NodeMode, NodePeerHandle, PeerDirection, SendTarget, SpawnDecision,
+    SpawnHandler, SpawnRequest, SpawnResponse, SystemMessage, SystemMessageHandler,
 };
 use rizer_otp_harness::{
     OtpFixture, OtpNodeSpec, SentinelStep, epmd_available, erl_available, try_with_retry,
@@ -992,10 +991,11 @@ run() ->
         }
     };
 
-    let envelope = match &gen_call_event {
-        MailboxEvent::Message(term) => GenCallEnvelope::try_from_term(term)
-            .expect("inbound message should be a '$gen_call' envelope"),
-        other => panic!("expected Message event, got: {other:?}"),
+    // The node now delivers gen_call envelopes as MailboxEvent::GenCall for
+    // subscribed named pids (Wave 5 host-crate API extension).
+    let envelope = match gen_call_event {
+        MailboxEvent::GenCall { envelope } => envelope,
+        other => panic!("expected GenCall event, got: {other:?}"),
     };
     assert_eq!(
         envelope.request,
@@ -1294,10 +1294,15 @@ fn system_message_handler_get_state() {
     config.system_message_handler = Some(Box::new(GetStateHandler));
     let mut node = Node::start(config).expect("Node::start failed");
 
+    // Allocate a pid and register it without subscribing a mailbox. When no
+    // mailbox is active for the named pid, sys messages fall through to the
+    // node-level SystemMessageHandler -- which is what this test validates.
+    // (If the pid had an active mailbox, the Wave 5 dispatch change routes
+    // SysCall to the mailbox instead, which is the path tested by hosted
+    // genservers. The global-handler path stays valid for unhosted pids.)
     let local_pid = node.local_pid();
     node.register_name(atom(service_name_str), local_pid.clone())
         .expect("register_name failed");
-    let _mailbox = node.subscribe(local_pid).expect("subscribe returned None");
 
     // Trigger OTP to connect.
     let (mut conn, mut rpc) = connect_to_fixture(&fixture, "nodetest_sysmsg_connector");

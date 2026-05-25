@@ -183,6 +183,32 @@ pub enum MailboxEvent {
         /// Why it disconnected.
         reason: NodeDownReason,
     },
+    /// An inbound `gen:call` envelope addressed to this pid.
+    ///
+    /// Wire shape: `{'$gen_call', {FromPid, Tag}, Request}` per `gen.erl:240-282`.
+    /// The node decodes the envelope and delivers it here so host crates
+    /// (`rizer-genserver-blocking`) do not need to re-decode the raw term.
+    /// Reply via `Node::reply_gen_call(&envelope, reply)` where `envelope` is
+    /// reconstructed from the fields carried here.
+    GenCall {
+        /// The decoded gen_call envelope (from_pid, tag, request).
+        envelope: crate::gen_call::GenCallEnvelope,
+    },
+    /// An inbound `sys`-protocol message addressed to this pid.
+    ///
+    /// Wire shape: `{system, {FromPid, Tag}, Request}` per `sys.erl:748-758`.
+    /// Delivered in place of (and NOT in addition to) the node-level
+    /// `SystemMessageHandler` when the target pid has an active mailbox
+    /// subscription. Reply via `Node::reply_gen_call` with a `GenCallEnvelope`
+    /// reconstructed from `from_pid` and `tag`.
+    SysCall {
+        /// The caller's pid.
+        from_pid: Pid,
+        /// The reply tag (same shape as gen_call tags).
+        tag: crate::gen_call::GenCallTag,
+        /// The decoded sys message.
+        message: crate::system::SystemMessage,
+    },
 }
 
 /// Result of a `MailboxManager::enqueue` call, used by the poll loop to decide

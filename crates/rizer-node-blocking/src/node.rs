@@ -520,6 +520,28 @@ impl Node {
         self.core.borrow_mut().subscribe_with_options(pid, options)
     }
 
+    /// Allocate a local pid, subscribe its mailbox, and register it under
+    /// `name` -- atomically from the caller's perspective.
+    ///
+    /// The three operations happen in a single `&mut self` borrow with no gap
+    /// between allocation and registration, so no peer can race a
+    /// `gen_server:call` to the name before the mailbox is live.
+    ///
+    /// Fails with `NodeError::NameAlreadyRegistered` if the name is taken.
+    ///
+    /// # Use by host crates
+    ///
+    /// `rizer-genserver-blocking::spawn_genserver` and
+    /// `rizer-supervisor-host-blocking::start_child` use this to establish
+    /// the pid + mailbox + name in one step before returning to the consumer.
+    pub fn spawn_local_named(
+        &mut self,
+        name: Atom,
+        options: MailboxOptions,
+    ) -> Result<(Pid, Mailbox), NodeError> {
+        self.core.borrow_mut().spawn_local_named(name, options)
+    }
+
     // -----------------------------------------------------------------------
     // Send
     // -----------------------------------------------------------------------
@@ -669,6 +691,29 @@ impl NodeCore {
         };
         let (_, mailbox) = self.mailbox_manager.subscribe(pid.clone(), options);
         (pid, mailbox)
+    }
+
+    /// Allocate a fresh local pid, subscribe a mailbox for it, and register it
+    /// under `name` -- all in a single `&mut self` call with no gap between
+    /// allocation and registration.
+    ///
+    /// This is the "spawn-and-register-atomic" primitive that host crates
+    /// (`rizer-genserver-blocking`, `rizer-supervisor-host-blocking`) need so that
+    /// no peer can race a `gen_server:call` to the named pid before the mailbox
+    /// is live. On a single-threaded `Node` (`!Send`, `Rc<RefCell<NodeCore>>`)
+    /// the three steps are already sequentially consistent; the method exists to
+    /// make the intent explicit and to keep the interface minimal.
+    ///
+    /// Fails with `NodeError::NameAlreadyRegistered` if the name is taken.
+    pub(crate) fn spawn_local_named(
+        &mut self,
+        name: Atom,
+        options: MailboxOptions,
+    ) -> Result<(Pid, Mailbox), NodeError> {
+        let pid = self.process_registry.allocate_pid();
+        let (_, mailbox) = self.mailbox_manager.subscribe(pid.clone(), options);
+        self.named_processes.register_name(name, pid.clone())?;
+        Ok((pid, mailbox))
     }
 
     pub(crate) fn register_name(&mut self, name: Atom, pid: Pid) -> Result<(), NodeError> {
@@ -1887,12 +1932,39 @@ impl NodeCore {
         }
     }
 
-    /// Deliver an inbound `Send`-targeted message to `pid`, checking first for
-    /// well-known intercept shapes (`{system, ...}`).
+    /// Deliver an inbound `Send`-targeted message to `pid`.
+    ///
+    /// Checks for well-known intercept shapes:
+    /// - `{system, ...}`: delivered as `MailboxEvent::SysCall` when the target
+    ///   pid has a subscribed mailbox; otherwise routed to the node-level
+    ///   `SystemMessageHandler`.
+    /// - `{'$gen_call', ...}`: delivered as `MailboxEvent::GenCall` when the
+    ///   target pid has a subscribed mailbox; otherwise delivered as
+    ///   `MailboxEvent::Message` (legacy behaviour for un-hosted pids).
     fn dispatch_send_message(&mut self, from_peer: &NodeName, to: Pid, message: Term) {
-        // Intercept {system, {FromPid, Tag}, Request} regardless of destination.
+        // {system, ...}: prefer mailbox delivery for hosted pids.
         if let Some(env) = try_decode_system_message(&message) {
-            self.dispatch_system_message(from_peer, env);
+            if self.mailbox_manager.is_subscribed(&to) {
+                let sys_msg = classify_system_message(env.request.clone());
+                self.push_to_mailbox(
+                    &to,
+                    MailboxEvent::SysCall {
+                        from_pid: env.from_pid,
+                        tag: env.tag,
+                        message: sys_msg,
+                    },
+                    from_peer,
+                );
+            } else {
+                self.dispatch_system_message(from_peer, env);
+            }
+            return;
+        }
+        // {'$gen_call', ...}: enrich for hosted pids.
+        if let Some(envelope) = GenCallEnvelope::try_from_term(&message)
+            && self.mailbox_manager.is_subscribed(&to)
+        {
+            self.push_to_mailbox(&to, MailboxEvent::GenCall { envelope }, from_peer);
             return;
         }
         self.push_to_mailbox(&to, MailboxEvent::Message(message), from_peer);
@@ -1900,6 +1972,11 @@ impl NodeCore {
 
     /// Dispatch an inbound `REG_SEND` envelope. Intercepts well-known system
     /// names before routing to the named-process registry.
+    ///
+    /// For user-registered named processes that have an active mailbox
+    /// subscription, gen_call and sys messages are delivered as enriched
+    /// `MailboxEvent::GenCall` / `MailboxEvent::SysCall` variants rather than
+    /// as raw `Message` or via the node-level handlers.
     fn dispatch_reg_send(&mut self, from_peer: &NodeName, from: Pid, to_name: Atom, message: Term) {
         let name_str = to_name.as_str();
 
@@ -1918,13 +1995,40 @@ impl NodeCore {
             return;
         }
 
-        // Check for {system, ...} before forwarding to named process.
+        // Look up the named process first so we can decide whether to route
+        // enriched events to its mailbox or fall back to the global handlers.
+        let maybe_pid = self.named_processes.whereis(&to_name);
+
+        // {system, ...}: prefer mailbox delivery for hosted named pids.
         if let Some(env) = try_decode_system_message(&message) {
+            if let Some(ref pid) = maybe_pid
+                && self.mailbox_manager.is_subscribed(pid)
+            {
+                let sys_msg = classify_system_message(env.request.clone());
+                let pid = pid.clone();
+                self.push_to_mailbox(
+                    &pid,
+                    MailboxEvent::SysCall {
+                        from_pid: env.from_pid,
+                        tag: env.tag,
+                        message: sys_msg,
+                    },
+                    from_peer,
+                );
+                return;
+            }
             self.dispatch_system_message(from_peer, env);
             return;
         }
 
-        if let Some(pid) = self.named_processes.whereis(&to_name) {
+        if let Some(pid) = maybe_pid {
+            // {'$gen_call', ...}: enrich for hosted named pids.
+            if let Some(envelope) = GenCallEnvelope::try_from_term(&message)
+                && self.mailbox_manager.is_subscribed(&pid)
+            {
+                self.push_to_mailbox(&pid, MailboxEvent::GenCall { envelope }, from_peer);
+                return;
+            }
             self.enqueue_message_to_pid(&pid, message, from_peer);
         }
     }
