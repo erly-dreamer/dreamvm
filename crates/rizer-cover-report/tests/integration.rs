@@ -527,9 +527,12 @@ fn snapshot_function_mode_uses_clause_hit_as_count() {
         CoverageMode::Function,
         vec![ModuleCoverage {
             module: atom("mymod"),
+            file: None,
             functions: vec![FunctionCoverage {
                 function: atom("f"),
                 arity: 1,
+                hit: None,
+                call_count: None,
                 clauses: vec![
                     ClauseCoverage {
                         clause_index: 0,
@@ -571,9 +574,12 @@ fn snapshot_function_counters_mode_uses_call_count() {
         CoverageMode::FunctionCounters,
         vec![ModuleCoverage {
             module: atom("mymod"),
+            file: None,
             functions: vec![FunctionCoverage {
                 function: atom("g"),
                 arity: 2,
+                hit: None,
+                call_count: None,
                 clauses: vec![
                     ClauseCoverage {
                         clause_index: 0,
@@ -605,9 +611,12 @@ fn snapshot_line_mode_hit_maps_to_1() {
         CoverageMode::Line,
         vec![ModuleCoverage {
             module: atom("linemod"),
+            file: None,
             functions: vec![FunctionCoverage {
                 function: atom("h"),
                 arity: 0,
+                hit: None,
+                call_count: None,
                 clauses: vec![ClauseCoverage {
                     clause_index: 0,
                     hit: true,
@@ -648,9 +657,12 @@ fn snapshot_line_counters_mode_uses_call_count() {
         CoverageMode::LineCounters,
         vec![ModuleCoverage {
             module: atom("ctrmod"),
+            file: None,
             functions: vec![FunctionCoverage {
                 function: atom("k"),
                 arity: 1,
+                hit: None,
+                call_count: None,
                 clauses: vec![ClauseCoverage {
                     clause_index: 0,
                     hit: true,
@@ -678,6 +690,7 @@ fn snapshot_from_snapshot_uses_module_name_as_filename() {
         CoverageMode::Function,
         vec![ModuleCoverage {
             module: atom("my_app"),
+            file: None,
             functions: vec![],
         }],
     );
@@ -691,6 +704,7 @@ fn snapshot_with_paths_uses_supplied_path() {
         CoverageMode::Function,
         vec![ModuleCoverage {
             module: atom("my_app"),
+            file: None,
             functions: vec![],
         }],
     );
@@ -706,6 +720,7 @@ fn snapshot_with_paths_falls_back_to_module_name_for_missing_entry() {
         CoverageMode::Function,
         vec![ModuleCoverage {
             module: atom("unknown_mod"),
+            file: None,
             functions: vec![],
         }],
     );
@@ -723,9 +738,12 @@ fn snapshot_branch_mode_maps_branch_label_to_block_branch() {
         CoverageMode::Branch,
         vec![ModuleCoverage {
             module: atom("branchmod"),
+            file: None,
             functions: vec![FunctionCoverage {
                 function: atom("p"),
                 arity: 1,
+                hit: None,
+                call_count: None,
                 clauses: vec![ClauseCoverage {
                     clause_index: 0,
                     hit: true,
@@ -780,9 +798,12 @@ fn cobertura_branch_line_gets_condition_coverage() {
         CoverageMode::Branch,
         vec![ModuleCoverage {
             module: atom("brmod"),
+            file: None,
             functions: vec![FunctionCoverage {
                 function: atom("p"),
                 arity: 1,
+                hit: None,
+                call_count: None,
                 clauses: vec![],
                 line_coverage: vec![
                     LineCoverage {
@@ -842,9 +863,12 @@ fn snapshot_branch_hit_without_call_count_maps_to_1_or_0() {
         CoverageMode::Branch,
         vec![ModuleCoverage {
             module: atom("bhmod"),
+            file: None,
             functions: vec![FunctionCoverage {
                 function: atom("q"),
                 arity: 0,
+                hit: None,
+                call_count: None,
                 clauses: vec![ClauseCoverage {
                     clause_index: 0,
                     hit: true,
