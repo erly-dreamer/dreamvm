@@ -79,8 +79,8 @@ pub fn connect(
         }
     })?;
     tcp.set_nodelay(true)
-        .map_err(|source| TlsDistBlockingError::Connect {
-            addr: peer_addr,
+        .map_err(|source| TlsDistBlockingError::SocketOption {
+            value: true,
             source,
         })?;
 
@@ -108,7 +108,10 @@ pub fn connect_at(
         }
     })?;
     tcp.set_nodelay(true)
-        .map_err(|source| TlsDistBlockingError::Connect { addr, source })?;
+        .map_err(|source| TlsDistBlockingError::SocketOption {
+            value: true,
+            source,
+        })?;
 
     connect_over_tcp(tcp, local, peer, cookie, options)
 }
@@ -139,11 +142,8 @@ fn connect_over_tcp(
             // Use the peer's host portion as SNI, mirroring OTP's
             // {server_name_indication, Host} in do_setup/7.
             ServerName::try_from(peer.host().to_owned()).map_err(|_| {
-                TlsDistBlockingError::TlsHandshake {
-                    source: rustls::Error::General(format!(
-                        "peer host {:?} is not a valid SNI hostname",
-                        peer.host()
-                    )),
+                TlsDistBlockingError::InvalidSni {
+                    hostname: peer.host().to_owned(),
                 }
             })?
         };
@@ -520,7 +520,10 @@ impl TlsListener {
         tcp: std::net::TcpStream,
     ) -> Result<TlsDistConnection, TlsDistBlockingError> {
         tcp.set_nodelay(true)
-            .map_err(|source| TlsDistBlockingError::Accept { source })?;
+            .map_err(|source| TlsDistBlockingError::SocketOption {
+                value: true,
+                source,
+            })?;
         tcp.set_read_timeout(Some(self.options.accept_timeout))
             .map_err(|source| TlsDistBlockingError::Accept { source })?;
         tcp.set_write_timeout(Some(self.options.accept_timeout))

@@ -210,6 +210,24 @@ pub enum TlsDistBlockingError {
         /// `io::Error::new(InvalidData, ...)`.
         source: io::Error,
     },
+    /// The SNI hostname derived from the peer node name is not a valid TLS
+    /// server name (e.g. when the host portion is a raw IP address without a
+    /// `server_name_override`).
+    InvalidSni {
+        /// The hostname that failed SNI validation.
+        hostname: String,
+    },
+    /// `set_nodelay` failed on the TCP socket.
+    ///
+    /// Distinct from [`TlsDistBlockingError::Connect`] and
+    /// [`TlsDistBlockingError::Accept`]: socket-option errors are not
+    /// connection-lifecycle errors.
+    SocketOption {
+        /// The value passed to `set_nodelay`.
+        value: bool,
+        /// Underlying I/O error.
+        source: std::io::Error,
+    },
     /// A cert verifier callback returned an error (or panicked).
     TlsCertVerification {
         /// The verifier error (may be a synthetic panic representation).
@@ -327,7 +345,27 @@ impl fmt::Display for TlsDistBlockingError {
                 write!(f, "TLS handshake failed: {source}")
             }
             Self::TlsHandshakeIo { source } => {
-                write!(f, "TLS handshake socket I/O failed: {source}")
+                // Distinguish TLS protocol errors from socket-level I/O failures.
+                // rustls wraps protocol-level errors (bad cert, alert, framing)
+                // as io::Error::new(InvalidData, rustls::Error). Walk the source
+                // chain and prefer "protocol error" phrasing when the inner error
+                // is a rustls::Error, so operators debugging cert alerts don't
+                // waste time investigating network connectivity.
+                if source
+                    .get_ref()
+                    .and_then(|r| r.downcast_ref::<rustls::Error>())
+                    .is_some()
+                {
+                    write!(f, "TLS handshake protocol error: {source}")
+                } else {
+                    write!(f, "TLS handshake socket I/O failed: {source}")
+                }
+            }
+            Self::InvalidSni { hostname } => {
+                write!(f, "invalid SNI hostname {hostname:?}")
+            }
+            Self::SocketOption { value, source } => {
+                write!(f, "set_nodelay({value}) failed on TCP socket: {source}")
             }
             Self::TlsCertVerification { source } => {
                 write!(f, "TLS certificate verification failed: {source}")
@@ -448,6 +486,7 @@ impl std::error::Error for TlsDistBlockingError {
             Self::TlsConfiguration { source } => Some(source),
             Self::EncodeOnSend { source } => Some(source),
             Self::DecodeAfterHandshake { source } => Some(source),
+            Self::SocketOption { source, .. } => Some(source),
             _ => None,
         }
     }
