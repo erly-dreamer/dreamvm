@@ -2581,6 +2581,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-genserver-tokio"
+version = "0.0.0"
+dependencies = [
+ "rizer-etf",
+ "rizer-node-tokio",
+ "rizer-symbols",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "rizer-gleam-cache"
 version = "0.0.0"
 dependencies = [
@@ -3187,6 +3198,17 @@ dependencies = [
  "rizer-otp-harness",
  "rizer-symbols",
  "thiserror",
+]
+
+[[package]]
+name = "rizer-supervisor-host-tokio"
+version = "0.0.0"
+dependencies = [
+ "rizer-etf",
+ "rizer-node-tokio",
+ "rizer-symbols",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]
