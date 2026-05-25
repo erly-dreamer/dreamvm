@@ -650,11 +650,26 @@ RPC strategy, a discovered bug fixed in eight places
 mechanically, or a consumer pattern that wants a generic
 `fn for_each_node<L: LiveClient>(...)` driver shape.
 
+**Updated 2026-XX-XX.** The runtime split (ADR 0028) makes
+this trade-off slightly different. The shared `LiveClient<A,
+E>` base in `rizer-rpc-blocking` (renamed `BlockingClient<A,
+E>`) handles the blocking common case; `rizer-rpc-tokio`
+ships a parallel `AsyncClient<A, E>` for tokio. Capability
+clients can opt into either base if their error type and
+lifecycle fit. Crates with distinct enough shapes
+(`rizer-cluster-blocking`'s `ClusterLive`, the lifecycle-
+shaped trace / fprof / eprof clients) keep rolling their own
+client struct against the codec directly. Generic over
+both runtime AND error type was the wrong abstraction at
+v0.1; rolling out two parallel client bases at v0.2 captures
+most of the reuse without paying the function-color barrier
+cost.
+
 ## Why do `-live` `sample()` wrappers silently discard cleanup errors?
 
-Every `sample()`-wrapping `-live` crate (cprof-live, msacc-live,
-instrument-live where applicable, fprof-live, eprof-live,
-trace-live) drives a `start` -> wait -> `analyse` -> `stop`
+Every `sample()`-wrapping `-blocking` crate (cprof-blocking, msacc-blocking,
+instrument-blocking where applicable, fprof-blocking, eprof-blocking,
+trace-blocking) drives a `start` -> wait -> `analyse` -> `stop`
 sequence end-to-end and discards the `stop` (or equivalent
 teardown RPC) error when it surfaces -- both when `analyse`
 failed *and* when `analyse` succeeded. The shape of `sample()`'s
@@ -669,7 +684,7 @@ the wrong shape -- it forces every consumer to disambiguate two
 unrelated failure modes on every call, and the common case
 (analyse-ok, stop-ok) costs the most in API noise.
 
-The escape valve is the fine-grained API. Every `-live` crate
+The escape valve is the fine-grained API. Every `-blocking` crate
 that ships `sample()` also exposes `start` / `analyse` / `stop`
 (or the equivalent lifecycle methods) as first-class public
 surface. A consumer that needs cleanup-failure as an actionable
@@ -690,9 +705,9 @@ all (kill -9, panic, hard exit) -- is a separate concern,
 addressed by pairing the `start` with `rizer-anchor` so a
 remote anchor process trapping EXIT runs the teardown when the
 dist channel drops. See the "Cleanup on disconnect" entry in
-each `-live` crate's Cross-references section, and the
+each `-blocking` crate's Cross-references section, and the
 behavioural-guarantees discussion in
-`docs/crates/rizer-cprof-live.md` for the canonical articulation.
+`docs/crates/rizer-cprof-blocking.md` for the canonical articulation.
 
 ## Why does `rizer-elixir-dbgi` reject diarizer's silent-Nil substitution pattern?
 
@@ -748,29 +763,29 @@ projection. That would be a deliberate adapter-tier decision,
 not a format-tier decision. Earned-when: a concrete consumer
 asks for that recovery posture.
 
-## Why is `rizer-cover-live`'s default `AnchorPolicy::RequireAnchor`?
+## Why is `rizer-cover-blocking`'s default `AnchorPolicy::RequireAnchor`?
 
-Why does `rizer-cover-live` auto-clean its cover instrumentation
+Why does `rizer-cover-blocking` auto-clean its cover instrumentation
 when the consumer's anchor disconnects, when OTP's `cover` leaves
 instrumentation in place across test-runner death?
 
 **Answer.** Defensive-by-design for the consumer profile cover-
-live serves. OTP `cover` is invoked from a test runner that
+blocking serves. OTP `cover` is invoked from a test runner that
 either succeeds, fails loudly, or is killed by a developer who
 will notice; leftover instrumentation is the developer's
-problem to clean up via `cover:stop/0`. Cover-live's consumer
+problem to clean up via `cover:stop/0`. Cover-blocking's consumer
 is a Rust-side service driving a live BEAM whose process model
 makes "did the controller actually die?" non-obvious from the
 peer; `RequireAnchor` ties instrumentation lifetime to the
 anchor, so a crashed controller cannot leave a peer permanently
-instrumented. Documented in `docs/crates/rizer-cover-live.md`
+instrumented. Documented in `docs/crates/rizer-cover-blocking.md`
 Notes on design choices.
 
-## Why does `rizer-dist-pool` auto-reconnect when OTP's `net_kernel` does not?
+## Why does `rizer-dist-pool-blocking` auto-reconnect when OTP's `net_kernel` does not?
 
 OTP's `net_kernel` is passive on connection drops -- the peer
 that wants the connection back must re-establish. Why does
-`rizer-dist-pool` auto-reconnect with a configurable policy?
+`rizer-dist-pool-blocking` auto-reconnect with a configurable policy?
 
 **Answer.** Production Rust services consuming the pool sit
 behind a libcluster-style robustness expectation: nodes come
@@ -780,8 +795,27 @@ to drive reconnection from the application layer; a Rust-side
 pool has no such supervision tree to lean on, so the reconnect
 loop lives in the pool itself. Configurable policy (backoff,
 max attempts, give-up) keeps the shape composable without
-hardcoding a single retry shape. Documented in
-`docs/crates/rizer-dist-pool.md` Notes on design choices.
+hardcoding a single retry shape. The redesigned pool uses per-
+peer worker threads (ADR 0030); auto-reconnect still applies
+but runs on the per-peer worker rather than on a coordinator
+tick. Documented in
+`docs/crates/rizer-dist-pool-blocking.md` Notes on design choices.
+
+## Why are there TWO pools (`rizer-dist-pool-blocking` and `rizer-dist-pool-tokio`) instead of one?
+
+Consumers fall into two roughly equal camps. Some don't want
+tokio (analyser CLIs, short-lived tools, single-peer queries);
+some need tokio (high-perf services, long-running observers,
+cluster-member controllers). Cargo features can't gate
+runtime selection cleanly (additive-by-convention, breaks
+with mutually-exclusive flags), and a "generic over runtime"
+trait runs into Rust's function-color barrier.
+
+Two pools is the cleanest answer. They share `PoolConfig`,
+`PoolEvent`, `PoolError`, the codec, and the wire protocol;
+they differ only in their I/O driver. Most code lives once.
+
+Detail in ADR 0028.
 
 ## Why is `rizer-cluster-fanout::partition_view` snapshot-based, not subscription-based?
 
@@ -914,11 +948,11 @@ subsequent reply, leaving lifecycle decisions to the consumer
 or its adapter. The OTP shape leans on the BEAM's monotonic
 clock and reference-timeout machinery, which we do not have
 access to from a sans-io tier. Explicit `cancel` also composes
-cleanly with any adapter -- a future `rizer-rpc-live` can
-synthesise the OTP shape by tying `cancel` to a timeout in
-its own runtime, but the underlying primitive stays clock-
-free. Documented in `docs/crates/rizer-rpc.md` Notes on design
-choices.
+cleanly with any adapter -- `rizer-rpc-blocking` and
+`rizer-rpc-tokio` each synthesise the OTP shape by tying
+`cancel` to a timeout in their own runtime, but the
+underlying primitive stays clock-free. Documented in
+`docs/crates/rizer-rpc.md` Notes on design choices.
 
 ## Why is `rizer-cluster` read-only at v0.1?
 
@@ -1089,9 +1123,9 @@ buildouts -- the norm there stands. The trigger for chunking is
 "the cohesive buildout exceeds either the sonnet context budget
 or the reviewer reader-cost budget." Future buildouts of similar
 size inherit the same exception; the two currently anticipated
-are `rizer-cover-live` (Wave 5; composes `rizer-cover` codec +
+are `rizer-cover-blocking` (Wave 5; composes `rizer-cover` codec +
 `rizer-rpc` + `rizer-erl-rewrite` + `rizer-anchor` +
-`rizer-dist-pool` + `rizer-cluster-fanout` + widened
+`rizer-dist-pool-blocking` + `rizer-cluster-fanout` + widened
 `rizer-cluster` into one consumer-facing handle) and the planned
 post-Wave-5 `rizer-cluster-mutate` (mutating sibling of
 `rizer-cluster` across the same BIF surface).
@@ -1160,6 +1194,47 @@ outward citizen behavior (must match) vs inward node internals
 (`get_status`, the `net_kernel`/controller/port split) fall on the
 "may differ" side unless they leak into observable citizen
 behavior.
+
+## Why is `rizer-node-tokio` a rewrite of `rizer-node-blocking` instead of a port?
+
+`rizer-node-blocking` (the renamed `rizer-node`) holds its
+core state in `Rc<RefCell<NodeCore>>` (see
+`crates/rizer-node-blocking/src/node.rs`). This makes `Node`
+`!Send` by design -- the scope doc explicitly notes
+"cross-thread use is the actor pattern via `NodeReplyHandle`."
+
+A tokio sibling cannot mechanically translate this. Tokio's
+work-stealing pool requires task state to be `Send`. So
+`rizer-node-tokio` needs either:
+
+- `Arc<Mutex<NodeCore>>` -- straight ownership translation,
+  every borrow_mut becomes a lock acquire. Contention on the
+  drive loop.
+- The actor pattern -- one task owns NodeCore exclusively;
+  public operations route via mpsc + oneshot reply.
+
+Neither is a syntactic port; both require redesigning the
+node's internal architecture. The choice is made during the
+host-tier-1 buildout, which stabilises the Node API on
+blocking first.
+
+Detail in ADR 0028.
+
+## Why do we say `rizer-erpc-host` and not `rizer-erpc-server`?
+
+OTP's internal module name is `erpc_server` (similarly
+`io_server`, `code_server`). The natural name would be
+`rizer-erpc-server`. We chose `rizer-erpc-host` instead.
+
+The reasoning is uniformity. The naming convention (ADR 0032)
+uses `-host` for every locally-hosted protocol; carving out
+`-server` for OTP-named "_server" capabilities breaks the
+one-rule-per-suffix discipline. A consumer scanning
+`Cargo.toml` should be able to deduce a crate's role from its
+suffix without a reference table. The slight OTP-vocabulary
+loss is acceptable; the consistency win is worth more.
+
+Detail in ADR 0031 and ADR 0032.
 
 ## `ctx.boolean()` and `ctx.nonempty_list(T)` are BDD sugar, not leaf atom kinds
 
