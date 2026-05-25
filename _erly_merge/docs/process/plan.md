@@ -34,31 +34,42 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Now: Concurrency-direction merge.** The concurrency-direction
-docs are landing per `docs/design/06-concurrency-direction.md`,
-ADRs 0028 -- 0032, and `docs/process/concurrency-buildout-plan.md`.
+**Now: Concurrency buildout Wave 1 -- the `-live` -> `-blocking`
+rename sweep.** Wave 0 (docs PR) is landed:
+`docs/design/06-concurrency-direction.md`, ADRs 0028 -- 0032,
+`docs/design/07-concurrency-patterns.md`,
+`docs/design/08-cluster-member-walkthrough.md`,
+`docs/design/glossary.md`,
+`docs/stewardship/capability-family-shape.md`, the buildout
+plan at `docs/process/concurrency-buildout-plan.md`, and the
+stewardship / CLAUDE / by-design / roadmap edits.
 
-The merge sequence:
-1. Apply edits to existing repo docs (CLAUDE.md, bootstrap.md,
-   stewardship docs, ADR 0002 / 0017 status footers,
-   capability-family-shape rewrite, by-design entries, decisions/
-   README, design docs 01/02/03/05). Edit drafts are staged
-   in the rizer-concurrency directory (see README for paths).
-2. Place new ADRs 0028 -- 0032 in `docs/decisions/`.
-3. Place new design docs 06 / 07 / 08 + glossary in
-   `docs/design/`.
-4. Place `concurrency-buildout-plan.md` in `docs/process/`.
-5. Place new scope docs in `docs/crates/` (rizer-dist-pool-
-   {blocking,tokio}, rizer-erldist-tokio, rizer-erldist-tls-
-   tokio, rizer-epmd-tokio, rizer-rpc-tokio).
-6. Begin Wave 1 (per buildout plan): the `-live` -> `-blocking`
-   rename sweep across the workspace.
+Wave 1 sequence (per `docs/process/concurrency-buildout-plan.md`,
+Phase 1):
 
-Pilot crate for Wave 1: `rizer-cluster-live` -- the
-least-uniform of the 21 `-live` crates (rolls its own
-client struct, not LiveClient<A, E>). Renaming it first
-surfaces the most varied transitions and refines the
-sweep template before the parallel fan-out.
+1. **Pilot: rename `rizer-cluster-live` -> `rizer-cluster-blocking`.**
+   Selected because it rolls its own `ClusterLive` client struct
+   instead of wrapping the shared `LiveClient<A, E>`, exercises the
+   most varied transitions, and has downstream consumers
+   (`rizer-cover-blocking`, `rizer-cluster-fanout`). Document
+   the pilot commit's edits in the message; subsequent renames
+   reference it as the template.
+2. **Fan out the remaining 20 `-live` renames + the two unsuffixed
+   crates** (`rizer-dist-pool` -> `rizer-dist-pool-blocking`,
+   `rizer-node` -> `rizer-node-blocking`). One commit per
+   crate. Parallelisable across worktree-isolated subagents.
+3. **Special-case `rizer-rpc-live` as an absorption** into the
+   existing `rizer-rpc-blocking` (the synchronous RPC driver):
+   move `LiveClient<A, E>` / `LiveError` into rpc-blocking, rename
+   the symbol to `BlockingClient<A, E>`, update every workspace
+   import, delete `rizer-rpc-live`. One commit. See ADR 0032
+   caveat and buildout-plan Phase 1's "Specific sequencing
+   details".
+
+Done criteria: `ls crates/ | grep -- '-live$'` empty;
+`rg 'rizer_.*_live::' crates/` empty;
+`rg 'rizer-.*-live' --type toml` empty;
+`just preflight` green.
 
 ## Last completed
 
