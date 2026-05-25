@@ -41,7 +41,7 @@ impl CodeClient<DistConnection> {
     /// caller identity for the RPC state machine.
     ///
     /// Entry point: standalone Mode-A consumer per ADR 0022. The identity
-    /// is fabricated (`LocalCaller::try_from(local)`); no `rizer-node` needed.
+    /// is fabricated (`LocalCaller::try_from(local)`); no `rizer-node-blocking` needed.
     pub fn connect(
         local: &HandshakeIdentity,
         peer: &NodeName,
@@ -60,7 +60,7 @@ impl<A: Adapter> CodeClient<A> {
     /// wants plaintext dist uses [`CodeClient::connect`].
     ///
     /// Per ADR 0024, `with_node` is the upcoming entry point for sharing an
-    /// existing `rizer-node` adapter; `with_adapter` is the current
+    /// existing `rizer-node-blocking` adapter; `with_adapter` is the current
     /// low-level building block.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         Self(BlockingClient::with_adapter(adapter, rpc, peer_info))

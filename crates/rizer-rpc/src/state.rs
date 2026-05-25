@@ -424,7 +424,7 @@ impl Rpc {
     /// Unlike [`Rpc::new`], which synthesises a fabricated `self_pid` from a
     /// process-global counter, this binds the state machine to a pid the
     /// caller already owns. The Node-bound construction path
-    /// (`rizer_node::Node::start_X`) passes the real local pid allocated from
+    /// (`rizer_node_blocking::Node::start_X`) passes the real local pid allocated from
     /// the Node's `ProcessRegistry`, so the wire `from` / `group_leader` is a
     /// registered identity and peer-side `process_info` / IO routing become
     /// honest (ADR 0022 / 0025). The reference namespace is still drawn from
@@ -610,7 +610,7 @@ impl Rpc {
     /// "`eprof:analyze/2` and `fprof:profile/1` hang ..."). Consumers
     /// that need IO routed back to a local process can use
     /// [`Rpc::block_call_with_gleader`] with a real local pid (e.g.
-    /// from `rizer-node`), mirroring the [`Rpc::call_with_gleader`] /
+    /// from `rizer-node-blocking`), mirroring the [`Rpc::call_with_gleader`] /
     /// [`Rpc::call`] split.
     ///
     /// Returns `(PendingId, DistMessage)` like [`Rpc::call`]; poll with
@@ -1228,7 +1228,7 @@ impl Rpc {
 
     /// Whether `alias` maps to an outstanding (not-yet-resolved) RPC call.
     ///
-    /// Used by transport routers (e.g. `rizer-node`'s `is_rpc_reply`) to
+    /// Used by transport routers (e.g. `rizer-node-blocking`'s `is_rpc_reply`) to
     /// decide whether an inbound `AliasSend` / `AltactSigSend(Alias)` is an
     /// RPC reply for this client or unrelated alias traffic that should be
     /// routed elsewhere. Returns `true` only when `alias` is present in the

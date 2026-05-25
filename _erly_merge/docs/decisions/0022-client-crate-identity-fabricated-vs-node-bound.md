@@ -34,7 +34,7 @@ There are two consumer profiles:
   BEAM participant -- it has run `Node::start`, owns a
   `ProcessRegistry`, hosts real local pids with real
   `Mailbox`es, accepts inbound dist connections. The
-  `rizer-node` scope doc already covers this design end-to-end.
+  `rizer-node-blocking` scope doc already covers this design end-to-end.
   When a Node is running, the fabricated-identity path becomes
   wasteful and dishonest:
 
@@ -78,7 +78,7 @@ exposes **two constructors**:
 
    This constructor stays the simplest path; it is the right
    shape for Mode-A initiator-only consumers, and it is the
-   *only* shape for environments that have no `rizer-node`
+   *only* shape for environments that have no `rizer-node-blocking`
    running (a tool linked against the foundation crates without
    pulling layer 7).
 
@@ -154,7 +154,7 @@ inherit it transitively from rizer-rpc.
   path becomes available without forcing all consumers
   through it.
 
-- **rizer-node** exposes `ProcessRegistry::allocate_client_pid()`
+- **rizer-node-blocking** exposes `ProcessRegistry::allocate_client_pid()`
   (or equivalent name) as the primitive that `with_node`
   constructors call. This is a `pub(crate)` or `pub` API
   depending on whether external crates need to plug in.
@@ -163,7 +163,7 @@ inherit it transitively from rizer-rpc.
   synthesises identity must declare both constructors in its
   scope doc's *Entry points* section, even if only the
   standalone one is implemented at v0.1. The Node-bound one is
-  marked `// requires rizer-node; lands when first Node-hosted
+  marked `// requires rizer-node-blocking; lands when first Node-hosted
   consumer materialises` if not yet built. This keeps the
   pattern visible and prevents future crates from
   re-inventing the synthesis-only shape and then needing a
@@ -177,10 +177,10 @@ inherit it transitively from rizer-rpc.
   from OTP wire shape get the same treatment.
 
 - **Mode-A consumers pay nothing.** Standalone constructors
-  do not pull in `rizer-node` (which sits at layer 7). The
+  do not pull in `rizer-node-blocking` (which sits at layer 7). The
   Node-bound constructor lives in a feature-gated module or
   in `rizer-rpc-node` (a sibling adapter crate) if pulling
-  `rizer-node` transitively becomes a layer-rule issue --
+  `rizer-node-blocking` transitively becomes a layer-rule issue --
   the layer check decides the shape at implementation time.
 
 - **Trade-off accepted**: every consumer-facing API surface
@@ -207,13 +207,13 @@ inherit it transitively from rizer-rpc.
 - **Mode-B/C as the only shape, with synthesis hidden inside
   a stub Node.** A "headless Node" mode that satisfies the
   Node-bound API without actually running a listener. Adds
-  complexity to rizer-node for the standalone case;
+  complexity to rizer-node-blocking for the standalone case;
   rejected. The standalone case is the simpler one and
   should stay simple.
 
 ## References
 
-- `docs/crates/rizer-node.md` -- ProcessRegistry, NodeConfig,
+- `docs/crates/rizer-node-blocking.md` -- ProcessRegistry, NodeConfig,
   Mode B/C semantics.
 - `docs/crates/rizer-rpc.md` -- to gain the
   Node-bound constructor at next refactor pass.

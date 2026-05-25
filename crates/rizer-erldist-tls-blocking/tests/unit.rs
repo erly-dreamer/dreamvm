@@ -1845,7 +1845,7 @@ fn error_display_peer_outside_local_subnet() {
 /// `accept_with_timeout` returns a `Timeout` error (not a hang, not a real
 /// I/O error) when no peer connects within the deadline. The success path is
 /// exercised by the full connect/accept helpers above and, cross-crate, by
-/// `rizer-node`'s TLS-inbound test.
+/// `rizer-node-blocking`'s TLS-inbound test.
 #[test]
 fn accept_with_timeout_times_out_when_no_peer_connects() {
     let certs = generate_test_certs();

@@ -1,4 +1,4 @@
-//! Unit tests for `rizer-node`.
+//! Unit tests for `rizer-node-blocking-blocking`.
 //!
 //! No external EPMD required (except where noted). These run in every
 //! `cargo test` invocation.
@@ -61,9 +61,9 @@ use rizer_erldist_tls_blocking::{
     TlsServerMode, connect_at as tls_connect_at,
 };
 use rizer_etf::Term;
-use rizer_node::identity::ProcessRegistry;
-use rizer_node::names::NamedProcessRegistry;
-use rizer_node::{
+use rizer_node_blocking::identity::ProcessRegistry;
+use rizer_node_blocking::names::NamedProcessRegistry;
+use rizer_node_blocking::{
     GenCallEnvelope, GenCallTag, GlobalStrategy, MailboxError, MailboxEvent, MailboxOverflowPolicy,
     NetKernelStrategy, Node, NodeConfig, NodeError, NodeEvent, NodeMode, PeerDirection, SendTarget,
     SpawnDecision, SpawnRequest, SpawnRequestHandle, SpawnResponse,
@@ -897,7 +897,7 @@ fn connect_peer_to_node(
     peer_name: &str,
     node_name_str: &str,
     cookie: &str,
-) -> rizer_node::DistConnection {
+) -> rizer_node_blocking::DistConnection {
     let listen_addr = node.listen_addr();
     let peer_node = NodeName::parse(peer_name).unwrap();
     let acceptor_node = NodeName::parse(node_name_str).unwrap();
@@ -944,7 +944,7 @@ fn connect_peer_to_node(
 /// peer poll, the bytes never leave the peer's write buffer.
 fn drain_until_or_timeout<F: Fn(&NodeEvent) -> bool>(
     node: &mut Node,
-    peer_conn: &mut rizer_node::DistConnection,
+    peer_conn: &mut rizer_node_blocking::DistConnection,
     predicate: F,
     max_ms: u64,
 ) -> Vec<NodeEvent> {
@@ -1614,7 +1614,7 @@ fn kill_signal_is_not_trappable() {
 /// message rather than also killing the observer.
 #[test]
 fn kill_reason_is_translated_to_killed_for_linked_processes() {
-    use rizer_node::LinkTarget;
+    use rizer_node_blocking::LinkTarget;
 
     let mut node = Node::start_no_epmd(make_config(1)).expect("start");
     let victim = node.local_pid();
@@ -1653,7 +1653,7 @@ fn kill_reason_is_translated_to_killed_for_linked_processes() {
 /// by a non-trapping process (erl_proc_sig_queue.c:4758-4762).
 #[test]
 fn normal_link_exit_does_not_kill_non_trapping_process() {
-    use rizer_node::LinkTarget;
+    use rizer_node_blocking::LinkTarget;
 
     let mut node = Node::start_no_epmd(make_config(1)).expect("start");
     let survivor = node.local_pid();
@@ -1692,7 +1692,7 @@ fn normal_link_exit_does_not_kill_non_trapping_process() {
 #[test]
 fn spawn_request_handle_new_and_deferred_flags() {
     use rizer_erldist::{DistEvent, SpawnOption};
-    use rizer_node::SpawnHandler;
+    use rizer_node_blocking::SpawnHandler;
 
     // Handler that defers all requests. The test reconstructs the handle
     // externally (from the SpawnRequestDeferred event fields) to call
@@ -1831,7 +1831,7 @@ fn spawn_request_handle_new_and_deferred_flags() {
 #[test]
 fn spawn_request_args_is_single_term() {
     use rizer_erldist::SpawnOption;
-    use rizer_node::SpawnHandler;
+    use rizer_node_blocking::SpawnHandler;
     use std::sync::{Arc, Mutex};
 
     // Capture the args term from the first request.
@@ -2278,7 +2278,7 @@ fn accept_pending_overwrite_fires_peer_disconnected_and_cleans_monitors() {
 #[test]
 fn dispatch_failed_preserves_typed_peer_conn_error_source_chain() {
     use rizer_erldist_blocking::DistBlockingError;
-    use rizer_node::{NodeError, PeerConnError};
+    use rizer_node_blocking::{NodeError, PeerConnError};
     use std::error::Error as StdError;
 
     // Construct the typed error directly.
@@ -2358,7 +2358,7 @@ fn dist_event_closed_via_route_produces_peer_disconnected() {
             matches!(
                 e,
                 NodeEvent::PeerDisconnected {
-                    reason: rizer_node::NodeDownReason::Closed,
+                    reason: rizer_node_blocking::NodeDownReason::Closed,
                     ..
                 }
             )
@@ -2465,7 +2465,7 @@ fn group_leader_message_surfaces_as_incoming_group_leader_event() {
     );
 
     // Construct two pids that will appear as from/to in the GROUP_LEADER op.
-    // Both are foreign (peer-side) pids; rizer-node surfaces them verbatim.
+    // Both are foreign (peer-side) pids; rizer-node-blocking surfaces them verbatim.
     let from_pid = make_pid_for_peer(peer_name_str, 1);
     let to_pid = make_pid_for_peer(peer_name_str, 2);
 

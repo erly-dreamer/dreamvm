@@ -10,7 +10,7 @@ Per ADR 0032 these are named `rizer-X`, `rizer-X-blocking`,
 Most capabilities also ship a **host crate** for local
 participation (`rizer-X-host-{blocking,tokio}`) when peer-side
 code expects to be able to call us with `X`-protocol messages
-(see ADR 0031). The host crates compose with `rizer-node`.
+(see ADR 0031). The host crates compose with `rizer-node-blocking`.
 
 ADR 0005 requires a scope doc per crate. Capability crates are
 repetitive enough that scope docs walking the same ground

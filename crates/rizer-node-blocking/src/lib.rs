@@ -1,15 +1,15 @@
 //! Mode-B / Mode-C Rust-side BEAM node.
 //!
-//! A `rizer-node` instance participates in the Erlang distribution as a real
-//! BEAM node: it binds a TCP listener, registers with EPMD, accepts inbound
-//! dist connections, and drives a poll loop that dispatches inbound messages
-//! to per-pid [`Mailbox`]es. It is the foundation for tool builders who need
-//! a long-running Rust-side peer in an OTP cluster.
+//! A `rizer-node-blocking` instance participates in the Erlang distribution
+//! as a real BEAM node: it binds a TCP listener, registers with EPMD, accepts
+//! inbound dist connections, and drives a poll loop that dispatches inbound
+//! messages to per-pid [`Mailbox`]es. It is the foundation for tool builders
+//! who need a long-running Rust-side peer in an OTP cluster.
 //!
 //! Layer 7 per `crates/xtask/src/main.rs::layer_map`. Blocking, sans-io,
 //! sequential drive loop at v0.1.
 //!
-//! See `docs/crates/rizer-node.md` for full scope, design notes, and
+//! See `docs/crates/rizer-node-blocking.md` for full scope, design notes, and
 //! open questions.
 
 #![forbid(unsafe_code)]

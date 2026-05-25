@@ -99,12 +99,12 @@ impl InstrumentClient<DistConnection> {
     ) -> Result<Self, InstrumentClientError>;
 
     /// Node-bound construction lives on the host crate per ADR 0025:
-    /// see `Node::start_instrument_blocking` in `rizer-node`. It borrows
+    /// see `Node::start_instrument_blocking` in `rizer-node-blocking`. It borrows
     /// a real local pid from the Node's ProcessRegistry, wires this
     /// client to the Node-owned adapter, and returns
     /// `(InstrumentClient, Pid)`. The entry point cannot live on
     /// `InstrumentClient` itself without violating the layer rule
-    /// (rizer-node is layer 7, this crate is layer 5).
+    /// (rizer-node-blocking is layer 7, this crate is layer 5).
 }
 
 impl<A: Adapter> InstrumentClient<A> {
@@ -185,8 +185,8 @@ duplicates by construction.
 
 Per ADR 0022, every client-style crate that synthesises caller
 identity exposes two constructors -- one for the **standalone**
-shape (no `rizer-node` present; identity is fabricated) and one
-for the **Node-bound** shape (a hosting `rizer-node`'s
+shape (no `rizer-node-blocking` present; identity is fabricated) and one
+for the **Node-bound** shape (a hosting `rizer-node-blocking`'s
 `ProcessRegistry` is the source of truth for the local pid).
 
 - **Standalone** (`InstrumentClient::connect`). Synthesises a
@@ -194,12 +194,12 @@ for the **Node-bound** shape (a hosting `rizer-node`'s
   The pid is never registered with any peer, serves only as the
   originator-slot value the wire format demands, and inherits
   the `block_call` Gleader divergence (see `docs/by-design.md`).
-  Mode-A initiator-only consumers with no `rizer-node` use this
+  Mode-A initiator-only consumers with no `rizer-node-blocking` use this
   path. This is the only constructor shipping today.
 
 - **Node-bound** (`Node::start_instrument_blocking`, anticipated;
-  hosted on `rizer-node` per ADR 0025).
-  When a consumer is running a `rizer_node::Node`, the
+  hosted on `rizer-node-blocking` per ADR 0025).
+  When a consumer is running a `rizer_node_blocking::Node`, the
   Node-bound constructor borrows a real local pid from the
   Node's `ProcessRegistry`, binds this client to it, and
   returns the pid to the consumer so they can `recv` on the
@@ -208,7 +208,7 @@ for the **Node-bound** shape (a hosting `rizer-node`'s
   messages, not silent drops); peer-side
   `process_info(Pid, ...)` sees a real live pid. Lands when
   the first Node-hosted consumer materialises (likely Wave-4
-  alongside `rizer-node`'s buildout).
+  alongside `rizer-node-blocking`'s buildout).
 
 Both constructors share the rest of the public surface
 (allocations, carriers, peer, close); state-machine logic does

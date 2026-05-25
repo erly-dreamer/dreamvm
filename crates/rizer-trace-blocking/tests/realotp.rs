@@ -174,7 +174,7 @@ fn wait_for_dbg_clear(fixture: &OtpFixture, budget: Duration) -> bool {
 /// Wrapped in `try_with_retry` per the fixture-with-observation pattern in
 /// `docs/stewardship/test-discipline.md`; flaked at least once under
 /// workspace-parallel load with the same intermittent-non-localised
-/// signature as rizer-node's wrapped siblings.
+/// signature as rizer-node-blocking's wrapped siblings.
 #[test]
 fn iterate_to_completion_clears_trace_state() {
     let result: Result<(), String> = try_with_retry(

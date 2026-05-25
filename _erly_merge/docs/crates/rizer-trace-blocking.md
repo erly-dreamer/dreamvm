@@ -100,12 +100,12 @@ impl TraceLive {
     ) -> Result<Self, TraceClientError>;
 
     /// Node-bound construction lives on the host crate per ADR 0025:
-    /// see `Node::start_trace_live` in `rizer-node`. It borrows a
+    /// see `Node::start_trace_live` in `rizer-node-blocking`. It borrows a
     /// real local pid from the Node's ProcessRegistry, wires this
     /// client to the Node-owned adapter, and returns
     /// `(TraceLive, Pid)`. The entry point cannot live on
     /// `TraceLive` itself without violating the layer rule
-    /// (rizer-node is layer 7, this crate is layer 5).
+    /// (rizer-node-blocking is layer 7, this crate is layer 5).
 
     /// Start a trace session per the recipe. The returned
     /// `TraceSession` is an iterator of typed events.
@@ -159,8 +159,8 @@ impl<'a> Drop for TraceSession<'a> {
 
 Per ADR 0022, every client-style crate that synthesises caller
 identity exposes two constructors -- one for the **standalone**
-shape (no `rizer-node` present; identity is fabricated) and one
-for the **Node-bound** shape (a hosting `rizer-node`'s
+shape (no `rizer-node-blocking` present; identity is fabricated) and one
+for the **Node-bound** shape (a hosting `rizer-node-blocking`'s
 `ProcessRegistry` is the source of truth for the local pid).
 
 - **Standalone** (`TraceLive::connect`). Synthesises a
@@ -168,12 +168,12 @@ for the **Node-bound** shape (a hosting `rizer-node`'s
   The pid is never registered with any peer, serves only as the
   originator-slot value the wire format demands, and inherits
   the `block_call` Gleader divergence (see `docs/by-design.md`).
-  Mode-A initiator-only consumers with no `rizer-node` use this
+  Mode-A initiator-only consumers with no `rizer-node-blocking` use this
   path. This is the only constructor shipping today.
 
 - **Node-bound** (`Node::start_trace_live`, anticipated; hosted
-  on `rizer-node` per ADR 0025). When a
-  consumer is running a `rizer_node::Node`, the Node-bound
+  on `rizer-node-blocking` per ADR 0025). When a
+  consumer is running a `rizer_node_blocking::Node`, the Node-bound
   constructor borrows a real local pid from the Node's
   `ProcessRegistry`, binds this client to it, and returns the
   pid to the consumer so they can `recv` on the mailbox.
@@ -192,7 +192,7 @@ for the **Node-bound** shape (a hosting `rizer-node`'s
   `Node::start_trace_live_message_tracing`); that's a different
   data-plane shape, not something to retrofit into
   `Node::start_trace_live`. Lands when the first Node-hosted consumer
-  materialises (likely Wave-4 alongside `rizer-node`'s
+  materialises (likely Wave-4 alongside `rizer-node-blocking`'s
   buildout).
 
 Both constructors share the rest of the public surface

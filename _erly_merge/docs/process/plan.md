@@ -127,7 +127,7 @@ salsa<->arena seam; the campaign-living doc is archived at
 
 - Wave 1: complete the `-live` -> `-blocking` rename
   workspace-wide (~21 crates plus `rizer-dist-pool` and
-  `rizer-node`). Parallelisable across agents per the
+  `rizer-node-blocking`). Parallelisable across agents per the
   buildout plan.
 - Wave 2: async adapter tier (`rizer-erldist-tokio`,
   `rizer-erldist-tls-tokio`, `rizer-epmd-tokio`,
@@ -160,12 +160,12 @@ new-crate descriptions.
   auto-reconnect (creation drift).
   Per-finding detail (erldist FRAGMENTS, encode-oracle coverage, rpc
   alias-ref) lives in the relevant scope-doc Open questions.
-- **OTP-`inet_tls` inbound differential test (rizer-node).** Deferred:
+- **OTP-`inet_tls` inbound differential test (rizer-node-blocking).** Deferred:
   the TLS-accept path is proven by a real rizer-TLS-client loopback test
   and the TLS/dist protocol is OTP-validated in `rizer-erldist-tls-blocking`,
   but an OTP-peer-dials-in-over-`inet_tls` differential needs TLS-dist
   OTP-node support in `rizer-otp-harness` (its own infra task). Trigger:
-  that harness support lands. (In the rizer-node scope doc's Deferred.)
+  that harness support lands. (In the rizer-node-blocking scope doc's Deferred.)
 - **OTP 29 adoption (supported range 26-29).** Policy decision:
   rizer supports OTP 26-29 and fixes whatever surfaces from 29.
   Reactive fixes flow from the BEAM-fidelity audit (which now
@@ -263,9 +263,9 @@ runs.
   when one appears.
 - **Foundation-buildout open questions.** `rizer-dist-pool`
   parallel fan-out trigger (which workload makes the benchmark
-  fair) remains the only load-bearing one. `rizer-node` Mode C
+  fair) remains the only load-bearing one. `rizer-node-blocking` Mode C
   concurrency is resolved per ADR 0023 (consumer-controlled
-  deferred replies; rizer-node owns no executor). `rizer_companion`
+  deferred replies; rizer-node-blocking owns no executor). `rizer_companion`
   deployment is resolved: bundled `.beam` matrix per peer-OTP
   major via `rizer-companion-beams`, with rebar3 / mix.exs `.erl`
   publication for consumers who want the source path.

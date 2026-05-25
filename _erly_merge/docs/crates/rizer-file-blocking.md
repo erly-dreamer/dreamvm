@@ -60,11 +60,11 @@ Per ADR 0024, three constructors serve three distinct consumer profiles:
    trait at the sans-io tier is the seam.
 
 3. **Node-bound construction** lives on the host crate as
-   [`Node::start_file_blocking`](rizer-node.md), per ADR 0025. Multiple
+   [`Node::start_file_blocking`](rizer-node-blocking.md), per ADR 0025. Multiple
    `-blocking` clients from different BIF families share one dist
    connection through the Node; identity is real. The entry point
    cannot live on `FileClient` itself without violating the layer rule
-   (`rizer-node` is layer 7, this crate is layer 5). Lands when the
+   (`rizer-node-blocking` is layer 7, this crate is layer 5). Lands when the
    first Node-hosted consumer materialises.
 
 ## Scope
@@ -134,10 +134,10 @@ issued. Drop closes the dist connection via `DistConnection`'s `Drop`.
 ### Deferred (with engineering reason)
 
 - **`Node::start_file_blocking` constructor.** Per ADR 0025, the Node-bound
-  entry point lives on `rizer-node` rather than `FileClient`. It lands in
-  a sweep across `rizer-node`'s `Node::start_X_blocking` surface once Wave 4
+  entry point lives on `rizer-node-blocking` rather than `FileClient`. It lands in
+  a sweep across `rizer-node-blocking`'s `Node::start_X_blocking` surface once Wave 4
   ships the adapter-borrow primitive. The entry-point shape is
-  documented above; implementation is blocked on `rizer-node`'s
+  documented above; implementation is blocked on `rizer-node-blocking`'s
   buildout.
 - **`+fnu` binary filename mode for `list_dir`.** Blocked on the codec
   sibling's strategy for detecting the OTP flag; see `rizer-file.md`.

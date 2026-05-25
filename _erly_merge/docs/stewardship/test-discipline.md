@@ -356,7 +356,7 @@ call like `erlang:node/0`) so realotp tests have a clean sentinel
 candidate without needing to invent one from the crate's main surface.
 
 Tests that compose `OtpFixture` setup with mailbox or
-`DistConnection` observation -- the rizer-node and rizer-trace-live
+`DistConnection` observation -- the rizer-node-blocking and rizer-trace-live
 realotp shape, not the `-live` shape -- can flake under
 workspace-parallel load at any stage of the setup (sentinel
 registration, RPC, link, observation poll). When the failure
@@ -370,7 +370,7 @@ value, so each retry gets a fresh `OtpFixture` and a fresh
 deterministic bug as an N-retry timeout; only wrap once the
 parallel-load flake signature is confirmed. The canonical
 example is `mailbox_exit_noconnection_on_fixture_kill` in
-`crates/rizer-node/tests/realotp.rs`. No dedicated helper
+`crates/rizer-node-blocking/tests/realotp.rs`. No dedicated helper
 exists for this shape -- `try_with_retry` with a
 retry-any-error closure is short enough that a wrapper would
 hide the decision (which classifier? why?) without saving

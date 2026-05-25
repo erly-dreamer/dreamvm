@@ -81,7 +81,7 @@ prefer the generic shape. The future split is cheaper if the
 generic-side crates already have a shape that doesn't depend on
 analysis use cases. Recent foundation-buildout work
 (`rizer-anchor`, `rizer-dist-pool`, `rizer-cluster-strategy`,
-`rizer-erldist*`, `rizer-rpc`, `rizer-node`,
+`rizer-erldist*`, `rizer-rpc`, `rizer-node-blocking`,
 `rizer-cluster-fanout`, and others) was scoped this way -- these
 crates are positioned to become `erly-*` when the time comes,
 without rework.

@@ -35,7 +35,7 @@ impl PortInfoClient<DistConnection> {
     /// caller identity for the RPC state machine.
     ///
     /// Entry point: standalone Mode-A consumer per ADR 0022. The identity
-    /// is fabricated (`LocalCaller::try_from(local)`); no `rizer-node` needed.
+    /// is fabricated (`LocalCaller::try_from(local)`); no `rizer-node-blocking` needed.
     pub fn connect(
         local: &HandshakeIdentity,
         peer: &NodeName,

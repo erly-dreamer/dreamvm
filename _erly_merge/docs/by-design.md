@@ -841,7 +841,7 @@ controller drops the connection. Public BIF, stable semantics,
 no internals coupling. Documented in
 `docs/crates/rizer-anchor.md` Notes on design choices.
 
-## Why is `rizer-node`'s mailbox default `Unbounded`?
+## Why is `rizer-node-blocking`'s mailbox default `Unbounded`?
 
 A subscriber buffer that grows without bound looks dangerous.
 Why not default to drop-oldest, drop-newest, or a hard cap with
@@ -860,13 +860,13 @@ error at the consumer is honest but does not match what OTP
 nodes negotiate over dist. The unbounded default keeps the
 contract; consumers who want a cap reach for a wrapped
 subscriber and accept the asymmetry consciously. Documented in
-`docs/crates/rizer-node.md` mailbox pressure section.
+`docs/crates/rizer-node-blocking.md` mailbox pressure section.
 
-## Why is `rizer-node`'s `GlobalStrategy::HonestStub` the default?
+## Why is `rizer-node-blocking`'s `GlobalStrategy::HonestStub` the default?
 
 `global` is OTP's distributed name registry. A Rust-side node
 could plausibly ignore the global protocol entirely. Why does
-`rizer-node` ship a stub that responds to `init_connect` at all?
+`rizer-node-blocking` ship a stub that responds to `init_connect` at all?
 
 **Answer.** Ignoring the global protocol crashes the peer's
 `global_name_server`: the peer waits for our `init_connect`
@@ -880,9 +880,9 @@ not implement it; saying so honestly via the protocol's own
 shape is the cooperative posture. Full global participation
 would require implementing the lock-and-resolve consensus
 protocol, which is out of scope. Documented in
-`docs/crates/rizer-node.md` Notes on design choices.
+`docs/crates/rizer-node-blocking.md` Notes on design choices.
 
-## Why does `rizer-node`'s default `SpawnHandler` refuse with `system_limit`?
+## Why does `rizer-node-blocking`'s default `SpawnHandler` refuse with `system_limit`?
 
 When the default `SpawnHandler` refuses a SPAWN_REQUEST, why
 does it return `system_limit` and not the more familiar
@@ -899,7 +899,7 @@ the closest match for "the receiver hit a self-imposed limit
 and is refusing" -- it is the atom an OTP node uses when its
 process table is full. Defaulting to `system_limit` keeps the
 refuse path on OTP's tested error path. Documented in
-`docs/crates/rizer-node.md` SPAWN_REPLY refuse semantics.
+`docs/crates/rizer-node-blocking.md` SPAWN_REPLY refuse semantics.
 
 ## Why does `rizer-erldist-blocking` ship both `send` and `send_blocking`?
 
@@ -994,7 +994,7 @@ opt in. Documented in `docs/crates/rizer-rpc.md` Scope (under
 `block_call`).
 
 **The Node-bound path resolves the divergence honestly.** Per
-ADR 0022, consumers running a `rizer_node::Node` use the
+ADR 0022, consumers running a `rizer_node_blocking::Node` use the
 `Rpc::with_node` constructor instead of `Rpc::new`; the rpc state
 machine then borrows a real local pid from the Node's
 `ProcessRegistry`, and the consumer gets that pid back as a
@@ -1072,17 +1072,17 @@ plus chain validation, and the inbound path wires its own
 contract) and `~/github/erlang/otp/lib/ssl/src/inet_tls_dist.erl`
 (`accept_one/3`, `do_setup/7`).
 
-## Why does `rizer-node` ship as multiple chunks when the single-commit buildout is the project norm?
+## Why does `rizer-node-blocking` ship as multiple chunks when the single-commit buildout is the project norm?
 
 **Question.** Memory + scope-doc language both say crate buildouts
 ship as single `feat()` commits ("skeleton + parser + tests +
 fixtures + oracle" in one go). Recent wave-3 buildouts
 (`rizer-cluster-fanout`, `rizer-anchor`) each landed as one ~2k
-LoC commit. `rizer-node`'s buildout is split into five chunks
+LoC commit. `rizer-node-blocking`'s buildout is split into five chunks
 (scaffold + lifecycle + mailbox + responders + realotp). What
 broke the norm?
 
-**Answer.** The `rizer-node` DoD is qualitatively larger than the
+**Answer.** The `rizer-node-blocking` DoD is qualitatively larger than the
 wave-3 crates. Seven internal subsystems, a multi-trait handler
 surface, two modes (B + C) with different protocol surfaces, link
 / monitor / exit semantics, both inbound and outbound peer
@@ -1185,7 +1185,7 @@ behavior.
 
 ## Why is `rizer-node-tokio` a rewrite of `rizer-node-blocking` instead of a port?
 
-`rizer-node-blocking` (the renamed `rizer-node`) holds its
+`rizer-node-blocking` (the renamed `rizer-node-blocking`) holds its
 core state in `Rc<RefCell<NodeCore>>` (see
 `crates/rizer-node-blocking/src/node.rs`). This makes `Node`
 `!Send` by design -- the scope doc explicitly notes

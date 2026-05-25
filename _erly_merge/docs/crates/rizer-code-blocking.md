@@ -58,17 +58,17 @@ the codec's public surface.
 
 - **`CodeClient::connect(local, peer, cookie, options)`** -- standalone
   Mode-A consumer per ADR 0022. Fabricates the local caller identity from
-  the `HandshakeIdentity`; no `rizer-node` needed. Returns
+  the `HandshakeIdentity`; no `rizer-node-blocking` needed. Returns
   `CodeClient<DistConnection>`.
 - **`CodeClient::with_adapter(adapter, rpc, peer_info)`** -- generic over
   the adapter; the first-class entry point for TLS, bespoke adapters, and
   tests using `MockAdapter`.
 - **Node-bound construction** lives on the host crate as
-  [`Node::start_code_blocking`](rizer-node.md), per ADR 0025. Multiple
+  [`Node::start_code_blocking`](rizer-node-blocking.md), per ADR 0025. Multiple
   `-blocking` clients from different BIF families share one dist connection
   through the Node; identity is real (peer-side `process_info` sees a
   live pid, IO routing is honest). The entry point cannot live on
-  `CodeClient` itself without violating the layer rule (`rizer-node` is
+  `CodeClient` itself without violating the layer rule (`rizer-node-blocking` is
   layer 7, this crate is layer 5). Lands when the first Node-hosted
   consumer materialises.
 

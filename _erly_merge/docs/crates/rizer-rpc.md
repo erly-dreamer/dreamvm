@@ -88,8 +88,8 @@ surfaces matched replies via `poll`; and one lifecycle verb
 
 Per ADR 0022, every client-style crate that synthesises caller
 identity exposes two constructors -- one for the **standalone**
-shape (no `rizer-node` present; identity is fabricated) and one
-for the **Node-bound** shape (a hosting `rizer-node`'s
+shape (no `rizer-node-blocking` present; identity is fabricated) and one
+for the **Node-bound** shape (a hosting `rizer-node-blocking`'s
 `ProcessRegistry` is the source of truth for the local pid).
 
 - **Standalone.** [`Rpc::new`] is the only constructor today;
@@ -102,8 +102,8 @@ for the **Node-bound** shape (a hosting `rizer-node`'s
   fabricated pid is silently discarded.
 
 - **Node-bound** (`Node::start_rpc`, **shipped**; hosted on
-  `rizer-node` per ADR 0025). When a consumer is running a
-  `rizer_node::Node`, the Node-bound constructor allocates a real
+  `rizer-node-blocking` per ADR 0025). When a consumer is running a
+  `rizer_node_blocking::Node`, the Node-bound constructor allocates a real
   local pid from the Node's `ProcessRegistry`, binds rizer-rpc to
   it via [`Rpc::with_self_pid`], and returns the pid + mailbox to
   the consumer so they can `recv`. Reply routing lands in a real mailbox;
@@ -111,9 +111,9 @@ for the **Node-bound** shape (a hosting `rizer-node`'s
   messages the consumer can process); peer-side
   `process_info(Pid, ...)` sees a real live pid. The constructor
   cannot live on `Rpc` itself without violating the layer rule
-  (`rizer-node` is layer 7, `rizer-rpc` is layer 4); see ADR 0025.
+  (`rizer-node-blocking` is layer 7, `rizer-rpc` is layer 4); see ADR 0025.
   Lands when the first Node-hosted consumer materialises
-  (probably during Wave-4's `rizer-node` buildout).
+  (probably during Wave-4's `rizer-node-blocking` buildout).
 
 The two constructors share the rest of the public surface
 (verbs, `poll`, `cancel`, `on_event`, `on_disconnect`). The
@@ -160,7 +160,7 @@ on which constructor was used.
   verify which pid will appear in outbound envelopes; not
   required for normal call/cast/poll flow.
 - **Node-bound construction** lives on the host crate as
-  [`Node::start_rpc`](rizer-node.md), per ADR 0025 (shipped). The
+  [`Node::start_rpc`](rizer-node-blocking.md), per ADR 0025 (shipped). The
   signature is
   `pub fn Node::start_rpc(&mut self, peer: &NodeName, spawn_negotiated: bool) -> Result<(Rpc, NodePeerHandle, Pid, Mailbox), NodeError>`.
   It allocates a real local pid + mailbox from the Node's
@@ -170,14 +170,14 @@ on which constructor was used.
   `Pid`, and the `Mailbox` the consumer `recv`s on for reply
   traffic and IO arriving via the Gleader slot. The pid is
   unregistered when the `NodePeerHandle` is dropped. The entry point cannot live on
-  `Rpc` itself without violating the layer rule (`rizer-node`
+  `Rpc` itself without violating the layer rule (`rizer-node-blocking`
   is layer 7, this crate is layer 4); consumers that do not own
   a Node use [`Rpc::new`] instead. The returned `Pid` has a
   real `Mailbox`, so replies land in addressable storage and
   `group_leader: self_pid` becomes meaningful (IO arrives as
   messages, not silent drops). Anticipated; lands when the
   first Node-hosted consumer materialises (likely Wave-4
-  alongside `rizer-node`'s buildout).
+  alongside `rizer-node-blocking`'s buildout).
 - `pub fn Rpc::call(&mut self, module: Atom, function: Atom, args: Term) -> (PendingId, DistMessage)`
   -- synthesises a fresh alias-reference, records pending state
   under it, and returns the `DistMessage::RegSend` ready to feed
@@ -1131,7 +1131,7 @@ and the connection's lifecycle.
    *caller*, so the alias is `rizer`'s; OTP routes the remote alias
    reply back to `rizer`'s node without classifying the ref locally
    (`erts_pid_ref_lookup` only runs for *local* aliases -- the
-   footgun's timeout was the opposite direction, `rizer-node` as
+   footgun's timeout was the opposite direction, `rizer-node-blocking` as
    server having to *preserve* OTP's 5-word ref). The realotp rpc
    suite passing confirms the 3-word caller alias round-trips.
    **Researched: a byte-faithful 5-word pid-ref is unachievable for

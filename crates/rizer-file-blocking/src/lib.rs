@@ -8,7 +8,7 @@
 //! ## Entry points
 //!
 //! - [`FileClient::connect`] -- standalone Mode-A consumer (fabricated identity,
-//!   no `rizer-node` needed). Uses [`rizer_erldist_blocking::DistConnection`].
+//!   no `rizer-node-blocking` needed). Uses [`rizer_erldist_blocking::DistConnection`].
 //! - [`FileClient::with_adapter`] -- non-default transports (TLS, bespoke
 //!   adapters) and test injection via `MockAdapter`. Per ADR 0024, a future
 //!   `with_node(&Node)` entry point will cover multi-family adapter sharing.

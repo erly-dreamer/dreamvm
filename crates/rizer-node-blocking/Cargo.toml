@@ -1,5 +1,5 @@
 [package]
-name = "rizer-node"
+name = "rizer-node-blocking"
 version = "0.0.0"
 edition.workspace = true
 license.workspace = true
@@ -9,7 +9,7 @@ description = "Mode-B / Mode-C Rust-side BEAM node: identity allocation, named-p
 # Layer 7: composes rizer-symbols (layer 1) identity types for local pid + ref
 # allocation and the named-process registry. TCP listener, EPMD registration,
 # peer pool, and mailbox machinery land in chunks 2-4.
-# Surface declared in `docs/crates/rizer-node.md`. Blocking, sans-io,
+# Surface declared in `docs/crates/rizer-node-blocking.md`. Blocking, sans-io,
 # sequential drive loop at v0.1.
 
 [dependencies]

@@ -1981,7 +1981,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-cover-blocking", 7),
         ("rizer-cover-report", 5),
         ("rizer-hcr-safety", 7),
-        ("rizer-node", 7),
+        ("rizer-node-blocking", 7),
         // Layer 9: applications (HCR safety, observer, ...).
         ("rizer-explorer", 9),
     ];

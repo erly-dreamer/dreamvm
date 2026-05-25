@@ -878,7 +878,7 @@ lives in our code (or "N/A: documented only").
   - **4 words on 32-bit** (same encoding, single-word pid).
   - Magic refs follow a similar pattern with a different marker bit in
     `refn[1]`.
-  When `rizer-node`'s `reply_gen_call` round-tripped an OTP-allocated
+  When `rizer-node-blocking`'s `reply_gen_call` round-tripped an OTP-allocated
   alias-pid-ref with `refn[4] = 0`, the strip produced a 4-word ref on the
   outbound wire. OTP's `erts_pid_ref_lookup` (per
   `erts/emulator/beam/erl_bif_unique.h:259-277`) rejects refs whose `len !=
@@ -1013,7 +1013,7 @@ lives in our code (or "N/A: documented only").
   `InstrumentationFailed` variant during the post-Wave-4 sweep.
 - **Mitigation:** use `reason: String` (or similar) for descriptive-string
   slots; reserve `source` for typed `impl Error` types where the error-chain
-  semantic is what you want. See `crates/rizer-node/src/error.rs` for the
+  semantic is what you want. See `crates/rizer-node-blocking/src/error.rs` for the
   pattern. Scope docs declaring `NodeError`-style variants should mirror
   this naming convention.
 

@@ -50,7 +50,7 @@ predecessor wave is solid.
   ships rustls-backed TLS dist as sibling of the plaintext
   adapter. `rizer-erl-rewrite` lands as the AST-rewriter
   framework (desugar, renumber, instrument, uninstrument).
-- **Wave 4 -- node participation.** `rizer-node` brings Mode B
+- **Wave 4 -- node participation.** `rizer-node-blocking` brings Mode B
   (peer-only) and Mode C (full listener + peer registry +
   mailbox + process registry), built on the pool, strategy,
   fanout, and the widened erldist-blocking acceptor flow. The
@@ -86,7 +86,7 @@ scope doc for the design contract.
 | `rizer-cluster-fanout`         | 7    | 3    | ready (v0.1)                 | `docs/crates/rizer-cluster-fanout.md` |
 | `rizer-erldist-tls-blocking`   | 5    | 3    | ready (v0.1)                 | `docs/crates/rizer-erldist-tls-blocking.md` |
 | `rizer-erl-rewrite`            | 3    | 3    | ready (v0.1)                 | `docs/crates/rizer-erl-rewrite.md` |
-| `rizer-node`                   | 7    | 4    | ready (v0.1)                 | `docs/crates/rizer-node.md` |
+| `rizer-node-blocking`          | 7    | 4    | ready (v0.1)                 | `docs/crates/rizer-node-blocking.md` |
 | `rizer-cover-blocking`             | 7    | 5    | ready (v0.1)                 | `docs/crates/rizer-cover-blocking.md` |
 
 ### First steps
@@ -373,7 +373,7 @@ error. The base hosts a `BlockingClient<A, E>` core generic over a
 typed error while the duplicated plumbing lives once. `rizer-cover-blocking`
 (borrow-based) and the `TraceSession` / `CoverSession` lifecycle
 wrappers stay separate; the connection half is what factors. The base
-drives over both `DistConnection` and `rizer-node`'s `NodePeerHandle`
+drives over both `DistConnection` and `rizer-node-blocking`'s `NodePeerHandle`
 (ADR 0025) uniformly, since both are `Adapter`s. Per-instance
 `rpc_timeout` configurability lives here rather than as 17 blind
 field-adds. The 17 uniform wrappers migrate to the base in waves.
@@ -495,7 +495,7 @@ when the crate actually lands. Scope docs at
 | `rizer_companion` (Erlang lib) | --   | 5     | anticipated |
 | `rizer-cluster-blocking`       | 7    | 5     | ready (v0.1) |
 | `rizer-cluster-fanout`         | 7    | 5     | ready (v0.1) |
-| `rizer-node`                   | 7    | 5     | ready (v0.1) |
+| `rizer-node-blocking`          | 7    | 5     | ready (v0.1) |
 | `rizer-cover-blocking`             | 7    | 5     | ready (v0.1) |
 | `rizer-cover-types`            | 4    | 9     | ready (v0.1) |
 | `rizer-cover-report`           | 5    | 9     | ready (v0.1) |

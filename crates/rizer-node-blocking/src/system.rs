@@ -43,7 +43,7 @@ pub enum SystemMessage {
         /// Extra argument.
         extra: Term,
     },
-    /// Any `Request` shape that rizer-node did not recognise.
+    /// Any `Request` shape that rizer-node-blocking did not recognise.
     Other(Term),
 }
 

@@ -1,4 +1,4 @@
-# rizer-node
+# rizer-node-blocking
 
 Status: ready (v0.1)
 Release: v0.1
@@ -84,7 +84,7 @@ ecosystem follows their lead):
   `net_kernel:publish_on_node/1`. The `DFLAG_NAME_ME` clause
   at line 148 is responder-side (caller substitutes the
   *peer's* `PreOtherFlags` here on inbound at `:212`);
-  rizer-node neither requests nor honours dynamic names (see
+  rizer-node-blocking neither requests nor honours dynamic names (see
   Open question 10).
 - Inbound handshake flow:
   `dist_util.erl:202` (`handshake_other_started`) calling
@@ -99,7 +99,7 @@ ecosystem follows their lead):
   `~/github/erlang/otp/lib/kernel/src/net_kernel.erl` -- the
   `handle_info({dist_ctrlr, ...}, ...)` clause. This is an
   **intra-node** message inside the peer's own VM (peer-side
-  setup-process notifies peer-side net_kernel); rizer-node
+  setup-process notifies peer-side net_kernel); rizer-node-blocking
   does not send or receive a `dist_ctrlr` envelope over the
   wire. The peer's `dist_ctrlr` registration happens entirely
   on the peer side once our handshake completes.
@@ -107,14 +107,14 @@ ecosystem follows their lead):
   (`net_kernel.erl` `handle_info` clause): wire-level
   `REG_SEND` envelopes addressed to any registered atom on
   the peer flow through this clause when the receiver is
-  net_kernel itself. The rizer-node net_kernel responder
+  net_kernel itself. The rizer-node-blocking net_kernel responder
   participates by **answering REG_SEND envelopes addressed
   to the atom `net_kernel`** from peers (our local responder).
 - `net_kernel` `{From, badcookie, To, Mess}` disconnection:
   `net_kernel.erl` `handle_info({_, badcookie, _, _}, ...)`
   clause near the registered_send handler. Sent inside the
   peer when its dist receives bad-cookie traffic from us; not
-  a wire message rizer-node emits.
+  a wire message rizer-node-blocking emits.
 - **`monitor_nodes` is emulator-side, not net_kernel-side.**
   `net_kernel.erl:468-481` documents that the feature moved
   into the emulator and is reached via the
@@ -122,7 +122,7 @@ ecosystem follows their lead):
   BIF. Subscriber state lives in the VM, not in
   `net_kernel`'s gen_server state. Net_kernel only emits the
   `nodeup` / `nodedown` notifications; the emulator handles
-  subscription bookkeeping. Implication for rizer-node: when
+  subscription bookkeeping. Implication for rizer-node-blocking: when
   *we* are the peer being monitored, no `monitor_nodes` cast
   reaches us over the wire -- the peer's emulator-side
   bookkeeping is private to that peer. The Mode C
@@ -182,7 +182,7 @@ ecosystem follows their lead):
   - `MFA` must be a 3-tuple where M / F are atoms and arity is
     a small int.
   Error atoms emitted on reply (the canonical set OTP itself
-  emits; rizer-node's default + supported refuse atoms are
+  emits; rizer-node-blocking's default + supported refuse atoms are
   chosen from this set, not invented):
   - `badopt` (`dist.c:2935`) when `erts_parse_spawn_opts`
     rejects the opts list.
@@ -190,7 +190,7 @@ ecosystem follows their lead):
     fails with `SYSTEM_LIMIT` (process table full, etc.).
     This is the closest match for a node that *chooses* not
     to spawn -- we are saying "we hit a self-imposed limit."
-    rizer-node's default refuse atom on a `SpawnHandler::Refused`
+    rizer-node-blocking's default refuse atom on a `SpawnHandler::Refused`
     with no explicit `reason` is `system_limit` for this
     alignment.
   - `argument_list_decode_failure` (preloaded
@@ -198,9 +198,9 @@ ecosystem follows their lead):
     argument list ETF decode fails on the spawned process
     side. This is the OTP-side analog of "we decoded the
     envelope but could not decode the embedded args." Not a
-    rizer-node default; surfaced as a typed decode error one
+    rizer-node-blocking default; surfaced as a typed decode error one
     layer down.
-  rizer-node does **not** emit `noproc`; `noproc` is the
+  rizer-node-blocking does **not** emit `noproc`; `noproc` is the
   `gen_server:call`-against-a-dead-pid atom, not a
   SPAWN_REPLY refuse atom. The consumer can override the
   refuse atom via `SpawnHandler::Refused { reason }`; the
@@ -212,7 +212,7 @@ ecosystem follows their lead):
   Validation failures that hit `invalid_message` (lines 2892,
   2913-2928, 3005) **tear down the dist connection** rather
   than reply -- the peer interprets the close as a protocol
-  fault. rizer-node's SPAWN_REQUEST decoder treats wire-shape
+  fault. rizer-node-blocking's SPAWN_REQUEST decoder treats wire-shape
   validation failures the same way: return
   `DecodeError::InvalidSpawnRequest` and surface a
   `PeerDisconnected { reason: Error(_) }` event.
@@ -243,10 +243,10 @@ ecosystem follows their lead):
   use `DOP_UNLINK_ID` / `DOP_UNLINK_ID_ACK`. Legacy
   `DOP_EXIT` / `DOP_EXIT2` (no payload) are deprecated in
   favour of `DOP_PAYLOAD_EXIT` / `DOP_PAYLOAD_EXIT2` when
-  `DFLAG_EXIT_PAYLOAD` is negotiated; rizer-node accepts
+  `DFLAG_EXIT_PAYLOAD` is negotiated; rizer-node-blocking accepts
   both forms inbound and emits the payload variants outbound
   when the negotiation succeeded. `DOP_ALIAS_SEND` is
-  asymmetric: rizer-node *emits* this opcode (to reply to a
+  asymmetric: rizer-node-blocking *emits* this opcode (to reply to a
   remote `'$gen_call'` whose tag is `[alias | Mref]`, via
   `SendTarget::AliasRef`) but does **not** decode it
   inbound (no analogue of `erlang:alias/0,1` exists on the
@@ -265,7 +265,7 @@ ecosystem follows their lead):
   `NEW_PID_EXT = 'X' = 88`, `NEWER_REFERENCE_EXT = 'Z' = 90`,
   `V4_PORT_EXT = 'x' = 120`. The `creation` field is a u32
   on the wire under `DFLAG_V4_NC` (mandatory in OTP 26+).
-  Per ADR 0012, rizer-node accepts `creation = 0` only for
+  Per ADR 0012, rizer-node-blocking accepts `creation = 0` only for
   the initial pre-handshake state; once registered with EPMD,
   `creation >= 1` is required, and `creation >= 4` is the
   norm under `DFLAG_BIG_CREATION` (mandatory at the OTP 25
@@ -278,11 +278,11 @@ ecosystem follows their lead):
     the legacy range is just the bottom three values of the
     new space.
   - `creation >= 4`: typical for OTP 23+ peers and what
-    rizer-node emits; EPMD assigns a fresh creation on each
+    rizer-node-blocking emits; EPMD assigns a fresh creation on each
     `ALIVE2_REQ` registration, rolling through the range and
     wrapping.
-  rizer-node trusts EPMD's assigned creation: the EPMD reply
-  carries the value, and rizer-node uses it verbatim. If the
+  rizer-node-blocking trusts EPMD's assigned creation: the EPMD reply
+  carries the value, and rizer-node-blocking uses it verbatim. If the
   consumer pre-supplies `creation` in `NodeConfig` (e.g.,
   for test fixtures), it overrides EPMD's value.
 - Pid / Reference construction is satisfied by the existing
@@ -297,7 +297,7 @@ ecosystem follows their lead):
   `process_flag(max_heap_size, #{kill => true})` per the
   `kill` clause in `process_flag/2`), linked processes
   observe the EXIT signal with reason `killed`, not `kill`.
-  rizer-node's `KillSubscription` policy targets that
+  rizer-node-blocking's `KillSubscription` policy targets that
   observed reason: the OTP-aligned default for `reason` is
   `atom("killed")`. Consumers can override with a custom
   term; the default exists so the natural mapping is the
@@ -341,7 +341,7 @@ ecosystem follows their lead):
   `Pid ! {Tag, Reply}` -- the cons-cell shape on the wire is
   `[alias | Mref]`, addressed through the alias machinery so
   the reply remains routable even if the monitor has fired.
-  rizer-node's inbound RPC pattern (below) implements the
+  rizer-node-blocking's inbound RPC pattern (below) implements the
   callee side of this contract.
 
 ## Scope
@@ -411,7 +411,7 @@ pub enum MailboxOverflowPolicy {
 
     /// Bounded with TCP-level backpressure. When any mailbox
     /// for the affected peer-connection reaches `high_water`
-    /// messages, rizer-node stops reading from the underlying
+    /// messages, rizer-node-blocking stops reading from the underlying
     /// TCP socket. The TCP receive window fills, the peer's
     /// dist port crosses `erts_dist_buf_busy_limit` and reports
     /// `busy_dist_port` (per `dist.c:3650-3653`), peer-side
@@ -449,7 +449,7 @@ pub enum MailboxOverflowPolicy {
     /// `exit_signal/2` means linked peers observe reason
     /// `killed`). The OTP-aligned default for `reason` is
     /// `atom("killed")`; consumers wanting an unambiguous
-    /// "rizer-node killed this" reason supply a custom term.
+    /// "rizer-node-blocking killed this" reason supply a custom term.
     /// The `Mailbox` handle becomes dead-letter; future
     /// `try_recv` / `recv` calls return
     /// `Err(MailboxError::Killed)`.
@@ -619,7 +619,7 @@ pub enum SendTarget {
     /// `Reference` is the alias produced by the peer's
     /// `erlang:alias/0,1` BIF; the wire envelope uses
     /// `DOP_ALIAS_SEND` (op 33) per `dist.h:140-183`.
-    /// rizer-node uses this internally to implement
+    /// rizer-node-blocking uses this internally to implement
     /// `reply_gen_call` for `[alias | Mref]`-tagged remote
     /// calls; consumers may also use it directly when they
     /// hold an alias handed to them by a peer.
@@ -701,7 +701,7 @@ pub enum NodeEvent {
     InboundHandshakeFailed { peer: Option<NodeName>, error: String },
     SpawnRequest { from: Pid, ref_: Reference, mfa: SpawnMfa, opts: SpawnOpts },
     /// `SpawnHandler::handle` returned `SpawnDecision::Defer(_)`;
-    /// the consumer has taken reply ownership and rizer-node is
+    /// the consumer has taken reply ownership and rizer-node-blocking is
     /// holding the SPAWN_REQUEST slot open until
     /// `NodeReplyHandle::reply_spawn_request` arrives. The
     /// `fingerprint` is the handle's debug-string identity (peer
@@ -711,7 +711,7 @@ pub enum NodeEvent {
     NetKernelQuery { from: NodeName, query: NetKernelQueryKind },
     GlobalProtocol { phase: GlobalPhase, from: NodeName },
     /// A `Backpressure` policy crossed its `high_water` and
-    /// rizer-node stopped reading from the named peer's
+    /// rizer-node-blocking stopped reading from the named peer's
     /// connection. The peer-side dist port will fill and
     /// report `busy_dist_port`.
     MailboxBackpressureEngaged { peer: NodeName, high_water_mailbox: Pid },
@@ -812,7 +812,7 @@ pub trait SpawnHandler: Send + Sync {
     /// take ownership of the reply and dispatch it later via
     /// `NodeReplyHandle::reply_spawn_request` from any thread.
     /// See ADR 0023 for the rationale (consumer-controlled
-    /// concurrency; rizer-node owns no executor).
+    /// concurrency; rizer-node-blocking owns no executor).
     fn handle(&self, request: SpawnRequest) -> SpawnDecision;
 }
 
@@ -830,7 +830,7 @@ pub enum SpawnDecision {
     /// handlers that complete quickly (the typical case: look up
     /// a registered factory, allocate a local pid, return).
     Reply(SpawnResponse),
-    /// Take ownership of the reply. rizer-node holds the
+    /// Take ownership of the reply. rizer-node-blocking holds the
     /// SPAWN_REQUEST slot open and emits
     /// `NodeEvent::SpawnRequestDeferred { fingerprint }` so the
     /// consumer can observe the slot is held. The consumer
@@ -858,7 +858,7 @@ pub enum SpawnResponse {
     /// `badopt` and `argument_list_decode_failure`; consumers
     /// may also supply a custom atom such as `unsupported`.
     /// `noproc` is **not** an OTP SPAWN_REPLY refuse atom
-    /// and rizer-node never emits it on this path.
+    /// and rizer-node-blocking never emits it on this path.
     Refused { reason: Atom },
 }
 
@@ -938,7 +938,7 @@ pub enum SystemMessage {
     Terminate { reason: Term },
     ReplaceState(Term),
     ChangeCode { module: Atom, vsn: Term, extra: Term },
-    /// Pass-through for any shape rizer-node does not match
+    /// Pass-through for any shape rizer-node-blocking does not match
     /// (debug variants, third-party extensions, etc.). The
     /// raw `Request` term is provided verbatim.
     Other(Term),
@@ -1012,9 +1012,9 @@ constructors:
   crate as `Rpc::new` / `XLive::connect`.
 - A **Node-bound** constructor that borrows a real local pid
   from a hosting Node and binds the client state machine to it.
-  Per ADR 0025, this entry point lives on `rizer-node` (not on
+  Per ADR 0025, this entry point lives on `rizer-node-blocking` (not on
   the client crate), since the client crates sit at layer 4 / 5
-  and `rizer-node` at layer 7 -- the dep can only run downward.
+  and `rizer-node-blocking` at layer 7 -- the dep can only run downward.
   Each family gets a `Node::start_X` method that allocates a
   fresh local pid via the process registry, wires the client
   state machine to the Node-owned adapter, and returns
@@ -1053,13 +1053,13 @@ one at a time when the first Node-hosted consumer asks for a given
 family -- each is a thin shim over the shared `start_client_parts`
 helper plus a downward dep on that family's crate. They are not
 built up front (no consumer hosts them yet, and ~17 speculative
-deps on `rizer-node` would contradict the ADR's own sequencing).
+deps on `rizer-node-blocking` would contradict the ADR's own sequencing).
 The per-family lines below are the forward declaration of the API
 shape, not the current surface.
 
 Per ADR 0025 (and its 2026-05-21 amendment, which grounded the
 design against the code and corrected the original "short shim, no
-prerequisites" framing), `rizer-node` exposes one constructor
+prerequisites" framing), `rizer-node-blocking` exposes one constructor
 method per hostable owned-adapter client family. Each method:
 allocate a client pid + mailbox via `NodeCore::allocate_client_pid`,
 build the family's `Rpc` with that pid via the new
@@ -1107,7 +1107,7 @@ return the allocated `Mailbox` alongside the `Pid`:
 
 The adapter-borrow shape ADR 0025 deferred is resolved (amendment):
 `NodePeerHandle`, an `Adapter` impl over `Rc<RefCell<NodeCore>>`,
-internal to `rizer-node`. Node-hosted clients are `!Send`
+internal to `rizer-node-blocking`. Node-hosted clients are `!Send`
 (single-threaded by design; cross-thread use is the actor pattern,
 not shared locking). New owned-adapter client families adopt the
 same `Node::start_X[_live]` pattern from day one.
@@ -1140,7 +1140,7 @@ single-commit buildout. The seven subsystems are:
    see *Canonical Node-bound construction surface* above) can
    borrow a real local pid with a fresh `Mailbox` -- the
    Node-bound half of the ADR 0022 two-constructor pattern,
-   hosted on `rizer-node` per ADR 0025.
+   hosted on `rizer-node-blocking` per ADR 0025.
 
 2. **Mailbox manager.** Per-pid `VecDeque<MailboxEvent>` plus a
    wakeup signal. `Node::subscribe(pid)` hands the consumer a
@@ -1175,11 +1175,11 @@ single-commit buildout. The seven subsystems are:
    understood shape, emits a `NodeEvent::NetKernelQuery` and
    either responds (Participate) or no-ops (Minimal). The peer
    side's `dist_ctrlr` registration is **intra-node on the
-   peer** -- the rizer-node never sees that envelope on the
+   peer** -- the rizer-node-blocking never sees that envelope on the
    wire (verified against `net_kernel.erl`'s
    `handle_info({dist_ctrlr, ...}, ...)` clause). Likewise the
    peer's `monitor_nodes` bookkeeping moved into the emulator
-   (`net_kernel.erl:468-481`); rizer-node does not implement
+   (`net_kernel.erl:468-481`); rizer-node-blocking does not implement
    the inbound `monitor_nodes` handler because peers do not
    send those messages to remote nodes. What the responder
    **does** answer:
@@ -1276,7 +1276,7 @@ The three consumer-supplied handler traits -- `SpawnHandler`,
 at the framework boundary, the same posture that
 `stewardship/resilience.md` describes for parser input: degrade
 gracefully, do not bring the framework down. Real services will
-eventually have a handler bug; rizer-node's job is to keep the
+eventually have a handler bug; rizer-node-blocking's job is to keep the
 node serving the rest of its subscriptions and peers while
 surfacing the panic so the operator can fix it.
 
@@ -1326,7 +1326,7 @@ and other `poll`-driven work are unaffected. A handler that
 panics on *every* invocation will produce a steady stream of
 `HandlerPanicked` events plus default-refuse replies; the
 operator's job is to read the events, find the bug, and ship a
-fix. rizer-node does not rate-limit or suppress repeated
+fix. rizer-node-blocking does not rate-limit or suppress repeated
 panics; that policy choice belongs to the consumer's
 observability surface.
 
@@ -1344,7 +1344,7 @@ whose node has disconnected silently drops; a send to a dead
 local pid silently drops; the sender receives no notification
 in either case unless they explicitly monitor the target.
 This matches OTP's `!` semantics: a send to a dead or unknown
-process is a no-op the sender cannot observe locally. rizer-node
+process is a no-op the sender cannot observe locally. rizer-node-blocking
 mirrors this end-to-end.
 
 Per-target disconnected / dead behaviour:
@@ -1354,7 +1354,7 @@ Per-target disconnected / dead behaviour:
   dropped. Matches OTP's local `!` to a dead pid.
 - **`SendTarget::RemotePid(pid)` to a disconnected peer.**
   Returns `Ok(())`; the message is silently dropped. The peer
-  registry has no entry for the pid's node; rizer-node does
+  registry has no entry for the pid's node; rizer-node-blocking does
   not attempt to re-dial. Matches OTP's remote `!` after the
   peer's node has disconnected.
 - **`SendTarget::RemoteName { node, name }` to a disconnected
@@ -1362,7 +1362,7 @@ Per-target disconnected / dead behaviour:
   Same as `RemotePid`.
 - **`SendTarget::AliasRef { peer_node, alias_ref }` to a
   disconnected peer.** Returns `Ok(())`; the message is
-  silently dropped. The alias is opaque to rizer-node beyond
+  silently dropped. The alias is opaque to rizer-node-blocking beyond
   routing; the peer's `erlang:unalias/1` or peer disconnection
   invalidates it.
 - **`SendTarget::LocalName(atom)` resolving to an
@@ -1431,7 +1431,7 @@ triggers a reconnect attempt.
 
 ### Dist opcode coverage
 
-The wire opcodes rizer-node decodes and emits as a real cluster
+The wire opcodes rizer-node-blocking decodes and emits as a real cluster
 peer. The list comes verbatim from `dist.h:140-183`; "handled"
 means the opcode flows through the dispatch loop with the
 documented mailbox / responder / handler behaviour at v0.1.
@@ -1463,7 +1463,7 @@ Handled inbound + outbound:
 - `DOP_GROUP_LEADER` (7) -- peer asks us to set group
   leader for one of our pids. Surfaced as
   `NodeEvent::IncomingGroupLeader { from, to }` so the
-  consumer can update its own per-process state; rizer-node
+  consumer can update its own per-process state; rizer-node-blocking
   does not maintain a group-leader slot internally.
 - `DOP_EXIT2` (8), `DOP_EXIT2_TT` (18), `DOP_PAYLOAD_EXIT2` (26),
   `DOP_PAYLOAD_EXIT2_TT` (27) -- `exit/2` BIF analogue
@@ -1489,7 +1489,7 @@ Handled inbound + outbound:
   outbound side is deferred (see Deferred section).
 - `DOP_UNLINK_ID` (35), `DOP_UNLINK_ID_ACK` (36) -- the
   OTP 26+ monotonic-unlink protocol. Mandatory under
-  `DFLAG_UNLINK_ID`; rizer-node implements the full
+  `DFLAG_UNLINK_ID`; rizer-node-blocking implements the full
   request/ack roundtrip.
 
 Deferred inbound (typed `DecodeError::UnsupportedOpcode`
@@ -1515,7 +1515,7 @@ surfaces as `PeerDisconnected { reason: Error(_) }`):
   bits defined in `dist.h:188-192`.
 
 For the outbound side, the `SendTarget::AliasRef` variant is
-the consumer-facing entry point: when rizer-node holds an
+the consumer-facing entry point: when rizer-node-blocking holds an
 alias `Reference` handed to it by a peer (typically the
 `[alias | Mref]` tag inside a `'$gen_call'` envelope), it
 encodes the outbound message as `DOP_ALIAS_SEND` (op 33).
@@ -1526,7 +1526,7 @@ Inbound `DOP_ALIAS_SEND` is handled for the RPC-reply path:
 outstanding request reference). This covers the OTP 24-27
 gen_server/rpc reply carrier. General-purpose inbound alias
 delivery (a peer sending to an alias this node minted via
-`erlang:alias/0,1`) is deferred: rizer-node's process model
+`erlang:alias/0,1`) is deferred: rizer-node-blocking's process model
 does not yet mint outbound aliases, so no such inbound
 carrier arises in the exercised shape.
 
@@ -1536,11 +1536,11 @@ rizer-erldist surfaces every `_TT` opcode by collapsing it
 onto the non-TT `DistMessage::*` variant with a
 `trace_token: Option<Term>` field carrying the decoded
 sequential-trace token (see the trace-token enumeration in
-rizer-erldist's scope doc). rizer-node accepts every `_TT`
+rizer-erldist's scope doc). rizer-node-blocking accepts every `_TT`
 opcode the codec accepts -- decoding does not fault on the
 trace-token form -- and routes the message through the
 same dispatch path as its non-TT sibling. The token itself
-is **not interpreted** by rizer-node; the dist layer is
+is **not interpreted** by rizer-node-blocking; the dist layer is
 the canonical source of the typed shape and v0.1 carries
 the term opaquely.
 
@@ -1563,13 +1563,13 @@ do carry the token because the handler is already taking a
 structured request value where adding an `Option<Term>`
 field is free.
 
-For outbound messages, when rizer-node synthesises a
+For outbound messages, when rizer-node-blocking synthesises a
 message on its own (e.g., a `SystemMessage` responder
 reply, a `SpawnReply` from the `SpawnHandler` callback),
 the trace-token field on the outgoing `DistMessage`
 defaults to `None` and the non-TT opcode is emitted. v0.1
 does not auto-propagate inbound tokens through synthesised
-replies; doing so would couple rizer-node to a tracing
+replies; doing so would couple rizer-node-blocking to a tracing
 model it does not own. A consumer that wants the inbound
 token echoed in a synthesised reply does it explicitly in
 the handler. Future work: a typed `TraceToken`
@@ -1578,7 +1578,7 @@ the `Node::subscribe_trace_events()` shape sketched above.
 
 ### DFLAG advertisement set
 
-rizer-node advertises a precise dflag set during the inbound
+rizer-node-blocking advertises a precise dflag set during the inbound
 handshake; the set per mode is fixed by `dist.hrl`'s
 mandatory macros plus the modes' visibility decision. The
 verbatim definitions live at
@@ -1608,18 +1608,18 @@ Opportunistic (advertised; the peer chooses to negotiate
 or not):
 
 - `DFLAG_DIST_HDR_ATOM_CACHE` (16#2000) -- atom-cache
-  framing on the wire. Negotiable; rizer-node uses it when
+  framing on the wire. Negotiable; rizer-node-blocking uses it when
   the peer does.
 - `DFLAG_FRAGMENTS` (16#00800000) -- large-message
-  fragmentation. Deferred at v0.1; rizer-node does not
+  fragmentation. Deferred at v0.1; rizer-node-blocking does not
   emit the payload variants for large messages yet, so we
   do not advertise the flag. (Open question follow-on:
   promoting once `rizer-erldist` grows fragment encoders.)
 - `DFLAG_SPAWN` (16#01 bsl 32) -- enables the
-  `DOP_SPAWN_REQUEST` family. rizer-node advertises this
+  `DOP_SPAWN_REQUEST` family. rizer-node-blocking advertises this
   because we handle inbound SPAWN_REQUEST.
 - `DFLAG_EXIT_PAYLOAD` (16#400000) -- payload variants of
-  exit signals. rizer-node advertises and accepts both
+  exit signals. rizer-node-blocking advertises and accepts both
   inbound variants; outbound exit paths always emit the
   legacy (non-payload) DOP_EXIT / DOP_EXIT2 variants
   regardless of negotiated flags. OTP accepts the legacy
@@ -1628,18 +1628,18 @@ or not):
   deferred; no engineering blocker, low impact.
 - `DFLAG_SEND_SENDER` (16#80000) -- `DOP_SEND_SENDER`
   variant for sends that carry an explicit sender pid.
-  rizer-node advertises and accepts both inbound variants;
+  rizer-node-blocking advertises and accepts both inbound variants;
   outbound `Node::send` always emits the legacy DOP_SEND
   variant. Same deferral posture as DFLAG_EXIT_PAYLOAD.
 - `DFLAG_BIG_SEQTRACE_LABELS` (16#100000) -- large
   seq_trace labels. Forwarded verbatim through the
-  decode path; rizer-node does not interpret seq_trace
+  decode path; rizer-node-blocking does not interpret seq_trace
   but does not reject it either.
 - `DFLAG_MANDATORY_25_DIGEST` (16#04000000) -- accepted
   as the shorthand for the OTP-25 mandatory set per
-  `dist.hrl:65-78`. rizer-node advertises.
+  `dist.hrl:65-78`. rizer-node-blocking advertises.
 - `DFLAG_ALIAS` (16#08 bsl 32) -- alias send/receive.
-  rizer-node advertises (it is in `DFlags::default()` as
+  rizer-node-blocking advertises (it is in `DFlags::default()` as
   part of `DFLAG_DIST_HOPEFULLY`). Inbound `DOP_ALIAS_SEND`
   (op 33) is handled for the RPC-reply path: `is_rpc_reply`
   routes it to the hosted client's `Rpc` (the alias Ref
@@ -1675,7 +1675,7 @@ Not advertised:
 
 When a peer issues `gen_server:call({rex, OurNode}, {call,
 erlang, process_info, [OurPid, Item | ItemList], Gleader})`,
-rizer-node's `dispatch_rex` decodes the `'$gen_call'`
+rizer-node-blocking's `dispatch_rex` decodes the `'$gen_call'`
 envelope, recognises the `{call, M, F, A, GL}` request shape,
 and routes to the responder; the responder returns a result
 matching OTP's documented contract in `erlang.erl:8348-8471`,
@@ -1783,10 +1783,14 @@ gracefully tolerates absent keys (the way `observer` and
 Permanent, principled scope cuts. A future release of this
 crate does not pick these up.
 
-- **Async runtimes.** ADR 0002. A `rizer-node-tokio` sibling
-  earns its place if and when a consumer surfaces with a
-  workload that the blocking shape cannot serve. This crate
-  stays std-only.
+- **Async runtimes.** This crate is blocking by design. The
+  tokio sibling `rizer-node-tokio` lands in Wave 6 of the
+  concurrency buildout (per `docs/process/concurrency-
+  buildout-plan.md`) as a rewrite -- the blocking node's
+  `Rc<RefCell<NodeCore>>` ownership model does not translate
+  directly to a `Send`-bounded tokio task. ADR 0028
+  formalises the strategy; ADR 0002 narrowed to permit tokio
+  at the node tier and above.
 - **Salsa.** ADR 0003. The node is operational, not a query
   cache.
 - **Logging.** Foundation rule. The node emits typed
@@ -1819,7 +1823,7 @@ crate does not pick these up.
   dist impersonators.
 - **Process priority semantics.** OTP processes carry a
   `priority` (low / normal / high / max) honoured by the
-  emulator's scheduler. rizer-node's `Mailbox` is a flat
+  emulator's scheduler. rizer-node-blocking's `Mailbox` is a flat
   FIFO with bounded depth; it has no scheduler, no
   priority. A consumer that needs prioritised dispatch
   picks the order in which it drains different mailboxes
@@ -1828,20 +1832,20 @@ crate does not pick these up.
 - **Application controller participation.** OTP's
   `application_controller` handles `application:start/1`,
   config queries, and cluster-wide application lifecycle.
-  A Mode C rizer-node could in principle answer
+  A Mode C rizer-node-blocking could in principle answer
   `application_controller`-flavoured probes; we do not.
-  Out-of-domain because rizer-node is a node substrate, not
+  Out-of-domain because rizer-node-blocking is a node substrate, not
   an application framework -- the consumer wires their own
   surface for these queries if needed.
 - **Code-load instruction handling.** A peer can attempt
-  `code:load_module/1` via RPC against our node. rizer-node
+  `code:load_module/1` via RPC against our node. rizer-node-blocking
   has no code path to load into; the RPC fails naturally
   (no `code` module on our side). Out-of-domain because we
   do not host Erlang bytecode; the companion library
   (`rizer_companion`) is the correct surface for any
   code-load coordination on the peer side.
 - **Tracer destination role.** A peer could call
-  `erlang:trace/3` with a rizer-node-side pid as tracer.
+  `erlang:trace/3` with a rizer-node-blocking-side pid as tracer.
   Trace messages would arrive as ordinary sends to the
   mailbox; we deliver them transparently. Acting as a
   *richer* tracer (with `trace_pattern`, match-spec
@@ -1934,7 +1938,7 @@ deferred for concrete engineering reasons.
   surfaces that needs the cluster-wide view from a peer's
   perspective.
 - **Dynamic node names (`DFLAG_NAME_ME`).** *Tool-builder
-  test:* a short-lived rizer-node that wants the peer to
+  test:* a short-lived rizer-node-blocking that wants the peer to
   assign its name (the way ephemeral observer nodes do).
   *Engineering reason:* dynamic names require an
   `unnamed@host`-style identity until the peer's handshake
@@ -2082,10 +2086,10 @@ deferred for concrete engineering reasons.
   handler registered, the call times out (drop-silent
   semantics, unit-tested).
 - Real-OTP integration tests at
-  `crates/rizer-node/tests/realotp.rs`. Self-skip when
+  `crates/rizer-node-blocking/tests/realotp.rs`. Self-skip when
   `epmd` / `erl` are absent; otherwise run live by default
   (matching the rizer-anchor / rizer-cluster-fanout pattern).
-  Spins up an `OtpFixture` node, starts a `rizer-node` in Mode
+  Spins up an `OtpFixture` node, starts a `rizer-node-blocking` in Mode
   C, connects, verifies `nodes()` on the fixture returns the
   rizer node, registers a name, sends a message back and
   forth, verifies the mailbox receives it, kills the fixture,
@@ -2112,6 +2116,36 @@ deferred for concrete engineering reasons.
   internal-only and not reachable from the public API.
 - Scope-doc Status set to `ready (v0.1)` and the per-crate
   at-a-glance row in `02-roadmap.md` updated accordingly.
+
+## Required API extensions for host crates (Wave 5+)
+
+Per ADR 0031, host crates (`rizer-genserver-blocking`,
+`rizer-supervisor-host-blocking`, etc.) need primitives this
+crate does not fully expose today. They surface during the
+Wave 5 host-tier-1-blocking buildout. Specifically:
+
+- **Pluggable gen_call dispatch.** Today the gen_call routing
+  is hardcoded against a fixed module list in
+  `src/node.rs::dispatch_gen_call` (or equivalent). Host crates
+  registering a local pid that should receive gen_calls need
+  a registration API. The recommended shape is enriching
+  `MailboxEvent` with a `GenCall { envelope, reply_handle }`
+  variant; the host (via `rizer-genserver-blocking`) drives
+  its callback dispatch from the mailbox loop.
+- **System-message handling.** `sys:get_status` / `sys:get_state`
+  / `sys:trace` etc. route via the same mailbox-enriched
+  path.
+- **Atomic spawn-and-register helper.** `rizer-supervisor-
+  host-blocking` requires `Node::spawn_and_register_atomic(
+  pid_allocator, name, ...)` (or similar) so child spawn +
+  name registration happen under a single lock acquisition,
+  preventing peer-call races against the unnamed mailbox.
+  The `rizer-genserver-blocking::spawn_genserver` helper uses
+  this internally.
+
+These extensions land in this crate's source before the host
+crates begin. They are NOT in v0.1 of this crate as renamed;
+they are part of the Wave 5 work.
 
 ## Trust model
 
@@ -2178,8 +2212,12 @@ hands them at `subscribe` time. The `Mailbox` itself is `Send`
 draining side can run on a different thread from the side that
 fills it during `poll`).
 
-The node spawns no threads internally. No async, no `tokio` /
-`async-std` / `mio`. No salsa. No logging.
+The node spawns no threads internally. No async runtime in
+this crate; the tokio sibling `rizer-node-tokio` lives apart.
+No salsa. The node emits `tracing` events at lifecycle
+transitions per ADR 0028 (pool tier and above may log; this
+crate is layer 7 and adopts `tracing` from the start). No
+`mio`.
 
 ## Test strategy
 
@@ -2209,7 +2247,7 @@ The node spawns no threads internally. No async, no `tokio` /
   **Connection-inversion pattern for inbound-from-OTP tests.**
   Existing `OtpFixture` realotp tests use the Rust-side as the
   dialer (Rust opens the dist connection to OTP). For
-  `rizer-node`'s inbound surface the dialer is OTP. The pattern
+  `rizer-node-blocking`'s inbound surface the dialer is OTP. The pattern
   composes existing harness primitives without requiring new
   API:
   1. Start `OtpFixture` with the default benign `-eval`.
@@ -2255,7 +2293,7 @@ trigger for revisiting.
    conflict-resolver dispatch, and outbound connect to
    nodes the consumer never named. The sibling crate
    `rizer-node-global-full` would implement these behind a
-   new `GlobalStrategy::FullParticipant` variant; rizer-node
+   new `GlobalStrategy::FullParticipant` variant; rizer-node-blocking
    core stays unchanged. Trigger: a consumer surfaces who
    needs `global:register_name` resolution across a
    partition that includes our node.
@@ -2278,7 +2316,7 @@ trigger for revisiting.
    apply no host-level uniqueness check. Not in v0.1's
    exercised shape; verify if a consumer surfaces (typical
    candidate: a fan-out forensic tool running one
-   rizer-node per analysed cluster from a single OS
+   rizer-node-blocking per analysed cluster from a single OS
    process).
 
 4. **Exposing the dist controller handle for diagnostics.**
@@ -2332,7 +2370,7 @@ trigger for revisiting.
    hook on a `NodeListener::Tls` variant is a no-op: the TLS
    accept path in `rizer-erldist-tls-blocking` has no
    pre-handshake predicate surface, so the predicate is
-   silently dropped. The only rizer-node consumer of
+   silently dropped. The only rizer-node-blocking consumer of
    `set_accept_predicate` is the simultaneous-connect tiebreak
    above; because that tiebreak fires post-accept in
    `accept_pending`'s "peer already in registry" guard, the
@@ -2362,7 +2400,7 @@ trigger for revisiting.
    same-second registration plus a peer holding a stale
    ref -- pathological without operator intent. Trigger
    for revisiting: a consumer surfaces who restarts a
-   rizer-node frequently enough that the silent-drop shape
+   rizer-node-blocking frequently enough that the silent-drop shape
    becomes a measurable nuisance.
 
 7. **Dynamic node names (`DFLAG_NAME_ME`).** Initiator-only
@@ -2373,10 +2411,10 @@ trigger for revisiting.
    (`net_kernel.erl:1705-1717`) and replies with wire
    status `snamed:` (`dist_util.erl:1041-1050`). The use
    case is ephemeral clients (escript, `erl -name
-   undefined`); rizer-node is the *peer-side* surface
+   undefined`); rizer-node-blocking is the *peer-side* surface
    where stable identity is the point. A NAME_ME variant
    would belong in the client-only path
-   (`rizer-erldist-blocking::connect`), not in rizer-node.
+   (`rizer-erldist-blocking::connect`), not in rizer-node-blocking.
    Trigger: a consumer surfaces who wants client-only
    NAME_ME *and* finds the existing
    `rizer-erldist-blocking` surface insufficient -- in
@@ -2388,12 +2426,12 @@ trigger for revisiting.
    hosted client's `Rpc`). What remains deferred is
    general-purpose alias routing: delivering inbound alias
    messages to arbitrary local pids that minted a ref via
-   `erlang:alias/0,1`. rizer-node's process model does not
+   `erlang:alias/0,1`. rizer-node-blocking's process model does not
    yet mint outbound aliases (`gen.erl:252-265` is the
    canonical caller-side mint), so no such inbound carrier
    arises in the exercised shape. Trigger: a consumer
    surfaces who needs to mint outbound aliases from
-   rizer-node processes for use as reply-to targets.
+   rizer-node-blocking processes for use as reply-to targets.
 
 9. **Companion-mediated outbound monitoring.**
    `net_kernel:monitor_nodes`
@@ -2402,14 +2440,14 @@ trigger for revisiting.
    no primitive that publishes `nodes()` to a remote pid,
    and every in-tree consumer
    (`net_adm:world` at `lib/kernel/src/net_adm.erl:198-224`)
-   composes locally. A Mode-B rizer-node that wants
+   composes locally. A Mode-B rizer-node-blocking that wants
    peer-side nodes-view deploys a ~5-line companion
    process (`spawn` + `monitor_nodes(true)` + forward-to-
    rizer-mailbox loop) via the `rizer_companion` library.
    v0.1 leaves this as a consumer composition; trigger to
-   absorb into rizer-node is a consumer who would build
+   absorb into rizer-node-blocking is a consumer who would build
    the same shape more than once or wants the companion
-   lifecycle managed atomically with the rizer-node
+   lifecycle managed atomically with the rizer-node-blocking
    lifecycle.
 
 10. **`MailboxOverflowPolicy` stress validation.** The
@@ -2427,7 +2465,7 @@ trigger for revisiting.
     production workload that exercises the overflow
     policies and would benefit from the validated
     behaviour against a real BEAM peer. Add a focused
-    realotp test in `rizer-node/tests/realotp.rs` then.
+    realotp test in `rizer-node-blocking/tests/realotp.rs` then.
 
 11. **`process_info` responder reachable via
     `spawn_request`.** Today the responder is wired behind
@@ -2515,7 +2553,7 @@ are tempting:
   wrappers where the codec is the value-add. This crate's
   value-add is the lifecycle contract -- the listener, the
   acceptor, the peer registry, the dispatch loop. Splitting
-  into a `rizer-node` codec + `rizer-node-live` adapter would
+  into a `rizer-node-blocking` codec + `rizer-node-blocking-live` adapter would
   be ceremony: the codec would have nothing meaningful to do
   (the wire shapes are owned by `rizer-erldist` two layers
   down). Matches the `rizer-anchor`, `rizer-trace-live`,
@@ -2659,13 +2697,13 @@ crate consumes it. The companion-library scope doc
 (`docs/companion/rizer_companion.md`) is the sibling artifact
 that some consumers will deploy onto the peers this node talks
 to (for `rizer-anchor`-style cleanup-on-disconnect work);
-`rizer-node` itself does not require it. Consumers wanting
+`rizer-node-blocking` itself does not require it. Consumers wanting
 peer-side coordination beyond what dist signals can express
 (ETS introspection, peer-side `monitor_nodes` forwarding, the
 broader hook surface listed in the companion's *Future
 expansion* notes) can deploy the companion alongside the
-rizer-node deployment; the integration is loose -- the
-companion exposes a typed RPC surface and rizer-node makes
+rizer-node-blocking deployment; the integration is loose -- the
+companion exposes a typed RPC surface and rizer-node-blocking makes
 ordinary RPC calls through its outbound peer connections.
 
 ## Hosting a service: handling inbound RPC
@@ -2673,7 +2711,7 @@ ordinary RPC calls through its outbound peer connections.
 The canonical pattern for a long-running Rust-side service
 that wants to *be reachable as a BEAM-cluster peer*. A peer
 calls `gen_server:call({my_service, OurNode}, Request)` (or
-`erpc:call(OurNode, my_module, my_func, Args)`); rizer-node's
+`erpc:call(OurNode, my_module, my_func, Args)`); rizer-node-blocking's
 job is to make the call observe the same wire contract any
 other BEAM node provides, so peer code does not have to
 special-case us. The end-to-end flow:
@@ -2694,7 +2732,7 @@ special-case us. The end-to-end flow:
    my_service` (atom), `Msg = {'$gen_call', {FromPid, Tag},
    Request}`. The `Tag` shape is `[alias | Mref]` (remote
    path) per `gen.erl:231-281`.
-5. rizer-node routes the message to `pid`'s mailbox; the
+5. rizer-node-blocking routes the message to `pid`'s mailbox; the
    consumer's `mailbox.recv()` returns
    `MailboxEvent::Message(term)` where `term` is the
    `'$gen_call'` envelope.
@@ -2704,7 +2742,7 @@ special-case us. The end-to-end flow:
 7. Consumer dispatches the request, produces a reply term,
    and replies:
    `node.reply_gen_call(&envelope, reply_term)?;`
-   For the remote path (`GenCallTag::Alias`), rizer-node
+   For the remote path (`GenCallTag::Alias`), rizer-node-blocking
    encodes the reply as `DOP_ALIAS_SEND` (op 33) addressed
    to the alias reference -- the same shape OTP itself uses
    for the OTP-24+ alias-tagged remote reply path.
@@ -2725,10 +2763,10 @@ For `sys`-protocol participation (a peer calls
 `sys:get_state({my_service, OurNode})` or
 `sys:get_status(...)`), register a `SystemMessageHandler` in
 `NodeConfig`. The wire shape is `{system, From, Request}`
-delivered to whichever pid is registered; rizer-node
+delivered to whichever pid is registered; rizer-node-blocking
 recognises the system-message envelope and dispatches to the
 handler rather than enqueuing the raw message. The handler
-returns `Some(reply)` to reply (rizer-node handles the
+returns `Some(reply)` to reply (rizer-node-blocking handles the
 `gen:call` reply mechanics) or `None` to drop (peer's `sys:`
 call times out).
 
@@ -2740,7 +2778,7 @@ call times out).
 local-to-peer and external pids); the value identifies "the
 process that should receive IO from this spawn target."
 
-rizer-node itself emits no IO from Rust code, so the
+rizer-node-blocking itself emits no IO from Rust code, so the
 group-leader pid is *advisory* by default -- we store it
 against the spawned pid's metadata and surface it through
 the `process_info(_, group_leader)` responder, but we do not
@@ -2763,12 +2801,12 @@ Consumer patterns that benefit from the value:
 For locally-allocated pids (not created by a spawn request),
 the group leader defaults to the node's own self-pid. This
 mirrors `erlang:spawn/1`'s default of inheriting the caller's
-group leader; rizer-node has no "caller" so the substitute is
+group leader; rizer-node-blocking has no "caller" so the substitute is
 the node itself.
 
 ## Composing with the rest of the stack
 
-rizer-node is specifically the surface for *being* a BEAM
+rizer-node-blocking is specifically the surface for *being* a BEAM
 cluster peer -- accepting inbound dist connections, hosting
 named processes, responding to peer protocols, and showing
 up (Mode C) or not (Mode B) in the peer's `nodes()`. It is
@@ -2782,20 +2820,20 @@ connections?":
   call BEAM nodes via RPC, send messages to peers, observe
   trace events from a peer-side tracer, or interrogate a
   cluster's state composes the rest of the rizer stack
-  without `rizer-node`. The typical shape:
+  without `rizer-node-blocking`. The typical shape:
   `rizer-erldist-blocking::connect(peer, ...)` for one-shot
   client work, `rizer-dist-pool` for managed outbound peer
   pools, `rizer-anchor` for cleanup-on-disconnect coordination,
   `rizer-rpc` for typed RPC envelopes, `rizer-cluster` and
   the phase-9.5 BIF wrappers (`rizer-process-info-blocking`,
   `rizer-supervisor-blocking`, etc.) for blocking queries against the
-  cluster. None of these reach for `rizer-node`.
+  cluster. None of these reach for `rizer-node-blocking`.
 - **Mode B / Mode C.** A Rust service that needs to *receive*
   unsolicited messages from peers (because a peer-side
   process holds a pid we gave them and sends to it), host
   named processes peers can address by atom, expose a
   gen-server-shaped surface, or participate in `nodes()`
-  visibility uses `rizer-node`. The crate composes with the
+  visibility uses `rizer-node-blocking`. The crate composes with the
   rest of the stack: `connect` returns a
   `DistConnection` that the consumer can drive through
   `rizer-rpc` exactly as if it had come from the Mode A
@@ -2804,14 +2842,14 @@ connections?":
 The choice is not exclusive: a Mode B node holding a single
 inbound listener can still use `rizer-rpc` for outbound RPC
 through its own peer connections. The point of the
-distinction is to make clear that `rizer-node` is the right
+distinction is to make clear that `rizer-node-blocking` is the right
 reach when *being* a peer matters, not when *talking to* a
 peer is enough.
 
 ## Cross-doc reference: rizer_companion
 
 The peer-side library at `docs/companion/rizer_companion.md`
-is intentionally not a dependency: a rizer-node operating
+is intentionally not a dependency: a rizer-node-blocking operating
 without the companion is a complete, supported deployment
 shape. The companion earns its place when the consumer wants
 something the dist wire cannot express -- chiefly
@@ -2820,3 +2858,17 @@ helpers (ETS iteration, future code-load coordination). Both
 docs evolve independently within their own scope; the
 boundary between them is the wire (dist messages,
 cookie-authenticated, defined by the protocol crates).
+
+## Cross-references
+
+- ADR 0028 -- async runtime strategy. The tokio sibling
+  `rizer-node-tokio` lands in Wave 6.
+- ADR 0031 -- host crates. Cluster-member orchestration
+  controllers compose this crate with `rizer-genserver-
+  blocking`, `rizer-supervisor-host-blocking`, etc.
+- ADR 0032 -- naming convention. This crate is the renamed
+  `rizer-node`; the tokio sibling carries the `-tokio`
+  suffix.
+- `docs/design/06-concurrency-direction.md` -- master strategy.
+- `docs/design/08-cluster-member-walkthrough.md` -- worked
+  example using this crate's host-side composition.

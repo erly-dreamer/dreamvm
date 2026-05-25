@@ -80,7 +80,7 @@ patterns doc.
 A capability client can be constructed two ways. Per ADR 0024
 and 0025: **standalone** means the client opens its own dist
 connection (`XClient::connect(...)`); **Node-bound** means the
-client uses a `NodePeerHandle` from a running `rizer-node`
+client uses a `NodePeerHandle` from a running `rizer-node-blocking`
 instance (`Node::start_X(...)`). Same client crate, two
 constructors, different identity / lifecycle.
 
@@ -139,7 +139,7 @@ Implemented via self-pipe (`socketpair(2)` POSIX) or
 trait (futures are interruptible by drop / abort / select).
 
 **Rewrite vs port (for `rizer-node-tokio`)**
-The blocking `rizer-node` holds state in
+The blocking `rizer-node-blocking` holds state in
 `Rc<RefCell<NodeCore>>` which makes it `!Send`. The tokio
 sibling cannot be a mechanical translation; the ownership
 model has to change to either `Arc<Mutex<NodeCore>>` or the

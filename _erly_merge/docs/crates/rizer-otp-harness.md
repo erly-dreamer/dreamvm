@@ -421,7 +421,7 @@ for what the harness owes those consumers.
 
 1. **trap_exit scenarios.** A mode that emits a `DOP_EXIT`
    `DistEvent` (or the post-consolidation equivalent) so
-   `rizer-node` / `rizer-rpc` subscription tests can verify
+   `rizer-node-blocking` / `rizer-rpc` subscription tests can verify
    the `trap_exit = true` vs `trap_exit = false` branch in
    their consumer logic. Mode shape: `MockAdapter::with_exit
    (peer_pid, reason)` emits one exit event on next `poll`.
@@ -434,7 +434,7 @@ for what the harness owes those consumers.
    outbound reply and the test asserts against it.
 3. **Multi-pid mailbox dispatch.** A mode that delivers
    messages addressed to N distinct local pids in one
-   `poll`, so `rizer-node` mailbox-routing tests can verify
+   `poll`, so `rizer-node-blocking` mailbox-routing tests can verify
    each `Mailbox` observes the right subset. Shape:
    `MockAdapter::with_fanout(Vec<(Pid, Term)>)`.
 4. **Slow-peer / `send_blocking`.** A mode that delays
@@ -497,7 +497,7 @@ for what the harness owes those consumers.
    above (`OtpClusterFixture`) is the same axis; the
    foundation buildout makes this load-bearing for
    `rizer-cluster-fanout`, `rizer-dist-pool`, and
-   `rizer-node`'s multi-peer tests rather than waiting on
+   `rizer-node-blocking`'s multi-peer tests rather than waiting on
    `rizer-net-kernel`.
 5. **Coverage mode pre-arming.**
    `OtpFixture::with_coverage_support()` ensuring the
@@ -554,7 +554,7 @@ each, with `cite` pointing at the implementation.
   boots N peers pre-connected; the test exercises
   cluster-wide verbs against the cluster shape. Lands with
   the multi-node fixture in Pending; the trigger is
-  `rizer-cluster-fanout` / `rizer-dist-pool` / `rizer-node`
+  `rizer-cluster-fanout` / `rizer-dist-pool` / `rizer-node-blocking`
   multi-peer tests.
 
 ## Out of scope

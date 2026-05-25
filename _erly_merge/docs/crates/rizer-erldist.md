@@ -87,7 +87,7 @@ today.
   `DFlag::AltactSig` is now in `DFlags::default()` (part of OTP's
   `DFLAG_DIST_HOPEFULLY` / `DFLAG_DIST_DEFAULT`), so an OTP-28+
   peer delivers alias replies (every `rpc:call` reply) as op 37;
-  `rizer-rpc`, `rizer-node`, and `rizer-erldist-blocking` reply
+  `rizer-rpc`, `rizer-node-blocking`, and `rizer-erldist-blocking` reply
   matchers handle it. Op 37 no longer surfaces as `UnsupportedOp`.
 - **Inflight traffic-capture hook.** `TrafficObserver` trait
   (`Send + Sync`): `on_inbound(bytes, &DistEvent)` /
@@ -630,7 +630,7 @@ The trace token is **pass-through only**: the codec
 preserves what arrived (decode) and emits what the caller
 supplied (encode). The dist layer does not interpret the
 token's contents. A consumer wiring distributed tracing on
-top of rizer-erldist (or rizer-node) extracts the token
+top of rizer-erldist (or rizer-node-blocking) extracts the token
 from the `DistMessage` variant and routes it however the
 consumer's tracing model requires; the typed
 `rizer-seqtrace` shape that decodes the canonical token
@@ -1618,9 +1618,9 @@ rather than kept for history.
     in `connection_unit.rs` (every target variant -- Pid, Alias,
     Name, Exit, Prio, plus the both-alias-and-name BadFrame guard)
     *plus* live acceptance (a `rizer`-emitted op-37 reply is
-    accepted by a live OTP peer in `rizer-node`'s realotp suite);
+    accepted by a live OTP peer in `rizer-node-blocking`'s realotp suite);
     decode by the same round-trips *plus* a live differential --
-    `rizer-node`'s `start_rpc_drives_node_hosted_call` drives a real
+    `rizer-node-blocking`'s `start_rpc_drives_node_hosted_call` drives a real
     `erlang:node/0` RPC against an OTP-28 peer whose reply arrives
     as op 37, which `rizer` decodes and split-routes. What is *not*
     present is a committed `erldist_oracle.toml` capture of OTP

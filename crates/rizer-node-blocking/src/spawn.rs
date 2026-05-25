@@ -22,7 +22,7 @@ pub struct SpawnOpts {
     pub monitor: bool,
     /// The group leader pid, if specified.
     pub group_leader: Option<Pid>,
-    /// Any option terms not recognised by rizer-node.
+    /// Any option terms not recognised by rizer-node-blocking.
     pub other: Vec<Term>,
 }
 
@@ -36,7 +36,7 @@ pub struct SpawnRequest {
     pub mfa: SpawnMfa,
     /// The spawn argument list as a single payload term, matching OTP's wire
     /// shape (`dist.c:1842-1876`). The spawned process destructures this term
-    /// itself; rizer-node does not parse individual arguments. Typically a
+    /// itself; rizer-node-blocking does not parse individual arguments. Typically a
     /// `Term::List` or `Term::Nil` for zero-argument calls.
     pub args: Term,
     /// The spawn options.
@@ -60,7 +60,7 @@ pub trait SpawnHandler: Send + Sync {
 pub enum SpawnDecision {
     /// Reply now, from the poll-thread context.
     Reply(SpawnResponse),
-    /// Take ownership of the reply. rizer-node holds the slot open until
+    /// Take ownership of the reply. rizer-node-blocking holds the slot open until
     /// `NodeReplyHandle::reply_spawn_request` is called.
     Defer(SpawnRequestHandle),
 }

@@ -119,7 +119,7 @@ template-propagated classes surface; prune ones that stop recurring.
    `pub use` from `rizer-etf`; per-crate client/driver structs that
    should share a base; same-named twin types across a dependency edge
    (e.g. `rizer_erldist::NodeDownReason` vs
-   `rizer_node::events::NodeDownReason` -- legitimately distinct, but
+   `rizer_node_blocking::events::NodeDownReason` -- legitimately distinct, but
    needing an explicit mapping, not silent coarsening).
 
 6. **ADR-0010 misapplication.** Sweep for source-text scanner crates

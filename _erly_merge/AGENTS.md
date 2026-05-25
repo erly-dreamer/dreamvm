@@ -249,7 +249,7 @@ docs and bumped deliberately with regenerated fixtures. See
   clients are runtime-specific.
 - "Local protocol participation (we host the protocol; peers
   call us)" -> goes in a `-host` crate per ADR 0031, not in
-  `rizer-node`. Host crates are layer 8.
+  `rizer-node-blocking`. Host crates are layer 8.
 - "Naming a new crate" -> `rizer-<capability>` for sans-io,
   `rizer-<capability>-blocking` for sync runtime,
   `rizer-<capability>-tokio` for async runtime,
@@ -332,16 +332,16 @@ For deeper orientation (when designing or evaluating proposals):
    `rizer-dialect` as the consolidated language-dialect
    rendering crate; 0022 splits client-style crate constructors
    into standalone (fabricated identity) vs Node-bound (real pid
-   from `rizer-node`); 0023 establishes the consumer-controlled
-   deferred-reply pattern for `rizer-node`'s `SpawnHandler`
-   (rizer-node owns no executor; consumers compose with whatever
+   from `rizer-node-blocking`); 0023 establishes the consumer-controlled
+   deferred-reply pattern for `rizer-node-blocking`'s `SpawnHandler`
+   (rizer-node-blocking owns no executor; consumers compose with whatever
    runtime / thread pool they already use); 0024 closes
    ADR 0017's deferred multi-family question by establishing
    `with_node(&Node)` as the canonical multi-family adapter-
    sharing entry point on phase-9.5 `-live` wrappers, with
    `connect` for standalone and `with_adapter` for non-default
    transports (TLS, bespoke); 0025 amends ADR 0024 by hosting
-   the Node-bound constructor on `rizer-node` as
+   the Node-bound constructor on `rizer-node-blocking` as
    `Node::start_X` (the layer rule blocks client-crate
    ownership of `with_node(&Node, ...)`; sibling adapter
    crates per family fail the shapeless-new-crates non-goal);

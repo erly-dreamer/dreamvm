@@ -270,7 +270,7 @@ to system messages (introspection, terminate); user-facing
 mailbox traffic queues. There is no built-in dead-man's-switch:
 if the caller crashes between `suspend` and `resume`, the peer
 process stays suspended. Composers that want recovery should pair
-this with their own monitoring -- `rizer-node`'s SpawnHandler
+this with their own monitoring -- `rizer-node-blocking`'s SpawnHandler
 death-callback or `rizer-anchor`'s linked-anchor pattern are the
 two precedents.
 

@@ -1,7 +1,7 @@
-//! Real-OTP integration tests for `rizer-node`.
+//! Real-OTP integration tests for `rizer-node-blocking-blocking`.
 //!
 //! Tests self-skip when `epmd`/`erl` are absent:
-//!   cargo test -p rizer-node --test realotp
+//!   cargo test -p rizer-node-blocking --test realotp
 //!
 //! Requires `epmd` and `erl` on PATH (from the `mise.toml`-pinned OTP
 //! toolchain). Every test checks `epmd_available() && erl_available()` at
@@ -16,7 +16,7 @@
 //!
 //! # Connection-inversion pattern
 //!
-//! Some tests need OTP to dial rizer-node (inbound connection). The pattern:
+//! Some tests need OTP to dial rizer-node-blocking (inbound connection). The pattern:
 //! 1. Start `OtpFixture` (owns its own ephemeral EPMD).
 //! 2. Start `Node` configured with `epmd.port = fixture.epmd_port()` and
 //!    `cookie = fixture.cookie()` so both peers share the EPMD instance.
@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 
 use rizer_epmd_blocking::ConnectOptions as EpmdConnectOptions;
 use rizer_etf::Term;
-use rizer_node::{
+use rizer_node_blocking::{
     GenCallEnvelope, GlobalStrategy, MailboxEvent, MailboxOptions, MailboxOverflowPolicy,
     NetKernelStrategy, Node, NodeConfig, NodeEvent, NodeMode, NodePeerHandle, PeerDirection,
     SendTarget, SpawnDecision, SpawnHandler, SpawnRequest, SpawnResponse, SystemMessage,
@@ -175,7 +175,7 @@ fn rpc_call(
     }
 }
 
-/// Trigger OTP's net_kernel to dial rizer-node asynchronously.
+/// Trigger OTP's net_kernel to dial rizer-node-blocking asynchronously.
 ///
 /// Uses `erlang:spawn/3` to start a process on the fixture that calls
 /// `net_kernel:connect_node(NodeAtom)`. Returns immediately without waiting
@@ -374,7 +374,7 @@ fn mode_c_visible_in_nodes() {
     node.shutdown().ok();
 }
 
-/// Inbound REG_SEND: OTP dials rizer-node and sends a message to a
+/// Inbound REG_SEND: OTP dials rizer-node-blocking and sends a message to a
 /// registered name; the local pid's mailbox receives it.
 #[test]
 fn inbound_reg_send_delivers_to_mailbox() {
@@ -399,7 +399,7 @@ fn inbound_reg_send_delivers_to_mailbox() {
         .expect("register_name failed");
     let mut mailbox = node.subscribe(local_pid).expect("subscribe returned None");
 
-    // Trigger OTP to connect to rizer-node (connection-inversion pattern).
+    // Trigger OTP to connect to rizer-node-blocking (connection-inversion pattern).
     let (mut conn, mut rpc) = connect_to_fixture(&fixture, "nodetest_rs_connector");
     trigger_otp_connect_to_node_async(&mut conn, &mut rpc, &our_name)
         .expect("net_kernel:connect_node RPC failed");
@@ -470,7 +470,7 @@ send_it() ->
     node.shutdown().ok();
 }
 
-/// Outbound RegSend: rizer-node sends a message to a registered name on OTP;
+/// Outbound RegSend: rizer-node-blocking sends a message to a registered name on OTP;
 /// the OTP process receives it.
 ///
 /// Wrapped in `try_with_retry` per the fixture-with-observation pattern in
@@ -546,7 +546,7 @@ fn outbound_reg_send_delivers_to_otp() {
 }
 
 /// SPAWN_REQUEST round-trip: fixture issues `erlang:spawn/4` targeting
-/// rizer-node; rizer-node has no handler and refuses with `system_limit`;
+/// rizer-node-blocking; rizer-node-blocking has no handler and refuses with `system_limit`;
 /// the OTP side observes the expected error.
 #[test]
 fn spawn_request_refused_with_system_limit() {
@@ -564,7 +564,7 @@ fn spawn_request_refused_with_system_limit() {
     let config = node_config_for_fixture("rizer_sp", &fixture, NodeMode::Visible);
     let mut node = Node::start(config).expect("Node::start failed");
 
-    // Load a module that calls erlang:spawn/4 targeting rizer-node, captures
+    // Load a module that calls erlang:spawn/4 targeting rizer-node-blocking, captures
     // the exit reason, and registers a sentinel with a known name so the test
     // can verify the outcome via wait_for_registered_name + RPC whereis.
     let sentinel_ok = "rizer_sp_spawn_ok";
@@ -605,7 +605,7 @@ run() ->
 
     let (mut conn, mut rpc) = connect_to_fixture(&fixture, "nodetest_sp_connector");
 
-    // Trigger OTP to connect to rizer-node.
+    // Trigger OTP to connect to rizer-node-blocking.
     trigger_otp_connect_to_node_async(&mut conn, &mut rpc, &our_name)
         .expect("net_kernel:connect_node RPC failed");
 
@@ -650,7 +650,7 @@ run() ->
     node.shutdown().ok();
 }
 
-/// NodeDown: kill the fixture; rizer-node's poll surfaces `PeerDisconnected`.
+/// NodeDown: kill the fixture; rizer-node-blocking's poll surfaces `PeerDisconnected`.
 #[test]
 fn node_down_on_fixture_kill() {
     if !epmd_available() || !erl_available() {
@@ -759,7 +759,7 @@ fn mailbox_exit_noconnection_on_fixture_kill() {
 
             node.link(
                 local_pid.clone(),
-                rizer_node::LinkTarget::RemotePid(remote_pid),
+                rizer_node_blocking::LinkTarget::RemotePid(remote_pid),
             )
             .map_err(|e| format!("link failed: {e}"))?;
             drain_node(&mut node, Duration::from_millis(200));
@@ -791,7 +791,7 @@ fn mailbox_exit_noconnection_on_fixture_kill() {
     result.expect("all retry attempts failed");
 }
 
-/// Link across nodes: link a local rizer-node pid to an OTP process; when the
+/// Link across nodes: link a local rizer-node-blocking pid to an OTP process; when the
 /// OTP process exits, the linked mailbox observes `MailboxEvent::Exit`.
 ///
 /// Wrapped in `try_with_retry` per the fixture-with-observation pattern in
@@ -868,7 +868,7 @@ fn link_across_nodes_delivers_exit() {
 
             node.link(
                 local_pid.clone(),
-                rizer_node::LinkTarget::RemotePid(fixture_pid),
+                rizer_node_blocking::LinkTarget::RemotePid(fixture_pid),
             )
             .map_err(|e| format!("link failed: {e}"))?;
             drain_node(&mut node, Duration::from_millis(200));
@@ -902,7 +902,7 @@ fn link_across_nodes_delivers_exit() {
 
 /// Inbound gen_server:call decode and reply: OTP issues
 /// `gen_server:call({rizer_target, OurNode}, ping)` from a temporary process;
-/// rizer-node decodes the `'$gen_call'` envelope and replies `pong` via
+/// rizer-node-blocking decodes the `'$gen_call'` envelope and replies `pong` via
 /// `Node::reply_gen_call`; the fixture's gen_server:call returns `pong`.
 #[test]
 fn inbound_gen_call_decode_and_reply() {
@@ -928,7 +928,7 @@ fn inbound_gen_call_decode_and_reply() {
         .expect("register_name failed");
     let mut mailbox = node.subscribe(local_pid).expect("subscribe returned None");
 
-    // Trigger OTP to connect to rizer-node (connection-inversion pattern).
+    // Trigger OTP to connect to rizer-node-blocking (connection-inversion pattern).
     let (mut conn, mut rpc) = connect_to_fixture(&fixture, "nodetest_gc_connector");
     trigger_otp_connect_to_node_async(&mut conn, &mut rpc, &our_name)
         .expect("net_kernel:connect_node RPC failed");
@@ -1029,7 +1029,7 @@ run() ->
 }
 
 /// SPAWN_REQUEST accepted path: fixture issues `erlang:spawn/4` targeting
-/// rizer-node; a `SpawnHandler` returns `Accepted { pid }`; the fixture's
+/// rizer-node-blocking; a `SpawnHandler` returns `Accepted { pid }`; the fixture's
 /// spawn call returns a pid and the SPAWN_REPLY carries the accepted pid.
 #[test]
 fn spawn_request_accepted_path() {
@@ -1065,7 +1065,7 @@ fn spawn_request_accepted_path() {
 
     let mut node = Node::start(config).expect("Node::start failed");
 
-    // Trigger OTP to connect to rizer-node (connection-inversion pattern).
+    // Trigger OTP to connect to rizer-node-blocking (connection-inversion pattern).
     let (mut conn, mut rpc) = connect_to_fixture(&fixture, "nodetest_spacc_connector");
     trigger_otp_connect_to_node_async(&mut conn, &mut rpc, &our_name)
         .expect("net_kernel:connect_node RPC failed");
@@ -1132,7 +1132,7 @@ run() ->
 
 /// process_info responder: fixture calls
 /// `gen_server:call({rex, OurNode}, {call, erlang, process_info,
-/// [RizerPid, [registered_name]], Gleader})`; rizer-node's `dispatch_rex`
+/// [RizerPid, [registered_name]], Gleader})`; rizer-node-blocking's `dispatch_rex`
 /// decodes the request, the responder reads from the named-process /
 /// link / monitor registries and returns the result list, and the
 /// fixture's gen_server:call returns the list.
@@ -1140,9 +1140,9 @@ run() ->
 /// The fixture uses `gen_server:call({rex, OurNode}, ...)` directly rather
 /// than `rpc:call(OurNode, ...)`. On modern OTP (28+ here), `rpc:call`
 /// delegates to `erpc:call` which uses `spawn_request`, not rex -- so
-/// `rpc:call` against rizer-node never reaches the rex responder. Reaching
+/// `rpc:call` against rizer-node-blocking never reaches the rex responder. Reaching
 /// the responder via the spawn_request / SpawnHandler path is an Open Q
-/// in `docs/crates/rizer-node.md` (deferred until a consumer needs the
+/// in `docs/crates/rizer-node-blocking-blocking.md` (deferred until a consumer needs the
 /// modern-rpc reachability).
 #[test]
 fn process_info_responder_supported_key() {
@@ -1175,7 +1175,7 @@ fn process_info_responder_supported_key() {
     // gen_server:call({rex, node(RizerPid)}, {call, erlang, process_info,
     // [RizerPid, [registered_name]], Gleader}), and registers a sentinel
     // based on what comes back. Passing RizerPid as a spawn arg keeps
-    // the test focused on the rex responder path rather than rizer-node's
+    // the test focused on the rex responder path rather than rizer-node-blocking's
     // outbound REG_SEND machinery (which other realotp tests cover).
     let result_sentinel = "rizer_pinfo_result_ok";
     let error_sentinel = "rizer_pinfo_result_err";
@@ -1212,7 +1212,7 @@ fn process_info_responder_supported_key() {
         .expect("compile_and_load failed");
 
     // Spawn rizer_pinfo_probe:start(local_pid) on the fixture. Passing
-    // the pid inline avoids any dependency on rizer-node's outbound
+    // the pid inline avoids any dependency on rizer-node-blocking's outbound
     // REG_SEND working before the rex call.
     let probe_args = Term::List {
         elements: vec![
@@ -1235,7 +1235,7 @@ fn process_info_responder_supported_key() {
     .expect("spawn RPC failed");
 
     // Drive the node while polling for either sentinel: the fixture
-    // process is blocked on the rex `gen_server:call` until rizer-node
+    // process is blocked on the rex `gen_server:call` until rizer-node-blocking
     // replies.
     let deadline = Instant::now() + TIMEOUT;
     let mut sentinel_seen = false;
@@ -1261,7 +1261,7 @@ fn process_info_responder_supported_key() {
 }
 
 /// SystemMessageHandler get_state: fixture calls `sys:get_state({rizer_target, OurNode})`;
-/// rizer-node's handler returns `state_term`; the fixture's sys:get_state returns it.
+/// rizer-node-blocking's handler returns `state_term`; the fixture's sys:get_state returns it.
 #[test]
 fn system_message_handler_get_state() {
     if !epmd_available() || !erl_available() {
@@ -1349,7 +1349,7 @@ fn system_message_handler_get_state() {
     .expect("spawn RPC failed");
 
     // Drive the node while polling for the sentinel: sys:get_state blocks the
-    // OTP caller until rizer-node replies, so we must keep polling the node.
+    // OTP caller until rizer-node-blocking replies, so we must keep polling the node.
     let deadline = Instant::now() + TIMEOUT;
     let mut sentinel_seen = false;
     while Instant::now() < deadline {
@@ -1443,7 +1443,7 @@ fn trap_exit_delivers_exit_event() {
 
             node.link(
                 local_pid.clone(),
-                rizer_node::LinkTarget::RemotePid(remote_pid),
+                rizer_node_blocking::LinkTarget::RemotePid(remote_pid),
             )
             .map_err(|e| format!("link failed: {e}"))?;
             drain_node(&mut node, Duration::from_millis(200));
@@ -1600,7 +1600,7 @@ fn block_call_reaches_process_info_responder() {
 
 /// Outbound REG_SEND over an INBOUND (peer-initiated) dist connection.
 ///
-/// Diagnostic for `docs/crates/rizer-node.md` Open Q 17: during the
+/// Diagnostic for `docs/crates/rizer-node-blocking-blocking.md` Open Q 17: during the
 /// `process_info_responder_supported_key` rewrite, a hypothesis emerged
 /// that `SendTarget::RemoteName` over an inbound connection might drop
 /// messages silently (where the same call over an outbound connection
@@ -1608,9 +1608,9 @@ fn block_call_reaches_process_info_responder() {
 ///
 /// The fixture starts a sentinel registered as `outbound_inbound_target`
 /// that, on receipt of any message, spawns a second process registered
-/// as `outbound_inbound_got`. The test then has OTP dial rizer-node
+/// as `outbound_inbound_got`. The test then has OTP dial rizer-node-blocking
 /// (inbound), waits for `PeerConnected { Inbound }`, fires a
-/// `SendTarget::RemoteName` from rizer-node to the sentinel, and polls
+/// `SendTarget::RemoteName` from rizer-node-blocking to the sentinel, and polls
 /// for `outbound_inbound_got` to appear.
 #[test]
 fn outbound_reg_send_over_inbound_connection() {
@@ -1650,7 +1650,7 @@ fn outbound_reg_send_over_inbound_connection() {
     let config = node_config_for_fixture(our_short, &fixture, NodeMode::Visible);
     let mut node = Node::start(config).expect("Node::start failed");
 
-    // Have OTP dial rizer-node (inbound) instead of `node.connect(...)`.
+    // Have OTP dial rizer-node-blocking (inbound) instead of `node.connect(...)`.
     let (mut conn, mut rpc) = connect_to_fixture(&fixture, "nodetest_inbsend_connector");
     trigger_otp_connect_to_node_async(&mut conn, &mut rpc, &our_name)
         .expect("net_kernel:connect_node RPC failed");
@@ -1660,7 +1660,7 @@ fn outbound_reg_send_over_inbound_connection() {
     assert!(connected, "timed out waiting for inbound PeerConnected");
     drain_node(&mut node, Duration::from_millis(300));
 
-    // Now do the actual probe: REG_SEND from rizer-node over the inbound
+    // Now do the actual probe: REG_SEND from rizer-node-blocking over the inbound
     // connection to the fixture-registered sentinel.
     let fixture_peer = fixture.peer_node_name();
     let target = SendTarget::RemoteName {

@@ -81,7 +81,7 @@ where
     ///
     /// Composition point for non-default adapters: tests substitute a
     /// recording [`rizer_otp_harness::mock::MockAdapter`]; Node-bound
-    /// constructors (per ADR 0025, on `rizer-node`) build the adapter and
+    /// constructors (per ADR 0025, on `rizer-node-blocking`) build the adapter and
     /// `Rpc` themselves, then call this.
     ///
     /// The default per-call timeout is [`DEFAULT_TIMEOUT`] (5s).

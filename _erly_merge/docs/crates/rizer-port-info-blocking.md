@@ -65,11 +65,11 @@ Per ADR 0024, three constructors serve three distinct consumer profiles:
    `Adapter` trait at the sans-io tier is the seam.
 
 3. **Node-bound construction** lives on the host crate as
-   [`Node::start_port_info_blocking`](rizer-node.md), per ADR 0025.
+   [`Node::start_port_info_blocking`](rizer-node-blocking.md), per ADR 0025.
    Multiple `-blocking` clients from different BIF families share one
    dist connection through the Node; identity is real. The entry
    point cannot live on `PortInfoClient` itself without violating the
-   layer rule (`rizer-node` is layer 7, this crate is layer 5).
+   layer rule (`rizer-node-blocking` is layer 7, this crate is layer 5).
    Lands when the first Node-hosted consumer materialises.
 
 ## Scope
@@ -124,11 +124,11 @@ issued. Drop closes the dist connection via `DistConnection`'s `Drop`.
 ### Deferred (with engineering reason)
 
 - **`Node::start_port_info_blocking` constructor.** Per ADR 0025, the
-  Node-bound entry point lives on `rizer-node` rather than
-  `PortInfoClient`. It lands in a sweep across `rizer-node`'s
+  Node-bound entry point lives on `rizer-node-blocking` rather than
+  `PortInfoClient`. It lands in a sweep across `rizer-node-blocking`'s
   `Node::start_X_blocking` surface once Wave 4 ships the adapter-borrow
   primitive. The scope doc section above documents the constructor
-  shape; implementation is blocked on `rizer-node`'s buildout.
+  shape; implementation is blocked on `rizer-node-blocking`'s buildout.
 
 ## Definition of done for v0.1
 

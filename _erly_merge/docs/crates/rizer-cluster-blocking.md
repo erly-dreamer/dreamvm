@@ -21,9 +21,9 @@ per ADR 0017); this crate owns the connection-driving wrapper:
   ready-to-use client. Standalone constructor per ADR 0022;
   fabricates a `self_pid`.
 - **Node-bound construction** lives on the host crate as
-  [`Node::start_cluster_blocking`](rizer-node.md), per ADR 0025. The
+  [`Node::start_cluster_blocking`](rizer-node-blocking.md), per ADR 0025. The
   Node-bound entry point cannot live on `ClusterClient` itself without
-  violating the layer rule (`rizer-node` is layer 7, this crate is
+  violating the layer rule (`rizer-node-blocking` is layer 7, this crate is
   layer 5); `Node::start_cluster_blocking` borrows a real local pid from
   the Node's `ProcessRegistry`, wires this client to the Node-owned
   adapter, and returns `(ClusterClient, Pid)` so the consumer can
@@ -191,9 +191,9 @@ even though `Session` already wraps adapter errors via
 - **Tokio runtime -- handled by the sibling crate `rizer-cluster-tokio` per
   ADR 0028. This crate is blocking-only.**
 - **`Node::start_cluster_blocking` constructor.** Per ADR 0025, the
-  Node-bound entry point lives on `rizer-node` rather than
+  Node-bound entry point lives on `rizer-node-blocking` rather than
   `ClusterClient`. Lands with the first Node-hosted consumer (likely
-  alongside `rizer-node`'s Wave-4 buildout).
+  alongside `rizer-node-blocking`'s Wave-4 buildout).
 - **Per-call timeout overrides.** v0.1 carries a single client-wide
   default plus the explicit `set_timeout` mutator. Per-call overrides
   on each method (`process_list_with_timeout(...)`) are mechanical

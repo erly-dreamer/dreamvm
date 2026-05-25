@@ -57,7 +57,7 @@ pub struct NodeConfig {
     /// on the same node is not supported (and not what OTP does). When `None`
     /// (the default), the node uses plaintext TCP distribution.
     ///
-    /// See `docs/crates/rizer-node.md` for the design decision (enum-over-
+    /// See `docs/crates/rizer-node-blocking.md` for the design decision (enum-over-
     /// generics, node-side EPMD registration for TLS, deferred OTP differential).
     pub tls: Option<rizer_erldist_tls_blocking::TlsAcceptOptions>,
 

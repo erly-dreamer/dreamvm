@@ -138,13 +138,13 @@ impl NodeListener {
                 // CANNOT be applied and would be silently dropped here.
                 //
                 // The simultaneous-connect tiebreak (the only predicate installed
-                // by rizer-node itself) is handled post-accept by accept_pending's
+                // by rizer-node-blocking itself) is handled post-accept by accept_pending's
                 // "peer already in registry" guard (see `accept_pending`), so the
                 // tiebreak path does not need the hook.
                 //
                 // For any other caller: DO NOT call `set_accept_predicate` on a
                 // TLS listener. Full TLS predicate support requires restructuring
-                // the TLS accept path; see docs/crates/rizer-node.md.
+                // the TLS accept path; see docs/crates/rizer-node-blocking-blocking.md.
                 let _ = predicate;
             }
         }
@@ -215,7 +215,7 @@ fn accept_tls_with_timeout(
 /// borrowing the whole `Node`. The `Rc<RefCell<>>` makes `Node` `!Send`,
 /// matching BEAM's single-threaded-per-node model (ADR 0025 amendment).
 ///
-/// See `docs/crates/rizer-node.md` for full scope and design notes.
+/// See `docs/crates/rizer-node-blocking-blocking.md` for full scope and design notes.
 pub struct Node {
     /// Cached for the [`Node::name`] accessor; the authoritative copy used by
     /// routing lives on [`NodeCore`]. Immutable after construction.
@@ -239,14 +239,14 @@ pub struct Node {
     /// simultaneous-connect tiebreak rather than a blind "second arrival
     /// displaces first."
     ///
-    /// See `docs/crates/rizer-node.md` Open Q 5 and
+    /// See `docs/crates/rizer-node-blocking-blocking.md` Open Q 5 and
     /// `net_kernel.erl:1500-1542` for the OTP behaviour being modelled.
     pending_outbounds: Arc<Mutex<HashSet<NodeName>>>,
     /// TLS outbound connect configuration. `Some` when the node uses TLS
     /// distribution; `None` for plaintext. Held behind `Arc` because
     /// `TlsConnectOptions` contains `Arc<dyn ...>` fields and is not `Clone`.
     /// All `connect` / `connect_at_addr` calls share the same config via the
-    /// `Arc`. See `NodeConfig::tls_connect` and `docs/crates/rizer-node.md`.
+    /// `Arc`. See `NodeConfig::tls_connect` and `docs/crates/rizer-node-blocking-blocking.md`.
     tls_connect: Option<Arc<rizer_erldist_tls_blocking::TlsConnectOptions>>,
     /// Shared routing + registry state. Held behind `Rc<RefCell<>>` so a
     /// Node-hosted client adapter can drive the same routing target as
@@ -304,7 +304,7 @@ impl Node {
     /// When `config.tls` is `Some`, a TLS listener is bound instead of a
     /// plaintext listener. All inbound connections use TLS; the node registers
     /// with EPMD exactly as in the plaintext path (OTP's `proto_dist` is
-    /// node-wide and homogeneous). See `docs/crates/rizer-node.md` for the
+    /// node-wide and homogeneous). See `docs/crates/rizer-node-blocking-blocking.md` for the
     /// design decision (enum-over-generics, node-side EPMD registration).
     pub fn start(mut config: NodeConfig) -> Result<Self, NodeError> {
         config.validate()?;
@@ -1288,7 +1288,7 @@ impl NodeCore {
     /// therefore unreachable from inside `adapter.poll`), pass `|_| true`.
     ///
     /// The `|_| true` path is safe today for two reasons that compound:
-    /// rizer-node has no alias-minting API, so no inbound `AliasSend` carries
+    /// rizer-node-blocking has no alias-minting API, so no inbound `AliasSend` carries
     /// an alias the Node itself owns; and the hosted client's `Rpc::on_event`
     /// drops any `AliasSend` whose alias is not in its `alias_index` via
     /// `correlate_alias_reply`'s lookup (returns `None`, no consumer-side
@@ -1576,7 +1576,7 @@ impl Node {
     /// Start a Node-bound `rizer-process-info-blocking` client targeting `peer`
     /// (ADR 0025). The representative phase-9.5 `-blocking` family hosted on the
     /// Node; the remaining families ship per-family on demand under the same
-    /// pattern (see `docs/crates/rizer-node.md`).
+    /// pattern (see `docs/crates/rizer-node-blocking-blocking.md`).
     ///
     /// Like [`Node::start_rpc`] but wraps the `Rpc` + [`NodePeerHandle`] in the
     /// family's typed client via its `with_adapter` entry point, so the
@@ -1804,7 +1804,7 @@ impl NodeCore {
                 self.monitor_registry.remove(&ref_);
             }
             DistMessage::GroupLeader { from, to } => {
-                // rizer-node does not maintain per-process group_leader state.
+                // rizer-node-blocking does not maintain per-process group_leader state.
                 // Surface as a typed NodeEvent so the consumer can act on it.
                 // OTP: dist.c:1832-1839 (encode), dist.c:2881 (ERTS_PSQ_GROUP_LEADER signal).
                 self.pending_events
@@ -1812,7 +1812,7 @@ impl NodeCore {
             }
             DistMessage::AliasSend { .. } => {
                 // Inbound DOP_ALIAS_SEND (op 33, pre-OTP-28 alias path).
-                // rizer-node has no outbound alias-minting API (no analogue of
+                // rizer-node-blocking has no outbound alias-minting API (no analogue of
                 // erlang:alias/0,1 on the Rust side) so no alias->pid registry
                 // exists to route against. The rpc-reply carrier sub-case is
                 // intercepted earlier by is_rpc_reply in poll_peer_for_client
@@ -1824,10 +1824,10 @@ impl NodeCore {
             }
             DistMessage::SpawnReply { .. } => {
                 // Inbound DOP_SPAWN_REPLY (ops 31/32).
-                // rizer-node is a spawn *receiver* only via poll_peer; it
+                // rizer-node-blocking is a spawn *receiver* only via poll_peer; it
                 // never sends a DOP_SPAWN_REQUEST outbound on this path, so a
                 // SpawnReply arriving here is unsolicited. The intended path
-                // (reply to a spawn request that rizer-node initiated) is
+                // (reply to a spawn request that rizer-node-blocking initiated) is
                 // intercepted by is_rpc_reply in poll_peer_for_client and
                 // never reaches route_dist_event.
             }

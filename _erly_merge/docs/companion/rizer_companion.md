@@ -483,9 +483,9 @@ Permanent, principled scope cuts.
   `net_kernel:monitor_nodes(true, [{node_type, all}])` and
   forwarding the resulting messages to a rizer-side
   mailbox via direct `Pid ! Msg` over dist). The Rust-side
-  half (subscribing, decoding) lives in rizer-node /
+  half (subscribing, decoding) lives in rizer-node-blocking /
   rizer-anchor's space. Lands when the rizer-side consumer
-  for this composition surfaces; see `rizer-node`'s Open
+  for this composition surfaces; see `rizer-node-blocking`'s Open
   question 13.
 - **Application controller helpers.** *Tool-builder test:*
   a tool that needs to query
@@ -682,17 +682,17 @@ are tempting:
   companion library has, and consumers using `apply` own the
   safety of what they invoke.
 
-## Cross-doc reference: rizer-node
+## Cross-doc reference: rizer-node-blocking
 
-The companion library is **independent** of `rizer-node`.
+The companion library is **independent** of `rizer-node-blocking`.
 `rizer-anchor` is the main Rust-side consumer today; future
-consumers may include `rizer-node`-based tools that want
+consumers may include `rizer-node-blocking`-based tools that want
 peer-side helpers (ETS introspection, peer-side
 `monitor_nodes` forwarding -- see *Deferred* above and
-`rizer-node`'s Open question 13). Neither side requires the
-other: a rizer-node operating without the companion is
+`rizer-node-blocking`'s Open question 13). Neither side requires the
+other: a rizer-node-blocking operating without the companion is
 fully supported, and the companion deployment makes sense
 independent of whether the rizer-side caller uses
-`rizer-node`'s lifecycle surface or `rizer-erldist-blocking`
+`rizer-node-blocking`'s lifecycle surface or `rizer-erldist-blocking`
 directly. The boundary is the wire (dist messages,
 cookie-authenticated, defined by the protocol crates).

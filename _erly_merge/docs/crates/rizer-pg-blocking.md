@@ -20,9 +20,9 @@ connection-driving wrapper:
   returning a ready-to-use client. The **standalone**
   constructor per ADR 0022; fabricates a `self_pid`.
 - **Node-bound construction** lives on the host crate as
-  [`Node::start_pg_blocking`](rizer-node.md), per ADR 0025.
+  [`Node::start_pg_blocking`](rizer-node-blocking.md), per ADR 0025.
   The Node-bound entry point cannot live on `PgClient` itself
-  without violating the layer rule (`rizer-node` is layer 7,
+  without violating the layer rule (`rizer-node-blocking` is layer 7,
   this crate is layer 5); `Node::start_pg_blocking` borrows a
   real local pid from the Node's `ProcessRegistry`, wires
   this client to the Node-owned adapter, and returns
@@ -59,8 +59,8 @@ Reference: `lib/kernel/src/pg.erl`.
 
 Per ADR 0022, every client-style crate that synthesises caller
 identity exposes two constructors -- one for the **standalone**
-shape (no `rizer-node` present; identity is fabricated) and one
-for the **Node-bound** shape (a hosting `rizer-node`'s
+shape (no `rizer-node-blocking` present; identity is fabricated) and one
+for the **Node-bound** shape (a hosting `rizer-node-blocking`'s
 `ProcessRegistry` is the source of truth for the local pid).
 
 - **Standalone** (`PgClient::connect`). The constructor above
@@ -69,12 +69,12 @@ for the **Node-bound** shape (a hosting `rizer-node`'s
   serves only as the originator-slot value the wire format
   demands, and inherits the `block_call` Gleader divergence
   (see `docs/by-design.md`). Mode-A initiator-only consumers
-  with no `rizer-node` use this path. This is the only
+  with no `rizer-node-blocking` use this path. This is the only
   constructor shipping today.
 
 - **Node-bound** (`Node::start_pg_blocking`, anticipated;
-  hosted on `rizer-node` per ADR 0025). When a
-  consumer is running a `rizer_node::Node`, the Node-bound
+  hosted on `rizer-node-blocking` per ADR 0025). When a
+  consumer is running a `rizer_node_blocking::Node`, the Node-bound
   constructor borrows a real local pid from the Node's
   `ProcessRegistry`, binds this client to it, and returns the
   pid to the consumer so they can `recv` on the mailbox.
@@ -82,7 +82,7 @@ for the **Node-bound** shape (a hosting `rizer-node`'s
   self_pid` becomes meaningful (IO arrives as messages, not
   silent drops); peer-side `process_info(Pid, ...)` sees a
   real live pid. Lands when the first Node-hosted consumer
-  materialises (likely Wave-4 alongside `rizer-node`'s
+  materialises (likely Wave-4 alongside `rizer-node-blocking`'s
   buildout).
 
 The two constructors share the rest of the public surface; the
@@ -135,12 +135,12 @@ the codec's wire shape: scopes are atoms, groups are arbitrary
 ### Deferred (with engineering reason)
 
 - **`Node::start_pg_blocking` constructor.** Per ADR 0025, the
-  Node-bound entry point lives on `rizer-node` rather than
-  `PgClient`. It lands in a sweep across `rizer-node`'s
+  Node-bound entry point lives on `rizer-node-blocking` rather than
+  `PgClient`. It lands in a sweep across `rizer-node-blocking`'s
   `Node::start_X_blocking` surface once Wave 4 ships the
   adapter-borrow primitive. The scope doc section above documents
   the constructor shape; implementation is blocked on
-  `rizer-node`'s buildout.
+  `rizer-node-blocking`'s buildout.
 
 ## Definition of done for v0.1
 

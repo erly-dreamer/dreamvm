@@ -33,7 +33,7 @@ pub enum NodeDownReason {
 impl From<rizer_erldist::NodeDownReason> for NodeDownReason {
     /// Map the wire-level (`rizer-erldist`) disconnect reason onto the
     /// consumer-facing event reason, preserving OTP's `nodedown_reason`
-    /// fidelity (ADR 0026) at the `rizer-node` boundary rather than
+    /// fidelity (ADR 0026) at the `rizer-node-blocking-blocking` boundary rather than
     /// coarsening every disconnect to `Closed`.
     fn from(reason: rizer_erldist::NodeDownReason) -> Self {
         use rizer_erldist::NodeDownReason as Wire;
@@ -56,7 +56,7 @@ impl From<rizer_erldist::NodeDownReason> for NodeDownReason {
             }
             // ConnectionSetupFailed: no current rizer emit site; forward-compat
             // for consumers mapping the full OTP nodedown_reason vocabulary.
-            // Treat as a generic connection close at the rizer-node boundary.
+            // Treat as a generic connection close at the rizer-node-blocking boundary.
             Wire::ConnectionSetupFailed => NodeDownReason::Closed,
         }
     }
@@ -112,7 +112,7 @@ pub enum NetKernelQueryKind {
     },
     /// Status query.
     GetStatus,
-    /// Any net_kernel message shape not recognised by rizer-node.
+    /// Any net_kernel message shape not recognised by rizer-node-blocking.
     Other(rizer_etf::Term),
 }
 
@@ -207,7 +207,7 @@ pub enum NodeEvent {
     },
     /// An inbound `GROUP_LEADER` (DOP op 7) message arrived from a peer.
     ///
-    /// `erlang:group_leader/2` across node boundaries generates this op. rizer-node
+    /// `erlang:group_leader/2` across node boundaries generates this op. rizer-node-blocking
     /// does not maintain per-process group_leader state internally; this event
     /// surfaces the request to the consumer so it can update its own process
     /// state as needed.

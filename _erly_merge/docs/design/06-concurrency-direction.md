@@ -423,7 +423,7 @@ panic, peer disconnect, or shutdown -- all outstanding
 and the corresponding `with_peer` / typed-method callers see
 `PoolError::WorkerGone` or `NodeDown`.
 
-This matches `rizer-node`'s deferred-reply pattern (ADR 0023):
+This matches `rizer-node-blocking`'s deferred-reply pattern (ADR 0023):
 the consumer owns the executor; the rpc crate owns the
 protocol semantics; the seam between them is the channel.
 
@@ -688,7 +688,7 @@ messages and reply on their behalf.
   (`new_nodes`, `lock_set`, `async_del_name`, ...). Many
   consumers will not need this and can use pg instead.
 - `rizer-supervisor-host` -- local supervisor tree built atop
-  `rizer-node`'s mailbox + spawn + link/monitor machinery.
+  `rizer-node-blocking`'s mailbox + spawn + link/monitor machinery.
   Restart strategies (`one_for_one`, `one_for_all`,
   `rest_for_one`, `simple_one_for_one`).
 - `rizer-genserver` -- gen_server callback model. `init`,
@@ -711,7 +711,7 @@ messages and reply on their behalf.
 
 ### Layer position
 
-`rizer-X-host` crates are inherently `rizer-node`-bound. They
+`rizer-X-host` crates are inherently `rizer-node-blocking`-bound (or `-tokio`). They
 sit above `rizer-node-blocking` / `rizer-node-tokio` in the
 layer map. They are not sans-io; they hold mutable state
 (registries, group memberships, supervision trees) and run
@@ -969,7 +969,7 @@ blocks when full).
 
 ## `rizer-node-tokio` is a rewrite, not a port
 
-`rizer-node` today is single-threaded by design, with state in
+`rizer-node-blocking` today is single-threaded by design, with state in
 `Rc<RefCell<NodeCore>>`. The scope doc explicitly notes
 "cross-thread use is the actor pattern via `NodeReplyHandle`."
 This means `Node` is `!Send`.

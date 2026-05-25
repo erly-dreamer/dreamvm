@@ -178,7 +178,7 @@ impl<'a, A: rizer_erldist::Adapter> CoverSession<'a, A> {
     // Node-bound) lives one level up. A Mode-A consumer passes an Rpc
     // built via `Rpc::new`; a Mode-B/C consumer passes an Rpc built
     // via `Node::start_rpc` (per ADR 0025, the Node-bound constructor
-    // lives on `rizer-node`, not on `Rpc`). CoverSession itself does
+    // lives on `rizer-node-blocking`, not on `Rpc`). CoverSession itself does
     // not need a separate Node-bound constructor; the identity it
     // presents on the wire is whichever shape the supplied Rpc was
     // constructed with.
