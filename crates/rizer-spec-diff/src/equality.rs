@@ -28,6 +28,7 @@ pub fn type_expr_eq(left: &TypeExpr, right: &TypeExpr) -> bool {
         (Atom { value: v1, .. }, Atom { value: v2, .. }) => v1 == v2,
         (Integer { value: v1, .. }, Integer { value: v2, .. }) => v1 == v2,
         (BigInteger { value: v1, .. }, BigInteger { value: v2, .. }) => v1 == v2,
+        (Char { value: v1, .. }, Char { value: v2, .. }) => v1 == v2,
         (
             Range {
                 low: l1, high: h1, ..
@@ -220,6 +221,29 @@ mod tests {
             anno: Anno::default(),
         };
         assert!(type_expr_eq(&l, &r));
+    }
+
+    #[test]
+    fn char_literal_eq_ignoring_anno() {
+        let left = TypeExpr::Char {
+            value: 'a' as u32,
+            anno: Anno::default(),
+        };
+        let right = TypeExpr::Char {
+            value: 'a' as u32,
+            anno: Anno::new(99),
+        };
+        // Same codepoint, different source position: equal.
+        assert!(type_expr_eq(&left, &right));
+        // Sanity: derived PartialEq disagrees because anno differs.
+        assert_ne!(left, right);
+
+        // Different codepoints: not equal.
+        let other = TypeExpr::Char {
+            value: 'b' as u32,
+            anno: Anno::default(),
+        };
+        assert!(!type_expr_eq(&left, &other));
     }
 
     #[test]

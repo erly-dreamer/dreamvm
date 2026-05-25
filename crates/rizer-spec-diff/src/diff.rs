@@ -349,10 +349,15 @@ fn classify_clause(
 
 /// Aggregate per-clause verdicts into a single spec verdict.
 ///
-/// v0.1 rule: any clause Ambiguous -> overall Ambiguous; otherwise
-/// take the most-pessimistic verdict across clauses. If clauses
-/// disagree on the narrow / widen axis (one Narrower, one Wider)
-/// -> Mixed. If every clause is Unchanged -> Unchanged.
+/// Any clause `Ambiguous` -> overall `Ambiguous`. Any clause `Changed`
+/// -> overall `Changed`. Every clause `Unchanged` -> `Unchanged`.
+/// Single-clause specs return the clause verdict directly.
+///
+/// For multi-clause specs the function tracks the narrowing / widening
+/// axis per clause so a homogeneous aggregate (e.g. every clause narrows
+/// only the parameter) surfaces the axis-specific verdict instead of
+/// `Mixed`. `Mixed` is produced only when narrow and widen verdicts
+/// coexist across clauses or within a single `Mixed` clause verdict.
 fn aggregate_clause_verdicts(
     verdicts: Vec<FunctionSpecDiff>,
     left: &Spec,
@@ -382,14 +387,44 @@ fn aggregate_clause_verdicts(
         return verdicts.into_iter().next().unwrap_or(Ambiguous);
     }
 
-    // Multi-clause: detect homogeneous narrow / widen verdicts.
+    // Multi-clause: track per-axis narrowing / widening so homogeneous
+    // cases (e.g. every clause narrows the parameter) surface the
+    // axis-specific verdict instead of collapsing to Mixed.
+    let mut params_narrowed = false;
+    let mut return_narrowed = false;
     let mut has_narrower = false;
+    let mut params_widened = false;
+    let mut return_widened = false;
     let mut has_wider = false;
     for v in &verdicts {
         match v {
             Unchanged => {}
-            ParameterNarrowed | ReturnNarrowed | BothNarrowed => has_narrower = true,
-            ParameterWidened | ReturnWidened | BothWidened => has_wider = true,
+            ParameterNarrowed => {
+                params_narrowed = true;
+                has_narrower = true;
+            }
+            ReturnNarrowed => {
+                return_narrowed = true;
+                has_narrower = true;
+            }
+            BothNarrowed => {
+                params_narrowed = true;
+                return_narrowed = true;
+                has_narrower = true;
+            }
+            ParameterWidened => {
+                params_widened = true;
+                has_wider = true;
+            }
+            ReturnWidened => {
+                return_widened = true;
+                has_wider = true;
+            }
+            BothWidened => {
+                params_widened = true;
+                return_widened = true;
+                has_wider = true;
+            }
             Mixed => {
                 has_narrower = true;
                 has_wider = true;
@@ -400,12 +435,18 @@ fn aggregate_clause_verdicts(
 
     match (has_narrower, has_wider) {
         (true, true) => Mixed,
-        // For homogeneous narrowing across clauses, fall back to Mixed
-        // because the narrowing axis (parameter vs return vs both) may
-        // differ between clauses; surfacing one specific axis would be
-        // misleading. v0.1 takes the conservative verdict.
-        (true, false) => Mixed,
-        (false, true) => Mixed,
+        (true, false) => match (params_narrowed, return_narrowed) {
+            (true, true) => BothNarrowed,
+            (true, false) => ParameterNarrowed,
+            (false, true) => ReturnNarrowed,
+            (false, false) => unreachable!("has_narrower set but no axis recorded"),
+        },
+        (false, true) => match (params_widened, return_widened) {
+            (true, true) => BothWidened,
+            (true, false) => ParameterWidened,
+            (false, true) => ReturnWidened,
+            (false, false) => unreachable!("has_wider set but no axis recorded"),
+        },
         (false, false) => Unchanged,
     }
 }
@@ -871,6 +912,139 @@ mod tests {
             d.functions[&fref("f", 1)],
             FunctionSpecDiff::Changed { .. }
         ));
+    }
+
+    // -----------------------------------------------------------------
+    // aggregate_clause_verdicts: axis-preserving multi-clause tests
+    // -----------------------------------------------------------------
+
+    fn two_clause_spec(name: &str, arity: u8, c1: FunctionType, c2: FunctionType) -> Spec {
+        spec(name, arity, vec![c1, c2])
+    }
+
+    /// All clauses narrow the parameter only -> ParameterNarrowed (not Mixed).
+    #[test]
+    fn multi_clause_all_parameter_narrowed() {
+        // Both clauses: left has any() param, right has integer() param;
+        // result unchanged (ok).
+        let l_spec = two_clause_spec(
+            "f",
+            1,
+            clause(vec![builtin("any")], atom_lit("ok")),
+            clause(vec![builtin("any")], atom_lit("ok")),
+        );
+        let r_spec = two_clause_spec(
+            "f",
+            1,
+            clause(vec![builtin("integer")], atom_lit("ok")),
+            clause(vec![builtin("integer")], atom_lit("ok")),
+        );
+        let d = diff_specs(&db_with_spec(l_spec), &db_with_spec(r_spec));
+        assert_eq!(
+            d.functions[&fref("f", 1)],
+            FunctionSpecDiff::ParameterNarrowed,
+            "all clauses narrowing only the parameter must aggregate to ParameterNarrowed"
+        );
+    }
+
+    /// All clauses narrow the return only -> ReturnNarrowed (not Mixed).
+    #[test]
+    fn multi_clause_all_return_narrowed() {
+        // Both clauses: param unchanged (integer()), return narrows
+        // (integer() -> non_neg_integer()).
+        let l_spec = two_clause_spec(
+            "f",
+            1,
+            clause(vec![builtin("integer")], builtin("integer")),
+            clause(vec![builtin("integer")], builtin("integer")),
+        );
+        let r_spec = two_clause_spec(
+            "f",
+            1,
+            clause(vec![builtin("integer")], builtin("non_neg_integer")),
+            clause(vec![builtin("integer")], builtin("non_neg_integer")),
+        );
+        let d = diff_specs(&db_with_spec(l_spec), &db_with_spec(r_spec));
+        assert_eq!(
+            d.functions[&fref("f", 1)],
+            FunctionSpecDiff::ReturnNarrowed,
+            "all clauses narrowing only the return must aggregate to ReturnNarrowed"
+        );
+    }
+
+    /// All clauses narrow both axes -> BothNarrowed (not Mixed).
+    #[test]
+    fn multi_clause_all_both_narrowed() {
+        let l_spec = two_clause_spec(
+            "f",
+            1,
+            clause(vec![builtin("any")], builtin("integer")),
+            clause(vec![builtin("any")], builtin("integer")),
+        );
+        let r_spec = two_clause_spec(
+            "f",
+            1,
+            clause(vec![builtin("integer")], builtin("non_neg_integer")),
+            clause(vec![builtin("integer")], builtin("non_neg_integer")),
+        );
+        let d = diff_specs(&db_with_spec(l_spec), &db_with_spec(r_spec));
+        assert_eq!(
+            d.functions[&fref("f", 1)],
+            FunctionSpecDiff::BothNarrowed,
+            "all clauses narrowing both axes must aggregate to BothNarrowed"
+        );
+    }
+
+    /// One clause narrows the parameter; another narrows only the return.
+    /// Together both axes are narrowed -> BothNarrowed.
+    #[test]
+    fn multi_clause_param_plus_return_narrowed_aggregates_to_both_narrowed() {
+        // Clause 1: param narrows (any -> integer), result unchanged.
+        // Clause 2: param unchanged (integer), result narrows
+        //           (integer -> non_neg_integer).
+        let l_spec = two_clause_spec(
+            "f",
+            1,
+            clause(vec![builtin("any")], atom_lit("ok")),
+            clause(vec![builtin("integer")], builtin("integer")),
+        );
+        let r_spec = two_clause_spec(
+            "f",
+            1,
+            clause(vec![builtin("integer")], atom_lit("ok")),
+            clause(vec![builtin("integer")], builtin("non_neg_integer")),
+        );
+        let d = diff_specs(&db_with_spec(l_spec), &db_with_spec(r_spec));
+        assert_eq!(
+            d.functions[&fref("f", 1)],
+            FunctionSpecDiff::BothNarrowed,
+            "param-narrowed clause + return-narrowed clause must aggregate to BothNarrowed"
+        );
+    }
+
+    /// One clause narrows, another widens -> Mixed.
+    #[test]
+    fn multi_clause_narrow_and_widen_is_mixed() {
+        // Clause 1: param narrows (any -> integer), result unchanged.
+        // Clause 2: param widens (integer -> any), result unchanged.
+        let l_spec = two_clause_spec(
+            "f",
+            1,
+            clause(vec![builtin("any")], atom_lit("ok")),
+            clause(vec![builtin("integer")], atom_lit("ok")),
+        );
+        let r_spec = two_clause_spec(
+            "f",
+            1,
+            clause(vec![builtin("integer")], atom_lit("ok")),
+            clause(vec![builtin("any")], atom_lit("ok")),
+        );
+        let d = diff_specs(&db_with_spec(l_spec), &db_with_spec(r_spec));
+        assert_eq!(
+            d.functions[&fref("f", 1)],
+            FunctionSpecDiff::Mixed,
+            "one clause narrowing and another widening must aggregate to Mixed"
+        );
     }
 
     // -----------------------------------------------------------------
