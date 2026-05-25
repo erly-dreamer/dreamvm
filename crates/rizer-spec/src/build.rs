@@ -2,9 +2,7 @@
 //!
 //! Walks a `&[Form]` once, classifying each entry into the matching
 //! [`SpecDb`] table. Duplicates and malformed payloads surface as
-//! typed `SpecError`s. After the walk, a post-pass validates that
-//! every `-optional_callbacks` entry has a matching `-callback`
-//! declaration.
+//! typed `SpecError`s.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -23,10 +21,7 @@ pub(crate) fn from_forms(module: ModuleRef, forms: &[Form]) -> Result<SpecDb, Sp
     let mut types: BTreeMap<TypeRef, TypeDecl> = BTreeMap::new();
     let mut callbacks: BTreeMap<FunctionRef, Callback> = BTreeMap::new();
     let mut exported_types: BTreeSet<TypeRef> = BTreeSet::new();
-    // `optional_callbacks` is paired with the source anno of the first
-    // attribute that listed it so the post-pass can report a precise
-    // location for `OptionalCallbackNotDeclared`.
-    let mut optional_callbacks: Vec<(FunctionRef, Anno)> = Vec::new();
+    let mut optional_callbacks: Vec<FunctionRef> = Vec::new();
 
     for form in forms {
         match form {
@@ -55,6 +50,13 @@ pub(crate) fn from_forms(module: ModuleRef, forms: &[Form]) -> Result<SpecDb, Sp
             )?,
             Form::WildAttribute { name, value, anno } => match name.as_str() {
                 "export_type" => {
+                    // OTP emits a `duplicated_export_type` warning for
+                    // repeated entries; rizer-spec is a SpecDb model, not a
+                    // linter, so duplicate entries are silently deduped via
+                    // BTreeSet::insert (the type is exported once, which is
+                    // the correct structural result). Warning surface is
+                    // deferred until a consumer needs to reproduce OTP's
+                    // diagnostic output.
                     decode_fa_list(value, "export_type", anno)?
                         .into_iter()
                         .for_each(|(n, a)| {
@@ -63,8 +65,7 @@ pub(crate) fn from_forms(module: ModuleRef, forms: &[Form]) -> Result<SpecDb, Sp
                 }
                 "optional_callbacks" => {
                     for (n, a) in decode_fa_list(value, "optional_callbacks", anno)? {
-                        optional_callbacks
-                            .push((FunctionRef::new(module.clone(), n, a), anno.clone()));
+                        optional_callbacks.push(FunctionRef::new(module.clone(), n, a));
                     }
                 }
                 _ => { /* unrelated wild attribute -- ignore */ }
@@ -83,17 +84,12 @@ pub(crate) fn from_forms(module: ModuleRef, forms: &[Form]) -> Result<SpecDb, Sp
         }
     }
 
-    // Post-pass: every optional_callbacks entry must name a declared callback.
-    let mut optional_set: BTreeSet<FunctionRef> = BTreeSet::new();
-    for (fref, anno) in optional_callbacks {
-        if !callbacks.contains_key(&fref) {
-            return Err(SpecError::OptionalCallbackNotDeclared {
-                function: fref,
-                anno: Box::new(anno),
-            });
-        }
-        optional_set.insert(fref);
-    }
+    // Collect optional_callbacks into a set. OTP's erl_lint::optional_cbs
+    // (lib/stdlib/src/erl_lint.erl:4276-4299) only checks for duplicates
+    // within the -optional_callbacks list itself; it does NOT cross-check
+    // against -callback declarations. We match that behaviour: entries are
+    // accepted regardless of whether a matching -callback exists.
+    let optional_set: BTreeSet<FunctionRef> = optional_callbacks.into_iter().collect();
 
     Ok(SpecDb {
         module,
@@ -128,15 +124,6 @@ fn insert_type(
 
     let param_atoms: Vec<Atom> = params.iter().map(|tv| tv.name.clone()).collect();
 
-    // Validate: every Var{name} in body must appear in params. We read
-    // the body once and surface the first unbound name.
-    if let Some(unbound) = first_unbound_var(body, &param_atoms) {
-        return Err(SpecError::UnboundTypeVar {
-            name: unbound,
-            anno: Box::new(anno.clone()),
-        });
-    }
-
     let decl = TypeDecl {
         kind: map_type_kind(kind),
         type_ref: type_ref.clone(),
@@ -146,6 +133,19 @@ fn insert_type(
     };
 
     if let Some(existing) = types.get(&type_ref) {
+        // OTP's erl_lint::type_def (lib/stdlib/src/erl_lint.erl:3930-3961)
+        // allows redefinition of builtin types with a
+        // warn_redefined_builtin_type warning rather than an error.
+        // erl_internal:is_type/2 (lib/stdlib/src/erl_internal.erl:469-516)
+        // is the authority on which (name, arity) pairs are builtins.
+        // rizer-spec is a model, not a linter; we accept the redefinition
+        // silently (the second declaration wins, matching OTP's map:put
+        // traversal order) and do not emit the warning -- warning surface
+        // is deferred until a consumer needs it.
+        if is_builtin_type_name(name.as_str(), arity_u32) {
+            types.insert(type_ref, decl);
+            return Ok(());
+        }
         return Err(SpecError::DuplicateType {
             type_ref,
             first: Box::new(existing.anno.clone()),
@@ -239,6 +239,69 @@ fn u8_arity(arity: u32, anno: &Anno) -> Result<u8, SpecError> {
 }
 
 // ---------------------------------------------------------------------------
+// Builtin type list
+// ---------------------------------------------------------------------------
+
+/// Returns `true` if `(name, arity)` is a predefined OTP builtin type.
+///
+/// Source of truth: `erl_internal:is_type/2` in
+/// `lib/stdlib/src/erl_internal.erl:469-516`. This list must be kept in sync
+/// with the OTP version range declared in `mise.toml`; update alongside
+/// fixture regeneration if the builtin set changes.
+fn is_builtin_type_name(name: &str, arity: u32) -> bool {
+    matches!(
+        (name, arity),
+        ("any", 0)
+            | ("arity", 0)
+            | ("atom", 0)
+            | ("binary", 0)
+            | ("bitstring", 0)
+            | ("bool", 0)
+            | ("boolean", 0)
+            | ("byte", 0)
+            | ("char", 0)
+            | ("dynamic", 0)
+            | ("float", 0)
+            | ("function", 0)
+            | ("identifier", 0)
+            | ("integer", 0)
+            | ("iodata", 0)
+            | ("iolist", 0)
+            | ("list", 0)
+            | ("list", 1)
+            | ("map", 0)
+            | ("maybe_improper_list", 0)
+            | ("maybe_improper_list", 2)
+            | ("mfa", 0)
+            | ("module", 0)
+            | ("neg_integer", 0)
+            | ("nil", 0)
+            | ("no_return", 0)
+            | ("node", 0)
+            | ("non_neg_integer", 0)
+            | ("none", 0)
+            | ("nonempty_binary", 0)
+            | ("nonempty_bitstring", 0)
+            | ("nonempty_improper_list", 2)
+            | ("nonempty_list", 0)
+            | ("nonempty_list", 1)
+            | ("nonempty_maybe_improper_list", 0)
+            | ("nonempty_maybe_improper_list", 2)
+            | ("nonempty_string", 0)
+            | ("number", 0)
+            | ("pid", 0)
+            | ("port", 0)
+            | ("pos_integer", 0)
+            | ("record", 0)
+            | ("reference", 0)
+            | ("string", 0)
+            | ("term", 0)
+            | ("timeout", 0)
+            | ("tuple", 0)
+    )
+}
+
+// ---------------------------------------------------------------------------
 // `WildAttribute` payload decoders
 // ---------------------------------------------------------------------------
 
@@ -294,110 +357,6 @@ fn decode_fa_list(
         out.push((name, arity));
     }
     Ok(out)
-}
-
-// ---------------------------------------------------------------------------
-// Type-variable validation
-// ---------------------------------------------------------------------------
-
-/// Return the first `TypeExpr::Var { name }` in `body` whose `name` is
-/// not in `params`, or `None` if all vars resolve.
-fn first_unbound_var(body: &TypeExpr, params: &[Atom]) -> Option<Atom> {
-    use rizer_erl_ast::FunctionTypeShape;
-
-    match body {
-        TypeExpr::Var { name, .. } => {
-            // `_` is Erlang's anonymous type variable: each occurrence is
-            // independent and unconstrained (it lowers to `any()`), so it
-            // is never "unbound". OTP stdlib leans on it heavily in
-            // parameterised `-type` / `-opaque` bodies (e.g.
-            // `gb_trees:tree(_, _)`); treating it as unbound rejects those
-            // modules wholesale.
-            if name.as_str() == "_" || params.iter().any(|p| p == name) {
-                None
-            } else {
-                Some(name.clone())
-            }
-        }
-        TypeExpr::Annotated { name, body, .. } => {
-            // The annotated-name is itself a binder; recurse on the body
-            // with that name added to the in-scope set.
-            let mut extended: Vec<Atom> = params.to_vec();
-            extended.push(name.clone());
-            first_unbound_var(body, &extended)
-        }
-        TypeExpr::Atom { .. }
-        | TypeExpr::Integer { .. }
-        | TypeExpr::BigInteger { .. }
-        | TypeExpr::Char { .. } => None,
-        TypeExpr::Range { low, high, .. } => {
-            first_unbound_var(low, params).or_else(|| first_unbound_var(high, params))
-        }
-        TypeExpr::Binary {
-            base_size, unit, ..
-        } => first_unbound_var(base_size, params).or_else(|| first_unbound_var(unit, params)),
-        TypeExpr::Union { variants, .. } => {
-            for v in variants {
-                if let Some(u) = first_unbound_var(v, params) {
-                    return Some(u);
-                }
-            }
-            None
-        }
-        TypeExpr::Tuple { elements, .. } => {
-            for e in elements {
-                if let Some(u) = first_unbound_var(e, params) {
-                    return Some(u);
-                }
-            }
-            None
-        }
-        TypeExpr::Map { entries, .. } => {
-            for entry in entries {
-                if let Some(u) = first_unbound_var(&entry.key, params) {
-                    return Some(u);
-                }
-                if let Some(u) = first_unbound_var(&entry.value, params) {
-                    return Some(u);
-                }
-            }
-            None
-        }
-        TypeExpr::Record {
-            field_overrides, ..
-        } => {
-            for entry in field_overrides {
-                if let Some(u) = first_unbound_var(&entry.key, params) {
-                    return Some(u);
-                }
-                if let Some(u) = first_unbound_var(&entry.value, params) {
-                    return Some(u);
-                }
-            }
-            None
-        }
-        TypeExpr::List { element, .. } => first_unbound_var(element, params),
-        TypeExpr::Call { args, .. } => {
-            for a in args {
-                if let Some(u) = first_unbound_var(a, params) {
-                    return Some(u);
-                }
-            }
-            None
-        }
-        TypeExpr::Fun { spec, .. } => match spec {
-            FunctionTypeShape::Any => None,
-            FunctionTypeShape::AnyArity { result } => first_unbound_var(result, params),
-            FunctionTypeShape::Fixed { args, result } => {
-                for a in args {
-                    if let Some(u) = first_unbound_var(a, params) {
-                        return Some(u);
-                    }
-                }
-                first_unbound_var(result, params)
-            }
-        },
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -687,9 +646,15 @@ mod tests {
         }
     }
 
+    // F-0002: OTP's erl_lint does not check for unbound type variables.
+    // Variables that appear in the body but not in the parameter list are
+    // accepted without error. Only singleton_typevar (a variable that appears
+    // exactly once and does not start with `_`) is flagged by OTP, and that
+    // is a separate diagnostic not implemented here.
+
     #[test]
-    fn unbound_type_var_fires_when_body_references_undeclared_var() {
-        // -type t() :: X.   X is not in the params list.
+    fn free_var_in_type_body_is_accepted() {
+        // -type t() :: X.  X is not in the params list; OTP accepts this.
         let forms = vec![Form::Type {
             kind: TypeKind::Type,
             name: atom("t"),
@@ -700,42 +665,34 @@ mod tests {
             },
             anno: Anno::new(6),
         }];
-        let err = from_forms(module(), &forms).unwrap_err();
-        match err {
-            SpecError::UnboundTypeVar { name, anno } => {
-                assert_eq!(name.as_str(), "X");
-                assert_eq!(anno.line, 6);
-            }
-            other => panic!("expected UnboundTypeVar, got {other:?}"),
-        }
+        let db = from_forms(module(), &forms).expect("free type var must be accepted");
+        assert_eq!(db.types.len(), 1);
     }
 
     #[test]
-    fn anonymous_wildcard_var_is_not_unbound_in_type_body() {
-        // -type t() :: {ok, _}.  `_` is the anonymous wildcard, not an
-        // unbound variable; OTP stdlib (sets, gb_trees, dict, ...) uses it
-        // pervasively. It must be accepted, not rejected.
+    fn free_var_shared_across_type_body_is_accepted() {
+        // -type t(A) :: {A, B, B}.  B is free (appears multiple times) but
+        // OTP accepts this; erl_lint only warns on singletons.
+        let a_var = TypeExpr::Var {
+            name: atom("A"),
+            anno: Anno::default(),
+        };
+        let b_var = || TypeExpr::Var {
+            name: atom("B"),
+            anno: Anno::default(),
+        };
         let forms = vec![Form::Type {
             kind: TypeKind::Type,
             name: atom("t"),
-            params: Vec::new(),
+            params: vec![TypeVar { name: atom("A") }],
             body: TypeExpr::Tuple {
-                elements: vec![
-                    TypeExpr::Atom {
-                        value: atom("ok"),
-                        anno: Anno::default(),
-                    },
-                    TypeExpr::Var {
-                        name: atom("_"),
-                        anno: Anno::default(),
-                    },
-                ],
+                elements: vec![a_var, b_var(), b_var()],
                 anno: Anno::default(),
             },
-            anno: Anno::new(7),
+            anno: Anno::new(3),
         }];
-        let db = from_forms(module(), &forms).expect("`_` wildcard must be accepted");
-        assert_eq!(db.types.len(), 1, "the -type decl should be recorded");
+        let db = from_forms(module(), &forms).expect("shared free var must be accepted");
+        assert_eq!(db.types.len(), 1);
     }
 
     #[test]
@@ -757,34 +714,81 @@ mod tests {
         assert_eq!(db.types.len(), 1);
     }
 
+    // F-0001: OTP allows redefinition of builtin types with a warning
+    // (warn_redefined_builtin_type). rizer-spec accepts the redefinition
+    // silently; the second declaration wins.
+
     #[test]
-    fn unbound_type_var_passes_when_var_in_params() {
-        // -type t(X) :: X.  X is declared.
-        let forms = vec![Form::Type {
+    fn builtin_type_redefinition_is_accepted() {
+        // -type boolean() :: true | false.  Redefines the builtin; OTP
+        // emits warn_redefined_builtin_type but does NOT error.
+        let make = |line: u32, body: TypeExpr| Form::Type {
             kind: TypeKind::Type,
-            name: atom("t"),
-            params: vec![rizer_erl_ast::TypeVar { name: atom("X") }],
-            body: TypeExpr::Var {
-                name: atom("X"),
-                anno: Anno::default(),
-            },
-            anno: Anno::new(6),
-        }];
-        from_forms(module(), &forms).expect("should succeed");
+            name: atom("boolean"),
+            params: Vec::new(),
+            body,
+            anno: Anno::new(line),
+        };
+        let true_atom = TypeExpr::Atom {
+            value: atom("true"),
+            anno: Anno::default(),
+        };
+        let false_atom = TypeExpr::Atom {
+            value: atom("false"),
+            anno: Anno::default(),
+        };
+        let second_body = TypeExpr::Atom {
+            value: atom("second"),
+            anno: Anno::default(),
+        };
+        let first_body = TypeExpr::Union {
+            variants: vec![true_atom, false_atom],
+            anno: Anno::default(),
+        };
+        let forms = vec![make(1, first_body), make(2, second_body)];
+        let db = from_forms(module(), &forms).expect("builtin type redefinition must be accepted");
+        // Second declaration wins (OTP's map:put traversal order).
+        let key = TypeRef::new(module(), atom("boolean"), 0);
+        assert_eq!(db.types[&key].anno.line, 2, "second declaration should win");
     }
 
     #[test]
-    fn optional_callback_not_declared_fires() {
-        // optional_callbacks lists [absent/0] but no -callback exists.
-        let forms = vec![wild_fa_list("optional_callbacks", &[("absent", 0)])];
+    fn non_builtin_type_duplicate_still_errors() {
+        // -type my_type() :: integer().  Second -type my_type() :: atom().
+        // Non-builtin duplicates must still surface DuplicateType.
+        let make = |line: u32, body: TypeExpr| Form::Type {
+            kind: TypeKind::Type,
+            name: atom("my_type"),
+            params: Vec::new(),
+            body,
+            anno: Anno::new(line),
+        };
+        let forms = vec![make(5, integer_call()), make(10, atom_call())];
         let err = from_forms(module(), &forms).unwrap_err();
         match err {
-            SpecError::OptionalCallbackNotDeclared { function, .. } => {
-                assert_eq!(function.name().as_str(), "absent");
-                assert_eq!(function.arity(), 0);
+            SpecError::DuplicateType { first, second, .. } => {
+                assert_eq!(first.line, 5);
+                assert_eq!(second.line, 10);
             }
-            other => panic!("expected OptionalCallbackNotDeclared, got {other:?}"),
+            other => panic!("expected DuplicateType, got {other:?}"),
         }
+    }
+
+    // F-0003: OTP's erl_lint::optional_cbs does NOT cross-check
+    // -optional_callbacks entries against -callback declarations.
+
+    #[test]
+    fn optional_callback_without_callback_decl_is_accepted() {
+        // -optional_callbacks([foo/0]) with no -callback foo/0.
+        // OTP does not error on this; rizer-spec matches.
+        let forms = vec![wild_fa_list("optional_callbacks", &[("absent", 0)])];
+        let db = from_forms(module(), &forms)
+            .expect("optional_callback without callback must be accepted");
+        let key = FunctionRef::new(module(), atom("absent"), 0);
+        assert!(
+            db.optional_callbacks.contains(&key),
+            "entry should be recorded in optional_callbacks"
+        );
     }
 
     // -----------------------------------------------------------------

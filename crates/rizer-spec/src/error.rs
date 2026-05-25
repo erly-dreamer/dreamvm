@@ -6,7 +6,7 @@
 use std::fmt;
 
 use rizer_erl_ast::Anno;
-use rizer_symbols::{Atom, FunctionRef, TypeRef};
+use rizer_symbols::{FunctionRef, TypeRef};
 
 /// Errors returned while building a `SpecDb` from a form list.
 ///
@@ -72,24 +72,6 @@ pub enum SpecError {
         /// Source position of the form.
         anno: Box<Anno>,
     },
-    /// A `-type` body referenced a type variable that was not declared
-    /// in the form's parameter list. OTP's compiler rejects this; we
-    /// surface it because `rizer-spec-diff` cannot meaningfully diff a
-    /// malformed type.
-    UnboundTypeVar {
-        /// The unbound variable name.
-        name: Atom,
-        /// Source position of the type declaration.
-        anno: Box<Anno>,
-    },
-    /// An `-optional_callbacks` entry named a function with no matching
-    /// `-callback` declaration.
-    OptionalCallbackNotDeclared {
-        /// The function reference whose `-callback` is missing.
-        function: FunctionRef,
-        /// Source position of the `-optional_callbacks` attribute.
-        anno: Box<Anno>,
-    },
 }
 
 impl fmt::Display for SpecError {
@@ -125,15 +107,6 @@ impl fmt::Display for SpecError {
             SpecError::InvalidArity { actual, anno } => {
                 write!(f, "arity {actual} exceeds OTP bound of 255 (at {anno})")
             }
-            SpecError::UnboundTypeVar { name, anno } => write!(
-                f,
-                "type body references unbound variable {} (at {anno})",
-                name.as_str()
-            ),
-            SpecError::OptionalCallbackNotDeclared { function, anno } => write!(
-                f,
-                "-optional_callbacks lists {function} but no -callback {function} is declared (at {anno})"
-            ),
         }
     }
 }
