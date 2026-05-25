@@ -1883,13 +1883,13 @@ fn start_rpc_routes_self_pid_send_to_mailbox() {
     node.shutdown().ok();
 }
 
-/// `Node::start_process_info_live` round-trip: host the representative `-live`
+/// `Node::start_process_info_blocking` round-trip: host the representative `-blocking`
 /// family on the Node and drive a real `erlang:process_info/2` query (ADR
 /// 0025). Gets a target pid Node-hosted too (start_rpc -> erlang:whereis(init)),
-/// then queries it via the typed `ProcessInfoLive` client -- proving both the
+/// then queries it via the typed `ProcessInfoClient` client -- proving both the
 /// bare-`Rpc` and the `with_adapter` family-hosting paths on one Node.
 #[test]
-fn start_process_info_live_queries_real_otp() {
+fn start_process_info_blocking_queries_real_otp() {
     if !epmd_available() || !erl_available() {
         return;
     }
@@ -1933,8 +1933,8 @@ fn start_process_info_live_queries_real_otp() {
 
             // Query that pid's process_info via the Node-hosted typed client.
             let (mut pi, _pid, _mailbox) = node
-                .start_process_info_live(&fixture_peer)
-                .map_err(|e| format!("start_process_info_live: {e}"))?;
+                .start_process_info_blocking(&fixture_peer)
+                .map_err(|e| format!("start_process_info_blocking: {e}"))?;
             let info = pi
                 .info(&init_pid)
                 .map_err(|e| format!("process_info(init): {e:?}"))?;

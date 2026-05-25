@@ -17,7 +17,7 @@ use rizer_erldist_tls_blocking::{
     connect_at as tls_connect_at,
 };
 use rizer_etf::Term;
-use rizer_process_info_live::ProcessInfoLive;
+use rizer_process_info_blocking::ProcessInfoClient;
 use rizer_rpc::{LocalCaller, Rpc};
 use rizer_symbols::{Atom, NodeName, Pid, Ref};
 
@@ -1573,26 +1573,26 @@ impl Node {
         Ok((rpc, handle, pid, mailbox))
     }
 
-    /// Start a Node-bound `rizer-process-info-live` client targeting `peer`
-    /// (ADR 0025). The representative phase-9.5 `-live` family hosted on the
+    /// Start a Node-bound `rizer-process-info-blocking` client targeting `peer`
+    /// (ADR 0025). The representative phase-9.5 `-blocking` family hosted on the
     /// Node; the remaining families ship per-family on demand under the same
     /// pattern (see `docs/crates/rizer-node.md`).
     ///
     /// Like [`Node::start_rpc`] but wraps the `Rpc` + [`NodePeerHandle`] in the
     /// family's typed client via its `with_adapter` entry point, so the
-    /// consumer calls `ProcessInfoLive::info(..)` directly. `process_info`
+    /// consumer calls `ProcessInfoClient::info(..)` directly. `process_info`
     /// uses the rex `gen_server:call` path (no spawn negotiation), matching
-    /// `ProcessInfoLive::connect`.
+    /// `ProcessInfoClient::connect`.
     ///
     /// Returns [`NodeError::PeerNotConnected`] if `peer` has no live
     /// connection.
-    pub fn start_process_info_live(
+    pub fn start_process_info_blocking(
         &mut self,
         peer: &NodeName,
-    ) -> Result<(ProcessInfoLive<NodePeerHandle>, Pid, Mailbox), NodeError> {
+    ) -> Result<(ProcessInfoClient<NodePeerHandle>, Pid, Mailbox), NodeError> {
         let (rpc, handle, pid, mailbox, peer_info) = self.start_client_parts(peer, false)?;
         Ok((
-            ProcessInfoLive::with_adapter(handle, rpc, peer_info),
+            ProcessInfoClient::with_adapter(handle, rpc, peer_info),
             pid,
             mailbox,
         ))

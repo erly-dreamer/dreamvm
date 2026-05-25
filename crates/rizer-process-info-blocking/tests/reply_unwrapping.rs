@@ -11,17 +11,17 @@
 
 use rizer_etf::Term;
 use rizer_otp_harness::mock::{MockAdapter, atom, mock_peer_info, mock_rpc};
-use rizer_process_info_live::{ProcessInfoLive, ProcessInfoLiveError};
+use rizer_process_info_blocking::{ProcessInfoClient, ProcessInfoClientError};
 use rizer_symbols::Pid;
 
-fn build_live(replies: Vec<Term>) -> ProcessInfoLive<MockAdapter> {
+fn build_live(replies: Vec<Term>) -> ProcessInfoClient<MockAdapter> {
     let (adapter, _sent) = MockAdapter::new(replies);
-    ProcessInfoLive::with_adapter(adapter, mock_rpc(), mock_peer_info())
+    ProcessInfoClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
 }
 
-fn build_failing_live() -> ProcessInfoLive<MockAdapter> {
+fn build_failing_live() -> ProcessInfoClient<MockAdapter> {
     let (adapter, _sent) = MockAdapter::failing();
-    ProcessInfoLive::with_adapter(adapter, mock_rpc(), mock_peer_info())
+    ProcessInfoClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
 }
 
 fn synthetic_pid() -> Pid {
@@ -54,7 +54,7 @@ fn adapter_send_error_surfaces_as_adapter_variant() {
     let pid = synthetic_pid();
     let err = live.info(&pid).unwrap_err();
     assert!(
-        matches!(err, ProcessInfoLiveError::Adapter(_)),
+        matches!(err, ProcessInfoClientError::Adapter(_)),
         "expected Adapter error, got {err:?}"
     );
 }
@@ -69,7 +69,7 @@ fn rpc_timeout_surfaces_on_no_reply() {
     let pid = synthetic_pid();
     let err = live.info(&pid).unwrap_err();
     assert!(
-        matches!(err, ProcessInfoLiveError::RpcTimeout { .. }),
+        matches!(err, ProcessInfoClientError::RpcTimeout { .. }),
         "expected RpcTimeout, got {err:?}"
     );
 }
@@ -78,7 +78,7 @@ fn rpc_timeout_surfaces_on_no_reply() {
 /// Construct the variant directly to assert its `Display` carries the call name.
 #[test]
 fn node_down_error_displays_call_name() {
-    let err = ProcessInfoLiveError::NodeDown {
+    let err = ProcessInfoClientError::NodeDown {
         call: "erlang:process_info",
     };
     let msg = err.to_string();
@@ -88,7 +88,7 @@ fn node_down_error_displays_call_name() {
     );
 }
 
-/// A `{badrpc, Reason}` reply surfaces as `ProcessInfoLiveError::BadRpc`.
+/// A `{badrpc, Reason}` reply surfaces as `ProcessInfoClientError::BadRpc`.
 #[test]
 fn from_process_info_error_lifts_bad_rpc() {
     use rizer_otp_harness::mock::atom_term;
@@ -98,11 +98,11 @@ fn from_process_info_error_lifts_bad_rpc() {
         call: "erlang:process_info",
         reason: reason.clone(),
     };
-    let live_err: ProcessInfoLiveError = codec_err.into();
+    let live_err: ProcessInfoClientError = codec_err.into();
     assert!(
         matches!(
             live_err,
-            ProcessInfoLiveError::BadRpc {
+            ProcessInfoClientError::BadRpc {
                 call: "erlang:process_info",
                 ..
             }
@@ -120,9 +120,9 @@ fn from_process_info_error_non_badrpc_goes_to_unexpected_reply() {
         call: "erlang:process_info",
         term: Box::new(atom_term("weird")),
     };
-    let live_err: ProcessInfoLiveError = codec_err.into();
+    let live_err: ProcessInfoClientError = codec_err.into();
     assert!(
-        matches!(live_err, ProcessInfoLiveError::UnexpectedReply { .. }),
+        matches!(live_err, ProcessInfoClientError::UnexpectedReply { .. }),
         "expected UnexpectedReply, got {live_err:?}"
     );
 }

@@ -1,10 +1,10 @@
-//! Error type for the live process-info wrapper.
+//! Error type for the blocking process-info wrapper.
 //!
 //! Wraps `rizer_process_info::ProcessInfoError` (the sans-io codec
-//! error) and adds the four live-drive-loop failure modes:
+//! error) and adds the four blocking-drive-loop failure modes:
 //! `Connect`, `Adapter`, `RpcTimeout`, `NodeDown`. Per ADR 0017's
 //! API-stability commitment, the variant set is the same as the
-//! pre-split `ProcessInfoLiveError`; `From<ProcessInfoError>`
+//! pre-split `ProcessInfoClientError`; `From<ProcessInfoError>`
 //! flattens decoder errors into the matching variants so call sites
 //! can `?`-propagate without explicit conversion.
 
@@ -15,14 +15,14 @@ use rizer_etf::Term;
 use rizer_process_info::{Item, ProcessInfoError, TermDescription};
 
 // ---------------------------------------------------------------------------
-// ProcessInfoLiveError
+// ProcessInfoClientError
 // ---------------------------------------------------------------------------
 
-/// Errors returned by [`ProcessInfoLive`](crate::ProcessInfoLive).
+/// Errors returned by [`ProcessInfoClient`](crate::ProcessInfoClient).
 #[derive(Debug, thiserror::Error)]
-pub enum ProcessInfoLiveError {
+pub enum ProcessInfoClientError {
     /// Connect / dist-handshake failure during
-    /// [`ProcessInfoLive::connect`](crate::ProcessInfoLive::connect).
+    /// [`ProcessInfoClient::connect`](crate::ProcessInfoClient::connect).
     #[error("dist connect failed: {0}")]
     Connect(#[source] DistBlockingError),
 
@@ -88,7 +88,7 @@ pub enum ProcessInfoLiveError {
     ZeroCreation(rizer_rpc::ZeroCreation),
 }
 
-impl From<ProcessInfoError> for ProcessInfoLiveError {
+impl From<ProcessInfoError> for ProcessInfoClientError {
     fn from(e: ProcessInfoError) -> Self {
         match e {
             ProcessInfoError::BadRpc { call, reason } => Self::BadRpc { call, reason },
@@ -102,7 +102,7 @@ impl From<ProcessInfoError> for ProcessInfoLiveError {
     }
 }
 
-impl rizer_rpc_live::LiveError for ProcessInfoLiveError {
+impl rizer_rpc_live::LiveError for ProcessInfoClientError {
     fn from_connect(err: DistBlockingError) -> Self {
         Self::Connect(err)
     }

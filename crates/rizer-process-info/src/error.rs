@@ -2,9 +2,9 @@
 //!
 //! Per ADR 0017, the sans-io error captures the codec-side failure
 //! modes (decoder shape mismatches, encode-side RPC failures). The
-//! live drive loop's failure modes (Connect, Adapter, RpcTimeout,
+//! blocking drive loop's failure modes (Connect, Adapter, RpcTimeout,
 //! NodeDown) live in
-//! `rizer_process_info_live::ProcessInfoLiveError`, which wraps this
+//! `rizer_process_info_blocking::ProcessInfoClientError`, which wraps this
 //! type via `From<ProcessInfoError>`.
 
 use rizer_etf::Term;
@@ -22,8 +22,8 @@ pub use rizer_etf::TermDescription;
 ///
 /// Covers the codec-side failure modes: the `{badrpc, Reason}` remote-crash
 /// envelope (`BadRpc`), decoder-shape mismatches (`UnexpectedReply`,
-/// `DecodeItem`). The live-drive-loop failures (Connect, Adapter, RpcTimeout,
-/// NodeDown) live in `rizer_process_info_live::ProcessInfoLiveError`, which
+/// `DecodeItem`). The blocking-drive-loop failures (Connect, Adapter, RpcTimeout,
+/// NodeDown) live in `rizer_process_info_blocking::ProcessInfoClientError`, which
 /// wraps this type.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ProcessInfoError {

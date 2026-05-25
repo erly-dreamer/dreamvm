@@ -2093,7 +2093,7 @@ dependencies = [
  "rizer-erldist-tls-blocking",
  "rizer-etf",
  "rizer-otp-harness",
- "rizer-process-info-live",
+ "rizer-process-info-blocking",
  "rizer-rpc",
  "rizer-symbols",
  "rustls",
@@ -2209,7 +2209,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "rizer-process-info-live"
+name = "rizer-process-info-blocking"
 version = "0.0.0"
 dependencies = [
  "rizer-epmd-blocking",

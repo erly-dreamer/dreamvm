@@ -1,4 +1,4 @@
-# rizer-process-info-live
+# rizer-process-info-blocking
 
 Status: ready
 Release: v0.1
@@ -8,35 +8,38 @@ Peer-OTP: 26.0+ (inherits from `rizer-process-info`)
 
 ## What this crate is
 
-The live client half of ADR 0017's sans-io / -live pair for
+The blocking client half of ADR 0017's sans-io / -blocking pair for
 `erlang:process_info/1,2` and `erlang:processes/0`. Pairs with
 `rizer-process-info` (the sans-io codec, layer 4); this crate
 owns the connection-driving wrapper:
 
-- `ProcessInfoLive<A: Adapter>` -- a connection-owning client
+- `ProcessInfoClient<A: Adapter>` -- a connection-owning client
   generic over the `rizer-erldist::Adapter` trait (re-exported via `rizer-erldist-blocking`).
-- `ProcessInfoLive::connect(local, peer, cookie, options)` --
+- `ProcessInfoClient::connect(local, peer, cookie, options)` --
   performs the EPMD lookup + dist handshake + local-caller
   synthesis, returning a ready-to-use client. The **standalone**
   constructor per ADR 0022; fabricates a `self_pid`.
 - **Node-bound construction** lives on the host crate as
-  [`Node::start_process_info_live`](rizer-node.md), per ADR 0025.
-  The Node-bound entry point cannot live on `ProcessInfoLive`
+  [`Node::start_process_info_blocking`](rizer-node.md), per ADR 0025.
+  The Node-bound entry point cannot live on `ProcessInfoClient`
   itself without violating the layer rule (`rizer-node` is
   layer 7, this crate is layer 5);
-  `Node::start_process_info_live` borrows a real local pid
+  `Node::start_process_info_blocking` borrows a real local pid
   from the Node's `ProcessRegistry`, wires this client to the
-  Node-owned adapter, and returns `(ProcessInfoLive, Pid)` so
+  Node-owned adapter, and returns `(ProcessInfoClient, Pid)` so
   the consumer can `recv` on the mailbox. See
   *Identity sources* below.
 - Three typed methods (`info`, `info_items`, `list_processes`)
   each calling the sans-io sibling's encoder, driving the RPC
   round trip, and decoding via the sibling's decoder.
-- `ProcessInfoLiveError` -- the live error type, with eight
+- `ProcessInfoClientError` -- the blocking error type, with eight
   variants covering both codec-side failures (re-surfaced via
-  `From<ProcessInfoError>`) and live-only failures
+  `From<ProcessInfoError>`) and blocking-only failures
   (`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`). Includes
   `BadRpc` lifted from the codec for top-level visibility.
+- **Async sibling.** Out of scope here; a `rizer-process-info-tokio`
+  crate will provide the async surface when a long-running server
+  consumer needs non-blocking I/O (per ADR 0028).
 
 Tool builders that want only the encoders / decoders without
 the I/O stack compose against `rizer-process-info` directly;
@@ -53,7 +56,7 @@ shape (no `rizer-node` present; identity is fabricated) and one
 for the **Node-bound** shape (a hosting `rizer-node`'s
 `ProcessRegistry` is the source of truth for the local pid).
 
-- **Standalone** (`ProcessInfoLive::connect`). The constructor
+- **Standalone** (`ProcessInfoClient::connect`). The constructor
   above synthesises a fabricated `self_pid` against the
   supplied `LocalCaller`. The pid is never registered with any
   peer, serves only as the originator-slot value the wire
@@ -62,9 +65,9 @@ for the **Node-bound** shape (a hosting `rizer-node`'s
   consumers with no `rizer-node` use this path. This is the
   only constructor shipping today.
 
-- **Node-bound** (`Node::start_process_info_live`, **shipped**;
+- **Node-bound** (`Node::start_process_info_blocking`, **shipped**;
   hosted on `rizer-node` per ADR 0025 -- the representative
-  Node-hosted `-live` family).
+  Node-hosted `-blocking` family).
   When a consumer is running a `rizer_node::Node`, the
   Node-bound constructor borrows a real local pid from the
   Node's `ProcessRegistry`, binds this client to it, and
@@ -91,14 +94,14 @@ and test strategy live in `docs/crates/rizer-process-info.md`.
 
 What this crate adds on top of the codec:
 
-- The `ProcessInfoLive` type and its `connect` constructor.
-- The three live methods (`info`, `info_items`,
+- The `ProcessInfoClient` type and its `connect` constructor.
+- The three blocking methods (`info`, `info_items`,
   `list_processes`).
-- The four live-only `ProcessInfoLiveError` variants (`Connect`,
+- The four blocking-only `ProcessInfoClientError` variants (`Connect`,
   `Adapter`, `RpcTimeout`, `NodeDown`) plus `BadRpc` lifted from
   the codec for top-level visibility.
-- `From<ProcessInfoError> for ProcessInfoLiveError` so codec
-  errors flatten naturally into the live error.
+- `From<ProcessInfoError> for ProcessInfoClientError` so codec
+  errors flatten naturally into the blocking error.
 
 ## Out of scope
 
@@ -108,15 +111,11 @@ What this crate adds on top of the codec:
   and the codec error type live in `rizer-process-info`.
 - **Wire-format hardening / DoS resistance.** Per the trust
   model: this crate trusts its peer is cookie-authenticated.
+- **Async surface.** Lives in the future `rizer-process-info-tokio`
+  crate (ADR 0028); out of domain for this blocking crate.
 
 ### Deferred (with engineering reason)
 
-- **Async drive loop.** The `Adapter` trait is generic over
-  blocking-vs-async. *Engineering reason:* no async consumer
-  has surfaced; the blocking shape is sufficient for the
-  cluster-toolkit and `rizer-explorer` consumers. Lands as a
-  sibling adapter when a long-running server consumer needs
-  non-blocking I/O.
 - **Streaming `list_processes`.** Cluster-of-thousands
   workloads may want sharded enumeration via
   `erlang:processes_iterator/0`. *Engineering reason:* no
@@ -150,7 +149,7 @@ Benchmarks deferred-with-trigger per ADR 0015.
 ## Test strategy
 
 - **Mock-adapter tests** (`tests/lifecycle.rs`,
-  `tests/reply_unwrapping.rs`): drive each live method through
+  `tests/reply_unwrapping.rs`): drive each blocking method through
   `rizer_otp_harness::mock::MockAdapter`; assert lifecycle
   invariants and reply-shape envelopes. Pure decoder edge-cases
   live next to the codec in
@@ -169,8 +168,8 @@ across threads by wrapping in a `Mutex`).
 
 ## Open questions
 
-1. **Connection re-use across `XLive` families.** Same pattern
-   as the rest of the phase-9.5 live family: not earned at
+1. **Connection re-use across `-blocking` families.** Same pattern
+   as the rest of the phase-9.5 blocking family: not earned at
    v0.1.
 
 ## Cross-references
@@ -181,9 +180,9 @@ Foundation primitives this live crate composes with:
   tier, next to `DistMessage` / `DistEvent`); concrete impls
   in `rizer-erldist-blocking::DistConnection` (plaintext) and
   `rizer-erldist-tls-blocking::TlsDistConnection` (TLS).
-  `ProcessInfoLive` is generic over the trait, so either
+  `ProcessInfoClient` is generic over the trait, so either
   transport works without code change at the call site.
-- **Multi-peer.** Drive multiple `ProcessInfoLive` instances
+- **Multi-peer.** Drive multiple `ProcessInfoClient` instances
   from a `rizer-dist-pool::Pool` for cluster-wide
   process-inspection workloads ("snapshot the message_queue_len
   of `gen_event_X` across every peer").

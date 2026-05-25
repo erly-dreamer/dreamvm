@@ -1,4 +1,4 @@
-//! `ProcessInfoLive` connection type and BIF wrappers.
+//! `ProcessInfoClient` connection type and BIF wrappers.
 
 use std::time::Duration;
 
@@ -13,9 +13,9 @@ use rizer_rpc::Rpc;
 use rizer_rpc_live::LiveClient;
 use rizer_symbols::{NodeName, Pid};
 
-use crate::error::ProcessInfoLiveError;
+use crate::error::ProcessInfoClientError;
 
-/// A live connection to a remote BEAM node for querying process information.
+/// A blocking connection to a remote BEAM node for querying process information.
 ///
 /// Wraps `erlang:process_info/1,2` and `erlang:processes/0` via the
 /// BEAM distribution protocol.
@@ -24,10 +24,10 @@ use crate::error::ProcessInfoLiveError;
 /// the RPC correlation state machine, and the per-call timeout); this type
 /// adds the typed `process_info` query surface. Generic over the control-plane
 /// adapter so tests can substitute a recording mock; production code uses the
-/// default [`DistConnection`] adapter via [`ProcessInfoLive::connect`].
-pub struct ProcessInfoLive<A: Adapter = DistConnection>(LiveClient<A, ProcessInfoLiveError>);
+/// default [`DistConnection`] adapter via [`ProcessInfoClient::connect`].
+pub struct ProcessInfoClient<A: Adapter = DistConnection>(LiveClient<A, ProcessInfoClientError>);
 
-impl ProcessInfoLive<DistConnection> {
+impl ProcessInfoClient<DistConnection> {
     /// Connect to a remote BEAM node and prepare for process-info queries.
     ///
     /// Performs the full EPMD lookup + dist handshake via
@@ -38,24 +38,24 @@ impl ProcessInfoLive<DistConnection> {
         peer: &NodeName,
         cookie: &str,
         options: &ConnectOptions,
-    ) -> Result<Self, ProcessInfoLiveError> {
+    ) -> Result<Self, ProcessInfoClientError> {
         LiveClient::connect(local, peer, cookie, options).map(Self)
     }
 }
 
-impl<A: Adapter> ProcessInfoLive<A> {
-    /// Build a `ProcessInfoLive` from caller-supplied parts.
+impl<A: Adapter> ProcessInfoClient<A> {
+    /// Build a `ProcessInfoClient` from caller-supplied parts.
     ///
     /// Test-only entry point used to drive the lifecycle through a
     /// recording mock adapter; production code calls
-    /// [`ProcessInfoLive::connect`].
+    /// [`ProcessInfoClient::connect`].
     #[doc(hidden)]
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         Self(LiveClient::with_adapter(adapter, rpc, peer_info))
     }
 
     /// The per-call RPC timeout (the round-trip deadline each query waits
-    /// for a reply before returning [`ProcessInfoLiveError::RpcTimeout`]).
+    /// for a reply before returning [`ProcessInfoClientError::RpcTimeout`]).
     /// Defaults to 5s.
     pub fn rpc_timeout(&self) -> Duration {
         self.0.rpc_timeout()
@@ -73,7 +73,7 @@ impl<A: Adapter> ProcessInfoLive<A> {
         self.0.peer()
     }
 
-    /// Explicit close. Equivalent to letting `ProcessInfoLive` drop;
+    /// Explicit close. Equivalent to letting `ProcessInfoClient` drop;
     /// surfaced for symmetry with `rizer-erldist-blocking::DistConnection`.
     pub fn close(self) {
         self.0.close();
@@ -85,7 +85,7 @@ impl<A: Adapter> ProcessInfoLive<A> {
     /// The reply proplist is decoded by reading atom keys from each entry;
     /// the 17 default items are whatever the BIF chooses, not a client-side
     /// constant.
-    pub fn info(&mut self, pid: &Pid) -> Result<Option<ProcessInfo>, ProcessInfoLiveError> {
+    pub fn info(&mut self, pid: &Pid) -> Result<Option<ProcessInfo>, ProcessInfoClientError> {
         let reply = self.0.run_rpc(encode_process_info_call(pid))?;
         parse_process_info_reply(reply, "erlang:process_info", &[]).map_err(Into::into)
     }
@@ -96,12 +96,12 @@ impl<A: Adapter> ProcessInfoLive<A> {
     /// Returns `Ok(None)` if the process has exited. The reply proplist
     /// is decoded by atom-key dispatch (same as [`info`]).
     ///
-    /// [`info`]: ProcessInfoLive::info
+    /// [`info`]: ProcessInfoClient::info
     pub fn info_items(
         &mut self,
         pid: &Pid,
         items: &[Item],
-    ) -> Result<Option<ProcessInfo>, ProcessInfoLiveError> {
+    ) -> Result<Option<ProcessInfo>, ProcessInfoClientError> {
         let reply = self.0.run_rpc(encode_process_info_items_call(pid, items))?;
         parse_process_info_reply(reply, "erlang:process_info", items).map_err(Into::into)
     }
@@ -111,9 +111,9 @@ impl<A: Adapter> ProcessInfoLive<A> {
     /// Returns the full pid list verbatim from the remote BIF. Pairs
     /// naturally with [`info`] / [`info_items`] for per-process sweeps.
     ///
-    /// [`info`]: ProcessInfoLive::info
-    /// [`info_items`]: ProcessInfoLive::info_items
-    pub fn list_processes(&mut self) -> Result<Vec<Pid>, ProcessInfoLiveError> {
+    /// [`info`]: ProcessInfoClient::info
+    /// [`info_items`]: ProcessInfoClient::info_items
+    pub fn list_processes(&mut self) -> Result<Vec<Pid>, ProcessInfoClientError> {
         let reply = self.0.run_rpc(encode_processes_call())?;
         parse_processes_reply(reply, "erlang:processes").map_err(Into::into)
     }

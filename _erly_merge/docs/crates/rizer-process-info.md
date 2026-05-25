@@ -32,7 +32,7 @@ type `ProcessInfoError`. Pure functions over
 
 Two consumer profiles compose against this surface:
 
-- **Live**: `rizer-process-info-live::ProcessInfoLive` owns a
+- **Blocking**: `rizer-process-info-blocking::ProcessInfoClient` owns a
   `rizer-erldist-blocking` adapter, calls these encoders,
   drives the RPC round trip, and feeds the reply through these
   decoders. Tool builders that want a synchronous client use
@@ -157,10 +157,10 @@ pub enum TermDescription {
 }
 ```
 
-The live wrapping (`rizer-process-info-live::
-ProcessInfoLiveError`) re-surfaces these three variants and
-adds four live-only variants (`Connect`, `Adapter`,
-`RpcTimeout`, `NodeDown`); `From<ProcessInfoError>` lets live
+The blocking wrapping (`rizer-process-info-blocking::
+ProcessInfoClientError`) re-surfaces these three variants and
+adds four blocking-only variants (`Connect`, `Adapter`,
+`RpcTimeout`, `NodeDown`); `From<ProcessInfoError>` lets blocking
 methods `?`-propagate. The former `RpcEncode` variant is gone:
 `Rpc::new` is infallible (ADR 0012; `LocalCaller::creation` is
 `NonZeroU32`), so the encode path cannot fail.
@@ -187,9 +187,9 @@ methods `?`-propagate. The former `RpcEncode` variant is gone:
 
 ### Out of domain
 
-- **Live drive loop.** `ProcessInfoLive`, `connect`, `peer`,
-  `close`, and the four live-only error variants live in
-  `rizer-process-info-live`. ADR 0017 split that surface out
+- **Blocking drive loop.** `ProcessInfoClient`, `connect`, `peer`,
+  `close`, and the four blocking-only error variants live in
+  `rizer-process-info-blocking`. ADR 0017 split that surface out
   so the sans-io property is preserved by construction.
 - **Process-flag mutation.** `process_flag/2,3` is a write to
   process state; this crate is read-only. Mutation belongs in
@@ -263,10 +263,10 @@ hardening.
 - **Decoder unit tests** (`tests/decoding.rs`): construct
   reply `Term` values directly and call `parse_*_reply`
   functions; assert typed results and per-error-variant shape.
-  Sans-io; no `Adapter`, no `ProcessInfoLive`.
+  Sans-io; no `Adapter`, no `ProcessInfoClient`.
 - **Lifecycle / reply-unwrapping invariants** live in
-  `rizer-process-info-live::tests`.
-- **Real-OTP integration** lives in the live crate. Per
+  `rizer-process-info-blocking::tests`.
+- **Real-OTP integration** lives in the blocking crate. Per
   ADR 0016 no separate codec oracle.
 
 ## Runtime stance

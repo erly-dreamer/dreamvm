@@ -1,12 +1,12 @@
-//! Live client for `erlang:process_info/1,2` and `erlang:processes/0`.
+//! Blocking client for `erlang:process_info/1,2` and `erlang:processes/0`.
 //!
 //! Pairs with the sans-io codec in `rizer-process-info` per ADR 0017:
 //! the codec owns the wire shapes and decoders; this crate owns the
 //! connection-driving client. A tool builder calls
-//! [`ProcessInfoLive::connect`] and gets typed values back without
+//! [`ProcessInfoClient::connect`] and gets typed values back without
 //! hand-assembling RPC envelopes or per-item term decoding.
 //!
-//! See `docs/crates/rizer-process-info-live.md` for full scope,
+//! See `docs/crates/rizer-process-info-blocking.md` for full scope,
 //! behavioural guarantees, and design notes.
 //!
 //! Layer 5 per `crates/xtask/src/main.rs::layer_map`. Same-layer DAG
@@ -14,7 +14,7 @@
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
-// Mirrors the codec crate: `ProcessInfoLiveError::DecodeItem` holds an
+// Mirrors the codec crate: `ProcessInfoClientError::DecodeItem` holds an
 // `Item` that may carry an arbitrary `Term`. See the codec's lib.rs
 // for the rationale.
 #![allow(clippy::result_large_err)]
@@ -22,8 +22,8 @@
 mod client;
 mod error;
 
-pub use client::ProcessInfoLive;
-pub use error::ProcessInfoLiveError;
+pub use client::ProcessInfoClient;
+pub use error::ProcessInfoClientError;
 pub use rizer_erldist_blocking::Adapter;
 
 // Re-export the sans-io sibling's typed shapes so live-client consumers

@@ -24,24 +24,24 @@ use std::time::Duration;
 use rizer_etf::Term;
 use rizer_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep};
 use rizer_process_info::{ProcessPriority, ProcessStatus};
-use rizer_process_info_live::{Item, MonitorTarget, ProcessInfoLive, ProcessInfoLiveError};
+use rizer_process_info_blocking::{Item, MonitorTarget, ProcessInfoClient, ProcessInfoClientError};
 use rizer_symbols::{Atom, Pid};
 
-fn connect_to_fixture(fixture: &OtpFixture) -> ProcessInfoLive {
+fn connect_to_fixture(fixture: &OtpFixture) -> ProcessInfoClient {
     fixture
         .connect_live_with_retry(
             "pitest_client",
             std::time::Duration::from_secs(10),
-            |local, peer, cookie, opts| ProcessInfoLive::connect(local, peer, cookie, opts).ok(),
+            |local, peer, cookie, opts| ProcessInfoClient::connect(local, peer, cookie, opts).ok(),
             |live| match live.list_processes() {
                 Ok(_) => SentinelStep::Ready,
-                Err(ProcessInfoLiveError::NodeDown { .. })
-                | Err(ProcessInfoLiveError::RpcTimeout { .. })
-                | Err(ProcessInfoLiveError::UnexpectedReply { .. }) => SentinelStep::Transient,
+                Err(ProcessInfoClientError::NodeDown { .. })
+                | Err(ProcessInfoClientError::RpcTimeout { .. })
+                | Err(ProcessInfoClientError::UnexpectedReply { .. }) => SentinelStep::Transient,
                 Err(e) => SentinelStep::Fatal(format!("list_processes sentinel: {e:?}")),
             },
         )
-        .expect("warmed ProcessInfoLive within 10s")
+        .expect("warmed ProcessInfoClient within 10s")
 }
 
 /// Connect, exercise list_processes, info, info_items, and dead-pid handling.
