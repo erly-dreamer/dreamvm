@@ -16,9 +16,9 @@ description = "Local pg scope participant hosted by rizer-node-tokio: async join
 [dependencies]
 rizer-node-tokio = { path = "../rizer-node-tokio" }
 rizer-symbols = { path = "../rizer-symbols" }
-rizer-etf = { path = "../rizer-etf" }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync", "rt", "macros"] }
 
 [dev-dependencies]
+rizer-etf = { path = "../rizer-etf" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
