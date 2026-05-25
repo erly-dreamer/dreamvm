@@ -822,11 +822,11 @@ For every capability codec, add a `-tokio` client (one per
 existing blocking sibling). Mechanical; parallelisable across
 agents.
 
-Landed: `rizer-supervisor-tokio`, `rizer-pg-tokio`, `rizer-global-tokio`.
+Landed: `rizer-supervisor-tokio`, `rizer-pg-tokio`, `rizer-global-tokio`,
+`rizer-app-runtime-tokio`, `rizer-net-kernel-tokio`, `rizer-cluster-tokio`,
+`rizer-code-tokio`, `rizer-process-info-tokio`.
 
-Remaining: `rizer-cluster-tokio`, `rizer-net-kernel-tokio`,
-`rizer-app-runtime-tokio`, `rizer-code-tokio`,
-`rizer-process-info-tokio`, `rizer-system-info-tokio`,
+Remaining: `rizer-system-info-tokio`,
 `rizer-trace-tokio`, `rizer-msacc-tokio`, `rizer-statistics-tokio`,
 `rizer-persistent-term-tokio`, `rizer-cover-tokio`,
 `rizer-cprof-tokio`, `rizer-eprof-tokio`, `rizer-fprof-tokio`.

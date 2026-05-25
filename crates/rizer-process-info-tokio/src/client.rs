@@ -1,0 +1,119 @@
+//! `ProcessInfoTokioClient` connection type and async BIF wrappers.
+
+use std::time::Duration;
+
+use rizer_erldist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
+use rizer_process_info::{
+    Item, ProcessInfo, encode_process_info_call, encode_process_info_items_call,
+    encode_processes_call, parse_process_info_reply, parse_processes_reply,
+};
+use rizer_rpc::{LocalCaller, Rpc};
+use rizer_rpc_tokio::AsyncClient;
+use rizer_symbols::{NodeName, Pid};
+
+use crate::error::ProcessInfoTokioClientError;
+
+/// An async connection to a remote BEAM node for querying process information.
+///
+/// Wraps `erlang:process_info/1,2` and `erlang:processes/0` via the
+/// BEAM distribution protocol.
+///
+/// A thin newtype over [`AsyncClient`] (which owns the adapter task, the RPC
+/// correlation state machine, and the per-call timeout); this type adds the
+/// typed `process_info` query surface. Generic over the control-plane adapter
+/// so tests can substitute a recording mock; production code uses the default
+/// [`rizer_erldist_tokio::DistConnection`] adapter via
+/// [`ProcessInfoTokioClient::connect`].
+pub struct ProcessInfoTokioClient<A: AsyncAdapter + Send + 'static>(
+    AsyncClient<A, ProcessInfoTokioClientError>,
+    PeerInfo,
+);
+
+impl ProcessInfoTokioClient<rizer_erldist_tokio::DistConnection> {
+    /// Connect to a remote BEAM node and prepare for process-info queries.
+    ///
+    /// Performs the full EPMD lookup + dist handshake via
+    /// [`rizer_erldist_tokio::connect`], then synthesises the local
+    /// caller identity for the RPC state machine.
+    pub async fn connect(
+        local: &HandshakeIdentity,
+        peer: &NodeName,
+        cookie: &str,
+        options: &rizer_erldist_tokio::ConnectOptions,
+    ) -> Result<Self, ProcessInfoTokioClientError> {
+        let conn = rizer_erldist_tokio::connect(local, peer, cookie, options)
+            .await
+            .map_err(ProcessInfoTokioClientError::Connect)?;
+        let peer_info = conn.peer().clone();
+        let lc = LocalCaller::try_from(local).map_err(ProcessInfoTokioClientError::ZeroCreation)?;
+        let rpc = Rpc::new(lc, false);
+        let inner = AsyncClient::spawn(conn, rpc);
+        Ok(Self(inner, peer_info))
+    }
+}
+
+impl<A: AsyncAdapter + Send + 'static> ProcessInfoTokioClient<A> {
+    /// Build a `ProcessInfoTokioClient` from caller-supplied parts.
+    ///
+    /// Test-only entry point used to drive the lifecycle through a mock async
+    /// adapter; production code calls [`ProcessInfoTokioClient::connect`].
+    #[doc(hidden)]
+    pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
+        Self(AsyncClient::spawn(adapter, rpc), peer_info)
+    }
+
+    /// The per-call RPC timeout. Defaults to 5s.
+    pub fn rpc_timeout(&self) -> Duration {
+        self.0.rpc_timeout()
+    }
+
+    /// Set the per-call RPC timeout. Applies to every subsequent query.
+    pub fn set_rpc_timeout(&mut self, timeout: Duration) {
+        self.0.set_rpc_timeout(timeout);
+    }
+
+    /// The validated identity of the remote peer.
+    pub fn peer(&self) -> &PeerInfo {
+        &self.1
+    }
+
+    /// Graceful shutdown of the async driver task.
+    pub async fn close(self) {
+        let _ = self.0.shutdown().await;
+    }
+
+    /// Query `erlang:process_info(Pid)` -- the default 17-item set.
+    ///
+    /// Returns `Ok(None)` if the process has exited (BIF returns `undefined`).
+    pub async fn info(
+        &self,
+        pid: &Pid,
+    ) -> Result<Option<ProcessInfo>, ProcessInfoTokioClientError> {
+        let reply = self.0.run_rpc(encode_process_info_call(pid)).await?;
+        parse_process_info_reply(reply, "erlang:process_info", &[]).map_err(Into::into)
+    }
+
+    /// Query `erlang:process_info(Pid, [Items])` for a specific subset.
+    ///
+    /// Items are forwarded verbatim (atom or `{dictionary, Key}` tuple).
+    /// Returns `Ok(None)` if the process has exited.
+    pub async fn info_items(
+        &self,
+        pid: &Pid,
+        items: &[Item],
+    ) -> Result<Option<ProcessInfo>, ProcessInfoTokioClientError> {
+        let reply = self
+            .0
+            .run_rpc(encode_process_info_items_call(pid, items))
+            .await?;
+        parse_process_info_reply(reply, "erlang:process_info", items).map_err(Into::into)
+    }
+
+    /// Enumerate all live processes via `erlang:processes/0`.
+    ///
+    /// Returns the full pid list verbatim from the remote BIF.
+    pub async fn list_processes(&self) -> Result<Vec<Pid>, ProcessInfoTokioClientError> {
+        let reply = self.0.run_rpc(encode_processes_call()).await?;
+        parse_processes_reply(reply, "erlang:processes").map_err(Into::into)
+    }
+}
