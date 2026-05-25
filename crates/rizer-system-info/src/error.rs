@@ -20,7 +20,7 @@ pub use rizer_etf::TermDescription;
 /// Identifies which key family produced a decode error.
 ///
 /// Cheap to clone; carried inside `SystemInfoError::DecodeKey`
-/// (and the live wrapping `SystemInfoLiveError::DecodeKey`
+/// (and the blocking-client wrapping `SystemInfoClientError::DecodeKey`
 /// downstream in `rizer-system-info-blocking`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ErrorKey {

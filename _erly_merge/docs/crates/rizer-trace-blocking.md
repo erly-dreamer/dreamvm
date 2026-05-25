@@ -97,7 +97,7 @@ impl TraceLive {
         peer: &NodeName,
         cookie: &str,
         options: &ConnectOptions,
-    ) -> Result<Self, TraceLiveError>;
+    ) -> Result<Self, TraceClientError>;
 
     /// Node-bound construction lives on the host crate per ADR 0025:
     /// see `Node::start_trace_live` in `rizer-node`. It borrows a
@@ -115,7 +115,7 @@ impl TraceLive {
     pub fn trace<'a>(
         &'a mut self,
         recipe: &Recipe,
-    ) -> Result<TraceSession<'a>, TraceLiveError>;
+    ) -> Result<TraceSession<'a>, TraceClientError>;
 
     /// Peer info / negotiated dist flags, mirrored from the
     /// underlying `DistConnection` for diagnostic output.
@@ -134,15 +134,15 @@ impl<'a> TraceSession<'a> {
     /// Returns `Ok(None)` on clean stop (limit reached, time
     /// up, or remote tracer closed); `Err(_)` on framing,
     /// transport, or RPC failure.
-    pub fn next_event(&mut self) -> Result<Option<TraceEvent>, TraceLiveError>;
+    pub fn next_event(&mut self) -> Result<Option<TraceEvent>, TraceClientError>;
 
     /// Stop early. Issues the cleanup RPC immediately;
     /// subsequent `next_event()` returns `Ok(None)`.
-    pub fn stop(self) -> Result<TraceSummary, TraceLiveError>;
+    pub fn stop(self) -> Result<TraceSummary, TraceClientError>;
 }
 
 impl<'a> Iterator for TraceSession<'a> {
-    type Item = Result<TraceEvent, TraceLiveError>;
+    type Item = Result<TraceEvent, TraceClientError>;
     fn next(&mut self) -> Option<Self::Item>;
 }
 
@@ -320,7 +320,7 @@ pub enum StopReason {
     RemoteClosed,
     /// Caller invoked `stop()`.
     UserStop,
-    /// Transport or RPC error; see `TraceLiveError`.
+    /// Transport or RPC error; see `TraceClientError`.
     Error,
 }
 ```
@@ -329,7 +329,7 @@ pub enum StopReason {
 
 ```text
 #[derive(Debug)]
-pub enum TraceLiveError {
+pub enum TraceClientError {
     /// Connect / dist-handshake failure during `TraceLive::connect`.
     Connect(DistBlockingError),
     /// Mid-session control-plane error from the underlying `Adapter`.
@@ -503,7 +503,7 @@ disambiguation).
   Layer 5 (I/O-allowed, sync) -- async wrapper lands as a
   sibling adapter when a consumer demands.
 - **Logging.** Foundation rule: return data, don't log.
-  Diagnostic info is in `TraceSummary` and `TraceLiveError`.
+  Diagnostic info is in `TraceSummary` and `TraceClientError`.
 - **Authentication / TLS for the tracer-port channel.** dbg's
   IP transport is plain TCP. Same treatment as
   `rizer-tracer-client`: consumer layers TLS in front of
@@ -609,7 +609,7 @@ disambiguation).
   `Drop` impls; `Drop` issues best-effort cleanup RPC.
 - `Recipe`, `Pattern`, `PatternAction`, `ProcessSelector`,
   `ProcessFlags`, `Limits`, `TraceSummary`, `StopReason`,
-  `TraceLiveError` defined.
+  `TraceClientError` defined.
 - Layer 5 entry in `crates/xtask/src/main.rs::layer_map`,
   with explicit edges to `rizer-rpc` (4),
   `rizer-erldist-blocking` (5), `rizer-tracer-client` (4),
@@ -797,7 +797,7 @@ session, by design).
    surfaces a workload that pressures the gap.
 6. **`stop()` summary lost on cleanup error.**
    `TraceSession::stop` returns
-   `Result<TraceSummary, TraceLiveError>`, so a cleanup-RPC
+   `Result<TraceSummary, TraceClientError>`, so a cleanup-RPC
    failure discards the partial summary (`events_seen`,
    `duration`) the consumer might still want. Candidates for a
    future API: return `(TraceSummary, Result<(), _>)`, or split

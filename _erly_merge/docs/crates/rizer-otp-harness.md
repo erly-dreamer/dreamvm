@@ -294,7 +294,7 @@ impl MockAdapter {
 
     /// Send-fail mode: every `send` returns
     /// `Err(MockError("send failure"))`. Use for tests of
-    /// `XLiveError::Adapter(_)` routing.
+    /// `XClientError::Adapter(_)` routing.
     pub fn failing() -> (Self, Rc<RefCell<Vec<DistMessage>>>);
 
     /// Close-after-send mode: records one outgoing send, then
@@ -527,7 +527,7 @@ each, with `cite` pointing at the implementation.
   `DistEvent::Closed` on the next poll. The companion
   `Rpc::on_event` handles `Closed` by calling
   `on_disconnect` internally; the test asserts the
-  consumer's `NodeDown` (or `XLiveError::Adapter`)
+  consumer's `NodeDown` (or `XClientError::Adapter`)
   routing. Used across `rizer-process-info`,
   `rizer-system-info`, `rizer-app-runtime`,
   `rizer-trace-blocking`, `rizer-instrument-blocking`,
@@ -541,7 +541,7 @@ each, with `cite` pointing at the implementation.
   `Mode::Replies` arm + `extract_alias`.
 - **Send failure.** `MockAdapter::failing()` returns
   `Err(MockError(...))` from every `send` so the test
-  exercises the `XLiveError::Adapter(_)` routing path.
+  exercises the `XClientError::Adapter(_)` routing path.
   Cite: `mock::MockAdapter` `Mode::Failing` arm.
 - **Real-OTP differential.** `OtpFixture::start(spec)`
   boots epmd + erl; the test connects via
