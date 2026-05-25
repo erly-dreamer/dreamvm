@@ -34,39 +34,48 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Now: Concurrency buildout Wave 1 -- the `-live` -> `-blocking`
-rename sweep.** Wave 0 (docs PR) is landed:
-`docs/design/06-concurrency-direction.md`, ADRs 0028 -- 0032,
-`docs/design/07-concurrency-patterns.md`,
-`docs/design/08-cluster-member-walkthrough.md`,
-`docs/design/glossary.md`,
-`docs/stewardship/capability-family-shape.md`, the buildout
-plan at `docs/process/concurrency-buildout-plan.md`, and the
-stewardship / CLAUDE / by-design / roadmap edits.
+**Now: Concurrency buildout Wave 4 -- async capability clients
+(~17 `-tokio` crates).** Waves 0-3 are substantively landed:
 
-Wave 1 sequence (per `docs/process/concurrency-buildout-plan.md`,
-Phase 1):
+- **Wave 0 (docs PR):** ADRs 0028-0032, design docs 06-08 +
+  glossary, capability-family-shape.md, buildout plan,
+  CLAUDE/by-design/roadmap edits, MSRV bump to 1.75.
+- **Wave 1 (rename sweep):** 21 `-live` -> `-blocking` renames
+  + `rizer-dist-pool` -> `-blocking` + `rizer-node` -> `-blocking`
+  + `rizer-rpc-live` absorbed into `rizer-rpc-blocking`. Pilot
+  + 23 fan-out commits.
+- **Wave 1.5 (shared pool types):** `rizer-dist-pool-types`
+  extracted; blocking and tokio pools are siblings.
+- **Wave 2 (async adapter tier):** Adapter::waker + AsyncAdapter
+  trait surface; `rizer-epmd-tokio`, `rizer-erldist-tokio`,
+  `rizer-erldist-tls-tokio`, `rizer-rpc-tokio`, MockAsyncAdapter
+  in `rizer-otp-harness` behind `mock-tokio` feature. Known
+  Wave-6 follow-up: async acceptor-path handshake bug (`#[ignore]`'d
+  test in rizer-erldist-tokio).
+- **Wave 3 (async pool, partial):** `rizer-dist-pool-tokio` built
+  (TaskPerPeer + Multiplexed layouts, cancellation-safe).
 
-1. **Pilot: rename `rizer-cluster-live` -> `rizer-cluster-blocking`.**
-   Selected because it rolls its own `ClusterLive` client struct
-   instead of wrapping the shared `BlockingClient<A, E>`, exercises the
-   most varied transitions, and has downstream consumers
-   (`rizer-cover-blocking`, `rizer-cluster-fanout`). Document
-   the pilot commit's edits in the message; subsequent renames
-   reference it as the template.
-2. **Fan out the remaining 20 `-live` renames + the two unsuffixed
-   crates** (`rizer-dist-pool` -> `rizer-dist-pool-blocking`,
-   `rizer-node` -> `rizer-node-blocking`). One commit per
-   crate. Parallelisable across worktree-isolated subagents.
-3. **`rizer-rpc-live` absorption -- done.** Absorbed into
-   `rizer-rpc-blocking` per ADR 0032: `LiveClient<A, E>` /
-   `LiveError` renamed to `BlockingClient<A, E>` / `BlockingError`;
-   `rizer-rpc-live` deleted; 17 consumer crates updated.
+**Wave 3 deferred items (follow-ups before promoting blocking pool
+status to ready):**
+- Re-architect `rizer-dist-pool-blocking` per ADR 0030 (thread-per-
+  peer + adapter waker; remove `tick`; add `with_peer` / `fan_out`
+  / `poll_events` / `shutdown`). Consumer migration affects
+  `rizer-cluster-fanout`, `rizer-cover-blocking`, `rizer-anchor`,
+  possibly `rizer-node-blocking`.
+- `rizer-dist-pool-tokio-local` (Pattern G: per-core `LocalSet` /
+  `LocalAsyncAdapter` variant).
 
-Done criteria: `ls crates/ | grep -- '-live$'` empty;
-`rg 'rizer_.*_live::' crates/` empty;
-`rg 'rizer-.*-live' --type toml` empty;
-`just preflight` green.
+**Wave 4 -- async capability clients.** For each capability codec,
+add a `-tokio` client matching the `-blocking` sibling. Priority
+order per buildout plan: supervisor, pg, global, net-kernel,
+app-runtime, cluster, code, process-info, system-info, then the
+long tail (msacc, statistics-if-added, persistent-term, cover,
+cprof, eprof, fprof, trace, instrument). Each is ~200-400 LOC
+mechanical wrapping; parallelisable across subagents.
+
+Done criteria: a `rizer-X-tokio` crate exists for every codec that
+has a `rizer-X-blocking` consumer; `just preflight` green; status
+flips to ready as Wave 6 (`rizer-node-tokio`) gains consumers.
 
 ## Last completed
 
