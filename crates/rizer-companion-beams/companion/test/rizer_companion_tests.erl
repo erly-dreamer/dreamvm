@@ -139,12 +139,18 @@ nodedown_with_empty_mailbox_runs_actions_test() ->
 %% races), the anchor honors the cleanup contract immediately rather
 %% than crashing silently.
 %%
-%% Testing this directly requires net_kernel:stop, which is hostile to
-%% the rest of the test suite. We test the proxy: passing a node name
-%% that is NOT the current local node causes monitor_node to raise
-%% `error:notalive` (per OTP docs at erlang.erl:4835), which the
-%% try-catch must handle. The fix's net effect is that actions run
-%% immediately rather than the process crashing.
+%% Testing the literal notalive path directly requires net_kernel:stop,
+%% which is hostile to the rest of the test suite. We test the
+%% observable behaviour via a proxy: passing a bogus node name that is
+%% guaranteed not to be connected. With the local node alive,
+%% monitor_node/2 does NOT raise notalive (notalive fires only when
+%% the LOCAL node isn't alive, per dist.c:6510-6512); instead it traps
+%% to dmonitor_node/3 (erlang.erl:12546-12548) which sends an immediate
+%% {nodedown, Node} to the calling process. The anchor receives the
+%% nodedown and runs actions. The observable end-state ("actions run
+%% when the anchor cannot establish a real node monitor") is the
+%% target invariant; this test does not exercise the literal
+%% catch error:notalive arm in anchor_init.
 monitor_node_notalive_runs_actions_test() ->
     Self = self(),
     Actions = [{apply, erlang, send, [Self, action_ran]}],

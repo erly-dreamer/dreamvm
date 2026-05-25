@@ -88,7 +88,7 @@ pub fn gen_companion_beams() -> Result<(), String> {
         }
 
         // Assert the vsn attribute in the compiled .beam matches the expected
-        // protocol version (1).
+        // protocol version (EXPECTED_VSN).
         assert_vsn(&beam_tmp, major, alias)?;
 
         fs::copy(&beam_tmp, &outfile).map_err(|e| {
@@ -256,7 +256,8 @@ fn write_cached_digest(cache_path: &Path, digest: &str) -> Result<(), String> {
 // ---------------------------------------------------------------------------
 
 /// Shell out to `erl -noshell -eval` to read the `vsn` attribute from a
-/// compiled `.beam` and assert it equals 1 (the current COMPANION_PROTOCOL_VSN).
+/// compiled `.beam` and assert it equals `EXPECTED_VSN` (the current
+/// COMPANION_PROTOCOL_VSN, declared as a const above).
 fn assert_vsn(beam_path: &std::path::Path, major: u32, alias: &str) -> Result<(), String> {
     let path_str = beam_path
         .to_str()
