@@ -64,6 +64,7 @@ members = [
     "crates/rizer-node-blocking",
     "crates/rizer-persistent-term",
     "crates/rizer-persistent-term-blocking",
+    "crates/rizer-persistent-term-tokio",
     "crates/rizer-crashdump",
     "crates/rizer-crashdump-resolver",
     "crates/rizer-crashdump-diff",

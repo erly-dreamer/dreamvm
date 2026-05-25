@@ -1975,6 +1975,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-net-kernel-tokio", 5),
         ("rizer-persistent-term", 4),
         ("rizer-persistent-term-blocking", 5),
+        ("rizer-persistent-term-tokio", 5),
         ("rizer-code", 4),
         ("rizer-code-blocking", 5),
         ("rizer-code-tokio", 5),

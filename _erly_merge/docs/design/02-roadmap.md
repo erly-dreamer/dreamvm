@@ -825,11 +825,11 @@ agents.
 Landed: `rizer-supervisor-tokio`, `rizer-pg-tokio`, `rizer-global-tokio`,
 `rizer-app-runtime-tokio`, `rizer-net-kernel-tokio`, `rizer-cluster-tokio`,
 `rizer-code-tokio`, `rizer-process-info-tokio`, `rizer-system-info-tokio`,
-`rizer-msacc-tokio`.
+`rizer-msacc-tokio`, `rizer-persistent-term-tokio`.
 
 Remaining: `rizer-trace-tokio`, `rizer-statistics-tokio`,
-`rizer-persistent-term-tokio`, `rizer-cover-tokio`,
-`rizer-cprof-tokio`, `rizer-eprof-tokio`, `rizer-fprof-tokio`.
+`rizer-cover-tokio`, `rizer-cprof-tokio`, `rizer-eprof-tokio`,
+`rizer-fprof-tokio`.
 
 ### Wave 5 -- host tier 1 (blocking)
 
