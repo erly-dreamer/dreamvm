@@ -177,7 +177,19 @@ serializable-projection pattern in diarizer) flipped a real blocker:
 
 ## Recent discoveries
 
-(empty)
+- **`FunctionAnyArityWithReturn(range)` lattice variant (rizer-types
+  + rizer-spec-lower).** Surfaced by an audit-round soft decline
+  (`false-positives.md`: "rizer-spec-lower: AnyArity fun discards the
+  return type"). OTP's `fun((...) -> R)` preserves the return type
+  (`erl_types.erl::t_fun(Range)`); rizer's lowerer collapses it to
+  `function_any()` because no lattice encoding exists. Adding the
+  variant is a contained chunk that wants its own design pass: the
+  variant is conceptually an infinite union over arities, so the BDD
+  emptiness check (Frisch's algorithm in `leaf.rs`), the intersection
+  arms in `apply.rs`, and the subtype rules need coordinated updates
+  with new test cases. The lowerer change is a one-line swap once the
+  variant lands. Worth pulling into *Now* before any spec-diff /
+  type-aware tooling that consumes function-return information.
 
 ## Eventually
 
