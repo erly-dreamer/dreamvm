@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use rizer_symbols::{Pid, Ref};
+use rizer_symbols::{NodeName, Pid, Ref};
 
 use rizer_erldist::MonitorTarget;
 
@@ -83,6 +83,14 @@ pub(crate) struct MonitorRegistry {
     monitors: HashMap<Ref, MonitorEntry>,
     /// Reverse index: target_pid -> Vec<Ref> for efficient cleanup on disconnect.
     by_target_pid: HashMap<Pid, Vec<Ref>>,
+    /// Target node for named-remote monitors (`MonitorTarget::Name` entries that
+    /// target a registered name on a specific peer node). Populated by
+    /// `add_named_on_node`; keyed by the monitor ref.
+    ///
+    /// `MonitorTarget::Name` carries no node field; this side-map records which
+    /// peer node the name lives on so `on_peer_disconnect` can fire DOWN to the
+    /// local `from` pid when that peer disconnects.
+    named_target_node: HashMap<Ref, NodeName>,
 }
 
 impl MonitorRegistry {
@@ -90,6 +98,7 @@ impl MonitorRegistry {
         Self {
             monitors: HashMap::new(),
             by_target_pid: HashMap::new(),
+            named_target_node: HashMap::new(),
         }
     }
 
@@ -104,8 +113,33 @@ impl MonitorRegistry {
         self.monitors.insert(ref_, MonitorEntry { from, target });
     }
 
+    /// Record a named-remote monitor: `from` (a local pid) monitoring the
+    /// registered name `target` on the peer node `target_node`.
+    ///
+    /// This is the outbound form of `erlang:monitor(process, {Name, Node})`.
+    /// The target node is recorded separately because `MonitorTarget::Name`
+    /// carries no node field; it is consulted by `on_peer_disconnect` to fire
+    /// DOWN with reason `noconnection` when `target_node` disconnects.
+    pub(crate) fn add_named_on_node(
+        &mut self,
+        ref_: Ref,
+        from: Pid,
+        name: rizer_symbols::Atom,
+        target_node: NodeName,
+    ) {
+        self.named_target_node.insert(ref_.clone(), target_node);
+        self.monitors.insert(
+            ref_,
+            MonitorEntry {
+                from,
+                target: MonitorTarget::Name(name),
+            },
+        );
+    }
+
     /// Remove a monitor by ref. Returns the entry if present.
     pub(crate) fn remove(&mut self, ref_: &Ref) -> Option<MonitorEntry> {
+        self.named_target_node.remove(ref_);
         let entry = self.monitors.remove(ref_)?;
         if let MonitorTarget::Pid(ref pid) = entry.target
             && let Some(refs) = self.by_target_pid.get_mut(pid)
@@ -116,6 +150,11 @@ impl MonitorRegistry {
             }
         }
         Some(entry)
+    }
+
+    /// Target node for a named-remote monitor ref, if recorded.
+    pub(crate) fn named_target_node(&self, ref_: &Ref) -> Option<&NodeName> {
+        self.named_target_node.get(ref_)
     }
 
     /// Look up a monitor by ref.

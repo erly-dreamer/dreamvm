@@ -1956,6 +1956,75 @@ fn disconnect_fires_monitor_down_for_remote_pid() {
     node.shutdown().unwrap();
 }
 
+/// F-0001: `monitor_named` on a remote peer fires `DOWN noconnection` when
+/// the peer disconnects.
+///
+/// Before the fix: the `on_peer_disconnect` loop filtered exclusively on
+/// `MonitorTarget::Pid`, silently skipping `MonitorTarget::Name` entries.
+/// A named monitor registered via `Node::monitor_named` was never cleaned up
+/// and its local `from` pid never received a DOWN.
+#[test]
+fn disconnect_fires_monitor_down_for_remote_named_process() {
+    let cookie = "named_mon_cookie";
+    let node_name_str = "named_mon_node@127.0.0.1";
+    let peer_name_str = "named_mon_peer@127.0.0.1";
+
+    let mut node = Node::start_no_epmd(make_config_named(node_name_str, 1, cookie)).expect("start");
+    let mut peer_conn = connect_peer_to_node(&mut node, peer_name_str, node_name_str, cookie);
+
+    let _ = drain_until_or_timeout(
+        &mut node,
+        &mut peer_conn,
+        |e| matches!(e, NodeEvent::PeerConnected { .. }),
+        500,
+    );
+
+    let local_pid = node.local_pid();
+    let mut mailbox = node
+        .subscribe(local_pid.clone())
+        .expect("subscribe local pid");
+
+    // Monitor a named process on the peer node via monitor_named.
+    let peer_node = NodeName::parse(peer_name_str).unwrap();
+    let target_name = Atom::from_utf8(b"some_service").expect("valid atom");
+    let _ref_ = node
+        .monitor_named(local_pid.clone(), target_name.clone(), peer_node.clone())
+        .expect("monitor_named should succeed");
+
+    // Disconnect the peer.
+    node.disconnect(&peer_node)
+        .expect("disconnect should succeed");
+
+    // Poll once to drain pending_events.
+    let events = node.poll(Duration::from_millis(1));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, NodeEvent::PeerDisconnected { .. })),
+        "expected PeerDisconnected event"
+    );
+
+    // The named monitor must have fired DOWN noconnection into the mailbox.
+    let got = mailbox.try_recv().expect("try_recv should not error");
+    match &got {
+        Some(MailboxEvent::MonitorDown { reason, target, .. }) => {
+            assert_eq!(
+                target,
+                &Term::Atom(target_name),
+                "MonitorDown target must be the name atom; got {target:?}"
+            );
+            assert_eq!(
+                reason,
+                &Term::Atom(atom("noconnection")),
+                "MonitorDown reason must be noconnection; got {reason:?}"
+            );
+        }
+        other => panic!("expected MonitorDown in mailbox after disconnect; got {other:?}"),
+    }
+
+    node.shutdown().unwrap();
+}
+
 // ---------------------------------------------------------------------------
 // accept_pending overwrite must clean up displaced peer
 // ---------------------------------------------------------------------------

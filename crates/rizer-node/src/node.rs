@@ -579,8 +579,36 @@ impl Node {
     /// Allocates a fresh local reference, sends `DistMessage::MonitorP` if the
     /// target is on a peer, records in the monitor registry, and returns the
     /// reference.
+    ///
+    /// For monitoring a registered name on a remote peer node use
+    /// [`Node::monitor_named`] so the target node is recorded and the monitor
+    /// can fire DOWN with reason `noconnection` when that peer disconnects.
     pub fn monitor(&mut self, from: Pid, target: MonitorTarget) -> Result<Ref, NodeError> {
         self.core.borrow_mut().monitor(from, target)
+    }
+
+    /// Establish a monitor from `from` to the registered name `name` on the
+    /// peer node `target_node`.
+    ///
+    /// Equivalent to `erlang:monitor(process, {Name, TargetNode})`. Sends
+    /// `DistMessage::MonitorP` to `target_node` if it is currently connected,
+    /// records the monitor with the target node so `on_peer_disconnect` can
+    /// fire `DOWN noconnection` when `target_node` disconnects.
+    ///
+    /// If `target_node` is not currently connected, the monitor is recorded
+    /// locally; a `DOWN noconnection` will fire if `target_node` later connects
+    /// and disconnects, but a DOWN for "node was already not connected" is not
+    /// generated automatically at registration time (fire-and-check is the
+    /// caller's responsibility).
+    pub fn monitor_named(
+        &mut self,
+        from: Pid,
+        name: rizer_symbols::Atom,
+        target_node: rizer_symbols::NodeName,
+    ) -> Result<Ref, NodeError> {
+        self.core
+            .borrow_mut()
+            .monitor_named(from, name, target_node)
     }
 
     /// Remove a monitor.
@@ -906,6 +934,35 @@ impl NodeCore {
             }
         }
         self.monitor_registry.add(ref_.clone(), from, target);
+        Ok(ref_)
+    }
+
+    /// Establish a monitor from `from` (a local pid) to the registered name
+    /// `name` on the peer node `target_node`.
+    ///
+    /// Sends `MonitorP` to `target_node` if connected, records the monitor with
+    /// the target node in `named_target_node` so `on_peer_disconnect` can fire
+    /// `DOWN noconnection` when `target_node` disconnects.
+    pub(crate) fn monitor_named(
+        &mut self,
+        from: Pid,
+        name: rizer_symbols::Atom,
+        target_node: NodeName,
+    ) -> Result<Ref, NodeError> {
+        let ref_ = self.process_registry.allocate_ref();
+        if let Some(entry) = self.peer_registry.get_mut(&target_node) {
+            let msg = DistMessage::MonitorP {
+                from: from.clone(),
+                to: MonitorTarget::Name(name.clone()),
+                ref_: ref_.clone(),
+            };
+            entry
+                .connection
+                .send(msg)
+                .map_err(|e| NodeError::DispatchFailed { reason: e })?;
+        }
+        self.monitor_registry
+            .add_named_on_node(ref_.clone(), from, name, target_node);
         Ok(ref_)
     }
 
@@ -2637,27 +2694,79 @@ impl NodeCore {
             }
         }
 
-        // Fire DOWN for monitors to pids on the disconnected peer.
+        // Fire DOWN for monitors targeting the disconnected peer.
+        //
+        // Two sub-cases:
+        //
+        // 1. Pid-target (MonitorTarget::Pid): our local `from` was monitoring a
+        //    pid whose node == peer. Fire DOWN noconnection to `from`.
+        //
+        // 2. Named-remote (MonitorTarget::Name with recorded target_node):
+        //    our local `from` was monitoring a registered name on the peer via
+        //    `monitor_named`. The target node is stored in `named_target_node`;
+        //    fire DOWN noconnection to `from` using the name atom as the target
+        //    term (mirroring OTP's dist.c:390-406 orig_name_monitors path).
+        //
+        // 3. Inbound named (MonitorTarget::Name, from.node == peer): the peer
+        //    had sent us a MonitorP targeting one of our local names. Clean up
+        //    the entry silently -- the peer is disconnected, no DOWN is needed.
         let all_monitor_refs: Vec<Ref> = self.monitor_registry.all_refs();
         for ref_ in all_monitor_refs {
-            if let Some(entry) = self.monitor_registry.get(&ref_)
-                && let MonitorTarget::Pid(ref to_pid) = entry.target
-                && let Some(node) = to_pid.node_as_node_name()
-                && node == *peer
-            {
-                let from = entry.from.clone();
-                let to_term = Term::Pid(to_pid.clone());
-                let _ = entry; // end borrow before remove
-                if self.monitor_registry.remove(&ref_).is_some()
-                    && self.is_local_pid(&from)
-                    && self.mailbox_manager.is_subscribed(&from)
-                {
-                    let event = MailboxEvent::MonitorDown {
-                        ref_: ref_.clone(),
-                        target: to_term,
-                        reason: down_term.clone(),
+            let Some(entry) = self.monitor_registry.get(&ref_) else {
+                continue;
+            };
+
+            match &entry.target {
+                MonitorTarget::Pid(to_pid) => {
+                    let Some(node) = to_pid.node_as_node_name() else {
+                        continue;
                     };
-                    let _ = self.mailbox_manager.enqueue(&from, event, None);
+                    if node != *peer {
+                        continue;
+                    }
+                    let from = entry.from.clone();
+                    let to_term = Term::Pid(to_pid.clone());
+                    let _ = entry; // end borrow before remove
+                    if self.monitor_registry.remove(&ref_).is_some()
+                        && self.is_local_pid(&from)
+                        && self.mailbox_manager.is_subscribed(&from)
+                    {
+                        let event = MailboxEvent::MonitorDown {
+                            ref_: ref_.clone(),
+                            target: to_term,
+                            reason: down_term.clone(),
+                        };
+                        let _ = self.mailbox_manager.enqueue(&from, event, None);
+                    }
+                }
+
+                MonitorTarget::Name(name) => {
+                    // Named-remote outbound: our local pid monitors a name on
+                    // the disconnected peer (recorded via monitor_named).
+                    if let Some(target_node) = self.monitor_registry.named_target_node(&ref_)
+                        && target_node == peer
+                    {
+                        let from = entry.from.clone();
+                        let to_term = Term::Atom(name.clone());
+                        let _ = entry;
+                        if self.monitor_registry.remove(&ref_).is_some()
+                            && self.is_local_pid(&from)
+                            && self.mailbox_manager.is_subscribed(&from)
+                        {
+                            let event = MailboxEvent::MonitorDown {
+                                ref_: ref_.clone(),
+                                target: to_term,
+                                reason: down_term.clone(),
+                            };
+                            let _ = self.mailbox_manager.enqueue(&from, event, None);
+                        }
+                    } else if entry.from.node_as_node_name().as_ref() == Some(peer) {
+                        // Inbound named monitor: the peer's pid was monitoring
+                        // our local name. Clean up silently -- no DOWN needed
+                        // (the peer is already disconnected).
+                        let _ = entry;
+                        self.monitor_registry.remove(&ref_);
+                    }
                 }
             }
         }
