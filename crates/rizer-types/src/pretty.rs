@@ -334,16 +334,22 @@ impl<'ctx> Printer<'ctx> {
     }
 
     fn write_qualified_name(&mut self, r: &rizer_symbols::TypeRef) {
+        // Both the module name and the type name are atoms; non-bare atoms
+        // (reserved words, contain non-bare characters, etc.) must be
+        // single-quoted to round-trip as valid Erlang source. Same discipline
+        // as `write_atom` above; route through `rizer_symbols::push_atom_name`.
         match r.module().to_atom() {
             Ok(module_atom) => {
-                let _ = write!(self.out, "{}:{}", module_atom, r.name());
+                rizer_symbols::push_atom_name(&mut self.out, module_atom.as_str());
             }
             // A Gleam single-segment module has no atom round-trip; fall
             // back to a `?` placeholder module, mirroring TypeRef::Display.
             Err(_) => {
-                let _ = write!(self.out, "?:{}", r.name());
+                self.out.push('?');
             }
         }
+        self.out.push(':');
+        rizer_symbols::push_atom_name(&mut self.out, r.name().as_str());
     }
 
     fn write_int_range(&mut self, r: IntRange) {
@@ -481,6 +487,29 @@ mod tests {
         );
         let u = ctx.user_type(r, vec![]);
         assert_eq!(render(&ctx, u), "queue:queue");
+    }
+
+    #[test]
+    fn renders_qualified_user_type_with_non_bare_atoms() {
+        // Module and type atoms that need single-quoting must be quoted
+        // by `write_qualified_name` too -- same discipline as `write_atom`.
+        let ctx = TypeCtx::new();
+        let r = rizer_symbols::TypeRef::new(
+            rizer_symbols::ModuleRef::Erlang("My Mod".parse().unwrap()),
+            "Foo".parse().unwrap(),
+            0,
+        );
+        let u = ctx.user_type(r, vec![]);
+        assert_eq!(render(&ctx, u), "'My Mod':'Foo'");
+
+        // Reserved-word type names need quoting too.
+        let r2 = rizer_symbols::TypeRef::new(
+            rizer_symbols::ModuleRef::Erlang("m".parse().unwrap()),
+            "case".parse().unwrap(),
+            0,
+        );
+        let u2 = ctx.user_type(r2, vec![]);
+        assert_eq!(render(&ctx, u2), "m:'case'");
     }
 
     #[test]
