@@ -263,13 +263,17 @@ pub fn parse_system_info_reply(
             Ok(SystemInfoValue::UnsignedInteger(n))
         }
 
-        // dynamic_trace: none | dtrace | systemtap
+        // dynamic_trace: none | dtrace | systemtap | lttng
+        // (erlang.erl spec lists none|dtrace|systemtap; the C handler at
+        // erts/emulator/beam/erl_bif_info.c:3458-3460 also returns am_lttng
+        // when OTP is built with --with-dynamic-trace=lttng.)
         SystemInfoKey::DynamicTrace => {
             let a = expect_atom_str(&term, ErrorKey::SystemInfo(key.clone()), call)?;
             let dt = match a {
                 "none" => DynamicTrace::None,
                 "dtrace" => DynamicTrace::DTrace,
                 "systemtap" => DynamicTrace::SystemTap,
+                "lttng" => DynamicTrace::Lttng,
                 other => {
                     return Err(SystemInfoError::DecodeKey {
                         call,
