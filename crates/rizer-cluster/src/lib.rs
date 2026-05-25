@@ -466,8 +466,8 @@ impl<'a, A: Adapter> Session<'a, A> {
     /// Call `erlang:node/0` -- zero-side-effect readiness probe.
     ///
     /// Returns the peer's own node name atom. Matches the `probe()`
-    /// convention adopted across the `-live` family
-    /// ([`rizer_trace_live::TraceLive::probe`],
+    /// convention adopted across the `-blocking` family
+    /// ([`rizer_trace_blocking::TraceClient::probe`],
     /// [`rizer_eprof_blocking::EprofClient::probe`],
     /// [`rizer_fprof_blocking::FprofClient::probe`]).
     ///

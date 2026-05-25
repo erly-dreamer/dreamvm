@@ -11,9 +11,9 @@ use std::time::Duration;
 use rizer_erldist::{DistEvent, DistMessage};
 use rizer_etf::Term;
 use rizer_otp_harness::mock::{MockError, mock_peer_info, mock_rpc};
-use rizer_trace_live::{Adapter, Limits, TraceLive};
+use rizer_trace_blocking::{Adapter, Limits, TraceClient};
 
-// The trace-live cleanup adapter is fire-and-forget (no reply queue, no alias
+// The trace-blocking cleanup adapter is fire-and-forget (no reply queue, no alias
 // extraction) and carries a `fail_send` flag. This shape differs from
 // MockAdapter in the harness, so it stays local.
 #[derive(Default, Clone)]
@@ -38,10 +38,10 @@ impl Adapter for MockAdapter {
     }
 }
 
-fn build_test_trace_live() -> (TraceLive<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
+fn build_test_trace_live() -> (TraceClient<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
     let adapter = MockAdapter::default();
     let sent = adapter.sent.clone();
-    let trace_live = TraceLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let trace_live = TraceClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     (trace_live, sent)
 }
 
@@ -143,7 +143,7 @@ fn drop_swallows_send_errors() {
         fail_send: true,
         ..Default::default()
     };
-    let mut trace_live = TraceLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let mut trace_live = TraceClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
 
     // Drop must not panic even when the adapter refuses every send.
     let session = trace_live._test_session(Limits::default());

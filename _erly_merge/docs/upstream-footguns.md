@@ -217,7 +217,7 @@ lives in our code (or "N/A: documented only").
   OTP 21.0.
 - **Mitigation:** `rizer-trace-events::ReceiveMessage` enum
   (`Consumed` / `TimeoutBranch` / `UndiscriminatedTimeoutAtom`).
-  `rizer-trace-live` installs a bind-Node match spec
+  `rizer-trace-blocking` installs a bind-Node match spec
   (`[{['$1','_','_'],[],[{message,'$1'}]}]`) at trace-flag-enable
   time so the decoder can classify on
   `Node == clock_service AND Msg == atom("timeout")`.
@@ -234,8 +234,8 @@ lives in our code (or "N/A: documented only").
   `Sender` to discriminate timeout-branch is wrong (`undefined` fires
   for ALL ERTS-internal-source messages, not just timeouts). Bind
   `Node` instead.
-- **Mitigation:** documented in the `rizer-trace-live` match-spec
-  recipe and in `crates/rizer-trace-live/src/recipe.rs`.
+- **Mitigation:** documented in the `rizer-trace-blocking` match-spec
+  recipe and in `crates/rizer-trace-blocking/src/recipe.rs`.
 
 ### `am_clock_service` has TWO source paths, not one
 
@@ -761,8 +761,8 @@ lives in our code (or "N/A: documented only").
 - **Mitigation:** `crates/rizer-sys/src/types.rs` `SysStatus.module`
   rustdoc and `docs/crates/rizer-sys.md` *Notes on design choices*
   now name the behaviour set explicitly with the spec cite. The
-  realotp test in `crates/rizer-sys-live/tests/realotp.rs`
-  (`sys_live_suspend_resume_against_real_otp`) loads a real callback
+  realotp test in `crates/rizer-sys-blocking/tests/realotp.rs`
+  (`sys_blocking_suspend_resume_against_real_otp`) loads a real callback
   module and asserts on the actual `module` value -- locks the
   understanding in. Future codecs that wrap a behaviour-introspection
   BIF should run a similar realotp validation pass over the decoded

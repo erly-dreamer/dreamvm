@@ -42,7 +42,7 @@ blocking` against a real BEAM node:
 - `rizer-process-info`
 - `rizer-system-info`
 - `rizer-app-runtime`
-- `rizer-trace-live`
+- `rizer-trace-blocking`
 - `rizer-instrument-blocking`
 - `rizer-msacc-blocking`
 
@@ -530,7 +530,7 @@ each, with `cite` pointing at the implementation.
   consumer's `NodeDown` (or `XLiveError::Adapter`)
   routing. Used across `rizer-process-info`,
   `rizer-system-info`, `rizer-app-runtime`,
-  `rizer-trace-live`, `rizer-instrument-blocking`,
+  `rizer-trace-blocking`, `rizer-instrument-blocking`,
   `rizer-msacc-blocking`. Cite: `mock::MockAdapter`
   `Mode::DroppingAfterSend` arm.
 - **Scripted reply.** `MockAdapter::new(replies)` pops one
@@ -602,7 +602,7 @@ each, with `cite` pointing at the implementation.
   cross-OTP-version diff currently uses static fixtures).
 - **Workload helpers.** `OtpNodeSpec::workload(Workload::SeqLoop)`
   for canned eval scripts, instead of the free-form `eval`
-  string. *Engineering reason:* only `rizer-trace-live`
+  string. *Engineering reason:* only `rizer-trace-blocking`
   needs a custom workload today; canned helpers earn their
   place at the third consumer.
 
@@ -632,13 +632,13 @@ each, with `cite` pointing at the implementation.
     crate, not in `layer_map`).
 - Per-consumer adoption:
   - The realotp consumers (`rizer-cluster`,
-    `rizer-trace-live`, `rizer-instrument-blocking`,
+    `rizer-trace-blocking`, `rizer-instrument-blocking`,
     `rizer-msacc-blocking`, `rizer-process-info`,
     `rizer-system-info`, `rizer-app-runtime`) depend on this
     crate as a `[dev-dependencies]` entry.
   - The phase-9.5 wrapper crates that unit-tested with a
     recording mock (`rizer-process-info`, `rizer-system-info`,
-    `rizer-app-runtime`, `rizer-trace-live`,
+    `rizer-app-runtime`, `rizer-trace-blocking`,
     `rizer-instrument-blocking`, `rizer-msacc-blocking`) depend with
     `features = ["mock"]` and use `mock::MockAdapter` rather
     than inline duplicates.

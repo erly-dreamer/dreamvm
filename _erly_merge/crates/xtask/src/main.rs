@@ -1921,7 +1921,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-tracer-client", 4),
         ("rizer-ttb", 4),
         // Layer 5: blocking adapter crates and analysis-tier model crates.
-        // rizer-trace-live is a same-layer sibling of rizer-erldist-blocking
+        // rizer-trace-blocking is a same-layer sibling of rizer-erldist-blocking
         // per ADR 0009: it owns a DistConnection directly and drives the
         // trace lifecycle in lockstep with the dist control plane.
         ("rizer-epmd-blocking", 5),
@@ -1938,7 +1938,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-callgraph", 5),
         ("rizer-childspec", 5),
         ("rizer-xref", 5),
-        ("rizer-trace-live", 5),
+        ("rizer-trace-blocking", 5),
         ("rizer-instrument-blocking", 5),
         ("rizer-msacc-blocking", 5),
         ("rizer-cprof-blocking", 5),

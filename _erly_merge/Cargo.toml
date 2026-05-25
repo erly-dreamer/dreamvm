@@ -90,7 +90,7 @@ members = [
     "crates/rizer-cover-report",
     "crates/rizer-msacc",
     "crates/rizer-instrument",
-    "crates/rizer-trace-live",
+    "crates/rizer-trace-blocking",
     "crates/rizer-instrument-blocking",
     "crates/rizer-msacc-blocking",
     "crates/rizer-cprof-blocking",

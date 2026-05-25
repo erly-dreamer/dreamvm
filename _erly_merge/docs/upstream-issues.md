@@ -148,7 +148,7 @@ or `fixed: <release>` (merged + shipped).
   disambiguation at the foundation tier. `rizer-trace-events`
   surfaces a typed `ReceiveMessage` enum with three variants:
   `Consumed(Term)`, `TimeoutBranch`, and `UndiscriminatedTimeoutAtom`.
-  `rizer-trace-live` installs an `erlang:trace_pattern('receive',
+  `rizer-trace-blocking` installs an `erlang:trace_pattern('receive',
   [{['$1','_','_'],[],[{message,'$1'}]}], [])` match spec whenever a
   recipe enables the `'receive'` flag; the spec binds the trace-arg
   Node and emits it as the 5th element of receive trace events. The
@@ -160,7 +160,7 @@ or `fixed: <release>` (merged + shipped).
   `{'CHANGE', Ref, time_offset, ..., NewOffset}` messages, never
   the bare atom `timeout`).
 
-  Traces captured *without* rizer-trace-live's match-spec setup
+  Traces captured *without* rizer-trace-blocking's match-spec setup
   (external tools using `dbg`, `recon`, or hand-rolled
   `erlang:trace/3` calls) carry the 4-element wire shape and
   remain ambiguous when `Msg == atom("timeout")`. The typed

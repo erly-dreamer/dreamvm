@@ -138,7 +138,7 @@ pub fn schedulers_online(
 ///
 /// Returns the peer's own node name atom. Zero side effects on the peer;
 /// the canonical readiness probe matching the convention adopted across
-/// the `-blocking` family (`TraceLive::probe`, `EprofClient::probe`,
+/// the `-blocking` family (`TraceClient::probe`, `EprofClient::probe`,
 /// `FprofClient::probe`). Cluster's `Session::probe` is the consumer-facing
 /// wrapper around this codec.
 ///

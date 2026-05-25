@@ -83,7 +83,7 @@ flagged would otherwise be 17 blind field-adds.
 - **Borrow-based clients.** `rizer-cover-blocking` holds a borrowed
   connection rather than owning the adapter; it does not fit the
   owned-`LiveClient` shape and stays standalone.
-- **Lifecycle-session wrappers.** `rizer-trace-live`'s `TraceSession`
+- **Lifecycle-session wrappers.** `rizer-trace-blocking`'s `TraceSession`
   and `CoverSession` drive a multi-step lifecycle (start / collect /
   stop) over a held connection rather than discrete one-shot RPCs;
   the session machinery is the value-add and stays standalone. (Such
@@ -111,7 +111,7 @@ flagged would otherwise be 17 blind field-adds.
   uniform wrappers are thin newtypes over `LiveClient` (pilot
   `rizer-process-info-blocking`, then the profilers and the remaining
   query/lifecycle wrappers). `rizer-cover-blocking` (borrow-based) and the
-  `rizer-trace-live` lifecycle sessions stay standalone by design.
+  `rizer-trace-blocking` lifecycle sessions stay standalone by design.
 
 ## Performance budget
 

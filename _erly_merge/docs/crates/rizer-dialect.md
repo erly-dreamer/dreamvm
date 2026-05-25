@@ -20,7 +20,7 @@ a separate crate. ADR 0021.
 
 The forcing function is observable: `rizer-crashdump-engine` (in
 `rizer-tools`) already defines a local `trait Dialect` with `ErlangDialect`
-and `ElixirDialect` impls; `rizer-trace-live`, `rizer-fprof`, `rizer-eprof`,
+and `ElixirDialect` impls; `rizer-trace-blocking`, `rizer-fprof`, `rizer-eprof`,
 and `rizer-cprof` each face the same need the moment they produce user-visible
 output. `rizer-dialect` is where they converge.
 

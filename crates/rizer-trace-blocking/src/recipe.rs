@@ -15,11 +15,11 @@ use std::time::Duration;
 use rizer_etf::Term;
 use rizer_symbols::{Atom, Pid};
 
-use crate::error::TraceLiveError;
+use crate::error::TraceClientError;
 
 /// A trace recipe.
 ///
-/// See `docs/crates/rizer-trace-live.md` for the design rationale and
+/// See `docs/crates/rizer-trace-blocking.md` for the design rationale and
 /// the rationale for which fields are mandatory vs defaulted.
 #[derive(Debug, Clone)]
 pub struct Recipe {
@@ -215,11 +215,11 @@ impl Limits {
     /// Returns `InvalidRecipe` when `read_timeout` exceeds
     /// `max_duration` (a quiet stream cannot block the iterator past
     /// the wall-clock cap).
-    pub fn validate(&self) -> Result<(), TraceLiveError> {
+    pub fn validate(&self) -> Result<(), TraceClientError> {
         if let (Some(max_dur), Some(rt)) = (self.max_duration, self.read_timeout)
             && rt > max_dur
         {
-            return Err(TraceLiveError::InvalidRecipe(
+            return Err(TraceClientError::InvalidRecipe(
                 "Limits::read_timeout must not exceed Limits::max_duration",
             ));
         }
@@ -237,7 +237,7 @@ pub use rizer_rpc::RpcEnvelope;
 /// `dbg:tracer/2` is encoded separately by [`encode_tracer_call`]
 /// because it depends on the trace-port spec returned by the prior
 /// `dbg:trace_port` round trip.
-pub fn encode_recipe_envelopes(recipe: &Recipe) -> Result<Vec<RpcEnvelope>, TraceLiveError> {
+pub fn encode_recipe_envelopes(recipe: &Recipe) -> Result<Vec<RpcEnvelope>, TraceClientError> {
     recipe.limits.validate()?;
     let mut out = Vec::with_capacity(recipe.patterns.len() + 1);
 
@@ -379,7 +379,7 @@ pub fn encode_receive_match_spec_call() -> RpcEnvelope {
     }
 }
 
-fn encode_pattern(dbg: Atom, pat: &Pattern) -> Result<RpcEnvelope, TraceLiveError> {
+fn encode_pattern(dbg: Atom, pat: &Pattern) -> Result<RpcEnvelope, TraceClientError> {
     let (function_atom, args, label) = match pat {
         Pattern::Mfa {
             module,
@@ -393,7 +393,7 @@ fn encode_pattern(dbg: Atom, pat: &Pattern) -> Result<RpcEnvelope, TraceLiveErro
             // are not valid BEAM function arities; reject early so the
             // integer_term u32->i32 cast never sees an out-of-range value.
             if *arity > 255 {
-                return Err(TraceLiveError::InvalidRecipe(
+                return Err(TraceClientError::InvalidRecipe(
                     "Pattern::Mfa arity must be 0..=255 (OTP function arity cap)",
                 ));
             }
@@ -474,7 +474,7 @@ fn p_envelope(dbg: Atom, selector: Term, flags: &Term) -> RpcEnvelope {
 /// None of those map cleanly to "just a call event with no extra
 /// metadata," which is what consumers expect from `Default`.
 /// Encoding the literal match spec removes the ambiguity.
-fn encode_action(action: &PatternAction) -> Result<Term, TraceLiveError> {
+fn encode_action(action: &PatternAction) -> Result<Term, TraceClientError> {
     match action {
         PatternAction::Default => Ok(match_spec_with_body(Vec::new())),
         PatternAction::ReturnTrace => Ok(match_spec_with_body(vec![Term::Tuple(vec![atom_term(
@@ -487,7 +487,7 @@ fn encode_action(action: &PatternAction) -> Result<Term, TraceLiveError> {
         }
         PatternAction::Raw(term) => {
             if !is_proper_list_or_nil_or_atom(term) {
-                return Err(TraceLiveError::InvalidRecipe(
+                return Err(TraceClientError::InvalidRecipe(
                     "Pattern::Raw must be a proper list of match-spec tuples or an atom shorthand",
                 ));
             }

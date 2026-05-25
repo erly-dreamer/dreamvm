@@ -84,7 +84,7 @@ routing several submodules through sans-io codec sibling crates
 A single crate with four submodules (`process`, `app`, `ets`,
 `system`) plus a small `Session` ergonomics layer. Trace
 streaming (`erlang:trace/3` event subscription) lives in
-`rizer-trace-live` (phase 9.5), not here -- the asynchronous
+`rizer-trace-blocking` (phase 9.5), not here -- the asynchronous
 multi-event tracer-pid shape does not fit the
 `(DistMessage, ReplyParser)` triple this crate is built around.
 See Out of scope.
@@ -438,7 +438,7 @@ impl<'a, A: Adapter> Session<'a, A> {
 
 `Session::probe` calls `erlang:node/0` and returns the peer's own node
 name atom. It is zero-side-effect on the peer and matches the convention
-adopted across the `-blocking` family (`TraceLive::probe`,
+adopted across the `-blocking` family (`TraceClient::probe`,
 `EprofClient::probe`, `FprofClient::probe`).
 
 The probe absorbs the fresh-connection `NodeDown` race: under workspace-
@@ -647,14 +647,14 @@ record of what the ready bar required lives in git history.
   (`ets.erl:608-613`). A typed parser would encode an unstable
   shape; surface it when OTP stabilises the contract. (See the
   `ets` submodule note.)
-- **Trace event streaming.** Lives in `rizer-trace-live`
+- **Trace event streaming.** Lives in `rizer-trace-blocking`
   (phase 9.5), not here. Tool-builder test: an observability
   tool that wants `dbg`-style trace data over the cluster
   needs `erlang:trace/3` + a tracer-pid receiver. Engineering
   reason: the trace surface is asynchronous and multi-event
   (not a request/reply pair), so it cannot reuse the
   `(DistMessage, ReplyParser)` triple shape. The
-  `rizer-trace-live` scope doc owns the design (recipe
+  `rizer-trace-blocking` scope doc owns the design (recipe
   builder, ip-port tracer, lifecycle).
 - **Per-process `messages` decode.** Tool-builder test: an
   inspector that wants to see the actual mailbox contents.

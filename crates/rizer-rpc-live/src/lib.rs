@@ -11,7 +11,7 @@
 //! each typed query method.
 //!
 //! Borrow-based clients (`rizer-cover-blocking`) and lifecycle-session wrappers
-//! (`rizer-trace-live`'s `TraceSession`) do not fit this shape and stay
+//! (`rizer-trace-blocking`'s `TraceSession`) do not fit this shape and stay
 //! standalone.
 //!
 //! Layer 5 per ADR 0009 (same-layer DAG with `rizer-rpc-blocking` and the

@@ -1006,7 +1006,7 @@ validation; for parsed data use `parse_event` / `events`):
    `UndiscriminatedTimeoutAtom`. The discriminator is the
    5th-element PAM result (Node, the first match-spec head
    element) from `[{['$1', '_', '_'], [], [{message, '$1'}]}]`
-   installed by `rizer-trace-live` when the `'receive'` flag is
+   installed by `rizer-trace-blocking` when the `'receive'` flag is
    enabled. `TimeoutBranch` requires BOTH: Node ==
    `atom("clock_service")` AND Msg == `atom("timeout")`. Using
    both conditions rules out the `clock_service`-originated

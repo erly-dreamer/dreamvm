@@ -261,8 +261,8 @@ docs and bumped deliberately with regenerated fixtures. See
 - "Add the live `XLive::connect` client to a sans-io BIF
   codec crate" -> decline; the codec and the live client live
   in separate crates per ADR 0017. (Applies to phase-9.5
-  BIF-query wrapper pairs; lifecycle-oriented `-live` crates
-  like `rizer-trace-live` stay single-crate.)
+  BIF-query wrapper pairs; lifecycle-oriented `-blocking` crates
+  like `rizer-trace-blocking` stay single-crate.)
 - "This out-of-scope item is just because no rizer crate
   consumes it" -> wrong reason; run the tool-builder test.
 - "Defer this in-domain feature until a consumer anchors the

@@ -73,7 +73,7 @@ References:
 - `+M<S>atags` documentation (`erts/emulator/beman/erts_alloc.md`):
   per-allocator tagging configuration that controls which
   block types report histograms.
-- `rizer-trace-live` is the prior phase-9.5 lifecycle crate; we adopt
+- `rizer-trace-blocking` is the prior phase-9.5 lifecycle crate; we adopt
   its `Adapter` trait pattern for testability and the same
   `connect()` / `peer()` / `close()` surface for the
   connection type.
@@ -258,7 +258,7 @@ pub enum InstrumentClientError {
    `allocations()` / `carriers()` calls on the same
    `InstrumentClient` are supported. There is no
    one-call-per-instance compile-time constraint (unlike
-   `rizer-trace-live`), because there is no in-flight remote
+   `rizer-trace-blocking`), because there is no in-flight remote
    state to multiplex.
 3. **`NotEnabled` is operational, not fatal.** A consumer
    that retries after toggling `+M<S>atags` is the documented
@@ -333,7 +333,7 @@ pub enum InstrumentClientError {
   high-frequency snapshot workload that pressures wrapper
   overhead.
 - **Per-call read-timeout knob.** v0.1 uses a fixed
-  `DEFAULT_RPC_TIMEOUT` (5 seconds) matching rizer-trace-live.
+  `DEFAULT_RPC_TIMEOUT` (5 seconds) matching rizer-trace-blocking.
   *Engineering reason:* the same tuning case applies (slow
   nodes, large allocator-type sets); lands when a consumer
   surfaces a workload that needs to deviate.
@@ -351,7 +351,7 @@ pub enum InstrumentClientError {
   `InstrumentClient::carriers`, `InstrumentClient::peer`,
   `InstrumentClient::close` implemented as documented.
 - `Adapter` trait abstracting the dist control plane (mirrors
-  `rizer-trace-live::Adapter`); `DistConnection` impl ships;
+  `rizer-trace-blocking::Adapter`); `DistConnection` impl ships;
   test-only mock recorded in `tests/`.
 - `AllocationsOptions`, `CarriersOptions`, `AllocationFlags`,
   `InstrumentClientError` defined.
@@ -360,7 +360,7 @@ pub enum InstrumentClientError {
   `rizer-erldist-blocking` (5, same-layer per ADR 0009),
   `rizer-instrument` (3), `rizer-symbols` (1), `rizer-etf` (2).
   No direct dep on `rizer-cookie` -- consumers wire it
-  themselves (matching rizer-trace-live).
+  themselves (matching rizer-trace-blocking).
 - Unit tests:
   - Options -> `instrument:allocations(Opts)` /
     `instrument:carriers(Opts)` argument encoding (golden ETF
@@ -490,17 +490,17 @@ logging. `Send` (the underlying adapters are `Send`); not
 ## Notes on design choices
 
 - **No session type, no `Drop` cleanup RPC.** Unlike
-  rizer-trace-live, both BIFs are read-only and stateless on the
+  rizer-trace-blocking, both BIFs are read-only and stateless on the
   remote. Methods are `&mut self`, return owned values, and
   Drop just closes the dist socket. The borrow on a
-  separate session struct exists in rizer-trace-live to enforce
+  separate session struct exists in rizer-trace-blocking to enforce
   one-tracer-at-a-time at compile time; no analogous
   invariant exists here.
 - **Connection-owning, not borrowing.** An alternative API
   would be free functions that take `&mut DistConnection`,
   letting consumers share one connection across multiple
   wrapper crates. v0.1 keeps the connection-owning shape
-  for symmetry with rizer-trace-live (the recurring phase-9.5
+  for symmetry with rizer-trace-blocking (the recurring phase-9.5
   pattern) and to keep the ergonomics simple. A
   shared-connection abstraction earns its place when a
   consumer surfaces the multi-wrapper composition need
@@ -553,7 +553,7 @@ logging. `Send` (the underlying adapters are `Send`); not
   unwraps `{ok, _}` (the rule of thumb: pre-check for
   operationally-typed error shapes, otherwise pass through
   to the static parser unchanged).
-- **Layer 5 vs layer 6.** Same reasoning as rizer-trace-live:
+- **Layer 5 vs layer 6.** Same reasoning as rizer-trace-blocking:
   this crate owns a `DistConnection` directly and is
   adapter-flavoured. Layer 6 (`rizer-cluster`) is the
   analysis-and-toolkit tier that *consumes* adapters;
@@ -572,7 +572,7 @@ Foundation primitives this blocking crate composes with:
   `A: Adapter` generic on `InstrumentClient` accepts either
   transport without code change at the call site. (Earlier
   framing in this doc that referenced "mirrors
-  `rizer-trace-live::Adapter`" pre-dates the trait moving to
+  `rizer-trace-blocking::Adapter`" pre-dates the trait moving to
   `rizer-erldist`; the canonical type lives upstream now --
   production wrappers re-export it via
   `pub use rizer_erldist::Adapter;`.)

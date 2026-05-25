@@ -2460,18 +2460,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "rizer-trace-events"
-version = "0.0.0"
-dependencies = [
- "proptest",
- "rizer-etf",
- "rizer-symbols",
- "serde",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "rizer-trace-live"
+name = "rizer-trace-blocking"
 version = "0.0.0"
 dependencies = [
  "rizer-epmd-blocking",
@@ -2485,6 +2474,17 @@ dependencies = [
  "rizer-trace-events",
  "rizer-tracer-client",
  "thiserror",
+]
+
+[[package]]
+name = "rizer-trace-events"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+ "rizer-etf",
+ "rizer-symbols",
+ "serde",
+ "toml 0.8.23",
 ]
 
 [[package]]

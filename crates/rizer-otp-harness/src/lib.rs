@@ -293,7 +293,7 @@ impl OtpNodeSpec {
     }
 
     /// Override the `-eval` expression. Use this for tests that need
-    /// the spawned node to drive workload (e.g. `rizer-trace-live`'s
+    /// the spawned node to drive workload (e.g. `rizer-trace-blocking`'s
     /// `lists:seq/2` loop).
     pub fn eval(mut self, e: impl Into<String>) -> Self {
         self.eval = e.into();

@@ -1,6 +1,6 @@
 //! Golden ETF recipe-encoding tests.
 //!
-//! Drives [`rizer_trace_live::encode_recipe_envelopes`] for each
+//! Drives [`rizer_trace_blocking::encode_recipe_envelopes`] for each
 //! [`PatternAction`] / [`PatternScope`] / [`ProcessSelector`] variant
 //! and asserts the resulting `(Module, Function, Args)` triples are
 //! exactly what `dbg:tp` / `dbg:tpl` / `dbg:p` expect.
@@ -8,17 +8,17 @@
 //! Per the scope doc: "no separate oracle file" -- this crate's
 //! wire-format risk is owned upstream by `rizer-etf`. These tests
 //! verify the recipe-to-RPC mapping (the actual value-add of
-//! rizer-trace-live), not ETF round-trips.
+//! rizer-trace-blocking), not ETF round-trips.
 
 use std::time::Duration;
 
 use rizer_etf::Term;
 use rizer_symbols::{Atom, Pid};
-use rizer_trace_live::_recipe_internals::{
+use rizer_trace_blocking::_recipe_internals::{
     encode_receive_match_spec_call, encode_recipe_envelopes, encode_stop_clear_call,
     encode_trace_port_control_call, encode_trace_port_spec_call, encode_tracer_call,
 };
-use rizer_trace_live::{
+use rizer_trace_blocking::{
     Limits, Pattern, PatternAction, PatternScope, ProcessFlags, ProcessSelector, Recipe,
 };
 
@@ -270,7 +270,7 @@ fn rejects_raw_action_with_non_list_body() {
     let err = encode_recipe_envelopes(&recipe).unwrap_err();
     assert!(matches!(
         err,
-        rizer_trace_live::TraceLiveError::InvalidRecipe(_)
+        rizer_trace_blocking::TraceClientError::InvalidRecipe(_)
     ));
 }
 
@@ -300,7 +300,10 @@ fn rejects_mfa_arity_above_otp_limit() {
         };
         let err = encode_recipe_envelopes(&recipe).unwrap_err();
         assert!(
-            matches!(err, rizer_trace_live::TraceLiveError::InvalidRecipe(_)),
+            matches!(
+                err,
+                rizer_trace_blocking::TraceClientError::InvalidRecipe(_)
+            ),
             "expected InvalidRecipe for arity {invalid_arity}, got {err:?}"
         );
     }
@@ -482,7 +485,7 @@ fn limits_constructor_rejects_read_timeout_above_max_duration() {
     let err = limits.validate().unwrap_err();
     assert!(matches!(
         err,
-        rizer_trace_live::TraceLiveError::InvalidRecipe(_)
+        rizer_trace_blocking::TraceClientError::InvalidRecipe(_)
     ));
 }
 

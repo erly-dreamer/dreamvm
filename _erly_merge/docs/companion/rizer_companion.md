@@ -513,7 +513,7 @@ Permanent, principled scope cuts.
   `trace_pattern` match-specs without hand-encoding the
   match-spec ETF from the Rust side. *Engineering reason:*
   the match-spec design space is large and the right
-  helper shape depends on what `rizer-trace-live` ends up
+  helper shape depends on what `rizer-trace-blocking` ends up
   offering. Premature wrapping here would prejudice that
   design.
 - **Health-check endpoint.** *Tool-builder test:* a

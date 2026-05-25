@@ -23,11 +23,11 @@ use rizer_etf::Term;
 use rizer_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep, try_with_retry};
 use rizer_rpc::{LocalCaller, Rpc, Status};
 use rizer_symbols::Atom;
-use rizer_trace_events::TraceEvent;
-use rizer_trace_live::{
+use rizer_trace_blocking::{
     Limits, Pattern, PatternAction, PatternScope, ProcessFlags, ProcessSelector, Recipe,
-    StopReason, TraceLive, TraceLiveError,
+    StopReason, TraceClient, TraceClientError,
 };
+use rizer_trace_events::TraceEvent;
 
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).unwrap()
@@ -42,25 +42,25 @@ fn start_trace_node() -> Option<OtpFixture> {
     OtpFixture::start(&OtpNodeSpec::new("tracelivetest").eval(TRACE_WORKLOAD))
 }
 
-fn connect_to_fixture(fixture: &OtpFixture) -> TraceLive {
-    try_connect_to_fixture(fixture).expect("warmed TraceLive within 10s")
+fn connect_to_fixture(fixture: &OtpFixture) -> TraceClient {
+    try_connect_to_fixture(fixture).expect("warmed TraceClient within 10s")
 }
 
-fn try_connect_to_fixture(fixture: &OtpFixture) -> Result<TraceLive, String> {
+fn try_connect_to_fixture(fixture: &OtpFixture) -> Result<TraceClient, String> {
     fixture
         .connect_live_with_retry(
             "tlclient",
             Duration::from_secs(10),
-            |local, peer, cookie, opts| TraceLive::connect(local, peer, cookie, opts).ok(),
+            |local, peer, cookie, opts| TraceClient::connect(local, peer, cookie, opts).ok(),
             |live| match live.probe() {
                 Ok(_) => SentinelStep::Ready,
-                Err(TraceLiveError::NodeDown { .. })
-                | Err(TraceLiveError::RpcTimeout { .. })
-                | Err(TraceLiveError::UnexpectedReply { .. }) => SentinelStep::Transient,
+                Err(TraceClientError::NodeDown { .. })
+                | Err(TraceClientError::RpcTimeout { .. })
+                | Err(TraceClientError::UnexpectedReply { .. }) => SentinelStep::Transient,
                 Err(e) => SentinelStep::Fatal(format!("probe sentinel: {e:?}")),
             },
         )
-        .ok_or_else(|| "warmed TraceLive within 10s: no value returned".to_string())
+        .ok_or_else(|| "warmed TraceClient within 10s: no value returned".to_string())
 }
 
 /// Poll `erlang:whereis(dbg)` at 50ms intervals until the peer reports
@@ -74,7 +74,7 @@ fn try_connect_to_fixture(fixture: &OtpFixture) -> Result<TraceLive, String> {
 ///
 /// Each poll opens a fresh dist connection, issues one
 /// `erlang:whereis(dbg)` call, reads the reply, and closes. Fresh
-/// connections are important here: when `TraceLive` tears down its dist
+/// connections are important here: when `TraceClient` tears down its dist
 /// connection the peer's net_kernel briefly refuses new connections from
 /// the same local node name while it processes the nodedown event.
 /// Fresh connections let that window pass; a held connection would get
@@ -241,9 +241,9 @@ fn iterate_to_completion_clears_trace_state() {
 /// running on the target node.
 ///
 /// Pre-starts `dbg:tracer()` on the fixture node via `-eval` before
-/// `TraceLive::trace` attempts to claim the tracer slot. The second
+/// `TraceClient::trace` attempts to claim the tracer slot. The second
 /// `dbg:tracer/2` call on the node should return `{error, already_started}`,
-/// which surfaces as `TraceLiveError::RemoteRefused`.
+/// which surfaces as `TraceClientError::RemoteRefused`.
 #[test]
 fn trace_returns_remote_refused_when_tracer_already_running() {
     // Boot a node that immediately starts dbg:tracer() so the tracer
@@ -288,7 +288,7 @@ fn trace_returns_remote_refused_when_tracer_already_running() {
 
     let result = trace_live.trace(&recipe);
     match result {
-        Err(rizer_trace_live::TraceLiveError::RemoteRefused { call, reason }) => {
+        Err(rizer_trace_blocking::TraceClientError::RemoteRefused { call, reason }) => {
             eprintln!("RemoteRefused call: {call:?}");
             eprintln!("RemoteRefused reason: {reason:?}");
             // The scope doc claims the reason contains `already_started`.
@@ -300,10 +300,10 @@ fn trace_returns_remote_refused_when_tracer_already_running() {
             );
         }
         Ok(_) => {
-            panic!("expected Err(TraceLiveError::RemoteRefused {{ .. }}), got Ok(_)");
+            panic!("expected Err(TraceClientError::RemoteRefused {{ .. }}), got Ok(_)");
         }
         Err(other) => {
-            panic!("expected TraceLiveError::RemoteRefused {{ .. }}, got: {other:?}");
+            panic!("expected TraceClientError::RemoteRefused {{ .. }}, got: {other:?}");
         }
     }
 }

@@ -1,4 +1,4 @@
-//! Safe, recipe-driven live tracer for BEAM nodes.
+//! Safe, recipe-driven blocking tracer for BEAM nodes.
 //!
 //! Wraps the OTP `dbg` API with redbug-style safety guardrails so a
 //! tool builder can say "trace these MFA patterns on these processes
@@ -7,7 +7,7 @@
 //! tracer process, and remembering to `dbg:stop_clear()` on every
 //! exit path.
 //!
-//! See `docs/crates/rizer-trace-live.md` for full scope, behavioural
+//! See `docs/crates/rizer-trace-blocking.md` for full scope, behavioural
 //! guarantees, performance budget, test strategy, and design notes.
 //!
 //! Layer 5 per `crates/xtask/src/main.rs::layer_map`. Same-layer DAG
@@ -17,8 +17,8 @@
 //!
 //! ```no_run
 //! use std::time::Duration;
-//! use rizer_trace_live::{
-//!     ConnectOptions, HandshakeIdentity, HandshakeRole, Recipe, TraceLive,
+//! use rizer_trace_blocking::{
+//!     ConnectOptions, HandshakeIdentity, HandshakeRole, Recipe, TraceClient,
 //!     Pattern, PatternAction, PatternScope, ProcessSelector, ProcessFlags,
 //!     Limits, DFlags,
 //! };
@@ -31,7 +31,7 @@
 //!     DFlags::default(),
 //! );
 //! let peer = NodeName::parse("target@127.0.0.1").unwrap();
-//! let mut trace_live = TraceLive::connect(&local, &peer, "cookie", &ConnectOptions::default())
+//! let mut trace_client = TraceClient::connect(&local, &peer, "cookie", &ConnectOptions::default())
 //!     .unwrap();
 //!
 //! let recipe = Recipe {
@@ -51,7 +51,7 @@
 //!     },
 //! };
 //!
-//! let session = trace_live.trace(&recipe).unwrap();
+//! let session = trace_client.trace(&recipe).unwrap();
 //! for event in session {
 //!     println!("{:?}", event.unwrap());
 //! }
@@ -65,12 +65,12 @@ mod limits;
 mod recipe;
 mod session;
 
-pub use error::TraceLiveError;
+pub use error::TraceClientError;
 pub use recipe::{
     Limits, Pattern, PatternAction, PatternScope, ProcessFlags, ProcessSelector, Recipe,
 };
 pub use rizer_erldist_blocking::Adapter;
-pub use session::{StopReason, TraceLive, TraceSession, TraceSummary};
+pub use session::{StopReason, TraceClient, TraceSession, TraceSummary};
 
 /// Internal recipe-encoding helpers, exposed for tests only.
 ///

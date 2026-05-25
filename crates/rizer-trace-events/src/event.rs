@@ -555,7 +555,7 @@ pub enum TraceEventKind {
 /// `receive ... after N` timeout branch. Without a discriminator the two are
 /// structurally ambiguous when `Msg == timeout`.
 ///
-/// A match spec installed by `rizer-trace-live` when the `'receive'` flag is
+/// A match spec installed by `rizer-trace-blocking` when the `'receive'` flag is
 /// enabled binds the Node element of the match-spec head `[Node, Sender, Msg]`
 /// and emits it as the 5th-element PAM result:
 /// `[{['$1', '_', '_'], [], [{message, '$1'}]}]`.

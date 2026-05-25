@@ -142,8 +142,8 @@ catch any crate not listed.
 
 ### Naming for non-paired crates (lifecycle wrappers)
 
-ADR 0017 carved out lifecycle-oriented `-live` crates (e.g.
-`rizer-trace-live`, `rizer-msacc-live`) as exempt from the
+ADR 0017 carved out lifecycle-oriented crates (e.g.
+`rizer-trace-blocking`, `rizer-msacc-blocking`) as exempt from the
 sans-io / live split -- they were single-crate by ADR-0017's
 intent. Under ADR 0029 + 0032, those crates still get a tokio
 sibling (`rizer-trace-tokio`, `rizer-msacc-tokio`) but the

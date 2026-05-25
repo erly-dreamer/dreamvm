@@ -44,7 +44,7 @@ single-crate" guidance. ADR 0017's sans-io / `-live` split does
 not apply -- the codec lives in `rizer-cover` (sans-io); the
 value-add here is composition + lifecycle (instrumentation
 install / survey / cleanup-on-disconnect), not BIF wrapping.
-Same shape as `rizer-trace-live`, `rizer-msacc-blocking`, and
+Same shape as `rizer-trace-blocking`, `rizer-msacc-blocking`, and
 `rizer-anchor`.
 
 Tool builders reach for this crate when they need:
@@ -1069,5 +1069,5 @@ alternatives are tempting:
   it parses on-disk `.coverdata` files, which the blocking
   path does not produce mid-session. Splitting further
   would be ceremony, not separation of concerns. Same
-  posture as `rizer-trace-live`, `rizer-msacc-blocking`, and
+  posture as `rizer-trace-blocking`, `rizer-msacc-blocking`, and
   `rizer-anchor`.

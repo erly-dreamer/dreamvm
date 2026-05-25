@@ -1,4 +1,4 @@
-//! Error type for the live tracer.
+//! Error type for the blocking tracer.
 
 use std::io;
 
@@ -9,11 +9,11 @@ use rizer_etf::Term;
 use rizer_rpc::{SpawnNotNegotiated, ZeroCreation};
 use rizer_tracer_client::TracerError;
 
-/// Errors returned by [`TraceLive`](crate::TraceLive) and
+/// Errors returned by [`TraceClient`](crate::TraceClient) and
 /// [`TraceSession`](crate::TraceSession).
 #[derive(Debug, thiserror::Error)]
-pub enum TraceLiveError {
-    /// Connect / dist-handshake failure during [`TraceLive::connect`].
+pub enum TraceClientError {
+    /// Connect / dist-handshake failure during [`TraceClient::connect`].
     #[error("dist connect failed: {0}")]
     Connect(#[source] DistBlockingError),
     /// Mid-session control-plane error from the underlying [`Adapter`].
@@ -112,9 +112,9 @@ pub enum TraceLiveError {
     ZeroCreation(#[source] ZeroCreation),
 }
 
-impl From<SpawnNotNegotiated> for TraceLiveError {
+impl From<SpawnNotNegotiated> for TraceClientError {
     fn from(e: SpawnNotNegotiated) -> Self {
-        TraceLiveError::SpawnNotNegotiated(e)
+        TraceClientError::SpawnNotNegotiated(e)
     }
 }
 
@@ -130,8 +130,8 @@ mod tests {
     use rizer_symbols::NodeName;
 
     /// A `HandshakeIdentity` with `creation == 0` must produce
-    /// `TraceLiveError::ZeroCreation` via the same `.map_err` path used in
-    /// `TraceLive::connect`.
+    /// `TraceClientError::ZeroCreation` via the same `.map_err` path used in
+    /// `TraceClient::connect`.
     ///
     /// Full `connect` cannot run without a real EPMD / peer, so we exercise
     /// the conversion logic directly -- it's the exact expression in
@@ -144,9 +144,9 @@ mod tests {
             HandshakeRole::Initiator,
             DFlags::default(),
         );
-        let result = LocalCaller::try_from(&local).map_err(TraceLiveError::ZeroCreation);
+        let result = LocalCaller::try_from(&local).map_err(TraceClientError::ZeroCreation);
         assert!(
-            matches!(result, Err(TraceLiveError::ZeroCreation(_))),
+            matches!(result, Err(TraceClientError::ZeroCreation(_))),
             "expected ZeroCreation error, got {result:?}"
         );
     }
@@ -154,7 +154,7 @@ mod tests {
     /// `ZeroCreation` displays a human-readable message.
     #[test]
     fn zero_creation_error_displays_message() {
-        let err = TraceLiveError::ZeroCreation(ZeroCreation);
+        let err = TraceClientError::ZeroCreation(ZeroCreation);
         let msg = err.to_string();
         assert!(
             msg.contains("zero creation"),
