@@ -27,6 +27,27 @@ use rizer_etf::Term;
 use rizer_rpc::{PendingId, Rpc};
 use rizer_symbols::{Atom, Pid};
 
+// ---------------------------------------------------------------------------
+// ChildPidState
+// ---------------------------------------------------------------------------
+
+/// The `Child` field from `supervisor:which_children/1`. OTP returns either a
+/// pid or one of two sentinel atoms; this enum preserves the distinction. Per
+/// `~/github/erlang/otp/lib/stdlib/src/supervisor.erl` (`child()` type at
+/// line 343 plus `restarting` handling), pids belong to running children,
+/// `Restarting` means the child crashed and is being restarted, `Undefined`
+/// means no process started yet (a `simple_one_for_one` empty slot, or a
+/// child that won't restart).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChildPidState {
+    /// The child has a running pid.
+    Running(Pid),
+    /// OTP atom `restarting`: child crashed, restart in progress.
+    Restarting,
+    /// OTP atom `undefined`: no process started.
+    Undefined,
+}
+
 use crate::{
     ReplyParser,
     error::{ClusterError, ReplyParseError},
@@ -110,8 +131,11 @@ pub enum ChildKind {
 pub struct ChildSpec {
     /// Child specification identifier (any term).
     pub id: Term,
-    /// The child pid, `None` if the process is not running.
-    pub pid: Option<Pid>,
+    /// The child process state: `Running(Pid)` for a live child, `Restarting`
+    /// when the child crashed and a restart is in progress, or `Undefined`
+    /// when no process is started (a `simple_one_for_one` empty slot or a
+    /// child configured not to restart). See [`ChildPidState`].
+    pub pid: ChildPidState,
     /// Whether the child is a worker or a supervisor.
     pub kind: ChildKind,
     /// Either an explicit list of modules or the `dynamic` sentinel.
@@ -219,9 +243,9 @@ fn parse_which_children(
         let id = elems[0].clone();
         // Child is pid | 'restarting' | 'undefined'.
         let pid = match &elems[1] {
-            Term::Pid(p) => Some(p.clone()),
-            Term::Atom(a) if a.as_str() == "restarting" => None,
-            Term::Atom(a) if a.as_str() == "undefined" => None,
+            Term::Pid(p) => ChildPidState::Running(p.clone()),
+            Term::Atom(a) if a.as_str() == "restarting" => ChildPidState::Restarting,
+            Term::Atom(a) if a.as_str() == "undefined" => ChildPidState::Undefined,
             other => {
                 return Err(ReplyParseError::UnexpectedShape {
                     context: "which_children child pid",

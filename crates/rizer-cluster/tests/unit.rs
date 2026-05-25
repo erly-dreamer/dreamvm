@@ -14,7 +14,7 @@
 
 use rizer_cluster::{
     ClusterError, ReplyParseError, TermDescription,
-    app::{ChildKind, SupervisorRef},
+    app::{ChildKind, ChildPidState, SupervisorRef},
     ets::{EtsFixation, EtsInfoKey, EtsInfoKeys, EtsTableId},
     process::{Item, LinkTarget, MonitorTarget, ProcessInfoKeys, ProcessPriority, ProcessStatus},
     system::{StatisticsKey, StatisticsValue, SystemInfoKey, SystemInfoValue},
@@ -629,7 +629,7 @@ fn supervision_tree_parses_children() {
     let reply = make_list(vec![child]);
     let result = parser.parse(reply).expect("parse supervision_tree");
     assert_eq!(result.children.len(), 1);
-    assert_eq!(result.children[0].pid, Some(pid));
+    assert_eq!(result.children[0].pid, ChildPidState::Running(pid));
     assert_eq!(result.children[0].kind, ChildKind::Worker);
     match &result.children[0].modules {
         ChildModules::Static(mods) => assert_eq!(mods.len(), 1),
@@ -651,7 +651,7 @@ fn supervision_tree_child_restarting() {
     );
     let reply = make_list(vec![child]);
     let result = parser.parse(reply).expect("parse restarting child");
-    assert_eq!(result.children[0].pid, None);
+    assert_eq!(result.children[0].pid, ChildPidState::Restarting);
     assert_eq!(
         result.children[0].modules,
         ChildModules::Dynamic,
@@ -687,6 +687,47 @@ fn supervision_tree_simple_one_for_one_dynamic_modules() {
     assert_eq!(result.children[0].modules, ChildModules::Dynamic);
     // Static-empty must NOT match Dynamic: pin the discrimination.
     assert_ne!(result.children[0].modules, ChildModules::Static(Vec::new()));
+}
+
+/// All three `Child` field shapes from `supervisor:which_children/1` must
+/// decode to the correct `ChildPidState` variant. A single reply carrying
+/// one child per shape exercises the full tri-state: `Running(Pid)`,
+/// `Restarting`, and `Undefined` (supervisor.erl `child()` type line 343).
+#[test]
+fn supervision_tree_child_pid_state_all_three_shapes() {
+    use rizer_cluster::app::ChildModules;
+    let mut rpc = test_rpc();
+    let root = SupervisorRef::Name(atom("kernel_sup"));
+    let (_, _, parser) = rizer_cluster::app::supervision_tree(&mut rpc, root).expect("sup_tree");
+    let pid = test_pid();
+    let running_child = tuple4(
+        Term::Atom(atom("running_id")),
+        Term::Pid(pid.clone()),
+        Term::Atom(atom("worker")),
+        make_list(vec![Term::Atom(atom("mod_a"))]),
+    );
+    let restarting_child = tuple4(
+        Term::Atom(atom("restarting_id")),
+        Term::Atom(atom("restarting")),
+        Term::Atom(atom("worker")),
+        Term::Atom(atom("dynamic")),
+    );
+    let undefined_child = tuple4(
+        Term::Atom(atom("undefined_id")),
+        Term::Atom(atom("undefined")),
+        Term::Atom(atom("supervisor")),
+        make_list(vec![Term::Atom(atom("mod_b"))]),
+    );
+    let reply = make_list(vec![running_child, restarting_child, undefined_child]);
+    let result = parser
+        .parse(reply)
+        .expect("parse all three ChildPidState shapes");
+    assert_eq!(result.children.len(), 3);
+    assert_eq!(result.children[0].pid, ChildPidState::Running(pid));
+    assert_eq!(result.children[1].pid, ChildPidState::Restarting);
+    assert_eq!(result.children[2].pid, ChildPidState::Undefined);
+    assert_eq!(result.children[1].modules, ChildModules::Dynamic);
+    assert_eq!(result.children[2].kind, ChildKind::Supervisor);
 }
 
 #[test]

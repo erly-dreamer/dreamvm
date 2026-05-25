@@ -50,7 +50,8 @@ pub use rizer_erldist_blocking::ConnectOptions;
 // Re-export typed reply shapes from rizer-cluster so consumers need only
 // one dep for the live client and its result types.
 pub use rizer_cluster::app::{
-    ApplicationEntry, ChildKind, ChildSpec, SupervisionTree, SupervisorRef,
+    ApplicationEntry, ChildKind, ChildModules, ChildPidState, ChildSpec, SupervisionTree,
+    SupervisorRef,
 };
 pub use rizer_cluster::ets::{
     EtsFixation, EtsInfo, EtsInfoKey, EtsInfoKeys, EtsProtection, EtsTableId, EtsType,

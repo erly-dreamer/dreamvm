@@ -5,7 +5,9 @@
 
 use std::io::Write;
 
-use rizer_cluster::app::{ApplicationEntry, ChildKind, ChildModules, ChildSpec, SupervisorRef};
+use rizer_cluster::app::{
+    ApplicationEntry, ChildKind, ChildModules, ChildPidState, ChildSpec, SupervisorRef,
+};
 
 use crate::args::{AppListArgs, AppMasterArgs, AppTreeArgs};
 use crate::connect::with_session;
@@ -70,21 +72,10 @@ pub fn run_tree(args: &AppTreeArgs, stdout: &mut dyn Write, stderr: &mut dyn Wri
             "modules".to_owned(),
         ]);
         for child in &tree.children {
-            // `child.pid` is `Option<Pid>`. The upstream `rizer-cluster`
-            // `ChildSpec` maps both OTP's `restarting` and `undefined` atoms to
-            // `None` (supervisor.erl which_children reply shape). Until the
-            // upstream type is widened to carry a `ChildPidState` enum, both
-            // states render as "-" here. Tracking issue: widen `ChildSpec.pid`
-            // to `ChildPidState::Running(Pid) | Restarting | Undefined` in
-            // rizer-cluster so this renderer can distinguish them.
             table.push_row(vec![
                 format_term(&child.id),
                 format_child_kind(child.kind),
-                child
-                    .pid
-                    .as_ref()
-                    .map(format_pid)
-                    .unwrap_or_else(|| "-".to_owned()),
+                format_child_pid(&child.pid),
                 format_modules(child),
             ]);
         }
@@ -106,6 +97,14 @@ fn resolve_supervisor_ref(
     } else {
         let atom = str_to_atom(s)?;
         Ok(SupervisorRef::Name(atom))
+    }
+}
+
+fn format_child_pid(state: &ChildPidState) -> String {
+    match state {
+        ChildPidState::Running(pid) => format_pid(pid),
+        ChildPidState::Restarting => "restarting".to_owned(),
+        ChildPidState::Undefined => "-".to_owned(),
     }
 }
 
@@ -153,4 +152,40 @@ pub fn run_master(args: &AppMasterArgs, stdout: &mut dyn Write, stderr: &mut dyn
             }
         },
     )
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::format_child_pid;
+    use rizer_cluster::app::ChildPidState;
+    use rizer_symbols::{Atom, Pid};
+
+    fn test_pid() -> Pid {
+        let node = Atom::from_utf8(b"rizer@host").expect("valid atom");
+        Pid::new(node, 1, 0, 1)
+    }
+
+    #[test]
+    fn format_child_pid_running_is_pid_string() {
+        let pid = test_pid();
+        let s = format_child_pid(&ChildPidState::Running(pid));
+        // format_pid produces a string containing '<' and '>'.
+        assert!(s.contains('<') && s.contains('>'), "pid string: {s}");
+    }
+
+    #[test]
+    fn format_child_pid_restarting_renders_as_restarting() {
+        let s = format_child_pid(&ChildPidState::Restarting);
+        assert_eq!(s, "restarting");
+    }
+
+    #[test]
+    fn format_child_pid_undefined_renders_as_dash() {
+        let s = format_child_pid(&ChildPidState::Undefined);
+        assert_eq!(s, "-");
+    }
 }
