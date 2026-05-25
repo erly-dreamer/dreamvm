@@ -1,4 +1,4 @@
-# rizer-sys-live
+# rizer-sys-blocking
 
 Status: ready (v0.1, ADR 0017 pair, widened with destructive verbs)
 Release: v0.1
@@ -8,35 +8,35 @@ Peer-OTP: 26.0+ (inherits from `rizer-sys`)
 
 ## What this crate is
 
-The live client half of ADR 0017's sans-io / -live pair for the
+The blocking client half of ADR 0017's sans-io / -blocking pair for the
 OTP `sys` module. Pairs with `rizer-sys` (the sans-io codec,
 layer 4); this crate owns the connection-driving wrapper:
 
-- `SysLive<A: Adapter>` -- a connection-owning client generic
+- `SysClient<A: Adapter>` -- a connection-owning client generic
   over the `rizer-erldist::Adapter` trait (re-exported via
   `rizer-erldist-blocking`).
-- `SysLive::connect(local, peer, cookie, options)` -- performs
+- `SysClient::connect(local, peer, cookie, options)` -- performs
   the EPMD lookup + dist handshake + local-caller synthesis,
   returning a ready-to-use client. The **standalone**
   constructor per ADR 0022; fabricates a `self_pid`.
 - **Node-bound construction** lives on the host crate as
-  [`Node::start_sys_live`](rizer-node.md), per ADR 0025.
-  The Node-bound entry point cannot live on `SysLive` itself
+  [`Node::start_sys_blocking`](rizer-node.md), per ADR 0025.
+  The Node-bound entry point cannot live on `SysClient` itself
   without violating the layer rule (`rizer-node` is layer 7,
-  this crate is layer 5); `Node::start_sys_live` borrows a
+  this crate is layer 5); `Node::start_sys_blocking` borrows a
   real local pid from the Node's `ProcessRegistry`, wires this
   client to the Node-owned adapter, and returns
-  `(SysLive, Pid)` so the consumer can `recv` on the mailbox.
+  `(SysClient, Pid)` so the consumer can `recv` on the mailbox.
   See *Identity sources* below.
 - Six typed methods, one per BIF (`get_status`, `get_state`,
   `log`, `statistics`, `suspend`, `resume`), each of which
   encodes its arguments via the sans-io sibling's encoder, drives
   the RPC round trip, and decodes the reply via the sibling's
   decoder.
-- `SysLiveError` -- the live error type, with ten variants
+- `SysClientError` -- the blocking error type, with ten variants
   covering both codec-side failures (re-surfaced via
   `From<SysError>`: `BadRpc`, `UnexpectedReply`, `DecodeStatus`,
-  `DecodeStatistics`, `MissingStatisticsKey`) and live-only
+  `DecodeStatistics`, `MissingStatisticsKey`) and blocking-only
   failures (`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`,
   `ZeroCreation`).
 
@@ -54,7 +54,7 @@ shape (no `rizer-node` present; identity is fabricated) and one
 for the **Node-bound** shape (a hosting `rizer-node`'s
 `ProcessRegistry` is the source of truth for the local pid).
 
-- **Standalone** (`SysLive::connect`). The constructor above
+- **Standalone** (`SysClient::connect`). The constructor above
   synthesises a fabricated `self_pid` against the supplied
   `LocalCaller`. The pid is never registered with any peer,
   serves only as the originator-slot value the wire format
@@ -63,7 +63,7 @@ for the **Node-bound** shape (a hosting `rizer-node`'s
   with no `rizer-node` use this path. This is the only
   constructor shipping today.
 
-- **Node-bound** (`Node::start_sys_live`, anticipated;
+- **Node-bound** (`Node::start_sys_blocking`, anticipated;
   hosted on `rizer-node` per ADR 0025). When a
   consumer is running a `rizer_node::Node`, the Node-bound
   constructor borrows a real local pid from the Node's
@@ -94,20 +94,20 @@ not duplicated here: the codec doc is the authority.
 
 What this crate adds on top of the codec:
 
-- The `SysLive` type and its `connect` constructor.
-- The six live methods that drive each BIF round trip through
+- The `SysClient` type and its `connect` constructor.
+- The six blocking methods that drive each BIF round trip through
   an `Adapter`.
-- The four live-only `SysLiveError` variants (`Connect`,
+- The four blocking-only `SysClientError` variants (`Connect`,
   `Adapter`, `RpcTimeout`, `NodeDown`).
 - `From<SysError>` so codec errors flatten naturally into the
-  live error during `?` propagation.
+  blocking error during `?` propagation.
 - A re-export of the codec's public surface (`LogFlag`,
   `StatisticsFlag`, `TermDescription`, the parse / encode
   functions, etc.) so consumers compose against this crate alone
   without pulling `rizer-sys` as a second dep (the ADR 0017
   API-stability commitment).
 
-The live methods take their `name`, `flag`, etc. arguments
+The blocking methods take their `name`, `flag`, etc. arguments
 through the codec's wire shape: `name` is arbitrary `Term` per
 the OTP type definition; `flag` arguments use the codec's typed
 `LogFlag` and `StatisticsFlag` enums.
@@ -120,24 +120,20 @@ the OTP type definition; `flag` arguments use the codec's typed
   codec error type all live in `rizer-sys`. Adding any of those
   here would re-introduce the conflation ADR 0017 split apart.
 - **Mutating `sys` operations.** Inherited from `rizer-sys` --
-  this crate is the live half of a read-only query pair.
+  this crate is the blocking half of a read-only query pair.
 - **Wire-format hardening / DoS resistance.** Per the trust
   model: this crate trusts its peer is cookie-authenticated.
   Adversarial-input handling is not a goal.
+- **Async surface.** Lives in the future `rizer-sys-tokio`
+  crate (ADR 0028); out of domain for this blocking crate.
 
 ### Deferred (with engineering reason)
-
-- **Async drive loop.** The `Adapter` trait is generic over
-  blocking-vs-async; a future async backend would land as a
-  sibling adapter. *Engineering reason:* a consumer profile
-  that needs non-blocking I/O has not surfaced. The blocking
-  shape is sufficient for the cluster-toolkit consumers.
 - **Batched `get_status` across a process set.** A helper that
   issues `get_status` against every process in a name-registered
   set (e.g. all children of a supervisor returned by a prior
   `which_children`) would amortise RPC round-trip cost for
   process-walking consumers. *Engineering reason:* OTP exposes
-  no batched BIF; the live-tier composition is straightforward
+  no batched BIF; the blocking-tier composition is straightforward
   but adds surface that no consumer currently wants. Lands when
   one does.
 
@@ -149,7 +145,7 @@ the OTP type definition; `flag` arguments use the codec's typed
 - Mock-adapter lifecycle tests confirm: reentrant in sequence,
   no extra envelopes on drop, connection remains usable after a
   decoder error, `MockAdapter::failing()` surfaces as
-  `SysLiveError::Adapter`, `MockAdapter::dropping_after_send`
+  `SysClientError::Adapter`, `MockAdapter::dropping_after_send`
   surfaces as `NodeDown` (the `Status::Unknown -> NodeDown`
   routing path is exercised).
 - Reply-unwrapping tests cover the happy and malformed paths
@@ -157,7 +153,7 @@ the OTP type definition; `flag` arguments use the codec's typed
   `LogReply::Events(_)` and `StatisticsReply::NoStatistics` vs
   `StatisticsReply::Stats(_)`).
 - `From<SysError>` flattens each codec variant into the
-  matching live variant.
+  matching blocking variant.
 - All five workspace gates green.
 - Scope-doc Status = `ready`, table row + ADR 0017 reference in
   `02-roadmap.md`.
@@ -166,7 +162,7 @@ the OTP type definition; `flag` arguments use the codec's typed
 
 Inherits from `rizer-erldist-blocking`'s peer model: the peer
 has presented a valid cookie at handshake time. Same posture as
-the rest of the phase-9.5 live family.
+the rest of the phase-9.5 blocking family.
 
 ## Performance budget
 
@@ -185,7 +181,7 @@ per ADR 0015).
   assert lifecycle invariants and reply-shape envelopes. Pure
   decoder edge-cases live next to the codec in
   `rizer-sys::tests::decoding`; this crate covers the
-  live-driven surface.
+  blocking-driven surface.
 - **Real-OTP integration test** (`tests/realotp.rs`): runs the
   six BIFs end-to-end against an ephemeral `erl` node from
   `rizer-otp-harness::OtpFixture`. The realotp test queries
@@ -210,9 +206,9 @@ per ADR 0015).
 
 `Send + Sync` (all fields are `Send + Sync`; no interior
 mutability). All BIF methods take `&mut self`, so shared access
-across threads requires wrapping in `Arc<Mutex<SysLive>>` -- but
-moving a `SysLive` to another thread is safe. Matches the rest of
-the phase-9.5 live family.
+across threads requires wrapping in `Arc<Mutex<SysClient>>` -- but
+moving a `SysClient` to another thread is safe. Matches the rest of
+the phase-9.5 blocking family.
 
 ## Open questions
 
@@ -222,8 +218,8 @@ the phase-9.5 live family.
    shared-connection abstraction earns its place when a consumer
    surfaces multi-wrapper composition; not earned at v0.1.
 2. **Process-walk composition.** Given a `which_children` result
-   from `rizer-supervisor-live`, walking each child pid through
-   `SysLive::get_status` is a natural composition. A helper
+   from `rizer-supervisor-blocking`, walking each child pid through
+   `SysClient::get_status` is a natural composition. A helper
    that takes `&[Pid]` and returns `Vec<SysStatus>` would
    amortise some setup cost. Earns its place when a
    cluster-explorer or HCR-safety consumer surfaces a concrete
@@ -239,9 +235,9 @@ the phase-9.5 live family.
 ## Notes on design choices
 
 - **Connection-owning, not borrowing.** Same call as the rest
-  of the phase-9.5 live family. v0.1 keeps the
+  of the phase-9.5 blocking family. v0.1 keeps the
   connection-owning shape for symmetry.
-- **Error wrapping over flattening.** `SysLiveError` has its
+- **Error wrapping over flattening.** `SysClientError` has its
   own variants (`BadRpc`, `UnexpectedReply`, `DecodeStatus`,
   `DecodeStatistics`, `MissingStatisticsKey`) that mirror the
   codec's `SysError` rather than carrying a `Codec(SysError)`
@@ -259,17 +255,17 @@ the phase-9.5 live family.
 
 ## Cross-references
 
-Foundation primitives this live crate composes with:
+Foundation primitives this blocking crate composes with:
 
 - **Adapter trait.** Canonical at `rizer-erldist` (sans-io
   tier, next to `DistMessage` / `DistEvent`); concrete impls
   in `rizer-erldist-blocking::DistConnection` (plaintext) and
   `rizer-erldist-tls-blocking::TlsDistConnection` (TLS).
-  `SysLive` is generic over the trait, so either transport
+  `SysClient` is generic over the trait, so either transport
   works without code change at the call site.
-- **Multi-peer.** Drive multiple `SysLive` instances from a
+- **Multi-peer.** Drive multiple `SysClient` instances from a
   `rizer-dist-pool::Pool` for cluster-wide gen_server-state
-  snapshots. Each peer gets its own live wrapper sharing the
+  snapshots. Each peer gets its own blocking wrapper sharing the
   pool's connection lifecycle.
 - **Discovery + fan-out.** `rizer-cluster-strategy` for peer
   discovery; `rizer-cluster-fanout` for "snapshot
@@ -284,7 +280,7 @@ Foundation primitives this live crate composes with:
 
 This crate's read-only BIFs install no peer-side state, so the
 `rizer-anchor` cleanup-on-disconnect pattern is not relevant
-for `SysLive` itself. A consumer that wires `sys:log(_, true)`
+for `SysClient` itself. A consumer that wires `sys:log(_, true)`
 or `sys:statistics(_, true)` (currently out of scope -- both
 mutate the target gen_server's debug flags) would want anchor
 to ensure the flag is cleared on disconnect.

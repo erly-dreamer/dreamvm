@@ -1,4 +1,4 @@
-//! `SysLive` connection type and BIF wrappers.
+//! `SysClient` connection type and BIF wrappers.
 
 use std::time::Duration;
 
@@ -16,7 +16,7 @@ use rizer_sys::{
     parse_suspend_reply,
 };
 
-use crate::error::SysLiveError;
+use crate::error::SysClientError;
 
 /// A live connection to a remote BEAM node for querying `sys` state.
 ///
@@ -27,10 +27,10 @@ use crate::error::SysLiveError;
 /// the RPC correlation state machine, and the per-call timeout); this type
 /// adds the typed `sys` query surface. Generic over the control-plane adapter
 /// so tests can substitute a recording mock; production code uses the default
-/// [`DistConnection`] adapter via [`SysLive::connect`].
-pub struct SysLive<A: Adapter = DistConnection>(LiveClient<A, SysLiveError>);
+/// [`DistConnection`] adapter via [`SysClient::connect`].
+pub struct SysClient<A: Adapter = DistConnection>(LiveClient<A, SysClientError>);
 
-impl SysLive<DistConnection> {
+impl SysClient<DistConnection> {
     /// Connect to a remote BEAM node and prepare for `sys` queries.
     ///
     /// Performs the full EPMD lookup + dist handshake via
@@ -41,23 +41,23 @@ impl SysLive<DistConnection> {
         peer: &NodeName,
         cookie: &str,
         options: &ConnectOptions,
-    ) -> Result<Self, SysLiveError> {
+    ) -> Result<Self, SysClientError> {
         LiveClient::connect(local, peer, cookie, options).map(Self)
     }
 }
 
-impl<A: Adapter> SysLive<A> {
-    /// Build a `SysLive` from caller-supplied parts.
+impl<A: Adapter> SysClient<A> {
+    /// Build a `SysClient` from caller-supplied parts.
     ///
     /// Test-only entry point used to drive the lifecycle through a
-    /// recording mock adapter; production code calls [`SysLive::connect`].
+    /// recording mock adapter; production code calls [`SysClient::connect`].
     #[doc(hidden)]
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         Self(LiveClient::with_adapter(adapter, rpc, peer_info))
     }
 
     /// The per-call RPC timeout (the round-trip deadline each query waits
-    /// for a reply before returning [`SysLiveError::RpcTimeout`]).
+    /// for a reply before returning [`SysClientError::RpcTimeout`]).
     /// Defaults to 5s.
     pub fn rpc_timeout(&self) -> Duration {
         self.0.rpc_timeout()
@@ -75,9 +75,9 @@ impl<A: Adapter> SysLive<A> {
         self.0.peer()
     }
 
-    /// Explicit close. Equivalent to letting `SysLive` drop; surfaced as a
+    /// Explicit close. Equivalent to letting `SysClient` drop; surfaced as a
     /// shape-mirror of `rizer-erldist-blocking::DistConnection::close` so
-    /// call-site code reads the same way. The generic `SysLive<A>` cannot
+    /// call-site code reads the same way. The generic `SysClient<A>` cannot
     /// surface an adapter-typed close error (the adapter type is opaque
     /// here); consumers that need to inspect the close result drive the
     /// adapter directly.
@@ -99,7 +99,7 @@ impl<A: Adapter> SysLive<A> {
     /// Reference: `lib/stdlib/src/sys.erl::get_status/1`, lines 296-305.
     ///
     /// [`SysStatus`]: rizer_sys::SysStatus
-    pub fn get_status(&mut self, name: Term) -> Result<rizer_sys::SysStatus, SysLiveError> {
+    pub fn get_status(&mut self, name: Term) -> Result<rizer_sys::SysStatus, SysClientError> {
         let reply = self.0.run_rpc(encode_get_status_call(name))?;
         parse_get_status_reply(reply, "sys:get_status").map_err(Into::into)
     }
@@ -114,7 +114,7 @@ impl<A: Adapter> SysLive<A> {
     /// per-handler state tuples.
     ///
     /// Reference: `lib/stdlib/src/sys.erl::get_state/1`, lines 336-345.
-    pub fn get_state(&mut self, name: Term) -> Result<Term, SysLiveError> {
+    pub fn get_state(&mut self, name: Term) -> Result<Term, SysClientError> {
         let reply = self.0.run_rpc(encode_get_state_call(name))?;
         parse_get_state_reply(reply, "sys:get_state").map_err(Into::into)
     }
@@ -131,7 +131,11 @@ impl<A: Adapter> SysLive<A> {
     ///
     /// [`LogReply::Ok`]: rizer_sys::LogReply::Ok
     /// [`LogReply::Events`]: rizer_sys::LogReply::Events
-    pub fn log(&mut self, name: Term, flag: LogFlag) -> Result<rizer_sys::LogReply, SysLiveError> {
+    pub fn log(
+        &mut self,
+        name: Term,
+        flag: LogFlag,
+    ) -> Result<rizer_sys::LogReply, SysClientError> {
         let reply = self.0.run_rpc(encode_log_call(name, flag))?;
         parse_log_reply(reply, "sys:log").map_err(Into::into)
     }
@@ -155,7 +159,7 @@ impl<A: Adapter> SysLive<A> {
         &mut self,
         name: Term,
         flag: StatisticsFlag,
-    ) -> Result<rizer_sys::StatisticsReply, SysLiveError> {
+    ) -> Result<rizer_sys::StatisticsReply, SysClientError> {
         let reply = self.0.run_rpc(encode_statistics_call(name, flag))?;
         parse_statistics_reply(reply, "sys:statistics").map_err(Into::into)
     }
@@ -174,7 +178,7 @@ impl<A: Adapter> SysLive<A> {
     /// `suspend` and `resume`, the peer process stays suspended; OTP
     /// has no built-in dead-man's-switch for this verb. Composers that
     /// want recovery should pair this with their own monitoring.
-    pub fn suspend(&mut self, name: Term) -> Result<(), SysLiveError> {
+    pub fn suspend(&mut self, name: Term) -> Result<(), SysClientError> {
         let reply = self.0.run_rpc(encode_suspend_call(name))?;
         parse_suspend_reply(reply, "sys:suspend").map_err(Into::into)
     }
@@ -187,7 +191,7 @@ impl<A: Adapter> SysLive<A> {
     /// `Ok(())` on the documented `ok` reply. Calling `resume` on a
     /// process that is not currently suspended is a no-op at the OTP
     /// level (the BIF returns `ok` either way).
-    pub fn resume(&mut self, name: Term) -> Result<(), SysLiveError> {
+    pub fn resume(&mut self, name: Term) -> Result<(), SysClientError> {
         let reply = self.0.run_rpc(encode_resume_call(name))?;
         parse_resume_reply(reply, "sys:resume").map_err(Into::into)
     }

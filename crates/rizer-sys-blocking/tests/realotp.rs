@@ -1,8 +1,8 @@
-//! Real-OTP integration tests for `rizer-sys-live`.
+//! Real-OTP integration tests for `rizer-sys-blocking`.
 //!
 //! Tests self-skip via `OtpFixture::start` returning `None` when
 //! `epmd`/`erl` are absent. Run directly:
-//!   cargo test -p rizer-sys-live --test realotp
+//!   cargo test -p rizer-sys-blocking --test realotp
 //!
 //! Requires `epmd` and `erl` on PATH (from the `mise.toml`-pinned OTP
 //! toolchain). If either binary is absent the harness skips the test
@@ -16,7 +16,7 @@
 //! - `get_state(code_server)` returns `BadRpc`: code_server is a hand-rolled
 //!   sys process that does not implement `system_get_state`; OTP wraps the
 //!   exception as `{badrpc, {'EXIT', {unknown_system_msg, get_state}}}`, which
-//!   rizer correctly surfaces as `SysLiveError::BadRpc` (propagated from
+//!   rizer correctly surfaces as `SysClientError::BadRpc` (propagated from
 //!   `SysError::BadRpc`). This is a correctness fix: the pre-sweep decoder
 //!   silently passed the badrpc envelope through as `Ok(state)`, fabricating a
 //!   state from an error reply.
@@ -47,18 +47,18 @@ use rizer_otp_harness::{OtpFixture, OtpNodeSpec, PollStep, SentinelStep, poll_un
 use rizer_rpc::{LocalCaller, Rpc, Status};
 use rizer_symbols::Atom;
 use rizer_sys::{LogFlag, LogReply, StatisticsFlag, StatisticsReply, SysState, name_local};
-use rizer_sys_live::{SysLive, SysLiveError};
+use rizer_sys_blocking::{SysClient, SysClientError};
 
 fn code_server_name() -> rizer_etf::Term {
     name_local(Atom::from_utf8(b"code_server").unwrap())
 }
 
-fn connect_to_fixture(fixture: &OtpFixture) -> SysLive {
+fn connect_to_fixture(fixture: &OtpFixture) -> SysClient {
     fixture
         .connect_live_with_retry(
             "sysclient",
             Duration::from_secs(10),
-            |local, peer, cookie, opts| SysLive::connect(local, peer, cookie, opts).ok(),
+            |local, peer, cookie, opts| SysClient::connect(local, peer, cookie, opts).ok(),
             |live| {
                 // Use a short probe timeout so each sentinel iteration does not
                 // burn multiple seconds from the budget. The default 5s rpc_timeout
@@ -77,14 +77,14 @@ fn connect_to_fixture(fixture: &OtpFixture) -> SysLive {
                 live.set_rpc_timeout(Duration::from_millis(500));
                 match live.get_status(code_server_name()) {
                     Ok(_) => SentinelStep::Ready,
-                    Err(SysLiveError::NodeDown { .. })
-                    | Err(SysLiveError::RpcTimeout { .. })
-                    | Err(SysLiveError::UnexpectedReply { .. }) => SentinelStep::Transient,
+                    Err(SysClientError::NodeDown { .. })
+                    | Err(SysClientError::RpcTimeout { .. })
+                    | Err(SysClientError::UnexpectedReply { .. }) => SentinelStep::Transient,
                     Err(e) => SentinelStep::Fatal(format!("get_status sentinel: {e:?}")),
                 }
             },
         )
-        .expect("warmed SysLive within 10s")
+        .expect("warmed SysClient within 10s")
 }
 
 /// End-to-end test: all four BIFs against a real OTP node's `code_server`.
@@ -110,7 +110,7 @@ fn sys_live_against_real_otp() {
         || match live.get_status(name.clone()) {
             Ok(s) if matches!(s.sys_state, SysState::Running) => PollStep::Found(s),
             Ok(_) => PollStep::NotYet,
-            Err(SysLiveError::UnexpectedReply { .. }) => PollStep::NotYet,
+            Err(SysClientError::UnexpectedReply { .. }) => PollStep::NotYet,
             Err(e) => PollStep::Fatal(format!("get_status error: {e:?}")),
         },
         Duration::from_secs(5),
@@ -139,7 +139,7 @@ fn sys_live_against_real_otp() {
     // system_get_state (added in OTP for gen_server/gen_statem). Calling
     // sys:get_state(code_server) elicits {badrpc, {'EXIT', {unknown_system_msg,
     // get_state}}} from the remote node. The codec's is_badrpc check fires and
-    // surfaces this as SysLiveError::BadRpc (propagated from SysError::BadRpc).
+    // surfaces this as SysClientError::BadRpc (propagated from SysError::BadRpc).
     // This is the right error: the remote process rejected the call with a
     // documented OTP badrpc envelope; it is not a protocol violation.
     //
@@ -152,7 +152,7 @@ fn sys_live_against_real_otp() {
     assert!(
         matches!(
             get_state_result,
-            Err(SysLiveError::BadRpc {
+            Err(SysClientError::BadRpc {
                 call: "sys:get_state",
                 ..
             })
@@ -373,31 +373,31 @@ fn sys_live_suspend_resume_against_real_otp() {
         "erlang:spawn should return a Pid, got {spawn_reply:?}"
     );
 
-    // Connect SysLive and wait for the sentinel (the process is registered
+    // Connect SysClient and wait for the sentinel (the process is registered
     // under its module name).
     let subject_name = name_local(module_atom.clone());
     let mut live = fixture
         .connect_live_with_retry(
             "sysclientdestr",
             Duration::from_secs(10),
-            |local, peer, cookie, opts| SysLive::connect(local, peer, cookie, opts).ok(),
+            |local, peer, cookie, opts| SysClient::connect(local, peer, cookie, opts).ok(),
             |live| match live.get_status(subject_name.clone()) {
                 Ok(s) if matches!(s.sys_state, SysState::Running) => SentinelStep::Ready,
                 Ok(_) => SentinelStep::Transient,
-                Err(SysLiveError::NodeDown { .. })
-                | Err(SysLiveError::RpcTimeout { .. })
-                | Err(SysLiveError::UnexpectedReply { .. }) => SentinelStep::Transient,
+                Err(SysClientError::NodeDown { .. })
+                | Err(SysClientError::RpcTimeout { .. })
+                | Err(SysClientError::UnexpectedReply { .. }) => SentinelStep::Transient,
                 Err(e) => SentinelStep::Fatal(format!("get_status sentinel: {e:?}")),
             },
         )
-        .expect("warmed SysLive within 10s");
+        .expect("warmed SysClient within 10s");
 
     // -- Assert Running before suspend --
     let status_before = poll_until(
         || match live.get_status(subject_name.clone()) {
             Ok(s) if matches!(s.sys_state, SysState::Running) => PollStep::Found(s),
             Ok(_) => PollStep::NotYet,
-            Err(SysLiveError::UnexpectedReply { .. }) => PollStep::NotYet,
+            Err(SysClientError::UnexpectedReply { .. }) => PollStep::NotYet,
             Err(e) => PollStep::Fatal(format!("get_status error: {e:?}")),
         },
         Duration::from_secs(5),
@@ -438,7 +438,7 @@ fn sys_live_suspend_resume_against_real_otp() {
                 eprintln!("  still {:?}, retrying", s.sys_state);
                 PollStep::NotYet
             }
-            Err(SysLiveError::UnexpectedReply { .. }) => PollStep::NotYet,
+            Err(SysClientError::UnexpectedReply { .. }) => PollStep::NotYet,
             Err(e) => PollStep::Fatal(format!("get_status error after suspend: {e:?}")),
         },
         Duration::from_secs(5),
@@ -466,7 +466,7 @@ fn sys_live_suspend_resume_against_real_otp() {
                 eprintln!("  still {:?} after resume, retrying", s.sys_state);
                 PollStep::NotYet
             }
-            Err(SysLiveError::UnexpectedReply { .. }) => PollStep::NotYet,
+            Err(SysClientError::UnexpectedReply { .. }) => PollStep::NotYet,
             Err(e) => PollStep::Fatal(format!("get_status error after resume: {e:?}")),
         },
         Duration::from_secs(5),

@@ -1,6 +1,6 @@
 //! ETF encoding for `sys` BIF RPC envelopes.
 //!
-//! One entry point per public `SysLive` method:
+//! One entry point per public `SysClient` method:
 //!
 //! - [`encode_get_status_call`] -- `sys:get_status(Name)`
 //! - [`encode_get_state_call`] -- `sys:get_state(Name)`

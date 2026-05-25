@@ -13,14 +13,14 @@ use rizer_etf::Term;
 use rizer_sys::{SysError, TermDescription};
 
 // ---------------------------------------------------------------------------
-// SysLiveError
+// SysClientError
 // ---------------------------------------------------------------------------
 
-/// Errors returned by [`SysLive`](crate::SysLive).
+/// Errors returned by [`SysClient`](crate::SysClient).
 #[derive(Debug, thiserror::Error)]
-pub enum SysLiveError {
+pub enum SysClientError {
     /// Connect / dist-handshake failure during
-    /// [`SysLive::connect`](crate::SysLive::connect).
+    /// [`SysClient::connect`](crate::SysClient::connect).
     #[error("dist connect failed: {0}")]
     Connect(#[source] DistBlockingError),
 
@@ -101,7 +101,7 @@ pub enum SysLiveError {
     ZeroCreation(rizer_rpc::ZeroCreation),
 }
 
-impl rizer_rpc_live::LiveError for SysLiveError {
+impl rizer_rpc_live::LiveError for SysClientError {
     fn from_connect(err: DistBlockingError) -> Self {
         Self::Connect(err)
     }
@@ -122,7 +122,7 @@ impl rizer_rpc_live::LiveError for SysLiveError {
     }
 }
 
-impl From<SysError> for SysLiveError {
+impl From<SysError> for SysClientError {
     fn from(e: SysError) -> Self {
         match e {
             SysError::BadRpc { call, reason } => Self::BadRpc { call, reason },
@@ -148,7 +148,7 @@ mod tests {
 
     #[test]
     fn rpc_timeout_displays_call_name() {
-        let err = SysLiveError::RpcTimeout {
+        let err = SysClientError::RpcTimeout {
             call: "sys:get_status",
         };
         assert!(err.to_string().contains("sys:get_status"));
@@ -156,7 +156,7 @@ mod tests {
 
     #[test]
     fn node_down_displays_call_name() {
-        let err = SysLiveError::NodeDown {
+        let err = SysClientError::NodeDown {
             call: "sys:get_state",
         };
         assert!(err.to_string().contains("sys:get_state"));
@@ -173,7 +173,7 @@ mod tests {
         }
         impl std::error::Error for MockErr {}
 
-        let err = SysLiveError::Adapter(Box::new(MockErr));
+        let err = SysClientError::Adapter(Box::new(MockErr));
         assert!(err.to_string().contains("mock adapter failure"));
     }
 
@@ -183,9 +183,9 @@ mod tests {
             call: "sys:get_status",
             term: Box::new(atom_term("badrpc")),
         };
-        let live_err: SysLiveError = codec_err.into();
+        let live_err: SysClientError = codec_err.into();
         match live_err {
-            SysLiveError::UnexpectedReply { call, .. } => {
+            SysClientError::UnexpectedReply { call, .. } => {
                 assert_eq!(call, "sys:get_status");
             }
             other => panic!("expected UnexpectedReply, got {other:?}"),
@@ -198,9 +198,9 @@ mod tests {
             call: "sys:get_state",
             reason: Box::new(atom_term("nodedown")),
         };
-        let live_err: SysLiveError = codec_err.into();
+        let live_err: SysClientError = codec_err.into();
         match live_err {
-            SysLiveError::BadRpc { call, .. } => {
+            SysClientError::BadRpc { call, .. } => {
                 assert_eq!(call, "sys:get_state");
             }
             other => panic!("expected BadRpc, got {other:?}"),
@@ -213,8 +213,8 @@ mod tests {
             call: "sys:get_status",
             got: rizer_etf::describe_term(&Term::SmallInteger(1)),
         };
-        let live_err: SysLiveError = codec_err.into();
-        assert!(matches!(live_err, SysLiveError::DecodeStatus { .. }));
+        let live_err: SysClientError = codec_err.into();
+        assert!(matches!(live_err, SysClientError::DecodeStatus { .. }));
     }
 
     #[test]
@@ -223,8 +223,8 @@ mod tests {
             call: "sys:statistics",
             got: rizer_etf::describe_term(&Term::SmallInteger(0)),
         };
-        let live_err: SysLiveError = codec_err.into();
-        assert!(matches!(live_err, SysLiveError::DecodeStatistics { .. }));
+        let live_err: SysClientError = codec_err.into();
+        assert!(matches!(live_err, SysClientError::DecodeStatistics { .. }));
     }
 
     #[test]
@@ -233,11 +233,11 @@ mod tests {
             call: "sys:statistics",
             key: "reductions",
         };
-        let live_err: SysLiveError = codec_err.into();
+        let live_err: SysClientError = codec_err.into();
         assert!(
             matches!(
                 live_err,
-                SysLiveError::MissingStatisticsKey {
+                SysClientError::MissingStatisticsKey {
                     key: "reductions",
                     ..
                 }
@@ -248,7 +248,7 @@ mod tests {
 
     #[test]
     fn connect_error_displays_source_message() {
-        let err = SysLiveError::Connect(DistBlockingError::Closed);
+        let err = SysClientError::Connect(DistBlockingError::Closed);
         let msg = err.to_string();
         assert!(msg.contains("dist connect failed"), "{msg}");
     }

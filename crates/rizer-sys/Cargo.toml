@@ -4,7 +4,7 @@ version = "0.0.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Sans-io codec over the OTP sys query surface (get_status, get_state, log, statistics). Pairs with rizer-sys-live per ADR 0017."
+description = "Sans-io codec over the OTP sys query surface (get_status, get_state, log, statistics). Pairs with rizer-sys-blocking per ADR 0017."
 
 # Layer 4 per crates/xtask/src/main.rs::layer_map. Same-layer DAG over
 # rizer-rpc per ADR 0009. Sans-io per ADR 0002 (this crate is

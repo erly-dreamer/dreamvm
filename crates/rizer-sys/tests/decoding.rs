@@ -13,8 +13,8 @@
 //!   a numeric key.
 //!
 //! Per ADR 0017's test-allocation discipline, these tests are pure-function
-//! sans-io; no `Adapter`, no `SysLive`. Lifecycle, reply-envelope unwrapping,
-//! and real-OTP integration tests live in `rizer-sys-live`.
+//! sans-io; no `Adapter`, no `SysClient`. Lifecycle, reply-envelope unwrapping,
+//! and real-OTP integration tests live in `rizer-sys-blocking`.
 
 use rizer_etf::Term;
 use rizer_otp_harness::mock::{atom, atom_term, proper_list};

@@ -1101,7 +1101,7 @@ return the allocated `Mailbox` alongside the `Pid`:
 - `Node::start_process_info_blocking` -- **shipped** (see above);
   `(&mut self, peer: &NodeName) -> Result<(ProcessInfoClient<NodePeerHandle>, Pid, Mailbox), NodeError>`
 - `Node::start_supervisor_blocking(&self) -> (SupervisorClient, Pid)`
-- `Node::start_sys_live(&self) -> (SysLive, Pid)`
+- `Node::start_sys_blocking(&self) -> (SysClient, Pid)`
 - `Node::start_system_info_live(&self) -> (SystemInfoLive, Pid)`
 - `Node::start_trace_live(&self) -> (TraceLive, Pid)`
 

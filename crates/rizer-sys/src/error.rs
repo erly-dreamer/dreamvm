@@ -2,8 +2,8 @@
 //!
 //! Per ADR 0017, the sans-io error captures the codec-side failure modes
 //! (decoder shape mismatches, missing required stats keys, encode-side RPC
-//! failures). The live drive loop's failure modes (Connect, Adapter,
-//! RpcTimeout, NodeDown) live in `rizer_sys_live::SysLiveError`,
+//! failures). The blocking drive loop's failure modes (Connect, Adapter,
+//! RpcTimeout, NodeDown) live in `rizer_sys_blocking::SysClientError`,
 //! which wraps this type via `From<SysError>`.
 
 use rizer_etf::Term;
@@ -21,8 +21,8 @@ pub use rizer_etf::TermDescription;
 /// list (`DecodeStatus`), malformed statistics proplist (`DecodeStatistics`),
 /// and missing required stats keys (`MissingStatisticsKey`).
 ///
-/// The live-drive-loop failures (Connect, Adapter, RpcTimeout, NodeDown)
-/// live in `rizer_sys_live::SysLiveError`, which wraps this type.
+/// The blocking-drive-loop failures (Connect, Adapter, RpcTimeout, NodeDown)
+/// live in `rizer_sys_blocking::SysClientError`, which wraps this type.
 #[derive(Debug, thiserror::Error)]
 pub enum SysError {
     /// The remote node wrapped the reply in a `{badrpc, Reason}` envelope.

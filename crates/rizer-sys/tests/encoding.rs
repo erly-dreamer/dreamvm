@@ -4,8 +4,8 @@
 //! `RpcEnvelope`. Args lists are pattern-matched to confirm element shape.
 //!
 //! Per ADR 0017's test-allocation discipline, these tests are pure-function
-//! sans-io; no `Adapter`, no `SysLive`. Lifecycle and real-OTP integration
-//! tests live in `rizer-sys-live`.
+//! sans-io; no `Adapter`, no `SysClient`. Lifecycle and real-OTP integration
+//! tests live in `rizer-sys-blocking`.
 
 use std::num::NonZeroU32;
 

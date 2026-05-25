@@ -19,16 +19,16 @@ use rizer_otp_harness::mock::{
 use rizer_symbols::Pid;
 
 use rizer_sys::{LogFlag, LogReply, StatisticsFlag, StatisticsReply, SysState};
-use rizer_sys_live::{SysLive, SysLiveError};
+use rizer_sys_blocking::{SysClient, SysClientError};
 
-fn build_live(replies: Vec<Term>) -> SysLive<MockAdapter> {
+fn build_live(replies: Vec<Term>) -> SysClient<MockAdapter> {
     let (adapter, _sent) = MockAdapter::new(replies);
-    SysLive::with_adapter(adapter, mock_rpc(), mock_peer_info())
+    SysClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
 }
 
-fn build_failing_live() -> SysLive<MockAdapter> {
+fn build_failing_live() -> SysClient<MockAdapter> {
     let (adapter, _sent) = MockAdapter::failing();
-    SysLive::with_adapter(adapter, mock_rpc(), mock_peer_info())
+    SysClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
 }
 
 fn make_pid() -> Pid {
@@ -201,7 +201,7 @@ fn get_status_bad_reply_is_unexpected_reply() {
     let mut live = build_live(vec![reply]);
     let err = live.get_status(atom_term("s")).unwrap_err();
     assert!(
-        matches!(err, SysLiveError::UnexpectedReply { .. }),
+        matches!(err, SysClientError::UnexpectedReply { .. }),
         "expected UnexpectedReply, got {err:?}"
     );
 }
@@ -220,7 +220,7 @@ fn get_status_malformed_items_list_is_decode_status() {
     let mut live = build_live(vec![reply]);
     let err = live.get_status(atom_term("s")).unwrap_err();
     assert!(
-        matches!(err, SysLiveError::DecodeStatus { .. }),
+        matches!(err, SysClientError::DecodeStatus { .. }),
         "expected DecodeStatus, got {err:?}"
     );
 }
@@ -241,7 +241,7 @@ fn log_bad_reply_is_unexpected_reply() {
     let mut live = build_live(vec![reply]);
     let err = live.log(atom_term("s"), LogFlag::Get).unwrap_err();
     assert!(
-        matches!(err, SysLiveError::UnexpectedReply { .. }),
+        matches!(err, SysClientError::UnexpectedReply { .. }),
         "expected UnexpectedReply, got {err:?}"
     );
 }
@@ -255,7 +255,7 @@ fn statistics_bad_reply_is_unexpected_reply() {
         .statistics(atom_term("s"), StatisticsFlag::Get)
         .unwrap_err();
     assert!(
-        matches!(err, SysLiveError::UnexpectedReply { .. }),
+        matches!(err, SysClientError::UnexpectedReply { .. }),
         "expected UnexpectedReply, got {err:?}"
     );
 }
@@ -278,7 +278,7 @@ fn statistics_missing_key_surfaces_as_missing_statistics_key() {
     assert!(
         matches!(
             err,
-            SysLiveError::MissingStatisticsKey {
+            SysClientError::MissingStatisticsKey {
                 key: "reductions",
                 ..
             }
@@ -297,7 +297,7 @@ fn adapter_send_error_surfaces_as_adapter_variant() {
     let mut live = build_failing_live();
     let err = live.get_status(atom_term("s")).unwrap_err();
     assert!(
-        matches!(err, SysLiveError::Adapter(_)),
+        matches!(err, SysClientError::Adapter(_)),
         "expected Adapter error, got {err:?}"
     );
 }
@@ -311,7 +311,7 @@ fn rpc_timeout_surfaces_on_no_reply() {
     live.set_rpc_timeout(std::time::Duration::from_millis(50));
     let err = live.get_status(atom_term("s")).unwrap_err();
     assert!(
-        matches!(err, SysLiveError::RpcTimeout { .. }),
+        matches!(err, SysClientError::RpcTimeout { .. }),
         "expected RpcTimeout, got {err:?}"
     );
 }
@@ -319,7 +319,7 @@ fn rpc_timeout_surfaces_on_no_reply() {
 /// `NodeDown` variant displays the call name.
 #[test]
 fn node_down_error_displays_call_name() {
-    let err = SysLiveError::NodeDown {
+    let err = SysClientError::NodeDown {
         call: "sys:get_status",
     };
     let msg = err.to_string();

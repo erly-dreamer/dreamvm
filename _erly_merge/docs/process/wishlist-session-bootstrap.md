@@ -246,9 +246,9 @@ existing read-only sibling fresh).
   follow-up.
 - Oracle: covers ok/error variants for each verb.
 
-### rizer-sys / rizer-sys-live extension
+### rizer-sys / rizer-sys-blocking extension
 
-- Add `sys:suspend/1` and `sys:resume/1` to codec + live.
+- Add `sys:suspend/1` and `sys:resume/1` to codec + blocking.
 - Reply shape: both return `ok` (and may surface `{badrpc, ...}` /
   `{badcall, ...}` on bad name -- decoder maps to typed error).
 - Scope-doc edit: rewrite the *Out of domain* mutating-ops bullet
@@ -258,7 +258,7 @@ existing read-only sibling fresh).
   into a new *Destructive verbs* in-scope section. Update
   by-design / triage references if any exist.
 
-### rizer-supervisor / rizer-supervisor-live extension
+### rizer-supervisor / rizer-supervisor-blocking extension
 
 - Add `supervisor:restart_child/2`, `terminate_child/2`,
   `delete_child/2`.

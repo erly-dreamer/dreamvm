@@ -35,7 +35,7 @@ I/O, no connection management, no `Adapter`.
 
 Two consumer profiles compose against this surface:
 
-- **Live**: `rizer-sys-live::SysLive` owns a
+- **Blocking**: `rizer-sys-blocking::SysClient` owns a
   `rizer-erldist-blocking` adapter, calls these encoders, drives
   the RPC round trip, and feeds the reply through these decoders.
   Tool builders that want a synchronous client use that crate.
@@ -44,8 +44,8 @@ Two consumer profiles compose against this surface:
   codec ships ready for that delegation when cluster's surface
   widens.
 
-ADR 0017 is the sans-io / -live split this crate follows: each
-phase-9.5 BIF-query wrapper ships as a codec at layer 4 + a live
+ADR 0017 is the sans-io / -blocking split this crate follows: each
+phase-9.5 BIF-query wrapper ships as a codec at layer 4 + a blocking
 client at layer 5.
 
 This pair fills a real gap in the phase-9.5 coverage. The
@@ -296,10 +296,10 @@ pub enum SysError {
 }
 ```
 
-The live wrapping (`rizer-sys-live::SysLiveError`) re-surfaces all
-four variants verbatim and adds four live-only variants
+The blocking wrapping (`rizer-sys-blocking::SysClientError`) re-surfaces all
+four variants verbatim and adds four blocking-only variants
 (`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`).
-`From<SysError>` lets live methods `?`-propagate.
+`From<SysError>` lets blocking methods `?`-propagate.
 
 `TermDescription` is defined in `rizer-etf` and re-exported from
 this crate; it carries a lightweight shape description for error
@@ -334,8 +334,8 @@ path cannot fail.
 
 ### Out of domain
 
-- **Live drive loop.** `SysLive`, `connect`, `peer`, `close`, and
-  the four live-only error variants live in `rizer-sys-live`.
+- **Blocking drive loop.** `SysClient`, `connect`, `peer`, `close`, and
+  the four blocking-only error variants live in `rizer-sys-blocking`.
   ADR 0017 split that surface out so the sans-io property is
   preserved by construction.
 - **Other mutating sys operations.** `sys:replace_state/2,3`,
@@ -423,8 +423,8 @@ path cannot fail.
   events, get with non-list payload); `statistics` (bare ok,
   get with no_statistics, get with full proplist, each required
   key missing, unknown extra key tolerated).
-- Real-fixture / differential oracle: live-side integration
-  tests in `rizer-sys-live::tests::realotp` validate the
+- Real-fixture / differential oracle: blocking-side integration
+  tests in `rizer-sys-blocking::tests::realotp` validate the
   end-to-end shape against an OTP node; per ADR 0016 the codec
   itself does not need a separate committed-oracle file at
   v0.1.
@@ -447,7 +447,7 @@ adversarial-input expectations.
 ## Performance budget
 
 - **Workload.** Encoder + decoder calls are microseconds of work
-  each; live consumers serialise many calls per session but the
+  each; blocking consumers serialise many calls per session but the
   BIF round-trip dominates total cost. `get_status` on a busy
   process with a large `Misc` payload returns a deeper term;
   decoding cost stays linear in the wire size and we do not
@@ -467,11 +467,11 @@ adversarial-input expectations.
 - **Unit tests of decoders** (`tests/decoding.rs`): construct
   reply `Term` values directly and call `parse_*_reply`
   functions; assert typed results and per-error-variant shape.
-  Sans-io; no `Adapter`, no `SysLive`.
-- **Live-driven invariants** (in `rizer-sys-live::tests::
+  Sans-io; no `Adapter`, no `SysClient`.
+- **Blocking-driven invariants** (in `rizer-sys-blocking::tests::
   lifecycle` / `reply_unwrapping`): mock-adapter tests cover
   lifecycle invariants and reply-shape envelopes for each BIF.
-- **Real-OTP integration** (in `rizer-sys-live::tests::realotp`):
+- **Real-OTP integration** (in `rizer-sys-blocking::tests::realotp`):
   end-to-end against an `OtpFixture` ephemeral node querying
   one of the kernel's gen_servers (e.g. `code_server`, which is
   always present and has a non-trivial state). Per ADR 0016, no
@@ -520,7 +520,7 @@ foundation-tier for the `sys` codec.
   which the behaviour modules call with their own name). The
   user's callback module sits inside `Misc` after
   `format_status/2` runs, when the callback exports it. Surfaced
-  by the realotp test in `rizer-sys-live`; documented here so
+  by the realotp test in `rizer-sys-blocking`; documented here so
   consumers walking the type don't reach for `SysStatus.module`
   expecting their callback name.
 - **`Name = Term`, not an enum.** All four `name()` forms are
@@ -567,5 +567,5 @@ foundation-tier for the `sys` codec.
   premature. The opaque `Term` is the safe starting point.
 - **No `rizer-erldist` dep.** The sans-io codec needs only
   `rizer-symbols`, `rizer-etf`, and `rizer-rpc`. Same-layer
-  DAG over `rizer-rpc` per ADR 0009. The live sibling pulls
+  DAG over `rizer-rpc` per ADR 0009. The blocking sibling pulls
   in the dist stack.

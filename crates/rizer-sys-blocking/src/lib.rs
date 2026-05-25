@@ -2,10 +2,10 @@
 //!
 //! Pairs with the sans-io codec in `rizer-sys` per ADR 0017: the codec owns
 //! the wire shapes and decoders; this crate owns the connection-driving
-//! client. A tool builder calls [`SysLive::connect`] and gets typed values
+//! client. A tool builder calls [`SysClient::connect`] and gets typed values
 //! back without hand-assembling RPC envelopes or per-reply term decoding.
 //!
-//! See `docs/crates/rizer-sys-live.md` for full scope, behavioural
+//! See `docs/crates/rizer-sys-blocking.md` for full scope, behavioural
 //! guarantees, performance budget, test strategy, and design notes.
 //!
 //! Layer 5 per `crates/xtask/src/main.rs::layer_map`. Same-layer DAG
@@ -14,7 +14,7 @@
 //! ## Quick start
 //!
 //! ```no_run
-//! use rizer_sys_live::{SysLive, ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole};
+//! use rizer_sys_blocking::{SysClient, ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole};
 //! use rizer_sys::{LogFlag, StatisticsFlag, name_local};
 //! use rizer_symbols::{Atom, NodeName};
 //!
@@ -25,7 +25,7 @@
 //!     DFlags::default(),
 //! );
 //! let peer = NodeName::parse("target@127.0.0.1").unwrap();
-//! let mut live = SysLive::connect(&local, &peer, "cookie", &ConnectOptions::default()).unwrap();
+//! let mut live = SysClient::connect(&local, &peer, "cookie", &ConnectOptions::default()).unwrap();
 //!
 //! let name = name_local(Atom::from_utf8(b"code_server").unwrap());
 //! let status = live.get_status(name.clone()).unwrap();
@@ -43,8 +43,8 @@
 mod client;
 mod error;
 
-pub use client::SysLive;
-pub use error::SysLiveError;
+pub use client::SysClient;
+pub use error::SysClientError;
 pub use rizer_erldist_blocking::Adapter;
 
 // Re-export the sans-io sibling's public surface so live-client consumers

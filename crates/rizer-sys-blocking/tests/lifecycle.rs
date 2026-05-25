@@ -2,14 +2,14 @@
 //!
 //! Per the scope doc DoD:
 //! - A sequence of `get_status -> get_state -> log -> statistics` on one
-//!   `SysLive` records four RPC envelopes in order with the correct
+//!   `SysClient` records four RPC envelopes in order with the correct
 //!   (module, function) pair each time (reentrant in sequence).
-//! - Dropping `SysLive` does not send any extra envelopes.
+//! - Dropping `SysClient` does not send any extra envelopes.
 //! - After an `UnexpectedReply` decode error, the next call still sends a
 //!   fresh envelope (connection remains usable).
-//! - `MockAdapter::failing()` adapter surfaces as `SysLiveError::Adapter`
+//! - `MockAdapter::failing()` adapter surfaces as `SysClientError::Adapter`
 //!   for each of the four BIFs.
-//! - `MockAdapter::dropping_after_send` surfaces as `SysLiveError::NodeDown`
+//! - `MockAdapter::dropping_after_send` surfaces as `SysClientError::NodeDown`
 //!   (`Status::Unknown -> NodeDown` routing path).
 //! - `peer()` returns the constructed peer info.
 
@@ -21,19 +21,19 @@ use rizer_etf::Term;
 use rizer_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc, proper_list};
 
 use rizer_sys::{LogFlag, StatisticsFlag};
-use rizer_sys_live::{SysLive, SysLiveError};
+use rizer_sys_blocking::{SysClient, SysClientError};
 
 fn build_live_with_replies(
     replies: Vec<Term>,
-) -> (SysLive<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
+) -> (SysClient<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
     let (adapter, sent) = MockAdapter::new(replies);
-    let live = SysLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let live = SysClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     (live, sent)
 }
 
-fn build_failing_live() -> (SysLive<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
+fn build_failing_live() -> (SysClient<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
     let (adapter, sent) = MockAdapter::failing();
-    let live = SysLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let live = SysClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     (live, sent)
 }
 
@@ -172,7 +172,7 @@ fn decode_error_connection_remains_usable() {
 
     let first = live.get_status(name.clone());
     assert!(
-        matches!(first, Err(SysLiveError::BadRpc { .. })),
+        matches!(first, Err(SysClientError::BadRpc { .. })),
         "first call should fail with BadRpc, got {first:?}"
     );
 
@@ -188,40 +188,40 @@ fn decode_error_connection_remains_usable() {
     );
 }
 
-/// `MockAdapter::failing()` surfaces as `SysLiveError::Adapter` for `get_status`.
+/// `MockAdapter::failing()` surfaces as `SysClientError::Adapter` for `get_status`.
 #[test]
 fn get_status_send_failure_surfaces_as_adapter_variant() {
     let (mut live, _) = build_failing_live();
     let err = live.get_status(atom_term("s")).unwrap_err();
     assert!(
-        matches!(err, SysLiveError::Adapter(_)),
+        matches!(err, SysClientError::Adapter(_)),
         "expected Adapter error, got {err:?}"
     );
 }
 
-/// `MockAdapter::failing()` surfaces as `SysLiveError::Adapter` for `get_state`.
+/// `MockAdapter::failing()` surfaces as `SysClientError::Adapter` for `get_state`.
 #[test]
 fn get_state_send_failure_surfaces_as_adapter_variant() {
     let (mut live, _) = build_failing_live();
     let err = live.get_state(atom_term("s")).unwrap_err();
     assert!(
-        matches!(err, SysLiveError::Adapter(_)),
+        matches!(err, SysClientError::Adapter(_)),
         "expected Adapter error, got {err:?}"
     );
 }
 
-/// `MockAdapter::failing()` surfaces as `SysLiveError::Adapter` for `log`.
+/// `MockAdapter::failing()` surfaces as `SysClientError::Adapter` for `log`.
 #[test]
 fn log_send_failure_surfaces_as_adapter_variant() {
     let (mut live, _) = build_failing_live();
     let err = live.log(atom_term("s"), LogFlag::Get).unwrap_err();
     assert!(
-        matches!(err, SysLiveError::Adapter(_)),
+        matches!(err, SysClientError::Adapter(_)),
         "expected Adapter error, got {err:?}"
     );
 }
 
-/// `MockAdapter::failing()` surfaces as `SysLiveError::Adapter` for `statistics`.
+/// `MockAdapter::failing()` surfaces as `SysClientError::Adapter` for `statistics`.
 #[test]
 fn statistics_send_failure_surfaces_as_adapter_variant() {
     let (mut live, _) = build_failing_live();
@@ -229,12 +229,12 @@ fn statistics_send_failure_surfaces_as_adapter_variant() {
         .statistics(atom_term("s"), StatisticsFlag::Get)
         .unwrap_err();
     assert!(
-        matches!(err, SysLiveError::Adapter(_)),
+        matches!(err, SysClientError::Adapter(_)),
         "expected Adapter error, got {err:?}"
     );
 }
 
-/// `MockAdapter::dropping_after_send` surfaces as `SysLiveError::NodeDown`.
+/// `MockAdapter::dropping_after_send` surfaces as `SysClientError::NodeDown`.
 ///
 /// `MockAdapter::dropping_after_send` records the outgoing call envelope, then
 /// on the next `poll` emits `DistEvent::Closed`. `Rpc::on_event` handles
@@ -244,10 +244,10 @@ fn statistics_send_failure_surfaces_as_adapter_variant() {
 #[test]
 fn channel_close_after_send_surfaces_as_nodedown() {
     let (adapter, _sent) = MockAdapter::dropping_after_send();
-    let mut live = SysLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let mut live = SysClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     let result = live.get_status(atom_term("code_server"));
     assert!(
-        matches!(result, Err(SysLiveError::NodeDown { .. })),
+        matches!(result, Err(SysClientError::NodeDown { .. })),
         "expected NodeDown after channel closure, got {result:?}"
     );
 }
