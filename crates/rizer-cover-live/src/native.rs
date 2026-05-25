@@ -353,6 +353,15 @@ fn decode_coverage_list(
             }
             Ok(ModuleCoverage {
                 module,
+                // OTP's native coverage BIF (`code:get_coverage/2`) does not
+                // return a source path. Resolving it would require a separate
+                // `code:which/1` (or `module_info(compile)`) RPC per module,
+                // doubling the per-module RPC fan-out for marginal accuracy
+                // gain -- the convention `<module>.erl` covers the common
+                // case. `rizer-cover-report::from_snapshot` synthesises the
+                // `<module>.erl` path when `file` is `None`. A consumer that
+                // needs the actual loaded-BEAM path issues `code:which/1`
+                // themselves with the module list.
                 file: None,
                 functions,
             })
