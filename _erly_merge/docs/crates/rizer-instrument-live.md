@@ -323,8 +323,9 @@ pub enum InstrumentLiveError {
   `allocator_types` if a single call's reply size pressures
   memory. Lands when a consumer surfaces a workload where
   per-call reply size is the bottleneck.
-- **`rizer-instrument-live-async`.** Async sibling adapter.
-  ADR 0002 deferral; lands when an async consumer demands.
+- **`rizer-instrument-tokio`.** Async sibling. Planned Wave 4
+  work per ADR 0028 / ADR 0029 (the capability triplet); not
+  deferred.
 - **Criterion benchmarks.** Per ADR 0015. The hot path is
   per-call ETF decode owned by `rizer-etf` and
   `rizer-instrument`; the wrapper layer's overhead is one

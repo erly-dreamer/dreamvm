@@ -114,7 +114,9 @@ issued. Drop closes the dist connection via `DistConnection`'s `Drop`.
 - **Streaming / chunked reads.** `file:open/2` + `file:read/2` state
   machine. See `rizer-file.md`; this is a separate protocol concern.
 - **Native OS file handles.** Not applicable to dist-over-RPC.
-- **Async / tokio.** ADR 0002 deferral.
+- **Async / tokio.** Out of scope for this crate; the tokio
+  sibling `rizer-file-tokio` is planned Wave 4 work per ADR
+  0028 / ADR 0029 (the capability triplet).
 - **Salsa.** ADR 0003.
 - **Multi-node fan-out.** One `FileLive` per peer.
 - **Embedded TLS.** A `TlsDistConnection` passed to `with_adapter`

@@ -97,9 +97,11 @@ issued. Drop closes the dist connection via `DistConnection`'s `Drop`.
 
 ### Out of domain
 
-- **Async / tokio.** ADR 0002 deferral. The `Adapter` trait covers
-  both blocking and future async backends; this crate uses only the
-  blocking impl.
+- **Async / tokio.** Out of scope for this crate; the tokio
+  sibling `rizer-port-info-tokio` is planned Wave 4 work per
+  ADR 0028 / ADR 0029. The blocking `Adapter` trait covers
+  this crate; the `AsyncAdapter` sibling (ADR 0030) backs the
+  tokio variant.
 - **Salsa.** ADR 0003.
 - **Multi-node fan-out.** One `PortInfoLive` per peer. Use
   `rizer-cluster` for membership; instantiate one client per node.
