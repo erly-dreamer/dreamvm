@@ -1,6 +1,6 @@
 # 0002: Sans-io for protocol crates
 
-Status: Accepted
+Status: Accepted (amended in part by ADR 0028)
 Date: 2026-05-07
 
 ## Context
@@ -41,8 +41,10 @@ Protocol crates are sans-io. They expose state machines that:
 - Own no sockets, no timers, and no runtime.
 
 I/O drivers live in adapter crates: `rizer-erldist-blocking`,
-`rizer-erldist-tokio`, etc. Foundation and protocol crates have
-no `tokio` / `async-std` / `mio` / `socket2` dependencies.
+`rizer-erldist-tokio`, etc. Foundation, protocol, and capability
+codec crates have no `tokio` / `async-std` / `mio` / `socket2`
+dependencies. ADR 0028 narrows the discipline to those tiers
+explicitly.
 
 Application crates pick a runtime and pull in the matching
 adapter.
@@ -71,3 +73,34 @@ adapter.
   timer wheels, socket lifecycle, backpressure, and
   reconnection. The state machine is not a complete protocol
   implementation by itself.
+
+## Scope (amended 2026-05-25 by ADR 0028)
+
+This ADR's sans-io discipline applies to:
+
+- **Foundation tier**: `rizer-etf`, `rizer-symbols`, `rizer-iff`,
+  `rizer-companion-beams`, every format crate.
+- **Protocol tier**: `rizer-erldist`, `rizer-epmd`, `rizer-rpc`,
+  every state-machine crate. The async trait surface
+  (`AsyncAdapter`) lives here too, but the trait definitions
+  are type-only via `trait-variant` -- they do not pull in
+  tokio.
+- **Capability codec tier**: `rizer-supervisor`, `rizer-pg`,
+  `rizer-global`, `rizer-net-kernel`, and the other codec
+  crates that emit wire shapes for OTP modules.
+
+The discipline does NOT apply to:
+
+- I/O adapter crates (`rizer-erldist-{blocking,tokio}` etc.)
+- Pool crates (`rizer-dist-pool-{blocking,tokio}`)
+- Capability client crates (`rizer-<X>-{blocking,tokio}`)
+- Node crates (`rizer-node-{blocking,tokio}`)
+- Host crates (`rizer-<X>-host-{blocking,tokio}`)
+- Application crates
+
+At those tiers, tokio (and other runtime-specific deps) is
+first-class per ADR 0028.
+
+The original framing of "I/O drivers live in adapter crates"
+remains intact; the amendment narrows the *tier* where the
+discipline applies.
