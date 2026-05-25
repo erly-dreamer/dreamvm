@@ -134,6 +134,12 @@ rust-version = "1.75"
 # in an ADR.
 cargo_metadata = "0.22"
 thiserror = "2.0"
+# tokio is the canonical async runtime for the -tokio family
+# (ADR 0028). Per-crate features stay per-crate; the workspace
+# pin keeps the major version aligned as Wave 4 fans out.
+tokio = "1"
+# bytes for buffer management in the async I/O adapter tier.
+bytes = "1"
 # md-5 from RustCrypto/hashes is the workspace MD5 hash policy
 # per ADR 0013. Used by rizer-erldist (dist-handshake challenge),
 # rizer-disk-log (per-large-entry MD5 verification), rizer-dets

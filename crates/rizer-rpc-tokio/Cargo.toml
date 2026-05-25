@@ -17,9 +17,8 @@ rizer-erldist = { path = "../rizer-erldist" }
 rizer-etf = { path = "../rizer-etf" }
 rizer-symbols = { path = "../rizer-symbols" }
 thiserror = { workspace = true }
-tokio = { version = "1", features = ["sync", "time", "rt", "macros"] }
-tracing = "0.1"
+tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
 
 [dev-dependencies]
 rizer-otp-harness = { path = "../rizer-otp-harness", features = ["mock-tokio"] }
-tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "time"] }

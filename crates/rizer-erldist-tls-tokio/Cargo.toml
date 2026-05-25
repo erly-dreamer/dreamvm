@@ -25,15 +25,14 @@ rizer-epmd-tokio = { path = "../rizer-epmd-tokio" }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 rustls-pki-types = { workspace = true }
-tokio = { version = "1", features = ["net", "io-util", "time", "rt", "sync", "macros"] }
-bytes = "1"
-thiserror = "2.0"
-tracing = "0.1"
+tokio = { workspace = true, features = ["net", "io-util", "time", "rt", "sync", "macros"] }
+bytes = { workspace = true }
+thiserror = { workspace = true }
 
 [dev-dependencies]
 rizer-otp-harness = { path = "../rizer-otp-harness" }
 rizer-erldist-tls-blocking = { path = "../rizer-erldist-tls-blocking" }
 rizer-rpc = { path = "../rizer-rpc" }
-tokio = { version = "1", features = ["rt-multi-thread"] }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 # rcgen for in-memory cert generation in unit tests.
 rcgen = "0.13"

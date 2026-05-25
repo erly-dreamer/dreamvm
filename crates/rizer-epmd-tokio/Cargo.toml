@@ -12,5 +12,5 @@ description = "Tokio async adapter for the rizer-epmd EPMD client."
 
 [dependencies]
 rizer-epmd = { path = "../rizer-epmd" }
-tokio = { version = "1", features = ["net", "time", "io-util", "rt", "macros"] }
+tokio = { workspace = true, features = ["net", "time", "io-util", "rt", "macros"] }
 thiserror = { workspace = true }
