@@ -40,10 +40,15 @@ reuses the same two-field guard as `ParsedBeam::parse` step 1.
   with typed errors (truncation, invalid magic, non-ASCII chunk id,
   chunk size exceeding form size, bad form size). Chunk payloads
   are borrowed slices into the input buffer; the parsed value
-  borrows for its lifetime. Trailing bytes after the declared form
-  end are silently ignored, matching `beam_lib`'s behaviour --
-  some toolchains pad past the form length and rejecting them
-  would refuse files that OTP itself accepts.
+  borrows for its lifetime. Trailing bytes after the declared FOR1
+  form size are silently ignored. This is the IFF-spec-correct
+  behaviour but diverges from `beam_lib:scan_beam2` which reads
+  chunks until EOF regardless of the declared form size
+  (`lib/stdlib/src/beam_lib.erl:959-963` binds `_Size` and
+  `scan_beam` continues per `file:pread` until eof). In practice
+  well-formed OTP-compiled BEAMs have no trailing bytes; the
+  divergence affects only malformed or padded inputs which the
+  trust model treats as out of scope.
 - **Atom table.** The `AtU8` chunk (UTF-8 atoms, modern) is
   pre-decoded into a `Vec<Atom>` keyed by 1-based index at parse
   time, since every other chunk that names atoms references them
@@ -124,9 +129,10 @@ reuses the same two-field guard as `ParsedBeam::parse` step 1.
   and `code:module_md5/1`. The digest covers the raw payload bytes of
   a fixed list of "significant" chunks present in the file (absent
   chunks silently skipped), in declaration order:
-  `Atom`, `AtU8`, `Code`, `StrT`, `ImpT`, `ExpT`, `FunT`, `LitT`,
-  `Meta`, `Recs`, `DbgB`
-  (source: `beam_lib:md5_chunks/0`, `lib/stdlib/src/beam_lib.erl:1385`).
+  `Atom`, `AtU8`, `Code`, `StrT`, `ImpT`, `ExpT`, `FunT`, `LitT`, `Meta`
+  (source: `beam_lib:md5_chunks/0`, OTP 28, `lib/stdlib/src/beam_lib.erl:1385`).
+  OTP 29 adds `Recs` and `DbgB`; `SIGNIFICANT_CHUNKS` in `iff.rs` will be
+  bumped when the workspace pin moves to OTP 29.
   The `FunT` chunk is fed with the `OldUniq` field zeroed in each entry
   (mirroring `beam_lib:filter_funtab/1`); modern OTP compiles with
   zeros there already, but old BEAMs on disk may not.
