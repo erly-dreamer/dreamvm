@@ -2523,6 +2523,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-global-tokio"
+version = "0.0.0"
+dependencies = [
+ "rizer-erldist",
+ "rizer-erldist-tokio",
+ "rizer-etf",
+ "rizer-global",
+ "rizer-otp-harness",
+ "rizer-rpc",
+ "rizer-rpc-tokio",
+ "rizer-symbols",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "rizer-hcr-safety"
 version = "0.0.0"
 dependencies = [
@@ -2728,6 +2744,22 @@ dependencies = [
  "rizer-rpc-blocking",
  "rizer-symbols",
  "thiserror",
+]
+
+[[package]]
+name = "rizer-pg-tokio"
+version = "0.0.0"
+dependencies = [
+ "rizer-erldist",
+ "rizer-erldist-tokio",
+ "rizer-etf",
+ "rizer-otp-harness",
+ "rizer-pg",
+ "rizer-rpc",
+ "rizer-rpc-tokio",
+ "rizer-symbols",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -2954,6 +2986,22 @@ dependencies = [
  "rizer-supervisor",
  "rizer-symbols",
  "thiserror",
+]
+
+[[package]]
+name = "rizer-supervisor-tokio"
+version = "0.0.0"
+dependencies = [
+ "rizer-erldist",
+ "rizer-erldist-tokio",
+ "rizer-etf",
+ "rizer-otp-harness",
+ "rizer-rpc",
+ "rizer-rpc-tokio",
+ "rizer-supervisor",
+ "rizer-symbols",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]
