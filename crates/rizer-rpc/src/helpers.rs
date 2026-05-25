@@ -17,6 +17,32 @@ use rizer_etf::Term;
 /// `{badrpc, Reason}` on the callee side; every `rpc:call` result can carry
 /// this envelope.
 ///
+/// # When to call
+///
+/// `{badrpc, _}` is emitted by OTP's `rpc:call` at the **callee side**, then
+/// flows back through the dist transport as an ordinary reply term. The
+/// check therefore belongs at the reply-decoding layer, AFTER the RPC has
+/// completed successfully at the transport level:
+///
+/// ```ignore
+/// let reply = self.0.run_rpc(...)?;        // transport-level errors propagate here
+/// if let Some(reason) = is_badrpc(&reply) { // OTP-level remote failures land here
+///     return Err(MyError::BadRpc { call, reason: Box::new(reason.clone()) });
+/// }
+/// // ... now safe to pattern-match on the success shape
+/// ```
+///
+/// Transport-level errors (nodedown observed by the dist layer, adapter I/O
+/// failure, RPC timeout) surface via the `?` on `run_rpc` and never reach
+/// `is_badrpc` -- they are produced before any reply term exists. The check
+/// is purely for the "RPC completed and the callee returned `{badrpc, _}`"
+/// case, which is OTP's way of signalling a remote-side exception, undef,
+/// system_limit, nodedown observed at the rex worker, etc.
+///
+/// Call `is_badrpc` BEFORE any pattern match on the reply's success shape.
+/// A `{badrpc, _}` envelope is structurally a 2-tuple and will silently
+/// pass through (or partially match) success-shape branches if unguarded.
+///
 /// # Examples
 ///
 /// ```
