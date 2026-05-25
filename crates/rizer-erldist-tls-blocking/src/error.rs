@@ -281,6 +281,16 @@ pub enum TlsDistBlockingError {
         /// The peer IP that was rejected.
         peer: IpAddr,
     },
+    /// An internal state machine invariant was violated.
+    ///
+    /// This variant signals a bug in the adapter's handshake wiring -- a
+    /// `HandshakeEvent` variant that the current code path cannot produce
+    /// reached an arm that should never fire. If this surfaces in production,
+    /// file a bug with the `detail` string included.
+    InternalInvariant {
+        /// Human-readable description of the violated invariant.
+        detail: &'static str,
+    },
 }
 
 impl fmt::Display for TlsDistBlockingError {
@@ -395,6 +405,9 @@ impl fmt::Display for TlsDistBlockingError {
                     f,
                     "peer IP {peer} is outside the listener's local subnet (check_ip)"
                 )
+            }
+            Self::InternalInvariant { detail } => {
+                write!(f, "internal handshake invariant violated: {detail}")
             }
         }
     }

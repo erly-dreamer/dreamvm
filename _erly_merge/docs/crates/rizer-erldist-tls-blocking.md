@@ -606,7 +606,7 @@ pub enum TlsDistBlockingError {
     ClosedDuringHandshake { reason: rizer_erldist::CloseReason },
     AuthFailed { stage: rizer_erldist::AuthStage },
     PeerVersionTooOld { peer_supports: Option<u16> },
-    MissingMandatoryFlag { flag: rizer_erldist::DFlag },
+    MissingMandatoryFlags { missing: rizer_erldist::DFlags },
     EncodeOnSend { source: rizer_erldist::DistError },
     DecodeAfterHandshake { source: rizer_erldist::DistError },
     WriteBufferFull { pending_bytes: usize },

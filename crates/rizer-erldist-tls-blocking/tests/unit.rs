@@ -1803,6 +1803,24 @@ fn check_ip_true_allows_same_subnet_loopback_peer() {
     );
 }
 
+/// `TlsDistBlockingError::InternalInvariant` is constructable and formats
+/// correctly.
+#[test]
+fn error_display_internal_invariant() {
+    let err = TlsDistBlockingError::InternalInvariant {
+        detail: "test invariant detail",
+    };
+    let s = err.to_string();
+    assert!(
+        s.contains("test invariant detail"),
+        "Display must include the detail string; got: {s:?}"
+    );
+    assert!(
+        s.contains("invariant"),
+        "Display must mention invariant; got: {s:?}"
+    );
+}
+
 /// `TlsDistBlockingError::PeerOutsideLocalSubnet` is constructable and
 /// formats correctly.
 #[test]

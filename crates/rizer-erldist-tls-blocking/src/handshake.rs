@@ -307,8 +307,32 @@ fn run_initiator_dist_handshake(
                 HandshakeEvent::Closed { reason } => {
                     return Err(TlsDistBlockingError::ClosedDuringHandshake { reason });
                 }
-                HandshakeEvent::StatusAlive { .. }
-                | HandshakeEvent::DynamicNameAssigned { .. }
+                // StatusAlive: machine paused in AwaitingAliveDecision.
+                // Per OTP's dist_util.erl::recv_status, status "alive" means
+                // simultaneous-connect. The TLS initiator always accepts
+                // (resolve_alive(true) -> "strue" -> AwaitingChallenge).
+                // Mirrors rizer-erldist-blocking/src/handshake.rs:242-270.
+                HandshakeEvent::StatusAlive { .. } => {
+                    let resolve_events = handshake.resolve_alive(true);
+                    for rev in resolve_events {
+                        match rev {
+                            HandshakeEvent::WriteBytes(bytes) => {
+                                stream
+                                    .write_all(&bytes)
+                                    .map_err(|e| hs_write_err(e, TimeoutStage::HandshakeWrite))?;
+                            }
+                            HandshakeEvent::Closed { reason } => {
+                                return Err(TlsDistBlockingError::ClosedDuringHandshake { reason });
+                            }
+                            // resolve_alive(true) only emits WriteBytes.
+                            other => unreachable!(
+                                "resolve_alive(true) cannot emit {other:?}; \
+                                 sans-io contract: only WriteBytes"
+                            ),
+                        }
+                    }
+                }
+                HandshakeEvent::DynamicNameAssigned { .. }
                 | HandshakeEvent::EarlyStatus { .. }
                 | HandshakeEvent::ChallengeReplyMismatch { .. }
                 | HandshakeEvent::FlagNegotiationFailed { .. }
@@ -660,13 +684,21 @@ fn run_acceptor_dist_handshake(
                 | HandshakeEvent::DynamicNameAssigned { .. }
                 | HandshakeEvent::EarlyStatus { .. }
                 | HandshakeEvent::ChallengeReplyMismatch { .. }
-                | HandshakeEvent::FlagNegotiationFailed { .. }
-                // AcceptorUpPending: only emitted on the acceptor path; not
-                // expected in the initiator loop.
-                | HandshakeEvent::AcceptorUpPending { .. }
-                // WaitPending: only emitted on the up_pending path; not
-                // expected in the TLS acceptor loop (no mark_up_pending called).
-                | HandshakeEvent::WaitPending { .. } => {}
+                | HandshakeEvent::FlagNegotiationFailed { .. } => {}
+                // AcceptorUpPending / WaitPending: unreachable on the TLS
+                // acceptor path because run_acceptor_dist_handshake never
+                // calls mark_up_pending. A silent drop here would cause an
+                // indistinguishable hang if a future refactor wired up_pending
+                // without updating this site. Surface as a typed error so the
+                // failure is loud and diagnosable rather than silent.
+                HandshakeEvent::AcceptorUpPending { .. } | HandshakeEvent::WaitPending { .. } => {
+                    return Err(TlsDistBlockingError::InternalInvariant {
+                        detail: "AcceptorUpPending/WaitPending unreachable on TLS acceptor; \
+                                 up_pending is not wired into run_acceptor_dist_handshake. \
+                                 If this fires, the acceptor's pending-resolution path \
+                                 needs to be implemented (see rizer-erldist-blocking for the pattern).",
+                    });
+                }
             }
         }
     };
