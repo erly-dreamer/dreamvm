@@ -177,6 +177,17 @@ serializable-projection pattern in diarizer) flipped a real blocker:
 
 ## Recent discoveries
 
+- **Per-clause coverage attribution (rizer-cover-report).** Surfaced
+  by a cross-cutting adapter data-loss sweep (PM-side, not an audit
+  finding). `Bump.clause` (the 1-based clause index within a function)
+  is preserved at the `CoverData` boundary but dropped by
+  `from_cover_data` because the report model has no per-clause
+  granularity slot. Today this is intentional: the report is an
+  aggregated line+function+branch view. A future consumer wanting to
+  match OTP's `cover:analyse/2` clause-level output would extend the
+  model (`FileCoverage` gains a `clauses: Vec<ClauseCount>` field with
+  per-clause counts) and update the adapter to propagate. Cheap
+  follow-up; deferred until a renderer asks for it.
 - **`FunctionAnyArityWithReturn(range)` lattice variant (rizer-types
   + rizer-spec-lower).** Surfaced by an audit-round soft decline
   (`false-positives.md`: "rizer-spec-lower: AnyArity fun discards the
