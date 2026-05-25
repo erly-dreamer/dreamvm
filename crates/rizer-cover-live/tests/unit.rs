@@ -130,6 +130,8 @@ fn branch_coverage_label_roundtrips_through_function_coverage() {
     let func = FunctionCoverage {
         function: a("my_fn"),
         arity: 1,
+        hit: None,
+        call_count: None,
         clauses: vec![ClauseCoverage {
             clause_index: 0,
             hit: true,
@@ -165,6 +167,8 @@ fn function_coverage_with_populated_branch_field() {
     let fc = FunctionCoverage {
         function: a("dispatcher"),
         arity: 2,
+        hit: None,
+        call_count: None,
         clauses: Vec::new(),
         line_coverage: Vec::new(),
         branch_coverage: vec![branch],
@@ -242,6 +246,7 @@ fn coverage_snapshot_construction() {
 fn module_coverage_construction() {
     let mc = ModuleCoverage {
         module: a("my_app"),
+        file: None,
         functions: Vec::new(),
     };
     assert_eq!(mc.module.as_str(), "my_app");

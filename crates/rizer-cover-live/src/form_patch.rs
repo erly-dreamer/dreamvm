@@ -424,6 +424,8 @@ fn map_function_snapshot(
             FunctionCoverage {
                 function: first.function.clone(),
                 arity: first.arity,
+                hit: None,
+                call_count: None,
                 clauses,
                 line_coverage: vec![],
                 branch_coverage: vec![],
@@ -433,6 +435,7 @@ fn map_function_snapshot(
 
     ModuleCoverage {
         module: module_atom,
+        file: None,
         functions,
     }
 }
@@ -494,6 +497,8 @@ fn map_branch_snapshot(
             FunctionCoverage {
                 function: first.function.clone(),
                 arity: first.arity,
+                hit: None,
+                call_count: None,
                 clauses: vec![],
                 line_coverage: vec![],
                 branch_coverage,
@@ -503,6 +508,7 @@ fn map_branch_snapshot(
 
     ModuleCoverage {
         module: module_atom,
+        file: None,
         functions,
     }
 }
@@ -558,6 +564,8 @@ fn map_line_snapshot(
             FunctionCoverage {
                 function: first.function.clone(),
                 arity: first.arity,
+                hit: None,
+                call_count: None,
                 clauses: vec![],
                 line_coverage,
                 branch_coverage: vec![],
@@ -567,6 +575,7 @@ fn map_line_snapshot(
 
     ModuleCoverage {
         module: module_atom,
+        file: None,
         functions,
     }
 }

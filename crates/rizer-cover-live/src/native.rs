@@ -349,12 +349,18 @@ fn decode_coverage_list(
                 .map(|(function, arity, clauses)| FunctionCoverage {
                     function,
                     arity,
+                    hit: None,
+                    call_count: None,
                     clauses,
                     line_coverage: Vec::new(),
                     branch_coverage: Vec::new(),
                 })
                 .collect();
-            Ok(ModuleCoverage { module, functions })
+            Ok(ModuleCoverage {
+                module,
+                file: None,
+                functions,
+            })
         }
 
         CoverageMode::Line | CoverageMode::LineCounters => {
@@ -388,12 +394,15 @@ fn decode_coverage_list(
             let placeholder = FunctionCoverage {
                 function: module.clone(),
                 arity: 0,
+                hit: None,
+                call_count: None,
                 clauses: Vec::new(),
                 line_coverage,
                 branch_coverage: Vec::new(),
             };
             Ok(ModuleCoverage {
                 module,
+                file: None,
                 functions: vec![placeholder],
             })
         }
