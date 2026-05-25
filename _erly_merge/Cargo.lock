@@ -1559,7 +1559,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "rizer-cprof-live"
+name = "rizer-cprof-blocking"
 version = "0.0.0"
 dependencies = [
  "rizer-cprof",

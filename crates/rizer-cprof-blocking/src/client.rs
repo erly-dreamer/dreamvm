@@ -1,4 +1,4 @@
-//! `CprofLive` connection type and BIF wrappers.
+//! `CprofClient` connection type and BIF wrappers.
 
 use std::time::Duration;
 
@@ -11,7 +11,7 @@ use rizer_rpc::{Rpc, is_badrpc};
 use rizer_rpc_live::LiveClient;
 use rizer_symbols::NodeName;
 
-use crate::error::CprofLiveError;
+use crate::error::CprofClientError;
 use crate::scope::CprofScope;
 use crate::wire::{
     encode_analyse0_call, encode_analyse1_call, encode_analyse2_call, encode_restart_call,
@@ -33,7 +33,7 @@ pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 /// the RPC correlation state machine, and the per-call timeout); this type
 /// adds the typed `cprof` query surface. Generic over the control-plane
 /// adapter so tests can substitute a recording mock; production code uses the
-/// default [`DistConnection`] adapter via [`CprofLive::connect`].
+/// default [`DistConnection`] adapter via [`CprofClient::connect`].
 ///
 /// ## Lifecycle
 ///
@@ -43,13 +43,13 @@ pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 /// [`stop`]. Call [`restart`] between passes to zero counters without
 /// removing breakpoints.
 ///
-/// [`start`]: CprofLive::start
-/// [`analyse`]: CprofLive::analyse
-/// [`stop`]: CprofLive::stop
-/// [`restart`]: CprofLive::restart
-pub struct CprofLive<A: Adapter = DistConnection>(LiveClient<A, CprofLiveError>);
+/// [`start`]: CprofClient::start
+/// [`analyse`]: CprofClient::analyse
+/// [`stop`]: CprofClient::stop
+/// [`restart`]: CprofClient::restart
+pub struct CprofClient<A: Adapter = DistConnection>(LiveClient<A, CprofClientError>);
 
-impl CprofLive<DistConnection> {
+impl CprofClient<DistConnection> {
     /// Connect to a remote BEAM node and prepare for call-count profiling.
     ///
     /// Performs the full EPMD lookup + dist handshake via
@@ -60,17 +60,17 @@ impl CprofLive<DistConnection> {
         peer: &NodeName,
         cookie: &str,
         options: &ConnectOptions,
-    ) -> Result<Self, CprofLiveError> {
+    ) -> Result<Self, CprofClientError> {
         LiveClient::connect(local, peer, cookie, options).map(Self)
     }
 }
 
-impl<A: Adapter> CprofLive<A> {
-    /// Build a `CprofLive` from caller-supplied parts.
+impl<A: Adapter> CprofClient<A> {
+    /// Build a `CprofClient` from caller-supplied parts.
     ///
     /// Test-only entry point used to drive the lifecycle through a
     /// recording mock adapter; production code calls
-    /// [`CprofLive::connect`].
+    /// [`CprofClient::connect`].
     #[doc(hidden)]
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         Self(LiveClient::with_adapter(adapter, rpc, peer_info))
@@ -82,7 +82,7 @@ impl<A: Adapter> CprofLive<A> {
     }
 
     /// The per-call RPC timeout (the round-trip deadline each query waits
-    /// for a reply before returning [`CprofLiveError::RpcTimeout`]).
+    /// for a reply before returning [`CprofClientError::RpcTimeout`]).
     /// Defaults to 5s.
     pub fn rpc_timeout(&self) -> Duration {
         self.0.rpc_timeout()
@@ -95,7 +95,7 @@ impl<A: Adapter> CprofLive<A> {
         self.0.set_rpc_timeout(timeout);
     }
 
-    /// Explicit close. Equivalent to letting `CprofLive` drop;
+    /// Explicit close. Equivalent to letting `CprofClient` drop;
     /// surfaced for symmetry with `rizer-erldist-blocking::DistConnection`.
     pub fn close(self) {
         self.0.close();
@@ -118,7 +118,7 @@ impl<A: Adapter> CprofLive<A> {
     ///
     /// Reference: `cprof.erl` `start/0` (line 72), `start/1` (line 84),
     /// `start/2` (line 107), `start/3` (line 122).
-    pub fn start(&mut self, scope: &CprofScope) -> Result<u64, CprofLiveError> {
+    pub fn start(&mut self, scope: &CprofScope) -> Result<u64, CprofClientError> {
         let env = encode_start_call(scope)?;
         let label = env.label;
         let reply = self.0.run_rpc(env)?;
@@ -132,7 +132,7 @@ impl<A: Adapter> CprofLive<A> {
     /// `cprof:analyse(1)` on the remote (minimum call count of 1).
     ///
     /// Reference: `cprof.erl` `analyse/0` (line 310).
-    pub fn analyse(&mut self) -> Result<CprofAnalysis, CprofLiveError> {
+    pub fn analyse(&mut self) -> Result<CprofAnalysis, CprofClientError> {
         let reply = self.0.run_rpc(encode_analyse0_call())?;
         decode_analyse_reply(reply, "cprof:analyse/0")
     }
@@ -145,8 +145,8 @@ impl<A: Adapter> CprofLive<A> {
     ///
     /// Reference: `cprof.erl` `analyse/1` (line 333).
     ///
-    /// [`analyse`]: CprofLive::analyse
-    pub fn analyse_limit(&mut self, limit: u32) -> Result<CprofAnalysis, CprofLiveError> {
+    /// [`analyse`]: CprofClient::analyse
+    pub fn analyse_limit(&mut self, limit: u32) -> Result<CprofAnalysis, CprofClientError> {
         let reply = self.0.run_rpc(encode_analyse1_call(limit))?;
         decode_analyse_reply(reply, "cprof:analyse/1")
     }
@@ -162,7 +162,7 @@ impl<A: Adapter> CprofLive<A> {
         &mut self,
         module: &Atom,
         limit: u32,
-    ) -> Result<CprofAnalysis, CprofLiveError> {
+    ) -> Result<CprofAnalysis, CprofClientError> {
         let reply = self.0.run_rpc(encode_analyse2_call(module, limit))?;
         decode_analyse_reply(reply, "cprof:analyse/2")
     }
@@ -173,7 +173,7 @@ impl<A: Adapter> CprofLive<A> {
     /// (same semantics as OTP's return value).
     ///
     /// Reference: `cprof.erl` `stop/0` (line 133).
-    pub fn stop(&mut self) -> Result<u64, CprofLiveError> {
+    pub fn stop(&mut self) -> Result<u64, CprofClientError> {
         let reply = self.0.run_rpc(encode_stop_call())?;
         extract_count(reply, "cprof:stop/0")
     }
@@ -185,7 +185,7 @@ impl<A: Adapter> CprofLive<A> {
     /// Returns the number of functions whose counters were reset.
     ///
     /// Reference: `cprof.erl` `restart/0` (line 187).
-    pub fn restart(&mut self) -> Result<u64, CprofLiveError> {
+    pub fn restart(&mut self) -> Result<u64, CprofClientError> {
         let reply = self.0.run_rpc(encode_restart_call())?;
         extract_count(reply, "cprof:restart/0")
     }
@@ -207,7 +207,7 @@ impl<A: Adapter> CprofLive<A> {
     /// duration` so the deadline is not exhausted by the window itself.
     ///
     /// `duration` must be non-zero; `Duration::ZERO` is rejected with
-    /// [`CprofLiveError::InvalidWindow`] without sending any RPC.
+    /// [`CprofClientError::InvalidWindow`] without sending any RPC.
     ///
     /// If an error occurs after `start` has been sent (during the
     /// reply decode, sleep, or analyse), `cprof:stop` is still attempted
@@ -217,9 +217,9 @@ impl<A: Adapter> CprofLive<A> {
         &mut self,
         scope: &CprofScope,
         duration: Duration,
-    ) -> Result<CprofAnalysis, CprofLiveError> {
+    ) -> Result<CprofAnalysis, CprofClientError> {
         if duration.is_zero() {
-            return Err(CprofLiveError::InvalidWindow(
+            return Err(CprofClientError::InvalidWindow(
                 "sample requires a non-zero window",
             ));
         }
@@ -258,7 +258,10 @@ impl<A: Adapter> CprofLive<A> {
     /// borrowing `self` mutably twice.
     // rizer-no-badrpc-check: matches on Result<Term,_> first; is_badrpc is called
     // inside the Ok(reply) arm before any term-level match -- ordering is correct.
-    fn sample_after_start(&mut self, duration: Duration) -> Result<CprofAnalysis, CprofLiveError> {
+    fn sample_after_start(
+        &mut self,
+        duration: Duration,
+    ) -> Result<CprofAnalysis, CprofClientError> {
         // Step 2: sleep remotely for the measurement window.
         // The sleep step needs a larger timeout (base + window) so the deadline
         // is not exhausted by the window itself; pass it per-call.
@@ -272,7 +275,7 @@ impl<A: Adapter> CprofLive<A> {
         match sleep_result {
             Ok(sleep_reply) => {
                 if let Some(reason) = is_badrpc(&sleep_reply) {
-                    Err(CprofLiveError::BadRpc {
+                    Err(CprofClientError::BadRpc {
                         call: "timer:sleep/1",
                         reason: Box::new(reason.clone()),
                     })
@@ -296,9 +299,9 @@ impl<A: Adapter> CprofLive<A> {
 /// Small values arrive as `SmallInteger`; larger values as `Integer`. The
 /// practical ceiling is the total number of loaded functions, which fits
 /// comfortably in `u64`.
-fn extract_count(reply: Term, call: &'static str) -> Result<u64, CprofLiveError> {
+fn extract_count(reply: Term, call: &'static str) -> Result<u64, CprofClientError> {
     if let Some(reason) = is_badrpc(&reply) {
-        return Err(CprofLiveError::BadRpc {
+        return Err(CprofClientError::BadRpc {
             call,
             reason: Box::new(reason.clone()),
         });
@@ -307,14 +310,16 @@ fn extract_count(reply: Term, call: &'static str) -> Result<u64, CprofLiveError>
     match reply {
         Term::SmallInteger(n) => Ok(n as u64),
         Term::Integer(n) if n >= 0 => Ok(n as u64),
-        Term::BigInt(ref bi) if bi.sign == Sign::Negative => Err(CprofLiveError::UnexpectedReply {
-            call,
-            term: Box::new(reply),
-        }),
+        Term::BigInt(ref bi) if bi.sign == Sign::Negative => {
+            Err(CprofClientError::UnexpectedReply {
+                call,
+                term: Box::new(reply),
+            })
+        }
         Term::BigInt(ref bi) => {
             // Reject digit lists wider than 8 bytes (overflow u64).
             if bi.digits.len() > 8 {
-                return Err(CprofLiveError::UnexpectedReply {
+                return Err(CprofClientError::UnexpectedReply {
                     call,
                     term: Box::new(reply),
                 });
@@ -326,7 +331,7 @@ fn extract_count(reply: Term, call: &'static str) -> Result<u64, CprofLiveError>
             }
             Ok(v)
         }
-        other => Err(CprofLiveError::UnexpectedReply {
+        other => Err(CprofClientError::UnexpectedReply {
             call,
             term: Box::new(other),
         }),
@@ -339,9 +344,12 @@ fn extract_count(reply: Term, call: &'static str) -> Result<u64, CprofLiveError>
 /// `analyse/2` returns `{Mod, ModCallCount, FuncList}`.
 /// Both shapes are handled by `parse_term`. Any other term shape is
 /// `UnexpectedReply`; a valid shape that fails parse is `Decode`.
-fn decode_analyse_reply(reply: Term, call: &'static str) -> Result<CprofAnalysis, CprofLiveError> {
+fn decode_analyse_reply(
+    reply: Term,
+    call: &'static str,
+) -> Result<CprofAnalysis, CprofClientError> {
     if let Some(reason) = is_badrpc(&reply) {
-        return Err(CprofLiveError::BadRpc {
+        return Err(CprofClientError::BadRpc {
             call,
             reason: Box::new(reason.clone()),
         });
@@ -349,13 +357,13 @@ fn decode_analyse_reply(reply: Term, call: &'static str) -> Result<CprofAnalysis
     match &reply {
         Term::Tuple(_) => {}
         _ => {
-            return Err(CprofLiveError::UnexpectedReply {
+            return Err(CprofClientError::UnexpectedReply {
                 call,
                 term: Box::new(reply),
             });
         }
     }
-    parse_term(reply).map_err(|source| CprofLiveError::Decode { call, source })
+    parse_term(reply).map_err(|source| CprofClientError::Decode { call, source })
 }
 
 // ---------------------------------------------------------------------------

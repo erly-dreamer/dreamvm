@@ -476,7 +476,7 @@ no async-std, no salsa, no logging. `Send`; not `Sync`.
 - **Layer 5 lifecycle carve-out (ADR 0017).** The codec lives in
   `rizer-eprof` (layer 3). The live wrapper is single-crate because
   the value-add is lifecycle orchestration, not a new protocol
-  surface. Same reasoning as `rizer-cprof-live`.
+  surface. Same reasoning as `rizer-cprof-blocking`.
 
 ## Cross-references
 

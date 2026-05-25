@@ -1,13 +1,13 @@
-//! Typed live wrapper over OTP's call-count profiling API.
+//! Typed blocking wrapper over OTP's call-count profiling API.
 //!
-//! A tool builder calls [`CprofLive::sample`] to run a controlled
+//! A tool builder calls [`CprofClient::sample`] to run a controlled
 //! measurement window -- start breakpoints, sleep remotely, analyse,
 //! stop -- and get back a [`CprofAnalysis`] value; or uses the
-//! fine-grained [`CprofLive::start`] / [`CprofLive::analyse`] /
-//! [`CprofLive::stop`] / [`CprofLive::restart`] controls for longer
+//! fine-grained [`CprofClient::start`] / [`CprofClient::analyse`] /
+//! [`CprofClient::stop`] / [`CprofClient::restart`] controls for longer
 //! profiling passes.
 //!
-//! See `docs/crates/rizer-cprof-live.md` for full scope, behavioural
+//! See `docs/crates/rizer-cprof-blocking.md` for full scope, behavioural
 //! guarantees, performance budget, test strategy, and design notes.
 //!
 //! Layer 5 per `crates/xtask/src/main.rs::layer_map`. Same-layer DAG
@@ -17,8 +17,8 @@
 //!
 //! ```no_run
 //! use std::time::Duration;
-//! use rizer_cprof_live::{
-//!     ConnectOptions, CprofLive, CprofScope, DFlags, HandshakeIdentity,
+//! use rizer_cprof_blocking::{
+//!     ConnectOptions, CprofClient, CprofScope, DFlags, HandshakeIdentity,
 //!     HandshakeRole,
 //! };
 //! use rizer_symbols::{Atom, NodeName};
@@ -30,12 +30,12 @@
 //!     DFlags::default(),
 //! );
 //! let peer = NodeName::parse("target@127.0.0.1").unwrap();
-//! let mut live = CprofLive::connect(
+//! let mut client = CprofClient::connect(
 //!     &local, &peer, "cookie", &ConnectOptions::default()
 //! ).unwrap();
 //!
 //! // Sample: start, sleep 200ms on remote, analyse, stop.
-//! let analysis = live.sample(
+//! let analysis = client.sample(
 //!     &CprofScope::All,
 //!     Duration::from_millis(200),
 //! ).unwrap();
@@ -43,13 +43,13 @@
 //!
 //! // Fine-grained: start, let user do work, analyse, stop.
 //! let my_mod = Atom::from_utf8(b"my_module").unwrap();
-//! live.start(&CprofScope::Module(my_mod.clone())).unwrap();
+//! client.start(&CprofScope::Module(my_mod.clone())).unwrap();
 //! // ... trigger work on remote ...
-//! let analysis2 = live.analyse_module(&my_mod, 1).unwrap();
-//! live.stop().unwrap();
+//! let analysis2 = client.analyse_module(&my_mod, 1).unwrap();
+//! client.stop().unwrap();
 //! println!("total calls: {}", analysis2.total_call_count());
 //!
-//! live.close();
+//! client.close();
 //! ```
 
 #![forbid(unsafe_code)]
@@ -60,8 +60,8 @@ mod error;
 mod scope;
 mod wire;
 
-pub use client::CprofLive;
-pub use error::CprofLiveError;
+pub use client::CprofClient;
+pub use error::CprofClientError;
 pub use rizer_erldist_blocking::Adapter;
 pub use scope::CprofScope;
 pub use wire::WireEncodeError;

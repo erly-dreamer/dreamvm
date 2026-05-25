@@ -342,7 +342,7 @@ hand-rolled RPC plumbing.
 
 The shape applies at two levels:
 
-1. **Live counterparts to static parsers.** `rizer-cprof-live`
+1. **Live counterparts to static parsers.** `rizer-cprof-blocking`
    triggers + collects what `rizer-cprof` parses;
    `rizer-trace-live` triggers what `rizer-tracer-client` /
    `rizer-trace-events` consume. The static and live crates

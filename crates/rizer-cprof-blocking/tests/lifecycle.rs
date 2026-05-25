@@ -1,7 +1,7 @@
 //! Mock-adapter lifecycle and sequencing tests.
 //!
 //! Per the scope doc DoD:
-//! - `start -> analyse -> stop` sequence on one `CprofLive` records three
+//! - `start -> analyse -> stop` sequence on one `CprofClient` records three
 //!   envelopes in order.
 //! - `sample` records four envelopes: start, sleep, analyse, stop.
 //! - Drop sends nothing (no cleanup RPC needed).
@@ -16,14 +16,14 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
-use rizer_cprof_live::{CprofLive, CprofLiveError, CprofScope};
+use rizer_cprof_blocking::{CprofClient, CprofClientError, CprofScope};
 use rizer_erldist::DistMessage;
 use rizer_etf::Term;
 use rizer_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
 
-fn build_live(replies: Vec<Term>) -> (CprofLive<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
+fn build_live(replies: Vec<Term>) -> (CprofClient<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
     let (adapter, sent) = MockAdapter::new(replies);
-    let live = CprofLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let live = CprofClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     (live, sent)
 }
 
@@ -173,7 +173,7 @@ fn decode_error_connection_remains_usable() {
 
     let first = live.analyse();
     assert!(
-        matches!(first, Err(CprofLiveError::UnexpectedReply { .. })),
+        matches!(first, Err(CprofClientError::UnexpectedReply { .. })),
         "expected UnexpectedReply, got {first:?}"
     );
 
@@ -192,7 +192,7 @@ fn invalid_window_zero_duration_sends_no_envelope() {
     let (mut live, sent) = build_live(vec![]);
     let err = live.sample(&CprofScope::All, Duration::ZERO).unwrap_err();
     assert!(
-        matches!(err, CprofLiveError::InvalidWindow(_)),
+        matches!(err, CprofClientError::InvalidWindow(_)),
         "expected InvalidWindow, got {err:?}"
     );
     assert!(
@@ -205,10 +205,10 @@ fn invalid_window_zero_duration_sends_no_envelope() {
 #[test]
 fn channel_close_after_send_surfaces_as_nodedown() {
     let (adapter, _sent) = MockAdapter::dropping_after_send();
-    let mut live = CprofLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let mut live = CprofClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     let result = live.start(&CprofScope::All);
     assert!(
-        matches!(result, Err(CprofLiveError::NodeDown { .. })),
+        matches!(result, Err(CprofClientError::NodeDown { .. })),
         "expected NodeDown after channel closure, got {result:?}"
     );
 }
@@ -217,10 +217,10 @@ fn channel_close_after_send_surfaces_as_nodedown() {
 #[test]
 fn failing_adapter_returns_adapter_error() {
     let (adapter, _sent) = MockAdapter::failing();
-    let mut live = CprofLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let mut live = CprofClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     let result = live.analyse();
     assert!(
-        matches!(result, Err(CprofLiveError::Adapter(_))),
+        matches!(result, Err(CprofClientError::Adapter(_))),
         "expected Adapter error, got {result:?}"
     );
 }
@@ -298,7 +298,7 @@ fn start_analyse_module_stop_sends_three_envelopes_in_order() {
 /// surface 2ms so the remote sleep covers the full window.
 #[test]
 fn duration_to_ms_rounds_up_sub_millisecond_remainder() {
-    use rizer_cprof_live::_internals::duration_to_ms;
+    use rizer_cprof_blocking::_internals::duration_to_ms;
     assert_eq!(duration_to_ms(Duration::from_micros(1500)), 2);
     // Boundary cases.
     assert_eq!(duration_to_ms(Duration::from_millis(1)), 1);
@@ -325,7 +325,7 @@ fn sample_step1_decode_failure_still_attempts_cprof_stop() {
     let result = live.sample(&CprofScope::All, Duration::from_millis(1));
     // The step-1 UnexpectedReply is what surfaces.
     assert!(
-        matches!(result, Err(CprofLiveError::UnexpectedReply { .. })),
+        matches!(result, Err(CprofClientError::UnexpectedReply { .. })),
         "expected UnexpectedReply for cprof:start, got {result:?}"
     );
     // Two envelopes: start + cleanup stop. No sleep, no analyse.

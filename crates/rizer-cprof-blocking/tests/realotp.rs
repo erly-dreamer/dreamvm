@@ -1,8 +1,8 @@
-//! Real-OTP integration tests for `rizer-cprof-live`.
+//! Real-OTP integration tests for `rizer-cprof-blocking`.
 //!
 //! Tests self-skip via `OtpFixture::start` returning `None` when
 //! `epmd`/`erl` are absent. Run directly:
-//!   cargo test -p rizer-cprof-live --test realotp
+//!   cargo test -p rizer-cprof-blocking --test realotp
 //!
 //! Requires `epmd` and `erl` on PATH (from the `mise.toml`-pinned OTP
 //! toolchain). If either binary is absent the harness skips the test
@@ -14,27 +14,27 @@
 
 use std::time::Duration;
 
-use rizer_cprof_live::{CprofLive, CprofLiveError, CprofScope};
+use rizer_cprof_blocking::{CprofClient, CprofClientError, CprofScope};
 use rizer_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep};
 
-fn connect_to_fixture(fixture: &OtpFixture) -> CprofLive {
+fn connect_to_fixture(fixture: &OtpFixture) -> CprofClient {
     fixture
         .connect_live_with_retry(
             "cproflive",
             Duration::from_secs(10),
-            |local, peer, cookie, opts| CprofLive::connect(local, peer, cookie, opts).ok(),
+            |local, peer, cookie, opts| CprofClient::connect(local, peer, cookie, opts).ok(),
             // analyse() is read-only and works whether or not profiling
             // has been started -- safe sentinel that doesn't mutate
             // peer-side state.
             |live| match live.analyse() {
                 Ok(_) => SentinelStep::Ready,
-                Err(CprofLiveError::NodeDown { .. })
-                | Err(CprofLiveError::RpcTimeout { .. })
-                | Err(CprofLiveError::UnexpectedReply { .. }) => SentinelStep::Transient,
+                Err(CprofClientError::NodeDown { .. })
+                | Err(CprofClientError::RpcTimeout { .. })
+                | Err(CprofClientError::UnexpectedReply { .. }) => SentinelStep::Transient,
                 Err(e) => SentinelStep::Fatal(format!("analyse sentinel: {e:?}")),
             },
         )
-        .expect("warmed CprofLive within 10s")
+        .expect("warmed CprofClient within 10s")
 }
 
 /// Sample: start(All), sleep 50ms, analyse, stop. Assert non-empty analysis.

@@ -281,7 +281,7 @@ constructor was used.
 
 ## Trust model
 
-Same as `rizer-cprof-live`. The dist control plane trusts
+Same as `rizer-cprof-blocking`. The dist control plane trusts
 cookie-authenticated peers. Reply terms from the remote are decoded
 defensively: non-ok replies surface as `UnexpectedReply`; the client
 never panics on unexpected input from the peer.

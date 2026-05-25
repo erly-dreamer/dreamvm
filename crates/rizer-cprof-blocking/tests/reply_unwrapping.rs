@@ -25,15 +25,15 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
-use rizer_cprof_live::{CprofLive, CprofLiveError, CprofScope};
+use rizer_cprof_blocking::{CprofClient, CprofClientError, CprofScope};
 use rizer_erldist::DistMessage;
 use rizer_etf::Term;
 use rizer_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
 use rizer_symbols::Atom;
 
-fn build_live(replies: Vec<Term>) -> (CprofLive<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
+fn build_live(replies: Vec<Term>) -> (CprofClient<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
     let (adapter, sent) = MockAdapter::new(replies);
-    let live = CprofLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let live = CprofClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     (live, sent)
 }
 
@@ -104,7 +104,7 @@ fn start_atom_reply_is_unexpected() {
     assert!(
         matches!(
             err,
-            CprofLiveError::UnexpectedReply {
+            CprofClientError::UnexpectedReply {
                 call: "cprof:start/0",
                 ..
             }
@@ -119,7 +119,7 @@ fn start_tuple_reply_is_unexpected() {
     let (mut live, _sent) = build_live(vec![bad]);
     let err = live.start(&CprofScope::All).unwrap_err();
     assert!(
-        matches!(err, CprofLiveError::UnexpectedReply { .. }),
+        matches!(err, CprofClientError::UnexpectedReply { .. }),
         "expected UnexpectedReply, got {err:?}"
     );
 }
@@ -142,7 +142,7 @@ fn stop_atom_reply_is_unexpected() {
     assert!(
         matches!(
             err,
-            CprofLiveError::UnexpectedReply {
+            CprofClientError::UnexpectedReply {
                 call: "cprof:stop/0",
                 ..
             }
@@ -190,7 +190,7 @@ fn analyse_atom_reply_is_unexpected() {
     assert!(
         matches!(
             err,
-            CprofLiveError::UnexpectedReply {
+            CprofClientError::UnexpectedReply {
                 call: "cprof:analyse/0",
                 ..
             }
@@ -209,7 +209,7 @@ fn analyse_list_reply_is_unexpected() {
     let (mut live, _sent) = build_live(vec![bad]);
     let err = live.analyse().unwrap_err();
     assert!(
-        matches!(err, CprofLiveError::UnexpectedReply { .. }),
+        matches!(err, CprofClientError::UnexpectedReply { .. }),
         "expected UnexpectedReply for list reply, got {err:?}"
     );
 }
@@ -223,7 +223,7 @@ fn analyse_malformed_tuple_yields_decode_error() {
     assert!(
         matches!(
             err,
-            CprofLiveError::Decode {
+            CprofClientError::Decode {
                 call: "cprof:analyse/0",
                 ..
             }
@@ -271,7 +271,7 @@ fn sample_zero_duration_is_invalid_window() {
     let (mut live, sent) = build_live(vec![]);
     let err = live.sample(&CprofScope::All, Duration::ZERO).unwrap_err();
     assert!(
-        matches!(err, CprofLiveError::InvalidWindow(_)),
+        matches!(err, CprofClientError::InvalidWindow(_)),
         "expected InvalidWindow, got {err:?}"
     );
     assert!(
@@ -294,14 +294,14 @@ fn decode_error_does_not_prevent_subsequent_call() {
 
     let first = live.analyse();
     assert!(
-        matches!(first, Err(CprofLiveError::Decode { .. })),
+        matches!(first, Err(CprofClientError::Decode { .. })),
         "first call should fail with Decode, got {first:?}"
     );
 
     let second = live.start(&CprofScope::All);
     assert!(
         second.is_ok(),
-        "second call on same CprofLive should succeed; got {second:?}"
+        "second call on same CprofClient should succeed; got {second:?}"
     );
 }
 
@@ -327,7 +327,7 @@ fn start_badrpc_surfaces_typed_error() {
     assert!(
         matches!(
             err,
-            CprofLiveError::BadRpc {
+            CprofClientError::BadRpc {
                 call: "cprof:start/0",
                 ..
             }
@@ -352,7 +352,7 @@ fn analyse_badrpc_surfaces_typed_error() {
     assert!(
         matches!(
             err,
-            CprofLiveError::BadRpc {
+            CprofClientError::BadRpc {
                 call: "cprof:analyse/0",
                 ..
             }
@@ -379,7 +379,7 @@ fn sample_sleep_badrpc_surfaces_typed_error() {
     assert!(
         matches!(
             err,
-            CprofLiveError::BadRpc {
+            CprofClientError::BadRpc {
                 call: "timer:sleep/1",
                 ..
             }

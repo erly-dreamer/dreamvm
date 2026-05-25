@@ -224,7 +224,7 @@ cprof never produces fun-form MFAs.
 
 - **Profile control.** `cprof:start/0..3`, `cprof:stop/0..3`,
   `cprof:pause/0..3`, `cprof:restart/0..3`. This crate is
-  read-only; control belongs to a sibling `rizer-cprof-live`
+  read-only; control belongs to a sibling `rizer-cprof-blocking`
   crate at layer 5 (phase 9.5 of the roadmap, status:
   candidate). The live crate composes `rizer-rpc` for the
   wire layer and feeds results back through this parser.

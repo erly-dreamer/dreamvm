@@ -5,13 +5,13 @@
 //! corresponding BIFs expect.
 //!
 //! These tests verify the call-to-RPC mapping (the actual value-add of
-//! rizer-cprof-live). Wire-format oracle lives in rizer-cprof / rizer-etf.
+//! rizer-cprof-blocking). Wire-format oracle lives in rizer-cprof / rizer-etf.
 
-use rizer_cprof_live::_internals::{
+use rizer_cprof_blocking::_internals::{
     encode_analyse0_call, encode_analyse1_call, encode_analyse2_call, encode_restart_call,
     encode_sleep_call, encode_start_call, encode_stop_call,
 };
-use rizer_cprof_live::CprofScope;
+use rizer_cprof_blocking::CprofScope;
 use rizer_etf::Term;
 use rizer_symbols::Atom;
 
@@ -128,7 +128,7 @@ fn start_mfa_arity_over_255_returns_typed_error() {
     // `cprof:start/3` wire arity is a `SMALL_INTEGER` (0..=255). Values
     // beyond 255 surface a typed `WireEncodeError::ArityOutOfRange`
     // instead of silently truncating via `as u8`.
-    use rizer_cprof_live::WireEncodeError;
+    use rizer_cprof_blocking::WireEncodeError;
     let err = encode_start_call(&CprofScope::Mfa(atom("m"), atom("f"), 256))
         .expect_err("arity 256 must error");
     assert_eq!(err, WireEncodeError::ArityOutOfRange { arity: 256 });

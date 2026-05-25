@@ -149,7 +149,7 @@ applies uniformly to:
   `rizer-pg-live`, `rizer-global-live`,
   `rizer-net-kernel-live`, `rizer-supervisor-live`,
   `rizer-persistent-term-live`, `rizer-sys-live`,
-  `rizer-cprof-live`, `rizer-eprof-live`, `rizer-fprof-live`,
+  `rizer-cprof-blocking`, `rizer-eprof-live`, `rizer-fprof-live`,
   `rizer-msacc-live`, `rizer-instrument-live`,
   `rizer-trace-live`.
 - New `-live` crates landing in the tool-builder wishlist

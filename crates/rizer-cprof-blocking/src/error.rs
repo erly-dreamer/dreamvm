@@ -9,11 +9,11 @@ use rizer_rpc::SpawnNotNegotiated;
 
 use crate::wire::WireEncodeError;
 
-/// Errors returned by [`CprofLive`](crate::CprofLive).
+/// Errors returned by [`CprofClient`](crate::CprofClient).
 #[derive(Debug, thiserror::Error)]
-pub enum CprofLiveError {
+pub enum CprofClientError {
     /// Connect / dist-handshake failure during
-    /// [`CprofLive::connect`](crate::CprofLive::connect).
+    /// [`CprofClient::connect`](crate::CprofClient::connect).
     #[error("dist connect failed: {0}")]
     Connect(#[source] DistBlockingError),
 
@@ -106,7 +106,7 @@ pub enum CprofLiveError {
     ZeroCreation(rizer_rpc::ZeroCreation),
 }
 
-impl rizer_rpc_live::LiveError for CprofLiveError {
+impl rizer_rpc_live::LiveError for CprofClientError {
     fn from_connect(err: DistBlockingError) -> Self {
         Self::Connect(err)
     }
@@ -124,20 +124,20 @@ impl rizer_rpc_live::LiveError for CprofLiveError {
     }
 }
 
-impl From<SpawnNotNegotiated> for CprofLiveError {
+impl From<SpawnNotNegotiated> for CprofClientError {
     fn from(e: SpawnNotNegotiated) -> Self {
-        CprofLiveError::SpawnNotNegotiated(e)
+        CprofClientError::SpawnNotNegotiated(e)
     }
 }
 
-impl From<CprofError> for CprofLiveError {
+impl From<CprofError> for CprofClientError {
     fn from(e: CprofError) -> Self {
         // CprofError variants map to Decode (call site supplies the label).
         // Direct From is used only in contexts where the call is known;
         // callers pass the label explicitly via Decode { call, source }.
         // This impl satisfies the brief's "From<CprofError>" requirement and
         // is usable in contexts where the call label is irrelevant.
-        CprofLiveError::Decode {
+        CprofClientError::Decode {
             call: "cprof:analyse",
             source: e,
         }
@@ -160,7 +160,7 @@ mod tests {
 
     #[test]
     fn unexpected_reply_displays_call_name() {
-        let err = CprofLiveError::UnexpectedReply {
+        let err = CprofClientError::UnexpectedReply {
             call: "cprof:start/0",
             term: Box::new(Term::Atom(known_atom("nope"))),
         };
@@ -173,7 +173,7 @@ mod tests {
         let source = CprofError::InvalidShape {
             detail: "test".to_string(),
         };
-        let err = CprofLiveError::Decode {
+        let err = CprofClientError::Decode {
             call: "cprof:analyse/0",
             source,
         };
@@ -183,15 +183,15 @@ mod tests {
 
     #[test]
     fn invalid_window_displays_message() {
-        let err = CprofLiveError::InvalidWindow("sample requires a non-zero window");
+        let err = CprofClientError::InvalidWindow("sample requires a non-zero window");
         let msg = err.to_string();
         assert!(msg.contains("non-zero"), "{msg}");
     }
 
     #[test]
     fn spawn_not_negotiated_from_impl() {
-        let err = CprofLiveError::from(SpawnNotNegotiated);
-        assert!(matches!(err, CprofLiveError::SpawnNotNegotiated(_)));
+        let err = CprofClientError::from(SpawnNotNegotiated);
+        assert!(matches!(err, CprofClientError::SpawnNotNegotiated(_)));
     }
 
     #[test]
@@ -199,13 +199,13 @@ mod tests {
         let inner = CprofError::InvalidShape {
             detail: "from test".to_string(),
         };
-        let err = CprofLiveError::from(inner);
-        assert!(matches!(err, CprofLiveError::Decode { .. }));
+        let err = CprofClientError::from(inner);
+        assert!(matches!(err, CprofClientError::Decode { .. }));
     }
 
     #[test]
     fn rpc_timeout_displays_call_name() {
-        let err = CprofLiveError::RpcTimeout {
+        let err = CprofClientError::RpcTimeout {
             call: "cprof:analyse/0",
         };
         assert!(err.to_string().contains("cprof:analyse/0"));
@@ -213,7 +213,7 @@ mod tests {
 
     #[test]
     fn node_down_displays_call_name() {
-        let err = CprofLiveError::NodeDown {
+        let err = CprofClientError::NodeDown {
             call: "cprof:stop/0",
         };
         assert!(err.to_string().contains("cprof:stop/0"));
@@ -230,13 +230,13 @@ mod tests {
         }
         impl std::error::Error for MockErr {}
 
-        let err = CprofLiveError::Adapter(Box::new(MockErr));
+        let err = CprofClientError::Adapter(Box::new(MockErr));
         assert!(err.to_string().contains("mock adapter err"));
     }
 
     #[test]
     fn connect_error_displays_source_message() {
-        let err = CprofLiveError::Connect(DistBlockingError::Closed);
+        let err = CprofClientError::Connect(DistBlockingError::Closed);
         let msg = err.to_string();
         assert!(msg.contains("dist connect failed"), "{msg}");
     }

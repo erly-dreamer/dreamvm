@@ -109,7 +109,7 @@ rizer-app-runtime-live      -> rizer-app-runtime-blocking
 rizer-cluster-live          -> rizer-cluster-blocking
 rizer-code-live             -> rizer-code-blocking
 rizer-cover-live            -> rizer-cover-blocking
-rizer-cprof-live            -> rizer-cprof-blocking
+rizer-cprof-blocking            -> rizer-cprof-blocking
 rizer-eprof-live            -> rizer-eprof-blocking
 rizer-file-live             -> rizer-file-blocking
 rizer-fprof-live            -> rizer-fprof-blocking

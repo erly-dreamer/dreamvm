@@ -1,4 +1,4 @@
-# rizer-cprof-live
+# rizer-cprof-blocking
 
 Status: ready
 Release: v0.1
@@ -12,8 +12,8 @@ been stable since at least OTP 19; default range per
 
 ## What this crate is
 
-A typed live wrapper over OTP's call-count profiling API. A tool
-builder calls `CprofLive::sample(scope, duration)` to run a
+A typed blocking wrapper over OTP's call-count profiling API. A tool
+builder calls `CprofClient::sample(scope, duration)` to run a
 controlled measurement window -- start breakpoints, sleep remotely,
 analyse, stop -- and get back a `CprofAnalysis` value. Alternatively
 the fine-grained controls (`start`, `analyse`, `stop`, `restart`)
@@ -41,6 +41,14 @@ lifecycle carve-out: the value-add is lifecycle ownership
 split. The crate stays single-crate; there is no separate sans-io
 sibling because `rizer-cprof` already owns the codec.
 
+This crate is the blocking client half of the `rizer-cprof` capability
+triplet (ADR 0029). The sans-io codec is `rizer-cprof`; the tokio sibling
+is `rizer-cprof-tokio` (Wave 4 work). All three share the same wire shape
+and method names.
+
+See `docs/stewardship/capability-family-shape.md` for the cross-crate shape
+conventions (entry points, BadRpc lifting, group-leader handling, test strategy).
+
 References:
 
 - `~/github/erlang/otp/lib/tools/src/cprof.erl`:
@@ -64,7 +72,7 @@ Tool builders reach for this crate when they need:
   production-like node without shelling out to `erl` or writing
   custom RPC glue.
 - A building block for multi-node profiling tools that compose
-  one `CprofLive` per node (via `rizer-cluster` for membership).
+  one `CprofClient` per node (via `rizer-cluster` for membership).
 
 ## Scope
 
@@ -83,45 +91,45 @@ pub enum CprofScope {
     Mfa(Atom, Atom, u32),
 }
 
-pub struct CprofLive<A: Adapter = DistConnection> { /* private */ }
+pub struct CprofClient<A: Adapter = DistConnection> { /* private */ }
 
-impl CprofLive<DistConnection> {
+impl CprofClient<DistConnection> {
     // Standalone constructor per ADR 0022 (fabricated self_pid).
     pub fn connect(
         local: &HandshakeIdentity,
         peer: &NodeName,
         cookie: &str,
         options: &ConnectOptions,
-    ) -> Result<Self, CprofLiveError>;
+    ) -> Result<Self, CprofClientError>;
 
     // Node-bound construction lives on the host crate per ADR 0025:
     // see `Node::start_cprof_live` in `rizer-node`. It borrows a
     // real local pid from the Node's ProcessRegistry, wires this
     // client to the Node-owned adapter, and returns
-    // `(CprofLive, Pid)`. The entry point cannot live on
-    // `CprofLive` itself without violating the layer rule
+    // `(CprofClient, Pid)`. The entry point cannot live on
+    // `CprofClient` itself without violating the layer rule
     // (rizer-node is layer 7, this crate is layer 5).
 }
 
-impl<A: Adapter> CprofLive<A> {
+impl<A: Adapter> CprofClient<A> {
     // Sugar: start -> sleep -> analyse -> stop.
     pub fn sample(
         &mut self,
         scope: &CprofScope,
         duration: Duration,
-    ) -> Result<CprofAnalysis, CprofLiveError>;
+    ) -> Result<CprofAnalysis, CprofClientError>;
 
     // Fine-grained controls.
-    pub fn start(&mut self, scope: &CprofScope) -> Result<u64, CprofLiveError>;
-    pub fn analyse(&mut self) -> Result<CprofAnalysis, CprofLiveError>;
-    pub fn analyse_limit(&mut self, limit: u32) -> Result<CprofAnalysis, CprofLiveError>;
+    pub fn start(&mut self, scope: &CprofScope) -> Result<u64, CprofClientError>;
+    pub fn analyse(&mut self) -> Result<CprofAnalysis, CprofClientError>;
+    pub fn analyse_limit(&mut self, limit: u32) -> Result<CprofAnalysis, CprofClientError>;
     pub fn analyse_module(
         &mut self,
         module: &Atom,
         limit: u32,
-    ) -> Result<CprofAnalysis, CprofLiveError>;
-    pub fn stop(&mut self) -> Result<u64, CprofLiveError>;
-    pub fn restart(&mut self) -> Result<u64, CprofLiveError>;
+    ) -> Result<CprofAnalysis, CprofClientError>;
+    pub fn stop(&mut self) -> Result<u64, CprofClientError>;
+    pub fn restart(&mut self) -> Result<u64, CprofClientError>;
 
     pub fn peer(&self) -> &PeerInfo;
     pub fn close(self);
@@ -136,7 +144,7 @@ shape (no `rizer-node` present; identity is fabricated) and one
 for the **Node-bound** shape (a hosting `rizer-node`'s
 `ProcessRegistry` is the source of truth for the local pid).
 
-- **Standalone** (`CprofLive::connect`). Synthesises a
+- **Standalone** (`CprofClient::connect`). Synthesises a
   fabricated `self_pid` against the supplied `HandshakeIdentity`.
   The pid is never registered with any peer, serves only as the
   originator-slot value the wire format demands, and inherits
@@ -165,7 +173,7 @@ logic does not branch on which constructor was used.
 
 ```text
 #[derive(Debug, thiserror::Error)]
-pub enum CprofLiveError {
+pub enum CprofClientError {
     Connect(DistBlockingError),
     Adapter(Box<dyn StdError + Send + Sync>),
     BadRpc { call: &'static str, reason: Box<Term> },
@@ -208,7 +216,7 @@ pub enum CprofLiveError {
    is `DEFAULT_RPC_TIMEOUT + duration` so a consumer-supplied 30-
    second window does not trip the baseline 5-second timeout.
 5. **Decode errors do not invalidate the connection.** A `Decode` or
-   `UnexpectedReply` error ends the call but leaves `CprofLive`
+   `UnexpectedReply` error ends the call but leaves `CprofClient`
    usable for subsequent calls. Errors at the dist layer (`Adapter`,
    `NodeDown`) do invalidate the connection.
 6. **No Drop cleanup RPC.** `cprof:stop/0` is only called explicitly
@@ -224,7 +232,7 @@ pub enum CprofLiveError {
 - **`to_file` / output formatting.** I/O and presentation;
   out-of-domain for a live RPC adapter.
 - **Multi-node fan-out.** "Profile every node in the cluster"
-  composes `rizer-cluster` for membership with one `CprofLive`
+  composes `rizer-cluster` for membership with one `CprofClient`
   per node. This crate stays single-node.
 - **Salsa, async.** ADR 0002 / 0003. Layer 5 (I/O-allowed, sync).
 - **Logging.** Foundation rule: return data, don't log.
@@ -253,17 +261,17 @@ pub enum CprofLiveError {
   surfaces it.
 - **Criterion benchmarks.** Per ADR 0015. Trigger: a consumer
   with a sustained high-frequency profiling workload.
-- **`rizer-cprof-live-async`.** Async sibling adapter. ADR 0002
-  deferral; lands when an async consumer demands.
+- **Tokio runtime -- handled by the sibling crate `rizer-cprof-tokio` per
+  ADR 0028. This crate is blocking-only.**
 
 ## Definition of done for v0.1
 
-- `CprofLive::connect`, `CprofLive::start`, `CprofLive::analyse`,
-  `CprofLive::analyse_limit`, `CprofLive::analyse_module`,
-  `CprofLive::stop`, `CprofLive::restart`, `CprofLive::sample`,
-  `CprofLive::peer`, `CprofLive::close` implemented as documented.
+- `CprofClient::connect`, `CprofClient::start`, `CprofClient::analyse`,
+  `CprofClient::analyse_limit`, `CprofClient::analyse_module`,
+  `CprofClient::stop`, `CprofClient::restart`, `CprofClient::sample`,
+  `CprofClient::peer`, `CprofClient::close` implemented as documented.
 - `CprofScope` enum with `All`, `Module`, `Function`, `Mfa` variants.
-- `CprofLiveError` defined with all listed variants.
+- `CprofClientError` defined with all listed variants.
 - `From<CprofError>` and `From<SpawnNotNegotiated>` implemented.
 - Layer 5 entry in `crates/xtask/src/main.rs::layer_map`.
 - Workspace `Cargo.toml` member entry.
@@ -384,7 +392,7 @@ Foundation primitives this live crate composes with:
   `DistMessage` / `DistEvent`); concrete impls in
   `rizer-erldist-blocking::DistConnection` (plaintext) and
   `rizer-erldist-tls-blocking::TlsDistConnection` (TLS). The `A: Adapter`
-  generic on `CprofLive` accepts either transport without code change
+  generic on `CprofClient` accepts either transport without code change
   at the call site.
 - **Cleanup on disconnect (high relevance).** `cprof:start/*` installs
   call-count breakpoints on the remote node; if the consumer hard-exits
@@ -393,7 +401,7 @@ Foundation primitives this live crate composes with:
   process trapping EXIT runs `cprof:stop()` when the dist channel drops.
   `sample()` already wraps `stop` in its drop path for graceful exits;
   anchor closes the kill-9 gap.
-- **Multi-peer.** Drive multiple `CprofLive` instances from a
+- **Multi-peer.** Drive multiple `CprofClient` instances from a
   `rizer-dist-pool::Pool` for cluster-wide call-count profiling.
 - **Discovery + fan-out.** `rizer-cluster-strategy` for peer discovery;
   `rizer-cluster-fanout` for "sample every cluster member's call counts
