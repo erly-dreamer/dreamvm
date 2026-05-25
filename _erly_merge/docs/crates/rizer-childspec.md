@@ -91,6 +91,7 @@ pub struct ChildSpec {
     pub shutdown: Resolved<Shutdown>,
     pub child_type: Resolved<ChildType>,
     pub modules: Resolved<Modules>,
+    pub significant: Resolved<bool>,    // OTP `significant` flag (auto_shutdown)
 }
 
 pub enum Resolved<T> { Known(T), Unknown }
@@ -119,6 +120,7 @@ match `supervisor.erl`'s documented contract:
 | `shutdown` | `5000` (workers), `infinity` (supervisors) |
 | `type` | `worker` |
 | `modules` | `[start_module]` when start MFA is known, else `Unknown` |
+| `significant` | `false` (also `false` for the tuple form, which has no slot for the flag and is converted to a map by `supervisor.erl::check_childspec/2`) |
 
 The shutdown default for a supervisor child (`infinity`) is applied when
 the `type` key resolves to `Resolved::Known(ChildType::Supervisor)`.
@@ -260,7 +262,8 @@ matched as a child list).
   `cargo xtask gen-core-erlang-oracle`.
 - Non-supervisor modules (arith, funs, map, records, gen_server_tuple_state)
   return `None`.
-- `SupervisorChildSpecs`, `ChildSpec`, `Resolved<T>`, `Completeness`,
+- `SupervisorChildSpecs`, `ChildSpec` (with the `significant` field),
+  `Resolved<T>`, `Completeness`,
   `StartMfa`, `RestartType`, `Shutdown`, `ChildType`, `Modules` all
   implement `Debug`, `Clone`, `PartialEq`, `Eq`.
 - `Completeness` implements `Default` (defaults to `Complete`).

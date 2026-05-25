@@ -74,6 +74,13 @@ pub struct ChildSpec {
     pub child_type: Resolved<ChildType>,
     /// Callback module list (or `dynamic`).
     pub modules: Resolved<Modules>,
+    /// Whether this child is "significant" for the supervisor's auto-shutdown
+    /// behaviour. Defaults to `false` in OTP when the key is absent (map form)
+    /// or always `false` for the legacy 6-tuple form, which has no slot for
+    /// it. Cooperates with the supervisor's `auto_shutdown` flag
+    /// (`any_significant` / `all_significant`); see
+    /// `supervisor.erl::do_check_childspec/2`.
+    pub significant: Resolved<bool>,
 }
 
 /// A resolved or unresolvable value.

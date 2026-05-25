@@ -132,6 +132,7 @@ mod tests {
             shutdown: Resolved::Known(Shutdown::Timeout(5000)),
             child_type: Resolved::Known(ChildType::Worker),
             modules: Resolved::Known(Modules::List(vec![atom(module)])),
+            significant: Resolved::Known(false),
         }
     }
 
@@ -147,6 +148,7 @@ mod tests {
             shutdown: Resolved::Known(Shutdown::Timeout(5000)),
             child_type: Resolved::Known(ChildType::Worker),
             modules: Resolved::Known(Modules::List(vec![atom(module)])),
+            significant: Resolved::Known(false),
         }
     }
 
@@ -158,6 +160,7 @@ mod tests {
             shutdown: Resolved::Known(Shutdown::Timeout(5000)),
             child_type: Resolved::Known(ChildType::Worker),
             modules: Resolved::Unknown,
+            significant: Resolved::Known(false),
         }
     }
 
@@ -173,6 +176,7 @@ mod tests {
             shutdown: Resolved::Known(Shutdown::Timeout(5000)),
             child_type: Resolved::Known(ChildType::Worker),
             modules: Resolved::Known(Modules::Dynamic),
+            significant: Resolved::Known(false),
         }
     }
 

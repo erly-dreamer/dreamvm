@@ -110,6 +110,8 @@ fn sup_map_form_worker_a_fields() {
         worker_a.modules,
         Resolved::Known(Modules::List(vec![atom("my_worker")]))
     );
+    // `significant` is absent from the source: OTP default is false.
+    assert_eq!(worker_a.significant, Resolved::Known(false));
 }
 
 #[test]
@@ -185,6 +187,9 @@ fn sup_tuple_form_worker_b_dynamic_modules() {
     assert_eq!(worker_b.child_type, Resolved::Known(ChildType::Worker));
     // `modules => dynamic` in the source: should resolve to Dynamic variant.
     assert_eq!(worker_b.modules, Resolved::Known(Modules::Dynamic));
+    // Tuple form has no `significant` slot; OTP injects `false` during
+    // tuple->map conversion (`supervisor.erl::check_childspec/2`).
+    assert_eq!(worker_b.significant, Resolved::Known(false));
 }
 
 // ---------------------------------------------------------------------------
@@ -469,6 +474,38 @@ fn sup_mixed_literal_dynamic_worker_b_fields() {
 }
 
 // ---------------------------------------------------------------------------
+// sup_significant: three children covering significant => true,
+// significant => false, and significant absent (OTP default false).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sup_significant_three_children_resolved() {
+    let Some(module) = load_module("sup_significant") else {
+        eprintln!("skipping: oracle outputs absent");
+        return;
+    };
+    let specs = extract_child_specs(&module).expect("expected Some");
+    assert_eq!(specs.children.len(), 3);
+    assert_eq!(specs.completeness, Completeness::Complete);
+
+    let sig_true = &specs.children[0];
+    assert_eq!(sig_true.id, Resolved::Known(Term::Atom(atom("sig_true"))));
+    assert_eq!(sig_true.significant, Resolved::Known(true));
+
+    let sig_false = &specs.children[1];
+    assert_eq!(sig_false.id, Resolved::Known(Term::Atom(atom("sig_false"))));
+    assert_eq!(sig_false.significant, Resolved::Known(false));
+
+    let sig_default = &specs.children[2];
+    assert_eq!(
+        sig_default.id,
+        Resolved::Known(Term::Atom(atom("sig_default")))
+    );
+    // Absent `significant` key takes the OTP default of `false`.
+    assert_eq!(sig_default.significant, Resolved::Known(false));
+}
+
+// ---------------------------------------------------------------------------
 // Verify that the `SupervisorChildSpecs` type implements Debug and Clone.
 #[test]
 fn types_implement_debug_and_clone() {
@@ -479,6 +516,7 @@ fn types_implement_debug_and_clone() {
         shutdown: Resolved::Known(Shutdown::Timeout(5000)),
         child_type: Resolved::Known(ChildType::Worker),
         modules: Resolved::Known(Modules::List(vec![atom("mod")])),
+        significant: Resolved::Known(false),
     };
     let container = SupervisorChildSpecs {
         children: vec![spec.clone()],

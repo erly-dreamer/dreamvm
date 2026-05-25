@@ -390,6 +390,12 @@ impl ExtractCtx {
             },
         };
 
+        let significant = match map.get("significant") {
+            Some(Some(v)) => extract_significant(v),
+            Some(None) => Resolved::Unknown,
+            None => Resolved::Known(false), // OTP default
+        };
+
         ChildSpec {
             id,
             start,
@@ -397,6 +403,7 @@ impl ExtractCtx {
             shutdown,
             child_type,
             modules,
+            significant,
         }
     }
 
@@ -438,6 +445,10 @@ impl ExtractCtx {
             None => Resolved::Unknown,
         };
 
+        // Tuple form has no `significant` slot; OTP injects `false` during
+        // tuple->map conversion (`supervisor.erl::check_childspec/2`).
+        let significant = Resolved::Known(false);
+
         ChildSpec {
             id,
             start,
@@ -445,6 +456,7 @@ impl ExtractCtx {
             shutdown,
             child_type,
             modules,
+            significant,
         }
     }
 
@@ -547,6 +559,11 @@ impl ExtractCtx {
             },
         };
 
+        let significant = match map.get("significant") {
+            Some(v) => extract_significant(v),
+            None => Resolved::Known(false), // OTP default
+        };
+
         Ok(ChildSpec {
             id,
             start,
@@ -554,6 +571,7 @@ impl ExtractCtx {
             shutdown,
             child_type,
             modules,
+            significant,
         })
     }
 
@@ -569,6 +587,9 @@ impl ExtractCtx {
         let shutdown = extract_shutdown(&elems[3]);
         let child_type = extract_child_type(&elems[4]);
         let modules = extract_modules(&elems[5]);
+        // Tuple form has no `significant` slot; OTP injects `false` during
+        // tuple->map conversion (`supervisor.erl::check_childspec/2`).
+        let significant = Resolved::Known(false);
 
         Ok(ChildSpec {
             id,
@@ -577,6 +598,7 @@ impl ExtractCtx {
             shutdown,
             child_type,
             modules,
+            significant,
         })
     }
 
@@ -630,12 +652,23 @@ fn extract_shutdown(term: &Term) -> Resolved<Shutdown> {
     match term {
         Term::Atom(a) if a.as_str() == "brutal_kill" => Resolved::Known(Shutdown::BrutalKill),
         Term::Atom(a) if a.as_str() == "infinity" => Resolved::Known(Shutdown::Infinity),
-        Term::SmallInteger(n) => Resolved::Known(Shutdown::Timeout(u64::from(*n))),
-        Term::Integer(n) if *n >= 0 => Resolved::Known(Shutdown::Timeout(*n as u64)),
-        // BigInt shutdown values (>2^31ms) do not occur in real supervisors and
-        // adding conversion logic here is dead-edge complexity. Return Unknown
-        // (honest) rather than carrying a conversion path that cannot be tested
-        // against a real fixture.
+        // Any non-negative integer is a valid OTP shutdown timeout per
+        // `supervisor.erl::validShutdown/1`; `term_to_u64` covers all three
+        // integer wire shapes (SmallInteger, Integer, BigInt that fits u64).
+        // BigInt values that exceed `u64::MAX` collapse to `Unknown` -- the
+        // typed representation can't carry them, and they are nonsensical as
+        // millisecond timeouts.
+        _ => match rizer_etf::term_to_u64(term) {
+            Some(n) => Resolved::Known(Shutdown::Timeout(n)),
+            None => Resolved::Unknown,
+        },
+    }
+}
+
+fn extract_significant(term: &Term) -> Resolved<bool> {
+    match term {
+        Term::Atom(a) if a.as_str() == "true" => Resolved::Known(true),
+        Term::Atom(a) if a.as_str() == "false" => Resolved::Known(false),
         _ => Resolved::Unknown,
     }
 }
@@ -800,4 +833,72 @@ fn is_atom_ok(node: &Cerl) -> bool {
             ..
         }) if a.as_str() == "ok"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rizer_etf::{BigInt, Sign};
+
+    #[test]
+    fn shutdown_accepts_small_integer() {
+        assert_eq!(
+            extract_shutdown(&Term::SmallInteger(255)),
+            Resolved::Known(Shutdown::Timeout(255))
+        );
+    }
+
+    #[test]
+    fn shutdown_accepts_positive_integer() {
+        assert_eq!(
+            extract_shutdown(&Term::Integer(5000)),
+            Resolved::Known(Shutdown::Timeout(5000))
+        );
+    }
+
+    #[test]
+    fn shutdown_rejects_negative_integer() {
+        assert_eq!(extract_shutdown(&Term::Integer(-1)), Resolved::Unknown);
+    }
+
+    #[test]
+    fn shutdown_accepts_positive_bigint_fitting_u64() {
+        // 2^33 = 8_589_934_592 -- exceeds i32 (so encoded as BigInt) but
+        // fits comfortably in u64. OTP `validShutdown/1` accepts any
+        // non-negative integer regardless of magnitude.
+        let value: u64 = 8_589_934_592;
+        let mut digits = Vec::new();
+        let mut v = value;
+        while v > 0 {
+            digits.push((v & 0xff) as u8);
+            v >>= 8;
+        }
+        let bi = Term::BigInt(BigInt {
+            sign: Sign::Positive,
+            digits,
+        });
+        assert_eq!(
+            extract_shutdown(&bi),
+            Resolved::Known(Shutdown::Timeout(value))
+        );
+    }
+
+    #[test]
+    fn shutdown_rejects_negative_bigint() {
+        let bi = Term::BigInt(BigInt {
+            sign: Sign::Negative,
+            digits: vec![0x00, 0x00, 0x00, 0x00, 0x01],
+        });
+        assert_eq!(extract_shutdown(&bi), Resolved::Unknown);
+    }
+
+    #[test]
+    fn shutdown_rejects_bigint_exceeding_u64() {
+        // 9 base-256 digits = value above u64::MAX; cannot fit a `Timeout`.
+        let bi = Term::BigInt(BigInt {
+            sign: Sign::Positive,
+            digits: vec![0xff; 9],
+        });
+        assert_eq!(extract_shutdown(&bi), Resolved::Unknown);
+    }
 }
