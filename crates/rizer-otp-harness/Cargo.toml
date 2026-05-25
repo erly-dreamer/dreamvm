@@ -18,6 +18,10 @@ description = "Test-only harness for spawning ephemeral epmd + erl pairs in rize
 # (used by `wait_for_registered_name` in the core harness), so the
 # feature no longer needs to activate them.
 mock = []
+# The `mock-tokio` feature enables `mock_async` module's `MockAsyncAdapter`.
+# Implies `mock` because `MockAsyncAdapter` reuses `extract_alias` and the
+# fixture builders from the blocking mock module.
+mock-tokio = ["mock", "dep:tokio"]
 
 [dependencies]
 rizer-symbols = { path = "../rizer-symbols" }
@@ -28,3 +32,4 @@ rizer-app-runtime-blocking = { path = "../rizer-app-runtime-blocking" }
 rizer-etf = { path = "../rizer-etf" }
 rizer-rpc = { path = "../rizer-rpc" }
 rizer-rpc-blocking = { path = "../rizer-rpc-blocking" }
+tokio = { version = "1", features = ["sync", "rt", "rt-multi-thread", "macros"], optional = true }

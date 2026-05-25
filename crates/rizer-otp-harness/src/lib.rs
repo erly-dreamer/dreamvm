@@ -54,6 +54,9 @@ use rizer_symbols::{Atom, NodeName};
 #[cfg(feature = "mock")]
 pub mod mock;
 
+#[cfg(feature = "mock-tokio")]
+pub mod mock_async;
+
 /// The OTP major-release prefix the mise.toml-pinned toolchain
 /// reports via `erlang:system_info(otp_release)`.
 ///

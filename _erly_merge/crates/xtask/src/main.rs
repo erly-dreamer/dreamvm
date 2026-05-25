@@ -1938,6 +1938,9 @@ fn layer_map() -> HashMap<&'static str, u32> {
         // Same-layer DAG with the -blocking client crates (also layer 5) per
         // ADR 0009; absorbed rizer-rpc-live per ADR 0032.
         ("rizer-rpc-blocking", 5),
+        // Async RPC driver over rizer-rpc (4) + rizer-erldist (4) AsyncAdapter.
+        // Same-layer DAG sibling of rizer-rpc-blocking (also layer 5) per ADR 0009.
+        ("rizer-rpc-tokio", 5),
         ("rizer-code-server-model", 5),
         ("rizer-callgraph", 5),
         ("rizer-childspec", 5),

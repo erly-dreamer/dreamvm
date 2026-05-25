@@ -2216,6 +2216,7 @@ dependencies = [
  "rizer-rpc",
  "rizer-rpc-blocking",
  "rizer-symbols",
+ "tokio",
 ]
 
 [[package]]
@@ -2410,6 +2411,20 @@ dependencies = [
  "rizer-rpc",
  "rizer-symbols",
  "thiserror",
+]
+
+[[package]]
+name = "rizer-rpc-tokio"
+version = "0.0.0"
+dependencies = [
+ "rizer-erldist",
+ "rizer-etf",
+ "rizer-otp-harness",
+ "rizer-rpc",
+ "rizer-symbols",
+ "thiserror",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

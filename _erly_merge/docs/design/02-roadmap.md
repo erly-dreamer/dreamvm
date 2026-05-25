@@ -490,6 +490,7 @@ when the crate actually lands. Scope docs at
 | `rizer-epmd-tokio`             | 5    | 2     | ready (v0.1) |
 | `rizer-erldist-tokio`          | 5    | 2     | anticipated (Wave 2 of the concurrency buildout) |
 | `rizer-erldist-tls-tokio`      | 5    | 2     | anticipated (Wave 2 of the concurrency buildout) |
+| `rizer-rpc-tokio`              | 5    | 2     | anticipated (Wave 2 of the concurrency buildout) |
 | `rizer-erldist-blocking`       | 5    | 4     | ready (v0.1) |
 | `rizer-erldist-tls-blocking`   | 5    | 4     | ready (v0.1) |
 | `rizer-cluster`                | 6    | 5     | ready (v0.1) |
