@@ -6,7 +6,7 @@ use std::time::Duration;
 use rizer_erldist::{DistMessage, HandshakeIdentity, PeerInfo};
 use rizer_erldist_blocking::{ConnectOptions, DistConnection};
 use rizer_etf::Term;
-use rizer_rpc::{LocalCaller, PendingId, Rpc};
+use rizer_rpc::{LocalCaller, PendingId, Rpc, is_badrpc};
 use rizer_symbols::{Atom, NodeName};
 use rizer_tracer_client::{TraceEvent, TracerClient};
 
@@ -177,6 +177,12 @@ impl<A: Adapter> TraceLive<A> {
         // Step 2: install the tracer using the spec fun. Errors
         // surface as RemoteRefused.
         let tracer_reply = self.run_rpc(encode_tracer_call(port_fun))?;
+        if let Some(reason) = is_badrpc(&tracer_reply) {
+            return Err(TraceLiveError::BadRpc {
+                call: "dbg:tracer",
+                reason: Box::new(reason.clone()),
+            });
+        }
         match &tracer_reply {
             Term::Tuple(elements)
                 if elements.len() == 2 && atom_eq(&elements[0], "ok") && is_pid(&elements[1]) =>
@@ -197,6 +203,38 @@ impl<A: Adapter> TraceLive<A> {
             }
         }
 
+        // Steps 3-5 run after the remote tracer is installed. Any error
+        // here must trigger a best-effort cleanup before propagating,
+        // because the tracer process is already alive on the remote node
+        // and would otherwise leak.
+        let setup_result = self.setup_after_tracer(recipe);
+        match setup_result {
+            Ok(tracer_client) => Ok(TraceSession {
+                parent: self,
+                tracer: Some(tracer_client),
+                limits: LimitTracker::new(recipe.limits),
+                stopped: false,
+                stop_reason: StopReason::UserStop, // updated when the session ends
+                cleanup_done: false,
+            }),
+            Err(setup_err) => {
+                // Best-effort: send dbg:stop_clear() and discard the result.
+                // The original setup error is what the caller needs to see.
+                let _ = self.run_one_shot_cleanup();
+                Err(setup_err)
+            }
+        }
+    }
+
+    /// Steps 3-5 of trace setup, executed after the remote tracer is
+    /// already running.
+    ///
+    /// Extracted so `trace()` can wrap the call and run cleanup on any
+    /// error without a nested closure borrowing `self` mutably twice.
+    fn setup_after_tracer(
+        &mut self,
+        recipe: &Recipe,
+    ) -> Result<TracerClient<TcpStream>, TraceLiveError> {
         // Step 3: ask for the listen port.
         let listen_port = {
             let node_atom = node_atom(&self.peer_info.name)?;
@@ -229,16 +267,27 @@ impl<A: Adapter> TraceLive<A> {
 
         // Step 5: connect to the tracer port.
         let host = self.peer_info.name.host();
-        let tracer_client = connect_tracer_port(host, listen_port)?;
+        connect_tracer_port(host, listen_port)
+    }
 
-        Ok(TraceSession {
-            parent: self,
-            tracer: Some(tracer_client),
-            limits: LimitTracker::new(recipe.limits),
-            stopped: false,
-            stop_reason: StopReason::UserStop, // updated when the session ends
-            cleanup_done: false,
-        })
+    /// Send `dbg:stop_clear()` and drive it to completion, ignoring the
+    /// reply.
+    ///
+    /// Used as best-effort cleanup when setup fails after the remote
+    /// tracer is already running. Errors are swallowed -- the caller
+    /// holds the real error to surface.
+    fn run_one_shot_cleanup(&mut self) -> Result<(), TraceLiveError> {
+        let env = encode_stop_clear_call();
+        let RpcEnvelope {
+            module,
+            function,
+            args,
+            label,
+        } = env;
+        let (pending_id, msg) = self.rpc.call(module, function, args);
+        send_msg(&mut self.adapter, msg)?;
+        drive_pending(&mut self.adapter, &mut self.rpc, pending_id, label)?;
+        Ok(())
     }
 
     /// Drive one RPC round-trip through the adapter.
@@ -376,13 +425,26 @@ impl<'a, A: Adapter> TraceSession<'a, A> {
     /// errors.
     fn run_cleanup_rpc_full(&mut self) -> Result<(), TraceLiveError> {
         let (pending_id, label) = self.send_cleanup_rpc()?;
-        let _ = drive_pending(
+        let reply = drive_pending(
             &mut self.parent.adapter,
             &mut self.parent.rpc,
             pending_id,
             label,
         )?;
-        Ok(())
+        if let Some(reason) = is_badrpc(&reply) {
+            return Err(TraceLiveError::BadRpc {
+                call: label,
+                reason: Box::new(reason.clone()),
+            });
+        }
+        // dbg:stop_clear/0 returns `ok` on success.
+        match &reply {
+            Term::Atom(a) if a.as_str() == "ok" => Ok(()),
+            _ => Err(TraceLiveError::UnexpectedReply {
+                call: label,
+                term: Box::new(reply),
+            }),
+        }
     }
 
     /// Send `dbg:stop_clear()` without waiting for the reply.
@@ -497,6 +559,12 @@ fn drive_pending<A: Adapter>(
 /// OTP 28 implementation returns `1`). An error reply is a 2-tuple
 /// `{error, Reason}`. Any other shape is unexpected.
 fn check_trace_pattern_reply(reply: &Term) -> Result<(), TraceLiveError> {
+    if let Some(reason) = is_badrpc(reply) {
+        return Err(TraceLiveError::BadRpc {
+            call: "erlang:trace_pattern",
+            reason: Box::new(reason.clone()),
+        });
+    }
     match reply {
         Term::SmallInteger(_) | Term::Integer(_) => Ok(()),
         Term::Tuple(elements) if elements.len() >= 2 && atom_eq(&elements[0], "error") => {
@@ -516,6 +584,12 @@ fn check_setup_reply(label: &'static str, reply: &Term) -> Result<(), TraceLiveE
     // dbg:tp / dbg:tpl reply: `{ok, [{matched, _Node, N}]}` or
     //   `{error, Reason}` or `{ok, []}` for no-match.
     // dbg:p reply: `{ok, [{matched, _Node, N}]}` or `{error, Reason}`.
+    if let Some(reason) = is_badrpc(reply) {
+        return Err(TraceLiveError::BadRpc {
+            call: label,
+            reason: Box::new(reason.clone()),
+        });
+    }
     match reply {
         Term::Tuple(elements) if elements.len() >= 2 && atom_eq(&elements[0], "error") => {
             Err(TraceLiveError::RemoteRefused {
@@ -523,7 +597,29 @@ fn check_setup_reply(label: &'static str, reply: &Term) -> Result<(), TraceLiveE
                 reason: Box::new(elements[1].clone()),
             })
         }
-        Term::Tuple(elements) if elements.len() == 2 && atom_eq(&elements[0], "ok") => Ok(()),
+        Term::Tuple(elements) if elements.len() == 2 && atom_eq(&elements[0], "ok") => {
+            // Walk the match list: a {matched, Node, 0, Else} 4-tuple signals a
+            // per-node failure from dbg:do_tp_on_nodes (dbg.erl lines 656-665).
+            // The 3-tuple {matched, Node, N} is the success shape.
+            if let Term::List {
+                elements: items, ..
+            } = &elements[1]
+            {
+                for item in items {
+                    if let Term::Tuple(t) = item
+                        && t.len() == 4
+                        && atom_eq(&t[0], "matched")
+                    {
+                        return Err(TraceLiveError::TracePatternRefused {
+                            call: label,
+                            node: Box::new(t[1].clone()),
+                            rpc_error: Box::new(t[3].clone()),
+                        });
+                    }
+                }
+            }
+            Ok(())
+        }
         _ => Err(TraceLiveError::UnexpectedReply {
             call: label,
             term: Box::new(reply.clone()),
@@ -534,6 +630,12 @@ fn check_setup_reply(label: &'static str, reply: &Term) -> Result<(), TraceLiveE
 fn parse_listen_port_reply(reply: &Term) -> Result<u16, TraceLiveError> {
     // dbg:trace_port_control(Node, get_listen_port) returns
     // `{ok, Port}` or `{error, Reason}`.
+    if let Some(reason) = is_badrpc(reply) {
+        return Err(TraceLiveError::BadRpc {
+            call: "dbg:trace_port_control",
+            reason: Box::new(reason.clone()),
+        });
+    }
     match reply {
         Term::Tuple(elements) if elements.len() == 2 && atom_eq(&elements[0], "ok") => {
             match &elements[1] {
@@ -589,6 +691,90 @@ fn is_pid(t: &Term) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // --- is_badrpc detection across all parsers ---
+
+    #[test]
+    fn check_trace_pattern_reply_detects_badrpc() {
+        let reply = Term::Tuple(vec![
+            Term::Atom(known_atom("badrpc")),
+            Term::Atom(known_atom("nodedown")),
+        ]);
+        let err = check_trace_pattern_reply(&reply).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                TraceLiveError::BadRpc {
+                    call: "erlang:trace_pattern",
+                    ..
+                }
+            ),
+            "expected BadRpc for erlang:trace_pattern, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn check_setup_reply_detects_badrpc() {
+        let reply = Term::Tuple(vec![
+            Term::Atom(known_atom("badrpc")),
+            Term::Atom(known_atom("nodedown")),
+        ]);
+        let err = check_setup_reply("dbg:tp", &reply).unwrap_err();
+        assert!(
+            matches!(err, TraceLiveError::BadRpc { call: "dbg:tp", .. }),
+            "expected BadRpc for dbg:tp, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn parse_listen_port_reply_detects_badrpc() {
+        let reply = Term::Tuple(vec![
+            Term::Atom(known_atom("badrpc")),
+            Term::Atom(known_atom("nodedown")),
+        ]);
+        let err = parse_listen_port_reply(&reply).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                TraceLiveError::BadRpc {
+                    call: "dbg:trace_port_control",
+                    ..
+                }
+            ),
+            "expected BadRpc for dbg:trace_port_control, got {err:?}"
+        );
+    }
+
+    // --- TracePatternRefused detection ---
+
+    #[test]
+    fn check_setup_reply_detects_four_tuple_failure() {
+        // {ok, [{matched, 'node@host', 0, {error, some_reason}}]}
+        // models the shape dbg:do_tp_on_nodes emits when per-node tp fails.
+        let rpc_error = Term::Tuple(vec![
+            Term::Atom(known_atom("error")),
+            Term::Atom(known_atom("some_reason")),
+        ]);
+        let reply = Term::Tuple(vec![
+            Term::Atom(known_atom("ok")),
+            Term::List {
+                elements: vec![Term::Tuple(vec![
+                    Term::Atom(known_atom("matched")),
+                    Term::Atom(known_atom("node@host")),
+                    Term::SmallInteger(0),
+                    rpc_error.clone(),
+                ])],
+                tail: Box::new(Term::Nil),
+            },
+        ]);
+        let err = check_setup_reply("dbg:tp", &reply).unwrap_err();
+        match err {
+            TraceLiveError::TracePatternRefused { call, .. } => {
+                assert_eq!(call, "dbg:tp");
+            }
+            other => panic!("expected TracePatternRefused, got {other:?}"),
+        }
+    }
 
     #[test]
     fn check_trace_pattern_reply_accepts_small_integer() {
