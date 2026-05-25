@@ -1290,3 +1290,44 @@ rather than by a discriminator atom on a single shared event type.
 Reference: OTP `net_kernel.erl` `nodedown_reason` definition;
 audit decline in `~/audits/rizer/false-positives.md` "rizer-erldist:
 NodeDownReason missing ConnectionSetupFailed variant" (2026-05-24).
+
+## Why is `#[serde(deny_unknown_fields)]` applied to xtask oracle inputs but not workspace-wide?
+
+xtask oracle `inputs.toml` deserialization (`crates/xtask/src/oracle/`)
+applies `#[serde(deny_unknown_fields)]` because the inputs are
+user-supplied scenario configuration: a typo'd field name silently
+changes which test scenario the probe executes (e.g. `acceptr_cookie`
+in place of `acceptor_cookie` converts a `handshake_bad_cookie`
+scenario into a `handshake_ok` scenario, and the committed oracle
+fixture would silently claim to test bad-cookie rejection while
+containing a successful-handshake capture). The deny gate makes typos
+loud and is the right call for any user-supplied config.
+
+The same attribute is NOT applied to the `#[cfg_attr(feature =
+"serde", derive(...))]` data-model derives across `rizer-symbols`,
+`rizer-etf`, `rizer-crashdump`, `rizer-trace-events`, `rizer-eprof`,
+`rizer-cprof`, `rizer-cover`, `rizer-msacc`, `rizer-crashdump-diff`,
+`rizer-crashdump-resolver`, and others, for two reasons:
+
+1. **Zero current production deserializers.** A workspace grep for
+   `serde_json::from_*` / `toml::from_*` / `serde::Deserializer` use
+   outside xtask oracles finds nothing in production code. The
+   serde derives on data-model types are forward-compat scaffolding;
+   no consumer is parsing user-supplied JSON/TOML into them today.
+   Adding `deny_unknown_fields` would be defensive layering for a
+   hypothetical future consumer.
+
+2. **Forward-compat over strict-deser for inspection round-trips.**
+   When the consumers DO arrive, they will most plausibly be tools
+   that dump rizer data to JSON for inspection and read it back. In
+   that flow, `deny_unknown_fields` would convert a tool-added
+   sidecar field (e.g. a tool-internal `_seen_at` annotation) into a
+   hard deserialization failure on the other side. Inspection-style
+   workflows favour lenient deser; the type's structural fields are
+   the contract.
+
+The trigger to revisit: a consumer surfaces that takes user-supplied
+config in the same shape as the oracle inputs.toml (typed against a
+rizer data-model type) and a typo'd field would silently change
+behaviour. Then add the gate, either workspace-wide on that family or
+at the consumer's adapter layer.
