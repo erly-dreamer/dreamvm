@@ -459,3 +459,25 @@ and the implementation arrive together.
   flagged with a comment so a future agent knows to re-run
   fixture generation rather than chase a phantom regression
   after a `mise.toml` bump.
+
+### Async testing discipline
+
+Async public APIs add three test categories beyond the
+existing sync discipline:
+
+1. **Cancellation-state-safety tests.** Each public async
+   method gets a test that drops the future at each await
+   point and asserts post-drop state is consistent.
+2. **Sibling-equivalence oracle (optional, recommended).**
+   For capabilities that have both `-blocking` and `-tokio`
+   clients, the wire envelopes produced by both should be
+   byte-identical for the same logical call. A sibling-
+   equivalence test runs both clients against the same
+   `OtpFixture` and compares wire traces.
+3. **MockAsyncAdapter coverage.** `rizer-otp-harness` gains
+   a `MockAsyncAdapter` behind a `mock-tokio` feature for
+   unit tests of `-tokio` clients.
+
+These are additive to ADR 0008's differential-oracle
+discipline; the codec's oracle is inherited by both clients
+per ADR 0016.

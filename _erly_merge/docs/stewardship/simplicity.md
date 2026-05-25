@@ -79,6 +79,13 @@ rule fights you, the rule is signalling that a dep needs to
 move; do not add xtask exceptions. The fact that the rule is
 fighting is information.
 
+The capability-triplet (codec at layer 4 with sync + async
+clients at layer 5) is the canonical workspace-wide example
+of a same-layer DAG (ADR 0009 + ADR 0029). The capability-
+triplet pattern (codec + `-blocking` + `-tokio` per ADR 0029)
+is the workspace-wide expression of ADR 0017's earlier
+phase-9.5 sans-io / live split.
+
 Small data-shape duplication across layer cuts is acceptable
 when the layers are deliberate siblings that should not depend
 on each other. Adding a comment pointing at the twin and a

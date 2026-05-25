@@ -104,6 +104,16 @@ Foundation and protocol crates serve both shapes; the
 application-level trust decisions live in the application or
 service's own scope doc.
 
+## Host crates
+
+Host crates (`rizer-X-host-{blocking,tokio}`) trust validated
+inputs from their `rizer-node-{blocking,tokio}` instance plus
+the configured peer trust level. Local process registration /
+supervision / mailbox routing are consumer-supplied
+configurations, not network inputs. The host crate's API
+surface treats consumer-supplied data the same way the rest
+of the application tier does.
+
 ## Same-access caveat
 
 Same-access scenarios are out of scope across the board. A

@@ -20,6 +20,42 @@ boundaries.
   `panic!` on user input. `panic!` is reserved for invariant
   violations -- "this state cannot exist by construction" --
   not for user-facing input errors.
+
+### Pool tier and tracing
+
+Foundation, protocol, and capability codec crates do not log
+ --  they return data and typed errors. The pool tier (layer 6+)
+and node tier (layer 7+) may emit structured logs via
+`tracing` for lifecycle events, peer state transitions, and
+panic-recovery scenarios. Host crates inherit their Node's
+posture.
+
+The tokio pool adopts `tracing` from the start. The blocking
+pool may opt in if a consumer surfaces a debuggability need.
+
+`tokio-console` integration is behind a Cargo feature flag
+on the tokio pool and node crates; opt-in only.
+
+### Cancellation safety (async)
+
+Every async public API in the workspace is **state-safe**
+across cancellation: dropping the future at any await point
+leaves the pool, RPC, and adapter state consistent. No leaked
+pendings, no stuck wakers.
+
+State-safe is NOT the same as **promptly cancellable**.
+Dropping a future returned by `with_peer` does NOT stop a
+closure already running on the worker task; the closure
+finishes its current operation (or hits its codec timeout)
+before the cancellation is observed. Consumers needing
+prompt cancellation use explicit cancellation calls or
+shorter codec timeouts.
+
+Tests for each async public method must include a
+cancellation-state-safety test: drop the future at each
+await point, verify the post-drop pool / RPC state is
+consistent. See ADR 0030 + master concurrency-direction
+doc for the mechanism.
 - **State machines stay in a defined state.** A protocol
   state machine that receives a malformed frame surfaces a
   decode error and remains in a defined state; the caller

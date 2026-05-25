@@ -164,10 +164,12 @@ Recurring decision rules. Not negotiable on a per-ticket basis.
   ADR 0009 amending ADR 0001; cargo prevents cycles. Doc
   comments and design docs that disagree are rot, not
   alternative truths.
-- **Sans-io for foundation and protocol crates.** Distribution,
-  RPC, and trace protocols are state machines that take "got
-  bytes" and produce "send bytes." Sync, threaded, and async
-  runners are thin shells in the application layer. ADR 0002.
+- **Sans-io for foundation, protocol, and capability codec crates.**
+  Distribution, RPC, and trace protocols are state machines that
+  take "got bytes" and produce "send bytes." I/O adapter, pool,
+  client, node, and host crates are the runtime layer; they may
+  use tokio or blocking I/O per ADR 0028. ADR 0002 (narrowed by
+  ADR 0028).
 - **Salsa is opt-in.** Foundation crates are pure data +
   parsers. Salsa wiring lives in `<base>-salsa` adapter crates.
   ADR 0003.

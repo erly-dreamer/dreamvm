@@ -98,6 +98,18 @@ When a user asks "does rizer do X" and X is genuinely served
 better elsewhere, the right answer is the pointer, not a
 half-feature in our crate.
 
+## Host crates and OTP protocol compatibility
+
+Host crates implement OTP-side server protocols. Their
+scope docs MUST pin the supported OTP version range
+explicitly (e.g. `Peer-OTP: 25.0+, with explicit
+verification on 25.x and 26.x`). The `pg` protocol changed
+materially between OTP 22 and 23; the `global` protocol has
+had multiple revisions; the gen_server / supervisor system-
+message protocols evolved across OTP 21/22/23/25. Hosts MUST
+explicitly enumerate what they support and what they don't,
+per the no-silent-OTP-drift discipline.
+
 ## No silent OTP-version drift
 
 When an OTP release changes a format or protocol we depend on

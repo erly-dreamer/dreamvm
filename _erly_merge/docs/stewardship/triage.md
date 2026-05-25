@@ -50,10 +50,12 @@ wins.
 
 3. **Sans-io violation.** Does the proposal add a runtime
    (tokio, async-std, blocking I/O directly in the state
-   machine) to a foundation or protocol crate? Decline; the
-   runtime lives in an adapter crate. ADR 0002. The same applies
-   to threading primitives, timers, sockets, and file I/O at the
-   foundation tier.
+   machine) to a foundation, protocol, or capability codec crate?
+   Decline; the runtime lives in an adapter crate. ADR 0002
+   (narrowed by ADR 0028). The same applies to threading
+   primitives, timers, sockets, and file I/O at those tiers.
+   Tokio is welcome at the I/O adapter, pool, client, node, and
+   host tiers per ADR 0028.
 
 4. **Salsa creep into a foundation crate.** Does the proposal
    add salsa wiring to a foundation crate? Decline; salsa lives
@@ -173,6 +175,29 @@ wins.
     Do; align the enforcement with the claim or update the docs
     to match reality. Documented-but-not-enforced is the worst
     of both worlds.
+
+18. **Runtime / sync-vs-async axis.** "Should this concern be
+    sync or async?" -> see ADR 0028. Tokio is first-class at
+    the I/O adapter, pool, client, and node tiers; sans-io
+    stays at foundation / protocol / codec.
+
+19. **Capability crate shape.** "Should this capability be one
+    crate, two, or three?" -> see ADR 0029. The canonical shape
+    is three (codec + sync client + async client). Lifecycle-
+    shaped crates may stay single-crate per ADR 0017's carve-out.
+
+20. **Local protocol participation.** "Where should this 'host
+    the protocol locally' concern live?" -> see ADR 0031.
+    `rizer-X-host-{blocking,tokio}` crate at layer 8, NOT in
+    `rizer-node-{blocking,tokio}`.
+
+21. **Crate naming.** "How should this new crate be named?" ->
+    see ADR 0032. Adapter-suffix everywhere; `-blocking`,
+    `-tokio`, `-host` precede the runtime suffix.
+
+22. **Pool idle-CPU draw.** "How should the pool perform on a
+    Raspberry Pi?" -> see ADR 0030. Worker threads parked in
+    `select(2)` at kernel level; zero idle CPU.
 
 If nothing matches and the work is plain maintenance -- typo
 fixes, doc-comment alignment with current code, dead-code

@@ -39,9 +39,10 @@ are real work.
   for any encode/decode. Differential tests against OTP for
   formats and protocols (ADR 0008). Real fixtures, not
   synthetic. See `test-discipline.md`.
-- **Sans-io foundations.** Protocol logic as state machines.
-  Sync, threaded, and async runners are thin adapters at the
-  application layer. ADR 0002.
+- **Sans-io foundations at the codec and protocol tier.** Protocol
+  logic as state machines. I/O adapter, pool, client, node, and
+  host crates are the runtime layer (blocking and tokio, both
+  first-class per ADR 0028). ADR 0002 (narrowed by ADR 0028).
 - **Identity types defined once.** `rizer-symbols` is the
   single home for atoms, module refs, and term identities.
   ADR 0004.
@@ -76,8 +77,10 @@ lost a priority contest.
   declares its scope. Beyond that scope is out of domain.
   Within that scope, see `scope-and-completeness.md` for the
   bar.
-- **Async runtime adoption in foundation or protocol crates.**
-  Sans-io. The application layer picks a runtime. ADR 0002.
+- **Async runtime adoption in foundation, protocol, or capability
+  codec crates.** Sans-io. The I/O adapter, pool, client, node,
+  and host tiers are the runtime layer (tokio is first-class
+  there per ADR 0028). ADR 0002 (narrowed by ADR 0028).
 - **DoS-proofness or adversarial-input hardening.** The trust
   model in `trust-model.md` is the axis we care about. Caps
   that fail clean on corrupt input are in scope; caps tuned

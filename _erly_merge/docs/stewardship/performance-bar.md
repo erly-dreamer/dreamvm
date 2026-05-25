@@ -38,6 +38,28 @@ incomplete. A scope doc that names "don't be embarrassing" as
 its budget is fine if the workload genuinely is cold-path; not
 if we are dodging the question.
 
+### Idle CPU draw at the pool tier
+
+Pool crates (`rizer-dist-pool-blocking`,
+`rizer-dist-pool-tokio`) must respect an idle CPU budget of
+~zero on a Raspberry Pi-class deployment. The blocking pool
+achieves this via worker threads parked in `select(2)` at
+kernel level; the tokio pool via parked tasks. Neither pool
+should produce constant scheduler activity in the absence
+of real I/O.
+
+This is a stewardship-level constraint (the toolbox supports
+Pi-class deployments, per `06-concurrency-direction.md`),
+not just per-crate budget guidance. Designs that need
+periodic wakeups (timer-based liveness probes, periodic
+fan-out, etc.) implement them as on-demand triggers, not as
+constant ticks.
+
+Per-`with_peer` latency at the blocking pool: target single-
+digit microseconds (channel send + pipe write + scheduler
+wakeup). At the tokio pool: similar (task wakeup + channel
+send).
+
 ## Working principle
 
 Performance comes from **not doing unnecessary work in the first
