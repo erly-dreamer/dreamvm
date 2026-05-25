@@ -1,4 +1,4 @@
-//! One test per `CoverLiveError` variant constructible via MockAdapter on the native path.
+//! One test per `CoverClientError` variant constructible via MockAdapter on the native path.
 //!
 //! Each test scripts a specific failure reply and verifies the typed error surfaces.
 //! Form-patch-only variants (`InstrumentationFailed`, `CompanionRequired`) are
@@ -17,15 +17,16 @@
 use std::time::Duration;
 
 use rizer_companion_beams::COMPANION_PROTOCOL_VSN;
-use rizer_cover_live::{
-    AnchorPolicy, CoverConfig, CoverLiveError, CoverPath, CoverSession, CoverageMode, ModuleFilter,
+use rizer_cover_blocking::{
+    AnchorPolicy, CoverClientError, CoverConfig, CoverPath, CoverSession, CoverageMode,
+    ModuleFilter,
 };
 use rizer_etf::Term;
 use rizer_otp_harness::mock::{MockAdapter, atom_term, charlist, mock_rpc, ok_reply, proper_list};
 use rizer_symbols::{Atom, Pid};
 
 /// Extract the `Err` from a `Result` without requiring `T: Debug`.
-fn expect_err<T>(result: Result<T, CoverLiveError>, msg: &str) -> CoverLiveError {
+fn expect_err<T>(result: Result<T, CoverClientError>, msg: &str) -> CoverClientError {
     match result {
         Err(e) => e,
         Ok(_) => panic!("{msg}: expected Err but got Ok"),
@@ -87,7 +88,7 @@ fn cover_not_available_when_coverage_support_is_false() {
     let result = CoverSession::begin(&mut rpc, &mut adapter, config, TIMEOUT);
     let err = expect_err(result, "expected Err");
     assert!(
-        matches!(err, CoverLiveError::CoverNotAvailable { .. }),
+        matches!(err, CoverClientError::CoverNotAvailable { .. }),
         "expected CoverNotAvailable, got {err:?}"
     );
 }
@@ -119,7 +120,7 @@ fn cover_mode_unsupported_branch_on_native_path() {
     assert!(
         matches!(
             err,
-            CoverLiveError::CoverModeUnsupported {
+            CoverClientError::CoverModeUnsupported {
                 mode: CoverageMode::Branch,
                 path: CoverPath::Native,
             }
@@ -149,7 +150,7 @@ fn adapter_error_surfaces_on_send_failure() {
     let result = CoverSession::begin(&mut rpc, &mut adapter, config, TIMEOUT);
     let err = expect_err(result, "expected Err");
     assert!(
-        matches!(err, CoverLiveError::Adapter(_)),
+        matches!(err, CoverClientError::Adapter(_)),
         "expected Adapter error, got {err:?}"
     );
 }
@@ -181,7 +182,7 @@ fn unexpected_reply_on_coverage_support_wrong_shape() {
     assert!(
         matches!(
             err,
-            CoverLiveError::UnexpectedReply {
+            CoverClientError::UnexpectedReply {
                 context: "code:coverage_support/0",
                 ..
             }
@@ -213,7 +214,7 @@ fn unexpected_reply_on_get_coverage_wrong_shape() {
     let result = session.snapshot(TIMEOUT);
     let err = expect_err(result, "expected Err");
     assert!(
-        matches!(err, CoverLiveError::UnexpectedReply { .. }),
+        matches!(err, CoverClientError::UnexpectedReply { .. }),
         "expected UnexpectedReply on malformed get_coverage reply, got {err:?}"
     );
 }
@@ -339,7 +340,7 @@ fn anchor_required_when_companion_absent() {
     // Simulate companion absent: version/0 returns wrong version number
     // on the FIRST probe (per F-0006 probe-first ordering).
     // rizer-anchor surfaces AnchorError::Companion on version mismatch,
-    // which maps to CoverLiveError::AnchorRequired.
+    // which maps to CoverClientError::AnchorRequired.
     let replies = vec![
         atom_term("true"), // coverage_support -> true (comes first)
         charlist("27"),    // system_info
@@ -363,7 +364,7 @@ fn anchor_required_when_companion_absent() {
     let result = CoverSession::begin(&mut rpc, &mut adapter, config, TIMEOUT);
     let err = expect_err(result, "expected Err");
     assert!(
-        matches!(err, CoverLiveError::AnchorRequired { .. }),
+        matches!(err, CoverClientError::AnchorRequired { .. }),
         "expected AnchorRequired on companion version mismatch, got {err:?}"
     );
 }
@@ -401,7 +402,7 @@ fn form_patch_explicit_path_proceeds_past_path_resolution() {
     let result = CoverSession::begin(&mut rpc, &mut adapter, config, TIMEOUT);
     let err = expect_err(result, "expected Err");
     assert!(
-        !matches!(err, CoverLiveError::FormPatchDeferred { .. }),
+        !matches!(err, CoverClientError::FormPatchDeferred { .. }),
         "FormPatch path must NOT return FormPatchDeferred (chunk B implemented): {err:?}"
     );
 }
@@ -429,7 +430,7 @@ fn form_patch_auto_branch_proceeds_past_path_resolution() {
     let result = CoverSession::begin(&mut rpc, &mut adapter, config, TIMEOUT);
     let err = expect_err(result, "expected Err");
     assert!(
-        !matches!(err, CoverLiveError::FormPatchDeferred { .. }),
+        !matches!(err, CoverClientError::FormPatchDeferred { .. }),
         "Auto+Branch must NOT return FormPatchDeferred (chunk B implemented): {err:?}"
     );
 }
@@ -443,7 +444,7 @@ fn cluster_error_variant_is_constructible() {
     // The Cluster variant is only produced by the ClusterCoverSession fan-out
     // path; we verify it is constructible and Display-serialises correctly
     // without needing a full cluster setup.
-    let err = CoverLiveError::Cluster("peer node down".to_owned());
+    let err = CoverClientError::Cluster("peer node down".to_owned());
     let s = err.to_string();
     assert!(s.contains("cluster session error"), "{s}");
     assert!(s.contains("peer node down"), "{s}");
@@ -458,7 +459,7 @@ fn spawn_not_negotiated_variant_is_constructible() {
     // SpawnNotNegotiated wraps rizer_rpc::SpawnNotNegotiated.
     // Verify the error chain round-trips without panicking.
     let inner = rizer_rpc::SpawnNotNegotiated;
-    let err = CoverLiveError::SpawnNotNegotiated(inner);
+    let err = CoverClientError::SpawnNotNegotiated(inner);
     let s = err.to_string();
     assert!(s.contains("spawn flag not negotiated"), "{s}");
 }
@@ -469,7 +470,7 @@ fn spawn_not_negotiated_variant_is_constructible() {
 
 #[test]
 fn already_covered_variant_display() {
-    let err = CoverLiveError::AlreadyCovered {
+    let err = CoverClientError::AlreadyCovered {
         module: a("hot_module"),
     };
     let s = err.to_string();

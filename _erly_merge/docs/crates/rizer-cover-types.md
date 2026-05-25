@@ -12,12 +12,12 @@ The shared coverage **data model**: `CoverageSnapshot` and its sub-types
 (`ModuleCoverage`, `FunctionCoverage`, `ClauseCoverage`, `LineCoverage`,
 `BranchCoverage`) plus the `CoverageMode` / `CoverPath` enums that a snapshot
 carries. These are the typed output of a live coverage capture
-(`rizer-cover-live`).
+(`rizer-cover-blocking`).
 
 It exists so the model lives at a low tier, separate from the live client
 that produces it. A renderer (`rizer-cover-report`) or analyzer
 (`rizer-cover-analyze`) consumes the model without depending on
-`rizer-cover-live` (tier 7) and dragging its dist / RPC / anchor stack into a
+`rizer-cover-blocking` (tier 7) and dragging its dist / RPC / anchor stack into a
 consumer that only reads on-disk `.coverdata` or renders a snapshot it was
 handed. This is the same "factor the shared shape so each piece stays
 focused" move as the `-sync` / `-salsa` adapter crates.
@@ -28,10 +28,10 @@ Pure data types -- structs and enums, public fields, no logic. The crate has
 no functions; it is the vocabulary the live capturer fills and the
 renderers / analyzers read.
 
-`rizer-cover-live` **re-exports every type defined here** (`pub use
+`rizer-cover-blocking` **re-exports every type defined here** (`pub use
 rizer_cover_types::{...}` in its `types` module), so its public surface is
 unchanged by the relocation and existing consumers that name
-`rizer_cover_live::CoverageSnapshot` continue to compile.
+`rizer_cover_blocking::CoverageSnapshot` continue to compile.
 
 ### Public surface
 
@@ -55,7 +55,7 @@ fields.
 
 - **Session configuration** (`CoverConfig`, `AnchorPolicy`, `ModuleFilter`).
   Those are live-session construction concerns and stay in
-  `rizer-cover-live`. Only the *output* model lives here.
+  `rizer-cover-blocking`. Only the *output* model lives here.
 - **The on-disk `.coverdata` shape** (`CoverData`, `Bump`). That is
   `rizer-cover`'s domain -- a different representation of coverage (file
   bumps, with source paths) that renderers normalise alongside the snapshot.
@@ -66,8 +66,8 @@ fields.
 ## Definition of done for v0.1
 
 - The snapshot model types compile with their fields and derives intact,
-  moved verbatim from `rizer-cover-live`.
-- `rizer-cover-live` re-exports them; its tests pass unchanged.
+  moved verbatim from `rizer-cover-blocking`.
+- `rizer-cover-blocking` re-exports them; its tests pass unchanged.
 - `rizer-cover-report` depends on this crate (not the live client) and its
   tests pass.
 - Layer 4 registered in `crates/xtask/src/main.rs`; `just preflight` green.
@@ -82,7 +82,7 @@ concerns.
 
 Smoke tests in `src/lib.rs` verify that new fields compile and are accessible
 via `Debug` formatting. The types are exercised substantively by
-`rizer-cover-live` (which fills them) and `rizer-cover-report` (which reads
+`rizer-cover-blocking` (which fills them) and `rizer-cover-report` (which reads
 them).
 
 ## Notes on design choices
@@ -93,6 +93,6 @@ them).
   a tier and add an AST-rewriter dependency to a format crate. A focused
   types crate keeps `rizer-cover` lean and gives the model a home that both
   the live capturer and the renderers can reach without a tier inversion.
-- **Why not in `rizer-cover-live`.** That is where it started; it was
+- **Why not in `rizer-cover-blocking`.** That is where it started; it was
   relocated precisely so renderers/analyzers do not inherit the live stack.
   See `rizer-cover-report.md`'s resolved open question.

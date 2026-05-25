@@ -1070,7 +1070,7 @@ and the connection's lifecycle.
    `Status::Ready({badrpc, {'EXIT', Reason}})` and every
    consumer of `Rpc::call` must pattern-match the `badrpc`
    2-tuple itself to distinguish a remote failure from a
-   real result. This is error-prone: `rizer-cover-live`'s
+   real result. This is error-prone: `rizer-cover-blocking`'s
    native path had to special-case `{badrpc, {'EXIT',
    {badarg, _}}}` -> `NotCovered` while deliberately leaving
    `{badrpc, nodedown}` as a surprise, and a less careful

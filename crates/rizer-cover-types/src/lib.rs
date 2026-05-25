@@ -1,10 +1,10 @@
 //! The shared coverage data model.
 //!
 //! `CoverageSnapshot` and its sub-types are the typed output of a live
-//! coverage capture (`rizer-cover-live`). They live here, at a low tier, so
+//! coverage capture (`rizer-cover-blocking`). They live here, at a low tier, so
 //! that renderers (`rizer-cover-report`) and analyzers (`rizer-cover-analyze`)
 //! can consume the model without depending on the live client and its dist /
-//! RPC / anchor stack. `rizer-cover-live` re-exports every type defined here,
+//! RPC / anchor stack. `rizer-cover-blocking` re-exports every type defined here,
 //! so its public surface is unchanged.
 //!
 //! This crate is layer 4 per ADR 0001 (over `rizer-erl-rewrite`, layer 3,
@@ -29,7 +29,7 @@ pub enum CoverPath {
     FormPatch,
     /// Prefer `Native` when the peer supports it for the requested mode;
     /// fall back to `FormPatch` otherwise. See *Path selection logic* in
-    /// `docs/crates/rizer-cover-live.md`.
+    /// `docs/crates/rizer-cover-blocking.md`.
     Auto,
 }
 

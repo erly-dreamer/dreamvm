@@ -8,7 +8,7 @@
 //!
 //! These types are the contract between the `Instrument` pass (which emits
 //! one counter site per arm of every branch node) and downstream consumers
-//! such as `rizer-cover-live`, which re-exports [`BranchLabel`].
+//! such as `rizer-cover-blocking`, which re-exports [`BranchLabel`].
 
 /// What kind of branch node an instrumented arm belongs to.
 ///

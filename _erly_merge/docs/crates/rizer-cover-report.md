@@ -6,14 +6,14 @@
 - **Depends on:** `rizer-cover` (tier 3, on-disk `CoverData`),
   `rizer-cover-types` (tier 4, the `CoverageSnapshot` model), `rizer-symbols`
   (tier 1). `serde` + `serde_json` for the coveralls renderer. Notably it does
-  **not** depend on `rizer-cover-live`: the snapshot *model* lives in the
+  **not** depend on `rizer-cover-blocking`: the snapshot *model* lives in the
   low-tier `rizer-cover-types` crate, so a coverdata-only consumer renders
   reports without pulling in the live client's dist / RPC / anchor stack.
 
 ## What this crate is
 
 The presentation half of the coverage story. `rizer-cover` parses an
-on-disk `.coverdata` file and `rizer-cover-live` captures a live
+on-disk `.coverdata` file and `rizer-cover-blocking` captures a live
 `CoverageSnapshot` from a running node; both emit typed coverage data
 and deliberately punt rendering. This crate consumes either and renders
 the standard report formats a tool builder measuring coverage expects
@@ -154,7 +154,7 @@ pub fn to_html(report: &CoverageReport) -> String;        // summary
 - **Coverage diff / delta / baseline comparison.** That is
   `rizer-cover-analyze`'s domain (roadmap). This crate renders one
   report; it does not compute "what changed since baseline."
-- **Capturing coverage.** `rizer-cover` (parse) and `rizer-cover-live`
+- **Capturing coverage.** `rizer-cover` (parse) and `rizer-cover-blocking`
   (capture) own that. This crate starts from their output.
 
 ### Deferred (with engineering reason)
@@ -171,7 +171,7 @@ pub fn to_html(report: &CoverageReport) -> String;        // summary
 
 - `from_cover_data`, `from_snapshot`, `from_snapshot_with_paths` build
   the model from the real shapes (verified against `rizer-cover` /
-  `rizer-cover-live` types, not assumed).
+  `rizer-cover-blocking` types, not assumed).
 - All four renderers produce spec-conformant output: lcov parses under
   the tracefile grammar, Cobertura XML is well-formed and
   DTD-shaped, Coveralls JSON round-trips through `serde_json`, HTML is
@@ -190,7 +190,7 @@ non-OTP tool-interchange formats with their own published specs; OTP
 emits none of them and provides no reference to differential against.
 The OTP-format boundary is upstream, in `rizer-cover` (which *does*
 carry an ADR-0008 oracle against `cover`'s `.coverdata`) and
-`rizer-cover-live`. This crate's correctness is against the **format
+`rizer-cover-blocking`. This crate's correctness is against the **format
 specs** (cited above), validated by golden-file tests over real
 coverage inputs plus parse-back validity checks (serde_json for
 Coveralls; well-formedness for XML/HTML). This is the same posture as
@@ -240,9 +240,9 @@ logging.
 
 ## Open questions
 
-- ~~**Snapshot-type tier (the `rizer-cover-live` dep).**~~ **Resolved.**
+- ~~**Snapshot-type tier (the `rizer-cover-blocking` dep).**~~ **Resolved.**
   The snapshot model (`CoverageSnapshot` and sub-types) was relocated to a
-  new low-tier crate `rizer-cover-types` (tier 4); `rizer-cover-live`
+  new low-tier crate `rizer-cover-types` (tier 4); `rizer-cover-blocking`
   re-exports it (its public surface is unchanged) and this crate depends on
   the types crate instead of the live client. That dropped this crate from
   tier 8 to tier 5 and removed the live stack (dist / RPC / anchor) from a

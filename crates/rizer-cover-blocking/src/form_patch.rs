@@ -44,7 +44,7 @@ use rizer_etf::{Term, TermDescription};
 use rizer_rpc::{PendingId, Rpc, is_badrpc};
 use rizer_symbols::Atom;
 
-use crate::error::CoverLiveError;
+use crate::error::CoverClientError;
 use crate::types::{
     BranchCoverage, BranchLabel, ClauseCoverage, CoverPath, CoverageMode, CoverageSnapshot,
     FunctionCoverage, LineCoverage, ModuleCoverage,
@@ -112,17 +112,17 @@ pub(crate) fn drive_pending<A: rizer_erldist::Adapter>(
     pending_id: PendingId,
     timeout: Duration,
     context: &'static str,
-) -> Result<Term, CoverLiveError> {
+) -> Result<Term, CoverClientError> {
     rizer_rpc_blocking::drive(adapter, rpc, pending_id, timeout).map_err(|e| match e {
-        rizer_rpc_blocking::DriveError::Timeout => CoverLiveError::UnexpectedReply {
+        rizer_rpc_blocking::DriveError::Timeout => CoverClientError::UnexpectedReply {
             context,
             term: TermDescription::Atom("timeout".to_owned()),
         },
-        rizer_rpc_blocking::DriveError::NodeDown => CoverLiveError::UnexpectedReply {
+        rizer_rpc_blocking::DriveError::NodeDown => CoverClientError::UnexpectedReply {
             context,
             term: TermDescription::OtherShape,
         },
-        rizer_rpc_blocking::DriveError::Adapter(e) => CoverLiveError::Adapter(e.to_string()),
+        rizer_rpc_blocking::DriveError::Adapter(e) => CoverClientError::Adapter(e.to_string()),
     })
 }
 
@@ -137,20 +137,20 @@ pub(crate) fn drive_pending<A: rizer_erldist::Adapter>(
 /// exposed: if `abstract_code` is a two-tuple `{raw_abstract_v1, Forms}`, unwrap
 /// to `Forms`. This shape is not expected from `rizer-beam-format` (it strips the
 /// wrapper), but is handled for robustness.
-pub(crate) fn extract_abstract_forms(beam_bytes: &[u8]) -> Result<Term, CoverLiveError> {
+pub(crate) fn extract_abstract_forms(beam_bytes: &[u8]) -> Result<Term, CoverClientError> {
     let parsed =
-        ParsedBeam::parse(beam_bytes).map_err(|e| CoverLiveError::InstrumentationFailed {
+        ParsedBeam::parse(beam_bytes).map_err(|e| CoverClientError::InstrumentationFailed {
             module: a("<beam>"),
             reason: format!("beam parse error: {e}"),
         })?;
 
     let dbgi = parsed
         .dbgi()
-        .ok_or_else(|| CoverLiveError::InstrumentationFailed {
+        .ok_or_else(|| CoverClientError::InstrumentationFailed {
             module: a("<beam>"),
             reason: "Dbgi chunk absent (compiled with +strip or no_debug_info)".to_owned(),
         })?
-        .map_err(|e| CoverLiveError::InstrumentationFailed {
+        .map_err(|e| CoverClientError::InstrumentationFailed {
             module: a("<beam>"),
             reason: format!("Dbgi decode error: {e}"),
         })?;
@@ -158,26 +158,26 @@ pub(crate) fn extract_abstract_forms(beam_bytes: &[u8]) -> Result<Term, CoverLiv
     let abstract_code = match dbgi {
         rizer_beam_format::DebugInfo::Erlang { abstract_code, .. } => abstract_code,
         rizer_beam_format::DebugInfo::Empty => {
-            return Err(CoverLiveError::InstrumentationFailed {
+            return Err(CoverClientError::InstrumentationFailed {
                 module: a("<beam>"),
                 reason: "Dbgi chunk is empty (module compiled without debug_info)".to_owned(),
             });
         }
         rizer_beam_format::DebugInfo::Elixir { .. } => {
-            return Err(CoverLiveError::InstrumentationFailed {
+            return Err(CoverClientError::InstrumentationFailed {
                 module: a("<beam>"),
                 reason: "Elixir debug info format; Erlang abstract code required for form-patch"
                     .to_owned(),
             });
         }
         rizer_beam_format::DebugInfo::Encrypted { .. } => {
-            return Err(CoverLiveError::InstrumentationFailed {
+            return Err(CoverClientError::InstrumentationFailed {
                 module: a("<beam>"),
                 reason: "Dbgi chunk is encrypted; cannot extract abstract code".to_owned(),
             });
         }
         rizer_beam_format::DebugInfo::Other { backend, .. } => {
-            return Err(CoverLiveError::InstrumentationFailed {
+            return Err(CoverClientError::InstrumentationFailed {
                 module: a("<beam>"),
                 reason: format!(
                     "unknown debug info backend `{}`; Erlang abstract code required",
@@ -217,7 +217,7 @@ type SiteTableRef = Arc<Mutex<Vec<SiteInfo>>>;
 pub(crate) fn build_instrument_pass(
     mode: CoverageMode,
     module_name: Atom,
-) -> Result<(Instrument, SiteTableRef), CoverLiveError> {
+) -> Result<(Instrument, SiteTableRef), CoverClientError> {
     let site_table: Arc<Mutex<Vec<SiteInfo>>> = Arc::new(Mutex::new(Vec::new()));
     let site_table_clone = Arc::clone(&site_table);
     let module_atom = module_name.clone();
@@ -310,13 +310,13 @@ pub(crate) fn instrument_module(
     module_atom: Atom,
     original_beam: Vec<u8>,
     mode: CoverageMode,
-) -> Result<FormPatchModuleState, CoverLiveError> {
+) -> Result<FormPatchModuleState, CoverClientError> {
     // Step 2: extract abstract forms from the .beam.
     let forms_term = extract_abstract_forms(&original_beam)?;
 
     // Step 3: parse forms into AST.
     let erl_module: ErlModule = rizer_erl_ast::parse_forms(forms_term).map_err(|e| {
-        CoverLiveError::InstrumentationFailed {
+        CoverClientError::InstrumentationFailed {
             module: module_atom.clone(),
             reason: format!("parse_forms error: {e:?}"),
         }
@@ -324,12 +324,12 @@ pub(crate) fn instrument_module(
 
     // Step 4: build and run Instrument pass.
     let (pass, site_table_ref) = build_instrument_pass(mode, module_atom.clone())?;
-    let instrumented = pass
-        .run(erl_module)
-        .map_err(|e| CoverLiveError::InstrumentationFailed {
-            module: module_atom.clone(),
-            reason: format!("Instrument pass error: {e:?}"),
-        })?;
+    let instrumented =
+        pass.run(erl_module)
+            .map_err(|e| CoverClientError::InstrumentationFailed {
+                module: module_atom.clone(),
+                reason: format!("Instrument pass error: {e:?}"),
+            })?;
 
     // Drop `pass` before extracting the site table. `Instrument::run` takes
     // `&self`, so `pass` still holds a strong reference to the Arc inside the
@@ -337,7 +337,7 @@ pub(crate) fn instrument_module(
     drop(pass);
 
     let site_table = Arc::try_unwrap(site_table_ref)
-        .map_err(|_| CoverLiveError::InstrumentationFailed {
+        .map_err(|_| CoverClientError::InstrumentationFailed {
             module: module_atom.clone(),
             reason: "site table Arc unexpectedly shared after pass".to_owned(),
         })?
@@ -608,7 +608,7 @@ pub(crate) fn rpc_get_object_code<A: rizer_erldist::Adapter>(
     adapter: &mut A,
     module: &Atom,
     timeout: Duration,
-) -> Result<Vec<u8>, CoverLiveError> {
+) -> Result<Vec<u8>, CoverClientError> {
     let args = Term::List {
         elements: vec![Term::Atom(module.clone())],
         tail: Box::new(Term::Nil),
@@ -616,10 +616,10 @@ pub(crate) fn rpc_get_object_code<A: rizer_erldist::Adapter>(
     let (pending_id, msg) = rpc.call(a("code"), a("get_object_code"), args);
     adapter
         .send(msg)
-        .map_err(|e| CoverLiveError::Adapter(e.to_string()))?;
+        .map_err(|e| CoverClientError::Adapter(e.to_string()))?;
     let reply = drive_pending(adapter, rpc, pending_id, timeout, "code:get_object_code/1")?;
     if let Some(reason) = is_badrpc(&reply) {
-        return Err(CoverLiveError::UnexpectedReply {
+        return Err(CoverClientError::UnexpectedReply {
             context: "code:get_object_code/1",
             term: rizer_etf::describe_term(reason),
         });
@@ -628,17 +628,17 @@ pub(crate) fn rpc_get_object_code<A: rizer_erldist::Adapter>(
     match &reply {
         Term::Tuple(elems) if elems.len() == 3 => match &elems[1] {
             Term::Binary(bytes) => Ok(bytes.clone()),
-            other => Err(CoverLiveError::UnexpectedReply {
+            other => Err(CoverClientError::UnexpectedReply {
                 context: "code:get_object_code/1 binary field",
                 term: rizer_etf::describe_term(other),
             }),
         },
-        Term::Atom(a) if a.as_str() == "error" => Err(CoverLiveError::InstrumentationFailed {
+        Term::Atom(a) if a.as_str() == "error" => Err(CoverClientError::InstrumentationFailed {
             module: module.clone(),
             reason: "code:get_object_code/1 returned error (module not loaded or no beam on disk)"
                 .to_owned(),
         }),
-        other => Err(CoverLiveError::UnexpectedReply {
+        other => Err(CoverClientError::UnexpectedReply {
             context: "code:get_object_code/1",
             term: rizer_etf::describe_term(other),
         }),
@@ -654,7 +654,7 @@ pub(crate) fn rpc_cover_instrument<A: rizer_erldist::Adapter>(
     source: &str,
     num_sites: u32,
     timeout: Duration,
-) -> Result<(), CoverLiveError> {
+) -> Result<(), CoverClientError> {
     let args = Term::List {
         elements: vec![
             Term::Atom(module.clone()),
@@ -666,7 +666,7 @@ pub(crate) fn rpc_cover_instrument<A: rizer_erldist::Adapter>(
     let (pending_id, msg) = rpc.call(a("rizer_companion"), a("cover_instrument"), args);
     adapter
         .send(msg)
-        .map_err(|e| CoverLiveError::Adapter(e.to_string()))?;
+        .map_err(|e| CoverClientError::Adapter(e.to_string()))?;
     let reply = drive_pending(
         adapter,
         rpc,
@@ -675,7 +675,7 @@ pub(crate) fn rpc_cover_instrument<A: rizer_erldist::Adapter>(
         "rizer_companion:cover_instrument/3",
     )?;
     if let Some(reason) = is_badrpc(&reply) {
-        return Err(CoverLiveError::UnexpectedReply {
+        return Err(CoverClientError::UnexpectedReply {
             context: "rizer_companion:cover_instrument/3",
             term: rizer_etf::describe_term(reason),
         });
@@ -686,7 +686,7 @@ pub(crate) fn rpc_cover_instrument<A: rizer_erldist::Adapter>(
                 Ok(())
             }
             (Term::Atom(err), reason) if err.as_str() == "error" => {
-                Err(CoverLiveError::InstrumentationFailed {
+                Err(CoverClientError::InstrumentationFailed {
                     module: module.clone(),
                     reason: format!(
                         "rizer_companion:cover_instrument/3 error: {:?}",
@@ -694,12 +694,12 @@ pub(crate) fn rpc_cover_instrument<A: rizer_erldist::Adapter>(
                     ),
                 })
             }
-            _ => Err(CoverLiveError::UnexpectedReply {
+            _ => Err(CoverClientError::UnexpectedReply {
                 context: "rizer_companion:cover_instrument/3",
                 term: rizer_etf::describe_term(&reply),
             }),
         },
-        _ => Err(CoverLiveError::UnexpectedReply {
+        _ => Err(CoverClientError::UnexpectedReply {
             context: "rizer_companion:cover_instrument/3",
             term: rizer_etf::describe_term(&reply),
         }),
@@ -716,7 +716,7 @@ pub(crate) fn rpc_cover_read<A: rizer_erldist::Adapter>(
     module: &Atom,
     num_sites: u32,
     timeout: Duration,
-) -> Result<Vec<u64>, CoverLiveError> {
+) -> Result<Vec<u64>, CoverClientError> {
     let args = Term::List {
         elements: vec![Term::Atom(module.clone()), Term::Integer(num_sites as i32)],
         tail: Box::new(Term::Nil),
@@ -724,7 +724,7 @@ pub(crate) fn rpc_cover_read<A: rizer_erldist::Adapter>(
     let (pending_id, msg) = rpc.call(a("rizer_companion"), a("cover_read"), args);
     adapter
         .send(msg)
-        .map_err(|e| CoverLiveError::Adapter(e.to_string()))?;
+        .map_err(|e| CoverClientError::Adapter(e.to_string()))?;
     let reply = drive_pending(
         adapter,
         rpc,
@@ -733,7 +733,7 @@ pub(crate) fn rpc_cover_read<A: rizer_erldist::Adapter>(
         "rizer_companion:cover_read/2",
     )?;
     if let Some(reason) = is_badrpc(&reply) {
-        return Err(CoverLiveError::UnexpectedReply {
+        return Err(CoverClientError::UnexpectedReply {
             context: "rizer_companion:cover_read/2",
             term: rizer_etf::describe_term(reason),
         });
@@ -746,22 +746,22 @@ pub(crate) fn rpc_cover_read<A: rizer_erldist::Adapter>(
             (Term::Atom(err), Term::Atom(reason))
                 if err.as_str() == "error" && reason.as_str() == "not_instrumented" =>
             {
-                Err(CoverLiveError::NotCovered {
+                Err(CoverClientError::NotCovered {
                     module: module.clone(),
                 })
             }
             (Term::Atom(err), reason) if err.as_str() == "error" => {
-                Err(CoverLiveError::UnexpectedReply {
+                Err(CoverClientError::UnexpectedReply {
                     context: "rizer_companion:cover_read/2 error",
                     term: rizer_etf::describe_term(reason),
                 })
             }
-            _ => Err(CoverLiveError::UnexpectedReply {
+            _ => Err(CoverClientError::UnexpectedReply {
                 context: "rizer_companion:cover_read/2",
                 term: rizer_etf::describe_term(&reply),
             }),
         },
-        _ => Err(CoverLiveError::UnexpectedReply {
+        _ => Err(CoverClientError::UnexpectedReply {
             context: "rizer_companion:cover_read/2",
             term: rizer_etf::describe_term(&reply),
         }),
@@ -772,12 +772,12 @@ fn parse_count_list(
     list: &Term,
     num_sites: u32,
     module: &Atom,
-) -> Result<Vec<u64>, CoverLiveError> {
+) -> Result<Vec<u64>, CoverClientError> {
     let elems = match list {
         Term::Nil => vec![],
         Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => elements.clone(),
         _ => {
-            return Err(CoverLiveError::UnexpectedReply {
+            return Err(CoverClientError::UnexpectedReply {
                 context: "rizer_companion:cover_read/2 count list",
                 term: rizer_etf::describe_term(list),
             });
@@ -788,7 +788,7 @@ fn parse_count_list(
     // accept >= num_sites).
     let expected = num_sites.max(1) as usize;
     if elems.len() < expected {
-        return Err(CoverLiveError::InstrumentationFailed {
+        return Err(CoverClientError::InstrumentationFailed {
             module: module.clone(),
             reason: format!(
                 "cover_read returned {} counts, expected {}",
@@ -804,7 +804,7 @@ fn parse_count_list(
             Term::SmallInteger(n) => *n as u64,
             Term::Integer(n) if *n >= 0 => *n as u64,
             _ => {
-                return Err(CoverLiveError::UnexpectedReply {
+                return Err(CoverClientError::UnexpectedReply {
                     context: "rizer_companion:cover_read/2 count element",
                     term: rizer_etf::describe_term(elem),
                 });
@@ -824,7 +824,7 @@ pub(crate) fn rpc_cover_uncover<A: rizer_erldist::Adapter>(
     module: &Atom,
     original_beam: &[u8],
     timeout: Duration,
-) -> Result<(), CoverLiveError> {
+) -> Result<(), CoverClientError> {
     let args = Term::List {
         elements: vec![
             Term::Atom(module.clone()),
@@ -835,7 +835,7 @@ pub(crate) fn rpc_cover_uncover<A: rizer_erldist::Adapter>(
     let (pending_id, msg) = rpc.call(a("rizer_companion"), a("cover_uncover"), args);
     adapter
         .send(msg)
-        .map_err(|e| CoverLiveError::Adapter(e.to_string()))?;
+        .map_err(|e| CoverClientError::Adapter(e.to_string()))?;
     let reply = drive_pending(
         adapter,
         rpc,
@@ -844,14 +844,14 @@ pub(crate) fn rpc_cover_uncover<A: rizer_erldist::Adapter>(
         "rizer_companion:cover_uncover/2",
     )?;
     if let Some(reason) = is_badrpc(&reply) {
-        return Err(CoverLiveError::UnexpectedReply {
+        return Err(CoverClientError::UnexpectedReply {
             context: "rizer_companion:cover_uncover/2",
             term: rizer_etf::describe_term(reason),
         });
     }
     match &reply {
         Term::Atom(ok) if ok.as_str() == "ok" => Ok(()),
-        _ => Err(CoverLiveError::UnexpectedReply {
+        _ => Err(CoverClientError::UnexpectedReply {
             context: "rizer_companion:cover_uncover/2",
             term: rizer_etf::describe_term(&reply),
         }),
@@ -872,7 +872,7 @@ pub(crate) fn rpc_check_not_instrumented<A: rizer_erldist::Adapter>(
     adapter: &mut A,
     module: &Atom,
     timeout: Duration,
-) -> Result<(), CoverLiveError> {
+) -> Result<(), CoverClientError> {
     let key = Term::Tuple(vec![Term::Atom(a("cover")), Term::Atom(module.clone())]);
     let args = Term::List {
         elements: vec![key, Term::Atom(a("undefined"))],
@@ -881,17 +881,17 @@ pub(crate) fn rpc_check_not_instrumented<A: rizer_erldist::Adapter>(
     let (pending_id, msg) = rpc.call(a("persistent_term"), a("get"), args);
     adapter
         .send(msg)
-        .map_err(|e| CoverLiveError::Adapter(e.to_string()))?;
+        .map_err(|e| CoverClientError::Adapter(e.to_string()))?;
     let reply = drive_pending(adapter, rpc, pending_id, timeout, "persistent_term:get/2")?;
     if let Some(reason) = is_badrpc(&reply) {
-        return Err(CoverLiveError::UnexpectedReply {
+        return Err(CoverClientError::UnexpectedReply {
             context: "persistent_term:get/2",
             term: rizer_etf::describe_term(reason),
         });
     }
     match &reply {
         Term::Atom(undef) if undef.as_str() == "undefined" => Ok(()),
-        _ => Err(CoverLiveError::AlreadyCovered {
+        _ => Err(CoverClientError::AlreadyCovered {
             module: module.clone(),
         }),
     }
@@ -920,7 +920,7 @@ pub(crate) fn rpc_elixir_debug_info<A: rizer_erldist::Adapter>(
     module: &Atom,
     elixir_data: Term,
     timeout: Duration,
-) -> Result<Term, CoverLiveError> {
+) -> Result<Term, CoverClientError> {
     // elixir_erl:debug_info(erlang_v1, Module, Data, [])
     let args = Term::List {
         elements: vec![
@@ -934,7 +934,7 @@ pub(crate) fn rpc_elixir_debug_info<A: rizer_erldist::Adapter>(
     let (pending_id, msg) = rpc.call(a("elixir_erl"), a("debug_info"), args);
     adapter
         .send(msg)
-        .map_err(|e| CoverLiveError::Adapter(e.to_string()))?;
+        .map_err(|e| CoverClientError::Adapter(e.to_string()))?;
     let reply = drive_pending(adapter, rpc, pending_id, timeout, "elixir_erl:debug_info/4")?;
     // Handle {badrpc, Reason} before pattern-matching the success shape.
     // The {badrpc, {'EXIT', {undef, _}}} case gets a specific error message
@@ -948,12 +948,12 @@ pub(crate) fn rpc_elixir_debug_info<A: rizer_erldist::Adapter>(
                     if !inner.is_empty()
                         && matches!(&inner[0], Term::Atom(a) if a.as_str() == "undef")));
         return if is_undef {
-            Err(CoverLiveError::InstrumentationFailed {
+            Err(CoverClientError::InstrumentationFailed {
                 module: module.clone(),
                 reason: "elixir_erl backend not available on peer (not an Elixir node?)".to_owned(),
             })
         } else {
-            Err(CoverLiveError::UnexpectedReply {
+            Err(CoverClientError::UnexpectedReply {
                 context: "elixir_erl:debug_info/4",
                 term: rizer_etf::describe_term(reason),
             })
@@ -966,7 +966,7 @@ pub(crate) fn rpc_elixir_debug_info<A: rizer_erldist::Adapter>(
         match (&elems[0], &elems[1]) {
             (Term::Atom(ok), forms) if ok.as_str() == "ok" => return Ok(forms.clone()),
             (Term::Atom(err), reason) if err.as_str() == "error" => {
-                return Err(CoverLiveError::InstrumentationFailed {
+                return Err(CoverClientError::InstrumentationFailed {
                     module: module.clone(),
                     reason: format!(
                         "elixir_erl:debug_info/4 error: {:?}",
@@ -977,7 +977,7 @@ pub(crate) fn rpc_elixir_debug_info<A: rizer_erldist::Adapter>(
             _ => {}
         }
     }
-    Err(CoverLiveError::UnexpectedReply {
+    Err(CoverClientError::UnexpectedReply {
         context: "elixir_erl:debug_info/4",
         term: rizer_etf::describe_term(&reply),
     })
@@ -996,10 +996,10 @@ pub(crate) fn instrument_module_elixir<A: rizer_erldist::Adapter>(
     original_beam: Vec<u8>,
     mode: CoverageMode,
     timeout: Duration,
-) -> Result<FormPatchModuleState, CoverLiveError> {
+) -> Result<FormPatchModuleState, CoverClientError> {
     // Parse the BEAM and extract the Elixir Dbgi fields.
     let parsed = rizer_beam_format::ParsedBeam::parse(&original_beam).map_err(|e| {
-        CoverLiveError::InstrumentationFailed {
+        CoverClientError::InstrumentationFailed {
             module: module_atom.clone(),
             reason: format!("beam parse error: {e}"),
         }
@@ -1007,11 +1007,11 @@ pub(crate) fn instrument_module_elixir<A: rizer_erldist::Adapter>(
 
     let dbgi = parsed
         .dbgi()
-        .ok_or_else(|| CoverLiveError::InstrumentationFailed {
+        .ok_or_else(|| CoverClientError::InstrumentationFailed {
             module: module_atom.clone(),
             reason: "Dbgi chunk absent".to_owned(),
         })?
-        .map_err(|e| CoverLiveError::InstrumentationFailed {
+        .map_err(|e| CoverClientError::InstrumentationFailed {
             module: module_atom.clone(),
             reason: format!("Dbgi decode error: {e}"),
         })?;
@@ -1024,26 +1024,26 @@ pub(crate) fn instrument_module_elixir<A: rizer_erldist::Adapter>(
         } => (version, metadata, specs),
         rizer_beam_format::DebugInfo::Erlang { .. } => {
             // Caller should have taken the Erlang path; be defensive.
-            return Err(CoverLiveError::InstrumentationFailed {
+            return Err(CoverClientError::InstrumentationFailed {
                 module: module_atom.clone(),
                 reason: "instrument_module_elixir called on Erlang Dbgi; use instrument_module"
                     .to_owned(),
             });
         }
         rizer_beam_format::DebugInfo::Empty => {
-            return Err(CoverLiveError::InstrumentationFailed {
+            return Err(CoverClientError::InstrumentationFailed {
                 module: module_atom.clone(),
                 reason: "Dbgi chunk is empty (module compiled without debug_info)".to_owned(),
             });
         }
         rizer_beam_format::DebugInfo::Encrypted { .. } => {
-            return Err(CoverLiveError::InstrumentationFailed {
+            return Err(CoverClientError::InstrumentationFailed {
                 module: module_atom.clone(),
                 reason: "Dbgi chunk is encrypted; cannot extract abstract code".to_owned(),
             });
         }
         rizer_beam_format::DebugInfo::Other { backend, .. } => {
-            return Err(CoverLiveError::InstrumentationFailed {
+            return Err(CoverClientError::InstrumentationFailed {
                 module: module_atom.clone(),
                 reason: format!(
                     "unknown debug info backend `{}`; Erlang or Elixir abstract code required",
@@ -1062,7 +1062,7 @@ pub(crate) fn instrument_module_elixir<A: rizer_erldist::Adapter>(
     // Parse the returned Erlang forms.
     let erl_module: rizer_erl_ast::Module =
         rizer_erl_ast::parse_forms(forms_term).map_err(|e| {
-            CoverLiveError::InstrumentationFailed {
+            CoverClientError::InstrumentationFailed {
                 module: module_atom.clone(),
                 reason: format!("parse_forms error on elixir_erl output: {e:?}"),
             }
@@ -1070,17 +1070,17 @@ pub(crate) fn instrument_module_elixir<A: rizer_erldist::Adapter>(
 
     // Build and run the Instrument pass (same as Erlang path).
     let (pass, site_table_ref) = build_instrument_pass(mode, module_atom.clone())?;
-    let instrumented = pass
-        .run(erl_module)
-        .map_err(|e| CoverLiveError::InstrumentationFailed {
-            module: module_atom.clone(),
-            reason: format!("Instrument pass error: {e:?}"),
-        })?;
+    let instrumented =
+        pass.run(erl_module)
+            .map_err(|e| CoverClientError::InstrumentationFailed {
+                module: module_atom.clone(),
+                reason: format!("Instrument pass error: {e:?}"),
+            })?;
 
     drop(pass);
 
     let site_table = Arc::try_unwrap(site_table_ref)
-        .map_err(|_| CoverLiveError::InstrumentationFailed {
+        .map_err(|_| CoverClientError::InstrumentationFailed {
             module: module_atom.clone(),
             reason: "site table Arc unexpectedly shared after pass".to_owned(),
         })?
@@ -1139,7 +1139,7 @@ pub(crate) fn fp_instrument_modules<A: rizer_erldist::Adapter>(
     modules: &[Atom],
     mode: CoverageMode,
     timeout: Duration,
-) -> Result<Vec<FormPatchModuleState>, (Vec<FormPatchModuleState>, CoverLiveError)> {
+) -> Result<Vec<FormPatchModuleState>, (Vec<FormPatchModuleState>, CoverClientError)> {
     let mut states = Vec::with_capacity(modules.len());
 
     for module in modules {
@@ -1193,7 +1193,7 @@ pub(crate) fn fp_snapshot<A: rizer_erldist::Adapter>(
     states: &[FormPatchModuleState],
     mode: CoverageMode,
     timeout: Duration,
-) -> Result<CoverageSnapshot, CoverLiveError> {
+) -> Result<CoverageSnapshot, CoverClientError> {
     let mut snap = CoverageSnapshot {
         modules: Vec::new(),
         mode,
@@ -1221,7 +1221,7 @@ pub(crate) fn fp_reset<A: rizer_erldist::Adapter>(
     adapter: &mut A,
     states: &[FormPatchModuleState],
     timeout: Duration,
-) -> Result<(), CoverLiveError> {
+) -> Result<(), CoverClientError> {
     for state in states {
         rpc_cover_instrument(
             rpc,
@@ -1244,8 +1244,8 @@ pub(crate) fn fp_uncover_all<A: rizer_erldist::Adapter>(
     adapter: &mut A,
     states: &[FormPatchModuleState],
     timeout: Duration,
-) -> Result<(), CoverLiveError> {
-    let mut first_err: Option<CoverLiveError> = None;
+) -> Result<(), CoverClientError> {
+    let mut first_err: Option<CoverClientError> = None;
     for state in states {
         let r = rpc_cover_uncover(rpc, adapter, &state.module, &state.original_beam, timeout);
         if let Err(e) = r

@@ -1,4 +1,4 @@
-//! Real-OTP cluster integration tests for `rizer-cover-live`.
+//! Real-OTP cluster integration tests for `rizer-cover-blocking`.
 //!
 //! These self-skip (via `OtpFixture::start` returning `None`) when `epmd` /
 //! `erl` are absent, and otherwise run by default like the rest of the
@@ -44,7 +44,7 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use rizer_cover_live::{
+use rizer_cover_blocking::{
     AnchorPolicy, ClusterCoverSession, CoverConfig, CoverPath, CoverageMode, ModuleFilter,
 };
 use rizer_dist_pool::{ConnectError, Pool, PoolConfig, PoolEvent, ReconnectPolicy};

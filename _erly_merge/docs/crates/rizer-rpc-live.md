@@ -80,7 +80,7 @@ flagged would otherwise be 17 blind field-adds.
 
 ### Out of domain
 
-- **Borrow-based clients.** `rizer-cover-live` holds a borrowed
+- **Borrow-based clients.** `rizer-cover-blocking` holds a borrowed
   connection rather than owning the adapter; it does not fit the
   owned-`LiveClient` shape and stays standalone.
 - **Lifecycle-session wrappers.** `rizer-trace-live`'s `TraceSession`
@@ -110,7 +110,7 @@ flagged would otherwise be 17 blind field-adds.
   against a real OTP node (each wrapper's own realotp suite). Done: all 17
   uniform wrappers are thin newtypes over `LiveClient` (pilot
   `rizer-process-info-live`, then the profilers and the remaining
-  query/lifecycle wrappers). `rizer-cover-live` (borrow-based) and the
+  query/lifecycle wrappers). `rizer-cover-blocking` (borrow-based) and the
   `rizer-trace-live` lifecycle sessions stay standalone by design.
 
 ## Performance budget

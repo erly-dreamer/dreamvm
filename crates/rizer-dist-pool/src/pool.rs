@@ -160,7 +160,7 @@ impl<A: Adapter> Pool<A> {
     /// single-peer sentinel discipline in
     /// `rizer_otp_harness::OtpFixture::connect_live_with_retry`. A connector
     /// may instead verify inline before returning `Ok`; the probe hook is the
-    /// foolproof default. See `crates/rizer-cover-live/tests/cluster_realotp.rs`
+    /// foolproof default. See `crates/rizer-cover-blocking/tests/cluster_realotp.rs`
     /// for the pattern.
     pub fn with_connector<F>(config: PoolConfig, connector: F) -> Self
     where

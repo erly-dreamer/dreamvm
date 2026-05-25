@@ -1,4 +1,4 @@
-# rizer-cover-live
+# rizer-cover-blocking
 
 Status: ready (v0.1)
 Layer: 7 (application-tier; depends on `rizer-symbols`,
@@ -12,7 +12,7 @@ the peer reports `code:coverage_support() = false`.
 
 ## What this crate is
 
-The live runtime control plane for BEAM coverage. A tool builder
+The blocking runtime control plane for BEAM coverage. A tool builder
 points it at a connected peer (or a pool of peers) and asks "what
 code is executing right now?"; the crate handles the rest --
 instrumentation install, counter survey, lifecycle, cleanup. This
@@ -81,6 +81,15 @@ References:
 - `~/github/erlang/otp/lib/tools/src/sys_coverage.erl`: the
   abstract-form transform driver `rizer-erl-rewrite`'s
   `Instrument` pass mirrors.
+
+This crate is the blocking client half of the `rizer-cover`
+capability triplet (ADR 0029). The sans-io codec is `rizer-cover`;
+the tokio sibling is `rizer-cover-tokio` (Wave 4 work). All three
+share the same wire shape and method names.
+
+See `docs/stewardship/capability-family-shape.md` for the
+cross-crate shape conventions (entry points, BadRpc lifting,
+group-leader handling, test strategy).
 
 ## Scope
 
@@ -183,21 +192,21 @@ impl<'a, A: rizer_erldist::Adapter> CoverSession<'a, A> {
         adapter: &'a mut A,
         config: CoverConfig,
         timeout: Duration,
-    ) -> Result<Self, CoverLiveError>;
+    ) -> Result<Self, CoverClientError>;
 
     /// Snapshot the current counters. Does not reset; does not
     /// stop. Safe to call repeatedly.
     pub fn snapshot(
         &mut self,
         timeout: Duration,
-    ) -> Result<CoverageSnapshot, CoverLiveError>;
+    ) -> Result<CoverageSnapshot, CoverClientError>;
 
     /// Zero the counters in place. Useful for "what executed in
     /// the next N seconds" patterns.
     pub fn reset(
         &mut self,
         timeout: Duration,
-    ) -> Result<(), CoverLiveError>;
+    ) -> Result<(), CoverClientError>;
 
     /// Snapshot + reset in one round trip. The snapshot reflects
     /// counters up to the reset; the reset takes effect for
@@ -207,7 +216,7 @@ impl<'a, A: rizer_erldist::Adapter> CoverSession<'a, A> {
     pub fn snapshot_and_reset(
         &mut self,
         timeout: Duration,
-    ) -> Result<CoverageSnapshot, CoverLiveError>;
+    ) -> Result<CoverageSnapshot, CoverClientError>;
 
     /// End the session: uncover all instrumented modules, drop
     /// counter arrays, run anchor cleanup, return a final
@@ -215,7 +224,7 @@ impl<'a, A: rizer_erldist::Adapter> CoverSession<'a, A> {
     pub fn end(
         self,
         timeout: Duration,
-    ) -> Result<CoverageSnapshot, CoverLiveError>;
+    ) -> Result<CoverageSnapshot, CoverClientError>;
 
     /// Path the session resolved to. Useful for diagnostics --
     /// `CoverPath::Auto` is internal; the resolved path is
@@ -234,7 +243,7 @@ impl<'a, A: rizer_erldist::Adapter> CoverSession<'a, A> {
         config: CoverConfig,
         timeout: Duration,
         f: F,
-    ) -> Result<(R, CoverageSnapshot), CoverLiveError>
+    ) -> Result<(R, CoverageSnapshot), CoverClientError>
     where
         F: FnOnce() -> R;
 
@@ -256,13 +265,13 @@ impl<'a, A: rizer_erldist::Adapter> CoverageWatcher<'a, A> {
     pub fn next_snapshot(
         &mut self,
         timeout: Duration,
-    ) -> Result<CoverageSnapshot, CoverLiveError>;
+    ) -> Result<CoverageSnapshot, CoverClientError>;
 
     /// Stop the watcher and run end-of-session cleanup.
     pub fn end(
         self,
         timeout: Duration,
-    ) -> Result<CoverageSnapshot, CoverLiveError>;
+    ) -> Result<CoverageSnapshot, CoverClientError>;
 }
 
 // -- Cluster-wide --
@@ -281,7 +290,7 @@ impl<'a, A: rizer_erldist::Adapter> ClusterCoverSession<'a, A> {
         local_caller: rizer_rpc::LocalCaller,
         config: CoverConfig,
         timeout: Duration,
-    ) -> Result<Self, CoverLiveError>;
+    ) -> Result<Self, CoverClientError>;
 
     pub fn survey(
         &mut self,
@@ -351,7 +360,7 @@ pub struct BranchCoverage {
 
 // -- Error --
 
-pub enum CoverLiveError {
+pub enum CoverClientError {
     /// Peer reported `coverage_support() = false` and the
     /// consumer asked for `CoverPath::Native` explicitly.
     CoverNotAvailable { reason: String },
@@ -422,10 +431,10 @@ without redefinition.
    **FormPatch** (Elixir compiler skips `sys_coverage`).
 5. If **FormPatch** is the chosen path but
    `companion_required_for_form_patch` is true and the companion
-   library is absent, surface `CoverLiveError::CompanionRequired`
+   library is absent, surface `CoverClientError::CompanionRequired`
    without partial work.
 6. If neither path is viable for the requested mode, surface
-   `CoverLiveError::CoverModeUnsupported`.
+   `CoverClientError::CoverModeUnsupported`.
 
 Explicit `CoverPath::Native` skips fallback and surfaces
 `CoverNotAvailable` / `CoverModeUnsupported`. Explicit
@@ -664,10 +673,10 @@ crate does.
   sibling `rizer-cover-analyze` crate (notional) or in
   consumer tooling. This crate emits snapshots; consumers
   compare them.
-- **Code execution / test running.** Cover-live observes
+- **Code execution / test running.** Cover-blocking observes
   coverage on whatever runs on the peer; it does not invoke
   tests, drive workloads, or schedule traffic. A consumer
-  building a test runner with cover-live integration owns
+  building a test runner with cover-blocking integration owns
   the workload side.
 - **Mutation testing.** A different domain that composes with
   `rizer-erl-rewrite` (small AST edits + re-run + observe
@@ -676,22 +685,22 @@ crate does.
   reuse.
 - **Liveness-map aggregation -- (M,F,A,clause) -> bucketed
   status (Dead / Cold(N) / Warm / Hot).** Product + policy,
-  not primitive. The consumer joins long-window cover-live
+  not primitive. The consumer joins long-window cover-blocking
   snapshots into whatever bucketing scheme their workflow
-  needs. Cover-live exposes raw hits / counts.
+  needs. Cover-blocking exposes raw hits / counts.
 - **Adaptive-sampling controllers.** "Throttle this counter
   after N hits, re-poke after T seconds" is consumer-policy
-  on top of cover-live's primitives, not part of the primitive.
+  on top of cover-blocking's primitives, not part of the primitive.
   The form-patch path's `Instrument::sites` filter is the
   rewriter-side hook consumers compose with their own
   throttling helpers.
-- **Async runtimes.** ADR 0002 / 0003. Cover-live is blocking
-  per the rest of the phase-9.5 live family. An async sibling
+- **Tokio runtime** -- handled by the sibling crate `rizer-cover-tokio`
+  per ADR 0028. This crate is blocking-only. An async sibling
   crate lands when an async consumer surfaces.
 - **Salsa.** ADR 0003. This crate is operational, not a query
   layer.
 - **Logging.** Foundation rule. Errors are typed values surfaced
-  through `CoverLiveError`.
+  through `CoverClientError`.
 
 ### Deferred (with engineering reason)
 
@@ -701,7 +710,7 @@ crate does.
   rewriter's `Instrument::sites` already supports
   `SpecificClauses`; a per-line filter needs a precise
   line-selection API (likely an `InstrumentSite::Lines` variant
-  on `rizer-erl-rewrite` plus a cover-live config knob to
+  on `rizer-erl-rewrite` plus a cover-blocking config knob to
   thread it through). Lands when a consumer surfaces who
   needs to skip specific lines -- the canonical case is a
   long-running production survey where one or two hot lines
@@ -711,7 +720,7 @@ crate does.
   *Engineering reason:* requires HCR-safety integration not
   yet present in rizer. The `rizer-hcr-safety` family (and
   its eventual `code:purge/1` companion-side surface) is the
-  prerequisite; cover-live during a relup is currently
+  prerequisite; cover-blocking during a relup is currently
   undefined-behaviour territory.
 - **Per-process coverage.** Coverage scoped to specific pids
   rather than the whole VM. *Engineering reason:* the native
@@ -759,7 +768,7 @@ crate does.
   documented in the OTP-side benchmark numbers (native ~7.8%
   for counter modes on single-process workloads; form-patch
   ~10-100ms per instrumented module for recompile + reload).
-  The cover-live crate-side overhead (RPC encode / decode,
+  The cover-blocking crate-side overhead (RPC encode / decode,
   fan-out bookkeeping) is microseconds per call. A measured
   budget earns its place when a consumer surfaces a latency
   regression that points at this crate rather than the
@@ -783,7 +792,7 @@ crate does.
 - Mock-adapter unit / lifecycle tests
   (`tests/lifecycle.rs`, `tests/reply_unwrapping.rs`) via
   `rizer_otp_harness::mock::MockAdapter`: one test per
-  `CoverLiveError` variant; begin / snapshot / reset /
+  `CoverClientError` variant; begin / snapshot / reset /
   snapshot_and_reset / end envelope assertions for both
   paths; drop-without-end runs the anchor's documented
   best-effort cleanup; recipe surface (`between`, `watch`)
@@ -827,7 +836,7 @@ crate does.
 - **Mock-adapter lifecycle tests** (`tests/lifecycle.rs`,
   `tests/reply_unwrapping.rs`): scripted `MockAdapter`
   replies for each native BIF and each cover-RPC; one test
-  per `CoverLiveError` variant.
+  per `CoverClientError` variant.
 - **Real-OTP integration tests** (`tests/realotp.rs`,
   `#[ignore]`-gated): full lifecycle on OTP 27 (native) and
   OTP 26 (form-patch). Elixir-line-coverage scenario
@@ -858,7 +867,7 @@ crate does.
 ## Trust model
 
 The peer is cookie-authenticated at the dist layer; same
-posture as the rest of the phase-9.5 live family. Cover-
+posture as the rest of the phase-9.5 blocking family. Cover-
 instrumentation is a tier-2 operation per the
 capability-tier model (`~/rizer-analysis/trust-model/`):
 mutate-with-risk -- the consumer is changing peer state but
@@ -1003,8 +1012,8 @@ Four load-bearing decisions, surfaced because the
 alternatives are tempting:
 
 - **Two paths under one `CoverSession`, not two crates.**
-  The natural temptation is to ship `rizer-cover-live-native`
-  + `rizer-cover-live-formpatch` as siblings. We
+  The natural temptation is to ship `rizer-cover-blocking-native`
+  + `rizer-cover-blocking-formpatch` as siblings. We
   deliberately do not. The consumer surface is unified --
   the path is a config knob, not a different API. The
   paths share lifecycle (begin / snapshot / end), share
@@ -1053,11 +1062,11 @@ alternatives are tempting:
   `CompanionRequired` error rather than partial-success
   ambiguity, same shape as `rizer-anchor`'s companion-
   version check.
-- **Single-crate lifecycle, not ADR-0017 codec / `-live`
+- **Single-crate lifecycle, not ADR-0017 codec / `-blocking`
   split.** The cover codec is `rizer-cover` (sans-io). The
-  live half here is composition + lifecycle, not BIF
+  blocking half here is composition + lifecycle, not BIF
   wrapping. The codec has nothing to do at this layer --
-  it parses on-disk `.coverdata` files, which the live
+  it parses on-disk `.coverdata` files, which the blocking
   path does not produce mid-session. Splitting further
   would be ceremony, not separation of concerns. Same
   posture as `rizer-trace-live`, `rizer-msacc-live`, and

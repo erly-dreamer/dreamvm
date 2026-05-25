@@ -1115,7 +1115,7 @@ same `Node::start_X[_live]` pattern from day one.
 **Out of scope for `start_X`:** borrow-based, `Session`-style
 crates that take `&mut Adapter` rather than owning one (no
 `with_adapter(A, Rpc, PeerInfo)` seat) -- confirmed for
-`rizer-cover-live`, and the same test applies to
+`rizer-cover-blocking`, and the same test applies to
 `rizer-cluster-blocking` when it ships. These follow `rizer-cluster`'s
 borrow model, which ADR 0024/0025 already exclude. The
 `start_cluster_blocking` line above is provisional pending that crate's

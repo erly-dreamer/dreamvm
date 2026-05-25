@@ -8,7 +8,7 @@ use rizer_etf::{Term, TermDescription};
 use rizer_rpc::{PendingId, Rpc, is_badrpc};
 use rizer_symbols::{Atom, NodeName, Pid};
 
-use crate::error::CoverLiveError;
+use crate::error::CoverClientError;
 use crate::form_patch::{
     FormPatchModuleState, fp_instrument_modules, fp_reset, fp_snapshot, fp_uncover_all,
     fp_uncover_fire_and_forget,
@@ -31,10 +31,10 @@ fn known_atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits OTP cap")
 }
 
-fn send_msg<A: Adapter>(adapter: &mut A, msg: DistMessage) -> Result<(), CoverLiveError> {
+fn send_msg<A: Adapter>(adapter: &mut A, msg: DistMessage) -> Result<(), CoverClientError> {
     adapter
         .send(msg)
-        .map_err(|e| CoverLiveError::Adapter(e.to_string()))
+        .map_err(|e| CoverClientError::Adapter(e.to_string()))
 }
 
 fn drive_pending<A: Adapter>(
@@ -43,47 +43,49 @@ fn drive_pending<A: Adapter>(
     pending_id: PendingId,
     timeout: Duration,
     context: &'static str,
-) -> Result<Term, CoverLiveError> {
+) -> Result<Term, CoverClientError> {
     rizer_rpc_blocking::drive(adapter, rpc, pending_id, timeout).map_err(|e| match e {
-        rizer_rpc_blocking::DriveError::Timeout => CoverLiveError::UnexpectedReply {
+        rizer_rpc_blocking::DriveError::Timeout => CoverClientError::UnexpectedReply {
             context,
             term: TermDescription::Atom("timeout".to_owned()),
         },
-        rizer_rpc_blocking::DriveError::NodeDown => CoverLiveError::UnexpectedReply {
+        rizer_rpc_blocking::DriveError::NodeDown => CoverClientError::UnexpectedReply {
             context,
             term: TermDescription::OtherShape,
         },
-        rizer_rpc_blocking::DriveError::Adapter(e) => CoverLiveError::Adapter(e.to_string()),
+        rizer_rpc_blocking::DriveError::Adapter(e) => CoverClientError::Adapter(e.to_string()),
     })
 }
 
-/// Map an [`AnchorError`] to [`CoverLiveError::AnchorRequired`].
+/// Map an [`AnchorError`] to [`CoverClientError::AnchorRequired`].
 ///
 /// Called when `AnchorPolicy::RequireAnchor` is in effect and the anchor
 /// install fails because the companion library is absent.
-pub(crate) fn anchor_err_to_cover<E: std::error::Error>(e: AnchorError<E>) -> CoverLiveError {
+pub(crate) fn anchor_err_to_cover<E: std::error::Error>(e: AnchorError<E>) -> CoverClientError {
     match e {
-        AnchorError::Companion(_) => CoverLiveError::AnchorRequired {
+        AnchorError::Companion(_) => CoverClientError::AnchorRequired {
             reason: "companion library not available or incompatible; anchor install failed",
         },
-        AnchorError::Adapter(inner) => CoverLiveError::Adapter(inner.to_string()),
-        AnchorError::SpawnNotNegotiated(s) => CoverLiveError::SpawnNotNegotiated(s),
-        AnchorError::Rpc(_) => CoverLiveError::AnchorRequired {
+        AnchorError::Adapter(inner) => CoverClientError::Adapter(inner.to_string()),
+        AnchorError::SpawnNotNegotiated(s) => CoverClientError::SpawnNotNegotiated(s),
+        AnchorError::Rpc(_) => CoverClientError::AnchorRequired {
             reason: "anchor RPC did not complete (timeout or badrpc)",
         },
         AnchorError::UnexpectedReply { context, term } => {
-            CoverLiveError::UnexpectedReply { context, term }
+            CoverClientError::UnexpectedReply { context, term }
         }
-        AnchorError::OrphanedInstall { .. } => CoverLiveError::AnchorRequired {
+        AnchorError::OrphanedInstall { .. } => CoverClientError::AnchorRequired {
             reason: "anchor install orphaned: peer may have started cleanup",
         },
-        AnchorError::BadRpc { .. } => CoverLiveError::AnchorRequired {
+        AnchorError::BadRpc { .. } => CoverClientError::AnchorRequired {
             reason: "anchor RPC returned {badrpc, _} envelope (nodedown, undef, system_limit, ...)",
         },
-        AnchorError::CleanupTimeoutTooShort { .. } => CoverLiveError::AnchorRequired {
+        AnchorError::CleanupTimeoutTooShort { .. } => CoverClientError::AnchorRequired {
             reason: "cleanup_now timeout shorter than companion reply window for action count",
         },
-        AnchorError::ActionCountOverflow(overflow) => CoverLiveError::ActionCountOverflow(overflow),
+        AnchorError::ActionCountOverflow(overflow) => {
+            CoverClientError::ActionCountOverflow(overflow)
+        }
     }
 }
 
@@ -92,15 +94,15 @@ fn query_loaded_modules<A: Adapter>(
     rpc: &mut Rpc,
     adapter: &mut A,
     timeout: Duration,
-) -> Result<Vec<Atom>, CoverLiveError> {
+) -> Result<Vec<Atom>, CoverClientError> {
     let (pending_id, msg) = rpc.call(known_atom("erlang"), known_atom("loaded"), Term::Nil);
     send_msg(adapter, msg)?;
     let reply = drive_pending(adapter, rpc, pending_id, timeout, "erlang:loaded/0")?;
     parse_loaded_modules(reply)
 }
 
-fn parse_loaded_modules(reply: Term) -> Result<Vec<Atom>, CoverLiveError> {
-    let items = collect_list(&reply).ok_or_else(|| CoverLiveError::UnexpectedReply {
+fn parse_loaded_modules(reply: Term) -> Result<Vec<Atom>, CoverClientError> {
+    let items = collect_list(&reply).ok_or_else(|| CoverClientError::UnexpectedReply {
         context: "erlang:loaded/0",
         term: rizer_etf::describe_term(&reply),
     })?;
@@ -109,7 +111,7 @@ fn parse_loaded_modules(reply: Term) -> Result<Vec<Atom>, CoverLiveError> {
         match item {
             Term::Atom(a) => modules.push(a),
             other => {
-                return Err(CoverLiveError::UnexpectedReply {
+                return Err(CoverClientError::UnexpectedReply {
                     context: "erlang:loaded/0 atom",
                     term: rizer_etf::describe_term(&other),
                 });
@@ -158,14 +160,14 @@ fn resolve_module_filter(filter: &ModuleFilter, loaded: &[Atom]) -> Vec<Atom> {
 /// the pid + count (not the `Anchor` handle) avoids lifetime co-ownership
 /// between the anchor and the session, while still allowing a proper
 /// cleanup_now call with the scaled reply timeout.
-fn args_cleanup_anchor_term(pid: &Pid, action_count: usize) -> Result<Term, CoverLiveError> {
-    rizer_anchor::args_cleanup_anchor(pid, action_count).map_err(CoverLiveError::from)
+fn args_cleanup_anchor_term(pid: &Pid, action_count: usize) -> Result<Term, CoverClientError> {
+    rizer_anchor::args_cleanup_anchor(pid, action_count).map_err(CoverClientError::from)
 }
 
-fn decode_cleanup_now_reply(reply: Term) -> Result<(), CoverLiveError> {
+fn decode_cleanup_now_reply(reply: Term) -> Result<(), CoverClientError> {
     match &reply {
         Term::Atom(a) if a.as_str() == "ok" => Ok(()),
-        _ => Err(CoverLiveError::UnexpectedReply {
+        _ => Err(CoverClientError::UnexpectedReply {
             context: "rizer_companion:cleanup_anchor/2",
             term: rizer_etf::describe_term(&reply),
         }),
@@ -185,7 +187,7 @@ pub(crate) fn probe_companion_present<A: Adapter>(
     rpc: &mut Rpc,
     adapter: &mut A,
     timeout: Duration,
-) -> Result<(), CoverLiveError> {
+) -> Result<(), CoverClientError> {
     let args = Term::List {
         elements: vec![
             Term::Atom(known_atom("rizer_companion")),
@@ -204,14 +206,14 @@ pub(crate) fn probe_companion_present<A: Adapter>(
         "erlang:function_exported/3",
     )?;
     if let Some(reason) = is_badrpc(&reply) {
-        return Err(CoverLiveError::UnexpectedReply {
+        return Err(CoverClientError::UnexpectedReply {
             context: "erlang:function_exported/3",
             term: rizer_etf::describe_term(reason),
         });
     }
     match &reply {
         Term::Atom(a) if a.as_str() == "true" => Ok(()),
-        _ => Err(CoverLiveError::CompanionRequired {
+        _ => Err(CoverClientError::CompanionRequired {
             reason: "rizer_companion not loaded on peer (form-patch path requires it; \
                      use RequireAnchor or pre-load the companion)",
         }),
@@ -286,7 +288,7 @@ impl<'a, A: Adapter> CoverSession<'a, A> {
         adapter: &'a mut A,
         config: CoverConfig,
         timeout: Duration,
-    ) -> Result<Self, CoverLiveError> {
+    ) -> Result<Self, CoverClientError> {
         // Probe coverage_support for Auto path resolution.
         let coverage_support = {
             let (pending_id, msg) = rpc.call(
@@ -387,7 +389,7 @@ impl<'a, A: Adapter> CoverSession<'a, A> {
         resolved_path: CoverPath,
         anchor_pid: &Option<(Pid, usize)>,
         timeout: Duration,
-    ) -> Result<AfterAnchorOut, CoverLiveError> {
+    ) -> Result<AfterAnchorOut, CoverClientError> {
         // Step 4: Resolve the module filter.
         let loaded = query_loaded_modules(rpc, adapter, timeout)?;
         let modules = resolve_module_filter(&config.module_filter, &loaded);
@@ -447,7 +449,7 @@ impl<'a, A: Adapter> CoverSession<'a, A> {
     }
 
     /// Snapshot the current counters without resetting.
-    pub fn snapshot(&mut self, timeout: Duration) -> Result<CoverageSnapshot, CoverLiveError> {
+    pub fn snapshot(&mut self, timeout: Duration) -> Result<CoverageSnapshot, CoverClientError> {
         match self.resolved_path {
             CoverPath::Native => native_snapshot(
                 self.rpc,
@@ -473,7 +475,7 @@ impl<'a, A: Adapter> CoverSession<'a, A> {
     /// fresh counter array. `counters` has no bulk-zero API; re-instrumenting
     /// is the simplest correct choice (the source is pre-printed in the module
     /// state; companion recompiles and reloads with fresh counters at zero).
-    pub fn reset(&mut self, timeout: Duration) -> Result<(), CoverLiveError> {
+    pub fn reset(&mut self, timeout: Duration) -> Result<(), CoverClientError> {
         match self.resolved_path {
             CoverPath::Native => native_reset(self.rpc, self.adapter, &self.instrumented, timeout),
             CoverPath::FormPatch => {
@@ -488,7 +490,7 @@ impl<'a, A: Adapter> CoverSession<'a, A> {
     pub fn snapshot_and_reset(
         &mut self,
         timeout: Duration,
-    ) -> Result<CoverageSnapshot, CoverLiveError> {
+    ) -> Result<CoverageSnapshot, CoverClientError> {
         match self.resolved_path {
             CoverPath::Native => {
                 let snap = native_snapshot(
@@ -518,7 +520,7 @@ impl<'a, A: Adapter> CoverSession<'a, A> {
 
     /// End the session: take a final snapshot, run cleanup, return the
     /// snapshot.
-    pub fn end(mut self, timeout: Duration) -> Result<CoverageSnapshot, CoverLiveError> {
+    pub fn end(mut self, timeout: Duration) -> Result<CoverageSnapshot, CoverClientError> {
         self.ended = true;
         let snap = match self.resolved_path {
             CoverPath::Native => native_snapshot(
@@ -598,7 +600,7 @@ fn native_set_coverage_mode<A: Adapter>(
     adapter: &mut A,
     mode: CoverageMode,
     timeout: Duration,
-) -> Result<(), CoverLiveError> {
+) -> Result<(), CoverClientError> {
     let (pending_id, msg) = rpc.call(
         known_atom("code"),
         known_atom("set_coverage_mode"),
@@ -624,7 +626,7 @@ fn native_snapshot<A: Adapter>(
     mode: CoverageMode,
     modules: &[Atom],
     timeout: Duration,
-) -> Result<CoverageSnapshot, CoverLiveError> {
+) -> Result<CoverageSnapshot, CoverClientError> {
     let mut snap = CoverageSnapshot {
         modules: Vec::new(),
         mode,
@@ -644,7 +646,7 @@ fn native_snapshot<A: Adapter>(
         // hard failure. Only a transport or genuinely unexpected reply aborts.
         match parse_get_coverage(mode, module.clone(), reply, &mut snap) {
             Ok(()) => {}
-            Err(CoverLiveError::NotCovered { .. }) => {
+            Err(CoverClientError::NotCovered { .. }) => {
                 // Module not instrumented; skip it and continue the survey.
             }
             Err(e) => return Err(e),
@@ -658,7 +660,7 @@ fn native_reset<A: Adapter>(
     adapter: &mut A,
     modules: &[Atom],
     timeout: Duration,
-) -> Result<(), CoverLiveError> {
+) -> Result<(), CoverClientError> {
     for module in modules {
         let (pending_id, msg) = rpc.call(
             known_atom("code"),
@@ -678,7 +680,7 @@ fn update_anchor_actions<A: Adapter>(
     pid: &Pid,
     actions: Vec<CleanupAction>,
     timeout: Duration,
-) -> Result<(), CoverLiveError> {
+) -> Result<(), CoverClientError> {
     use rizer_anchor::args_update_anchor;
     let (pending_id, msg) = rpc.call(
         known_atom("rizer_companion"),
@@ -694,14 +696,14 @@ fn update_anchor_actions<A: Adapter>(
         "rizer_companion:update_anchor/2",
     )?;
     if let Some(reason) = is_badrpc(&reply) {
-        return Err(CoverLiveError::UnexpectedReply {
+        return Err(CoverClientError::UnexpectedReply {
             context: "rizer_companion:update_anchor/2",
             term: rizer_etf::describe_term(reason),
         });
     }
     match &reply {
         Term::Atom(a) if a.as_str() == "ok" => Ok(()),
-        _ => Err(CoverLiveError::UnexpectedReply {
+        _ => Err(CoverClientError::UnexpectedReply {
             context: "rizer_companion:update_anchor/2",
             term: rizer_etf::describe_term(&reply),
         }),
@@ -714,7 +716,7 @@ fn cleanup_anchor_now<A: Adapter>(
     pid: &Pid,
     action_count: usize,
     timeout: Duration,
-) -> Result<(), CoverLiveError> {
+) -> Result<(), CoverClientError> {
     let args = args_cleanup_anchor_term(pid, action_count)?;
     let (pending_id, msg) = rpc.call(
         known_atom("rizer_companion"),

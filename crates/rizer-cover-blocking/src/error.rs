@@ -1,4 +1,4 @@
-//! Error type for `rizer-cover-live`.
+//! Error type for `rizer-cover-blocking`.
 //!
 //! The canonical [`TermDescription`] type is re-exported from `rizer-etf`
 //! per the project-level pitfall note -- no local redefinition.
@@ -13,7 +13,7 @@ use crate::types::{CoverPath, CoverageMode};
 /// [`crate::ClusterCoverSession`] methods.
 #[allow(missing_docs)] // Struct fields within error variants are self-documenting.
 #[derive(Debug, thiserror::Error)]
-pub enum CoverLiveError {
+pub enum CoverClientError {
     /// Peer reported `coverage_support() = false` and the consumer asked for
     /// `CoverPath::Native` explicitly (or `Auto` resolved to no viable native
     /// path).
@@ -115,7 +115,7 @@ pub enum CoverLiveError {
     },
 
     /// `code:reset_coverage/1` returned `{error, Reason}`. Distinct from
-    /// [`CoverLiveError::CoverNotAvailable`], which covers the
+    /// [`CoverClientError::CoverNotAvailable`], which covers the
     /// `coverage_support() = false` path only.
     #[error("reset_coverage failed: {reason}")]
     ResetFailed {

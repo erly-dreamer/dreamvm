@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use rizer_erldist::Adapter;
 
-use crate::error::CoverLiveError;
+use crate::error::CoverClientError;
 use crate::session::CoverSession;
 use crate::types::{CoverConfig, CoverageSnapshot};
 
@@ -33,7 +33,7 @@ impl<'a, A: Adapter> CoverSession<'a, A> {
         config: CoverConfig,
         timeout: Duration,
         f: F,
-    ) -> Result<(R, CoverageSnapshot), CoverLiveError>
+    ) -> Result<(R, CoverageSnapshot), CoverClientError>
     where
         F: FnOnce() -> R,
     {
@@ -57,7 +57,7 @@ fn between_inner<'a, A, F, R>(
     session: CoverSession<'a, A>,
     f: F,
     timeout: Duration,
-) -> Result<(R, CoverageSnapshot), CoverLiveError>
+) -> Result<(R, CoverageSnapshot), CoverClientError>
 where
     A: Adapter,
     F: FnOnce() -> R,
@@ -100,7 +100,10 @@ impl<'a, A: Adapter> CoverageWatcher<'a, A> {
     ///
     /// If `timeout` elapses before the next interval, returns a snapshot
     /// immediately.
-    pub fn next_snapshot(&mut self, timeout: Duration) -> Result<CoverageSnapshot, CoverLiveError> {
+    pub fn next_snapshot(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<CoverageSnapshot, CoverClientError> {
         let now = Instant::now();
         let next_tick = self.last_tick + self.interval;
         if now < next_tick {
@@ -113,7 +116,7 @@ impl<'a, A: Adapter> CoverageWatcher<'a, A> {
 
     /// Stop the watcher and run end-of-session cleanup. Returns a final
     /// snapshot.
-    pub fn end(self, timeout: Duration) -> Result<CoverageSnapshot, CoverLiveError> {
+    pub fn end(self, timeout: Duration) -> Result<CoverageSnapshot, CoverClientError> {
         self.session.end(timeout)
     }
 }

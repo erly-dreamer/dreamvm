@@ -1,4 +1,4 @@
-//! Configuration types for `rizer-cover-live`.
+//! Configuration types for `rizer-cover-blocking`.
 //!
 //! The coverage *data model* (`CoverageSnapshot` and its sub-types) lives in
 //! [`rizer_cover_types`] so renderers / analyzers can consume it without the

@@ -28,7 +28,7 @@
 // Availability-gated (NOT `#[ignore]`): each test self-skips via
 // `escript_available()` when the BEAM toolchain is absent, and runs by default
 // otherwise -- per `docs/stewardship/test-discipline.md` ("Live tests run by
-// default"). `print_module` is load-bearing for the rizer-cover-live form-patch
+// default"). `print_module` is load-bearing for the rizer-cover-blocking form-patch
 // path (which recompiles its output on real peers), so its OTP-compile fidelity
 // must be checked in the standard gate, not left ignored.
 //

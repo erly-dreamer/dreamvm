@@ -1,4 +1,4 @@
-//! Pure unit tests for `rizer-cover-live` -- no adapter, no I/O.
+//! Pure unit tests for `rizer-cover-blocking` -- no adapter, no I/O.
 //!
 //! Covers:
 //! - `CoverConfig` defaults and construction.
@@ -7,9 +7,9 @@
 //! - `ModuleFilter::All` skip-set spot-check.
 //! - `BranchLabel` propagation through `FunctionCoverage`.
 
-use rizer_cover_live::{
-    AnchorPolicy, BranchCoverage, BranchKind, BranchLabel, ClauseCoverage, CoverConfig,
-    CoverLiveError, CoverPath, CoverageMode, CoverageSnapshot, FunctionCoverage, LineCoverage,
+use rizer_cover_blocking::{
+    AnchorPolicy, BranchCoverage, BranchKind, BranchLabel, ClauseCoverage, CoverClientError,
+    CoverConfig, CoverPath, CoverageMode, CoverageSnapshot, FunctionCoverage, LineCoverage,
     ModuleCoverage, ModuleFilter,
 };
 use rizer_symbols::Atom;
@@ -83,7 +83,7 @@ fn cover_config_explicit_construction() {
 /// Display correctly even though form-patch is now operational.
 #[test]
 fn form_patch_deferred_error_variant_still_displays() {
-    let err = CoverLiveError::FormPatchDeferred {
+    let err = CoverClientError::FormPatchDeferred {
         reason: "test: some other deferred path",
     };
     assert!(err.to_string().contains("form-patch path deferred"));
@@ -91,7 +91,7 @@ fn form_patch_deferred_error_variant_still_displays() {
 
 #[test]
 fn cover_mode_unsupported_error_shape() {
-    let err = CoverLiveError::CoverModeUnsupported {
+    let err = CoverClientError::CoverModeUnsupported {
         mode: CoverageMode::Branch,
         path: CoverPath::Native,
     };
@@ -283,7 +283,7 @@ fn clause_coverage_miss() {
 
 #[test]
 fn cover_not_available_display() {
-    let err = CoverLiveError::CoverNotAvailable {
+    let err = CoverClientError::CoverNotAvailable {
         reason: "peer reported false".to_owned(),
     };
     let s = err.to_string();
@@ -292,13 +292,13 @@ fn cover_not_available_display() {
 
 #[test]
 fn not_covered_display() {
-    let err = CoverLiveError::NotCovered { module: a("mymod") };
+    let err = CoverClientError::NotCovered { module: a("mymod") };
     assert!(err.to_string().contains("mymod"));
 }
 
 #[test]
 fn already_covered_display() {
-    let err = CoverLiveError::AlreadyCovered {
+    let err = CoverClientError::AlreadyCovered {
         module: a("themod"),
     };
     assert!(err.to_string().contains("themod"));
@@ -306,7 +306,7 @@ fn already_covered_display() {
 
 #[test]
 fn unexpected_reply_display_carries_context() {
-    let err = CoverLiveError::UnexpectedReply {
+    let err = CoverClientError::UnexpectedReply {
         context: "code:get_coverage/2",
         term: rizer_etf::TermDescription::Atom("bogus".to_owned()),
     };

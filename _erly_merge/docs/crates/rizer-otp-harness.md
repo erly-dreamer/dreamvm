@@ -476,7 +476,7 @@ for what the harness owes those consumers.
    that adds `rizer_companion` to the started node's code
    path. Required for `rizer-anchor`,
    `rizer-cluster::ets::first_keys`, and
-   `rizer-cover-live`'s form-patch path -- each of which
+   `rizer-cover-blocking`'s form-patch path -- each of which
    depends on a peer-side BEAM module living in the
    companion library (see `docs/companion/rizer_companion.md`).
 2. **Multi-OTP version support.**
@@ -503,7 +503,7 @@ for what the harness owes those consumers.
    `OtpFixture::with_coverage_support()` ensuring the
    BEAMASM build is the one started so
    `code:coverage_support/0` returns a non-empty list.
-   Required for `rizer-cover-live`'s native-path realotp
+   Required for `rizer-cover-blocking`'s native-path realotp
    tests; without this the fixture defaults to whichever
    `erl` `mise` resolves first, which may or may not have
    coverage support compiled in.

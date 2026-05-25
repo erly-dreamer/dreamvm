@@ -97,7 +97,7 @@ The variety of analyses performed on lifted IR.
   migration tool author) is the bar, not a named external
   consumer. Scope narrowly; the analysis axes are where scope
   creep is most tempting and most expensive.
-- **Substrate observation (Wave 5):** the `rizer-cover-live`
+- **Substrate observation (Wave 5):** the `rizer-cover-blocking`
   form-patch buildout incidentally laid most of the plumbing a
   mutation-testing crate (`rizer-mutate`, notional) would need:
   `rizer-erl-rewrite`'s `Instrument` pass + the `Custom` bump

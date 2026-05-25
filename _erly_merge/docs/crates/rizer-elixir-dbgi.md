@@ -69,7 +69,7 @@ wanting the post-macro-expansion shape of an Elixir module
 (callgraph, HCR safety).
 
 Consumer note (corrected post-build): an earlier draft named the
-Elixir *branch* reverse-mapping in `rizer-cover-live` as the
+Elixir *branch* reverse-mapping in `rizer-cover-blocking` as the
 consumer this crate unblocks. That was wrong -- the
 reverse-mapping (tier-A) needs *neither* this crate nor
 `rizer-elixir-quoted`. Elixir's `elixir_erl:debug_info(erlang_v1,

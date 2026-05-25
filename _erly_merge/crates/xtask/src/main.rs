@@ -1980,7 +1980,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         // Layer 7: HCR safety analyzer + cluster fan-out + node + cover-live + cluster-blocking.
         ("rizer-cluster-fanout", 7),
         ("rizer-cluster-blocking", 7),
-        ("rizer-cover-live", 7),
+        ("rizer-cover-blocking", 7),
         ("rizer-cover-report", 5),
         ("rizer-hcr-safety", 7),
         ("rizer-node", 7),

@@ -86,7 +86,7 @@ members = [
     "crates/rizer-ets-snapshot",
     "crates/rizer-cover",
     "crates/rizer-cover-types",
-    "crates/rizer-cover-live",
+    "crates/rizer-cover-blocking",
     "crates/rizer-cover-report",
     "crates/rizer-msacc",
     "crates/rizer-instrument",

@@ -1,12 +1,12 @@
-//! Path selection logic for `rizer-cover-live`.
+//! Path selection logic for `rizer-cover-blocking`.
 //!
 //! `CoverPath::Auto` resolves at `begin()` via [`resolve_path`] according
-//! to the 6-step rules in `docs/crates/rizer-cover-live.md`.
+//! to the 6-step rules in `docs/crates/rizer-cover-blocking.md`.
 //!
 //! Chunk B c2: `FormPatch` is fully operational for `Function`,
 //! `FunctionCounters`, `Line`, `LineCounters`, and `Branch` modes.
 
-use crate::error::CoverLiveError;
+use crate::error::CoverClientError;
 use crate::types::{CoverPath, CoverageMode};
 
 /// Resolve an explicit or auto path given:
@@ -41,7 +41,7 @@ pub fn resolve_path(
     requested: CoverPath,
     coverage_support: bool,
     mode: CoverageMode,
-) -> Result<CoverPath, CoverLiveError> {
+) -> Result<CoverPath, CoverClientError> {
     match requested {
         CoverPath::Native => resolve_explicit_native(coverage_support, mode),
         CoverPath::FormPatch => Ok(CoverPath::FormPatch),
@@ -52,15 +52,15 @@ pub fn resolve_path(
 fn resolve_explicit_native(
     coverage_support: bool,
     mode: CoverageMode,
-) -> Result<CoverPath, CoverLiveError> {
+) -> Result<CoverPath, CoverClientError> {
     if !coverage_support {
-        return Err(CoverLiveError::CoverNotAvailable {
+        return Err(CoverClientError::CoverNotAvailable {
             reason: "peer reported code:coverage_support() = false".to_owned(),
         });
     }
     // Branch has no native hook.
     if mode == CoverageMode::Branch {
-        return Err(CoverLiveError::CoverModeUnsupported {
+        return Err(CoverClientError::CoverModeUnsupported {
             mode,
             path: CoverPath::Native,
         });
@@ -68,7 +68,7 @@ fn resolve_explicit_native(
     Ok(CoverPath::Native)
 }
 
-fn resolve_auto(coverage_support: bool, mode: CoverageMode) -> Result<CoverPath, CoverLiveError> {
+fn resolve_auto(coverage_support: bool, mode: CoverageMode) -> Result<CoverPath, CoverClientError> {
     // Step 3: Branch is always form-patch.
     if mode == CoverageMode::Branch {
         return Ok(CoverPath::FormPatch);
@@ -89,7 +89,7 @@ fn resolve_auto(coverage_support: bool, mode: CoverageMode) -> Result<CoverPath,
         // Line/LineCounters would go here. In chunk A/B, modules not compiled
         // with [line_coverage] produce empty native data (best-effort) rather
         // than falling back to form-patch. Chunk-B-followup implements the
-        // per-module fallback; see docs/crates/rizer-cover-live.md "Path
+        // per-module fallback; see docs/crates/rizer-cover-blocking.md "Path
         // selection logic".
         return Ok(CoverPath::Native);
     }
@@ -102,7 +102,7 @@ fn resolve_auto(coverage_support: bool, mode: CoverageMode) -> Result<CoverPath,
     }
 
     // Step 6: no viable path.
-    Err(CoverLiveError::CoverModeUnsupported {
+    Err(CoverClientError::CoverModeUnsupported {
         mode,
         path: CoverPath::Auto,
     })
@@ -115,7 +115,7 @@ fn resolve_auto(coverage_support: bool, mode: CoverageMode) -> Result<CoverPath,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::CoverLiveError;
+    use crate::error::CoverClientError;
     use crate::types::{CoverPath, CoverageMode};
 
     // ---- Explicit Native ----
@@ -131,7 +131,7 @@ mod tests {
         let result = resolve_path(CoverPath::Native, false, CoverageMode::Function);
         assert!(matches!(
             result,
-            Err(CoverLiveError::CoverNotAvailable { .. })
+            Err(CoverClientError::CoverNotAvailable { .. })
         ));
     }
 
@@ -140,7 +140,7 @@ mod tests {
         let result = resolve_path(CoverPath::Native, true, CoverageMode::Branch);
         assert!(matches!(
             result,
-            Err(CoverLiveError::CoverModeUnsupported {
+            Err(CoverClientError::CoverModeUnsupported {
                 mode: CoverageMode::Branch,
                 path: CoverPath::Native,
             })
@@ -220,7 +220,7 @@ mod tests {
         let result = resolve_path(CoverPath::Auto, false, CoverageMode::Function);
         assert!(matches!(
             result,
-            Err(CoverLiveError::CoverModeUnsupported { .. })
+            Err(CoverClientError::CoverModeUnsupported { .. })
         ));
     }
 }

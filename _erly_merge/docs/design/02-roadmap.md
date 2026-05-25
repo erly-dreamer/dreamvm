@@ -56,7 +56,7 @@ predecessor wave is solid.
   fanout, and the widened erldist-blocking acceptor flow. The
   first crate that makes a rizer process *act* as a BEAM node
   rather than only talking to one.
-- **Wave 5 -- live coverage capstone.** `rizer-cover-live`
+- **Wave 5 -- live coverage capstone.** `rizer-cover-blocking`
   composes `rizer-cover` (sans-io codec), `rizer-rpc`
   (native-path BIF calls), `rizer-erl-rewrite` (form-patch
   Instrument pass), `rizer-anchor` (cleanup-on-disconnect),
@@ -87,7 +87,7 @@ scope doc for the design contract.
 | `rizer-erldist-tls-blocking`   | 5    | 3    | ready (v0.1)                 | `docs/crates/rizer-erldist-tls-blocking.md` |
 | `rizer-erl-rewrite`            | 3    | 3    | ready (v0.1)                 | `docs/crates/rizer-erl-rewrite.md` |
 | `rizer-node`                   | 7    | 4    | ready (v0.1)                 | `docs/crates/rizer-node.md` |
-| `rizer-cover-live`             | 7    | 5    | ready (v0.1)                 | `docs/crates/rizer-cover-live.md` |
+| `rizer-cover-blocking`             | 7    | 5    | ready (v0.1)                 | `docs/crates/rizer-cover-blocking.md` |
 
 ### First steps
 
@@ -290,15 +290,15 @@ design contract.
   chunk that `rizer-beam-format` exposes as raw bytes;
   `rizer-elixir-spec` is a candidate sibling of `rizer-spec`
   on the Elixir side once `rizer-elixir-dbgi` lands.
-- **`rizer-cover-report`** -- renders a `rizer-cover-live`
+- **`rizer-cover-report`** -- renders a `rizer-cover-blocking`
   `CoverageSnapshot` (or a `rizer-cover` on-disk `CoverData`) to
   standard report formats: lcov, cobertura, coveralls JSON, HTML.
-  `rizer-cover-live` deliberately punts presentation to a sibling
+  `rizer-cover-blocking` deliberately punts presentation to a sibling
   domain (it emits the typed primitive; this crate consumes it).
   Table-stakes for the coverage story end-to-end -- a tool builder
   measuring coverage expects to report it. Pure consumer of the
   snapshot type; no live-node dependency. **Trigger:** the
-  coverage primitives are shipped (`rizer-cover` + `rizer-cover-live`
+  coverage primitives are shipped (`rizer-cover` + `rizer-cover-blocking`
   are `ready`), so this is pullable now; sequence it when a
   consumer wants rendered output. **Shipped: ready (v0.1),
   `docs/crates/rizer-cover-report.md`.**
@@ -306,9 +306,9 @@ design contract.
   comparison / per-PR attribution over snapshots. Distinct domain
   from rendering: this computes "what newly executed since the
   baseline," trend analysis, canary-promote gates. Consumes
-  `rizer-cover-live` snapshots. **Trigger:** a consumer doing a
+  `rizer-cover-blocking` snapshots. **Trigger:** a consumer doing a
   canary-promote or PR-coverage gate, where the diff shape
-  stabilises across two or more such tools (see `rizer-cover-live`
+  stabilises across two or more such tools (see `rizer-cover-blocking`
   open question 7).
 
 ## Phase 9.5: -live family (carve-out)
@@ -330,7 +330,7 @@ connection-driving client. Pattern preserves the sans-io
 property of consumers like `rizer-cluster` by construction at
 the dep-graph level. Lifecycle-oriented `-live` crates
 (`rizer-trace-live`, `rizer-msacc-live`, `rizer-anchor`,
-`rizer-cover-live`) stay single-crate per ADR 0017's
+`rizer-cover-blocking`) stay single-crate per ADR 0017's
 "split when the seam is load-bearing" rule.
 
 Shipped pairs and single-crate live wrappers are listed in the
@@ -370,7 +370,7 @@ client core: the struct (`adapter: A`, `rpc: Rpc`,
 error. The base hosts a `LiveClient<A, E>` core generic over a
 `LiveError` trait (`from_connect` / `from_adapter` /
 `from_rpc_timeout` / `from_node_down`), so each crate keeps its own
-typed error while the duplicated plumbing lives once. `rizer-cover-live`
+typed error while the duplicated plumbing lives once. `rizer-cover-blocking`
 (borrow-based) and the `TraceSession` / `CoverSession` lifecycle
 wrappers stay separate; the connection half is what factors. The base
 drives over both `DistConnection` and `rizer-node`'s `NodePeerHandle`
@@ -421,7 +421,7 @@ phase, and its status.
   `rizer-project-lock`. Elixir AST split: `rizer-elixir-quoted`
   (source-text) and `rizer-elixir-dbgi` (compiled) anticipated
   per their scope docs. **Consumer now concrete:**
-  `rizer-cover-live`'s form-patch path reads Elixir line coverage
+  `rizer-cover-blocking`'s form-patch path reads Elixir line coverage
   today via the peer-side `elixir_erl:debug_info(erlang_v1, ...)`
   backend conversion (no `-dbgi`/`-quoted` needed for line
   coverage), but Elixir *branch* reverse-mapping (synthetic line
@@ -496,7 +496,7 @@ when the crate actually lands. Scope docs at
 | `rizer-cluster-blocking`       | 7    | 5     | ready (v0.1) |
 | `rizer-cluster-fanout`         | 7    | 5     | ready (v0.1) |
 | `rizer-node`                   | 7    | 5     | ready (v0.1) |
-| `rizer-cover-live`             | 7    | 5     | ready (v0.1) |
+| `rizer-cover-blocking`             | 7    | 5     | ready (v0.1) |
 | `rizer-cover-types`            | 4    | 9     | ready (v0.1) |
 | `rizer-cover-report`           | 5    | 9     | ready (v0.1) |
 | `rizer-erl-rewrite`            | 3    | 6     | ready (v0.1) |

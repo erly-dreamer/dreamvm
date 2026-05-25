@@ -76,7 +76,7 @@ the `-blocking` suffix:
 - `rizer-node` -> `rizer-node-blocking`
 
 21 `-live` crates verified at sweep start: `rizer-app-runtime-blocking`,
-`rizer-cluster-live`, `rizer-code-blocking`, `rizer-cover-live`,
+`rizer-cluster-live`, `rizer-code-blocking`, `rizer-cover-blocking`,
 `rizer-cprof-live`, `rizer-eprof-live`, `rizer-file-live`,
 `rizer-fprof-live`, `rizer-global-live`, `rizer-instrument-live`,
 `rizer-msacc-live`, `rizer-net-kernel-live`,

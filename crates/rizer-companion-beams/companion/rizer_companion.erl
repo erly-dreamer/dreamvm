@@ -165,7 +165,7 @@ collect_keys(_, _, 0, Acc) -> lists:reverse(Acc);
 collect_keys(Tab, Key, N, Acc) ->
     collect_keys(Tab, ets:next(Tab, Key), N - 1, [Key | Acc]).
 
-%% -- form-patch coverage (rizer-cover-live) --
+%% -- form-patch coverage (rizer-cover-blocking) --
 %%
 %% The rizer form-patch path runs its OWN counter array, NOT OTP's `cover`
 %% module. The instrumented forms (shipped from the Rust side after the

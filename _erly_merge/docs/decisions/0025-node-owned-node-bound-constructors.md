@@ -119,7 +119,7 @@ cover:
   `Node::start_X_live` method per crate.
 - New `-live` crates landing in subsequent waves
   (`rizer-port-info-live`, `rizer-code-blocking`,
-  `rizer-file-live`, `rizer-cover-live`) -- same pattern from
+  `rizer-file-live`, `rizer-cover-blocking`) -- same pattern from
   day one, declared in their scope docs.
 
 `rizer-cluster::Session` is borrow-based today
@@ -476,7 +476,7 @@ name `NodeCore`.
 
 ### 5. Scope correction
 
-`rizer-cover-live` is borrow-based (`&mut Adapter`, like
+`rizer-cover-blocking` is borrow-based (`&mut Adapter`, like
 `rizer-cluster::Session`), not an owned-adapter `XLive`; it has no
 `with_adapter(A, Rpc, PeerInfo)` seat and is **out of scope** for
 `start_X` (consistent with this ADR's existing exclusion of

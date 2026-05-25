@@ -17,7 +17,7 @@ Two complementary read-only surfaces for OTP's `cover` machinery:
 2. A sans-io codec for OTP 27+ native coverage BIFs
    (`code:set_coverage_mode/1`, `code:get_coverage/2`,
    `code:reset_coverage/1`, `code:coverage_support/0`). A
-   planned live-client `rizer-cover-live` (lifecycle-oriented,
+   planned live-client `rizer-cover-blocking` (lifecycle-oriented,
    single-crate per ADR 0017's lifecycle carve-out) would
    compose against this codec when its native path is selected;
    the form-patch path does not need the BIFs. The `-live`
@@ -41,7 +41,7 @@ and `cover.erl::get_term/1`.
 This is the static-format parser in the cover family; the live
 runtime control surface (`cover:start/1`, `cover:compile/1`,
 `cover:analyse/1`, `cover:reset/0`) would belong to a planned
-sibling `rizer-cover-live` crate at layer 5 and is not part of
+sibling `rizer-cover-blocking` crate at layer 5 and is not part of
 this crate's scope. The intended split mirrors `rizer-cprof` /
 `rizer-cprof-live`, `rizer-fprof` / `rizer-fprof-live`, etc.
 
@@ -375,7 +375,7 @@ Each produces a `RpcEnvelope` ready to feed to
 `rizer_rpc::Rpc::call`; each has a paired reply parser that
 turns the OTP-side return value into a typed Rust shape. The
 codec is sans-io: no `Adapter`, no I/O, no connection state.
-The live-client crate `rizer-cover-live` composes these
+The live-client crate `rizer-cover-blocking` composes these
 encoders + parsers when its native path is selected.
 
 References:
@@ -533,7 +533,7 @@ All four BIFs live in the `code` module, so every envelope has
 - **`cover` runtime control.** `cover:start/0..2`,
   `cover:stop/0..2`, `cover:compile/1..n`, `cover:analyse/1..3`,
   `cover:flush/1`, `cover:reset/0..2`. This crate is read-only;
-  control would belong to a planned sibling `rizer-cover-live`
+  control would belong to a planned sibling `rizer-cover-blocking`
   crate at layer 5 (phase 9.5 candidate, not yet on the
   roadmap).
 - **Coverage analysis & reporting.** Computing per-line / per-

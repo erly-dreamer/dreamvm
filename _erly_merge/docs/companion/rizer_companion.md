@@ -277,7 +277,7 @@ BIFs used by the companion library:
 The companion library does NOT use BIFs that have signature drift
 across the supported OTP range. New BIFs introduced after OTP 26
 (e.g., code:set_coverage_mode/1, code:get_coverage/2 in OTP 27)
-are NOT used by the companion; they're called via rizer-cover-live
+are NOT used by the companion; they're called via rizer-cover-blocking
 on the peer if the peer supports them. The companion's job is
 limited to cleanup + ETS helpers; cover-mode management is the
 caller's concern.

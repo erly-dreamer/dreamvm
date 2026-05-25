@@ -10,7 +10,7 @@
 //! newtype that delegates the lifecycle and calls [`LiveClient::run_rpc`] from
 //! each typed query method.
 //!
-//! Borrow-based clients (`rizer-cover-live`) and lifecycle-session wrappers
+//! Borrow-based clients (`rizer-cover-blocking`) and lifecycle-session wrappers
 //! (`rizer-trace-live`'s `TraceSession`) do not fit this shape and stay
 //! standalone.
 //!

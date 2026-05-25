@@ -4,7 +4,7 @@ version = "0.0.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Coverage report renderer: builds an input-agnostic model from rizer-cover / rizer-cover-live data and renders lcov, Cobertura XML, Coveralls JSON, and HTML summary."
+description = "Coverage report renderer: builds an input-agnostic model from rizer-cover / rizer-cover-blocking data and renders lcov, Cobertura XML, Coveralls JSON, and HTML summary."
 
 # Layer 5 per crates/xtask/src/main.rs::layer_map. Pure data-to-text;
 # no I/O, no async, no salsa. Depends on rizer-cover (tier 3, on-disk

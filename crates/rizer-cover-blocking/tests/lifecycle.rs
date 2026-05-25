@@ -1,4 +1,4 @@
-//! Mock-adapter lifecycle tests for `rizer-cover-live`.
+//! Mock-adapter lifecycle tests for `rizer-cover-blocking`.
 //!
 //! Exercises both native and form-patch lifecycle paths via `MockAdapter`.
 //!
@@ -34,8 +34,9 @@
 use std::time::Duration;
 
 use rizer_companion_beams::COMPANION_PROTOCOL_VSN;
-use rizer_cover_live::{
-    AnchorPolicy, CoverConfig, CoverLiveError, CoverPath, CoverSession, CoverageMode, ModuleFilter,
+use rizer_cover_blocking::{
+    AnchorPolicy, CoverClientError, CoverConfig, CoverPath, CoverSession, CoverageMode,
+    ModuleFilter,
 };
 use rizer_erldist::DistMessage;
 use rizer_etf::Term;
@@ -864,7 +865,7 @@ fn fp_begin_already_covered_when_persistent_term_present() {
 
     let result = CoverSession::begin(&mut rpc, &mut adapter, config, TIMEOUT);
     match result {
-        Err(CoverLiveError::AlreadyCovered { module }) => {
+        Err(CoverClientError::AlreadyCovered { module }) => {
             assert_eq!(module.as_str(), "bool_ops");
         }
         Ok(_) => panic!("begin must refuse an already-instrumented module"),
@@ -939,7 +940,7 @@ fn begin_cleans_up_anchor_when_query_loaded_modules_fails() {
         Ok(_) => panic!("begin must fail when erlang:loaded/0 returns wrong shape"),
     };
     assert!(
-        matches!(err, CoverLiveError::UnexpectedReply { .. }),
+        matches!(err, CoverClientError::UnexpectedReply { .. }),
         "error must be UnexpectedReply from erlang:loaded/0, got {err:?}"
     );
 

@@ -132,7 +132,7 @@ behaviour. See `sys_coverage.erl:122-187`.
 
 The shared types coverage / tracing consumers key on. They live
 in `branch.rs` and are re-exported at the crate root; `BranchLabel`
-is consumed by `rizer-cover-live`.
+is consumed by `rizer-cover-blocking`.
 
 ```text
 pub enum BranchKind {
@@ -281,7 +281,7 @@ one bump per source line per sequence.  Consumers needing the
 exact OTP `fix_last_expr` post-clause-last-expression attribution
 should drive `EveryLine` from their own analysis; `EveryLine`'s
 dedup-per-sequence rule is the right primitive for most line-
-coverage use cases and is what `rizer-cover-live`'s form-patch
+coverage use cases and is what `rizer-cover-blocking`'s form-patch
 path uses.  The structural-site modes (`EveryClauseBody`,
 `EveryBranch`, `Functions`, `SpecificClauses`) are unaffected.
 
@@ -397,7 +397,7 @@ this is; a future release of this crate does not pick them up.
   bytecode.
 - **Running the instrumented code.** Live execution (loading
   the recompiled module into a node, collecting counters,
-  reporting) is a different layer. `rizer-cover-live` and
+  reporting) is a different layer. `rizer-cover-blocking` and
   similar live crates own that surface; this crate produces the
   rewritten AST and stops.
 - **Coverage data collection or analysis.** A future
@@ -550,7 +550,7 @@ deferred for a concrete engineering reason.
   per the surface above. No `panic!` on user input; no `unwrap`
   outside tests.
 - Shared branch vocabulary (`BranchKind`, `BranchLabel`) exposed
-  for downstream consumption (`rizer-cover-live` re-exports
+  for downstream consumption (`rizer-cover-blocking` re-exports
   `BranchLabel`). `BranchLabel::Clause` is the only v0.1 variant.
 - `EveryBranch` instruments every branch arm of every branch node
   (`case` / `if` / `receive` / `try` / `fun` / named-`fun`) found
@@ -785,7 +785,7 @@ alternatives are tempting:
   order, without a separate AST walk or a side-output map. This
   replaces the retired `RenumberForBranches` / `BranchMap`
   pathway, which assigned synthetic per-branch line IDs and a
-  side map -- it had no live consumer (`rizer-cover-live` never
+  side map -- it had no live consumer (`rizer-cover-blocking` never
   ran it) and synthetic-line renumbering had no OTP precedent
   (`sys_coverage` attaches `{executable_line, Anno, Index}`
   markers rather than renumbering forms).

@@ -918,11 +918,11 @@ lives in our code (or "N/A: documented only").
   target Elixir peer (where `elixir_erl` is on the code path) but NOT in a
   bare `erl`/escript. So the Elixir forms conversion is a peer-side RPC, not
   a client-side rizer operation.
-- **Mitigation:** `rizer-cover-live`'s form-patch detects
+- **Mitigation:** `rizer-cover-blocking`'s form-patch detects
   `DebugInfo::Elixir` and obtains Erlang forms via a peer-side RPC through
   the backend callback, then runs the same instrument -> print -> recompile
   flow. The converted forms recompile cleanly (verified). See
-  `crates/rizer-cover-live/src/form_patch.rs`.
+  `crates/rizer-cover-blocking/src/form_patch.rs`.
 
 ### `+line_coverage` alone STRIPS `abstract_code` from `Dbgi` -- form-patch needs `+debug_info`
 
@@ -932,7 +932,7 @@ lives in our code (or "N/A: documented only").
   WITHOUT `+debug_info`?
 - **What bit us (verified OTP 28.3):** compiling with `+line_coverage` alone
   leaves the `Dbgi` `abstract_code` chunk as `no_abstract_code`. Form-patch
-  coverage (`rizer-cover-live`) reads abstract forms from `Dbgi`, so it cannot
+  coverage (`rizer-cover-blocking`) reads abstract forms from `Dbgi`, so it cannot
   instrument such a module -- it surfaces `InstrumentationFailed { reason:
   "Dbgi chunk is empty" }`. The flags coexist if BOTH are passed
   (`+debug_info +line_coverage` -> abstract_code present), but `+line_coverage`
@@ -943,12 +943,12 @@ lives in our code (or "N/A: documented only").
   More broadly, the default `erlc` (no flags) also strips abstract_code, so
   production beams typically have none and form-patch cannot touch them -- this
   is a deployment reality, not just a test-fixture quirk.
-- **Mitigation:** `rizer-cover-live`'s form-patch surfaces the empty-Dbgi case
+- **Mitigation:** `rizer-cover-blocking`'s form-patch surfaces the empty-Dbgi case
   as a typed `InstrumentationFailed` rather than fabricating coverage; its
   realotp fixtures compile the form-patch worker with `+debug_info`
   (`prepare_covworker_debug_info`), separate from the native fixtures'
   `+line_coverage` build. Consumers must point form-patch at debug_info-bearing
-  beams. See `crates/rizer-cover-live/src/form_patch.rs`.
+  beams. See `crates/rizer-cover-blocking/src/form_patch.rs`.
 
 ### `code:get_coverage/2` takes a Level, not the coverage Mode -- and the module must be loaded AFTER `set_coverage_mode`
 
@@ -978,7 +978,7 @@ lives in our code (or "N/A: documented only").
   (`code:load_file(lists)` -> `{error, sticky_directory}`). So native
   coverage realistically covers modules the consumer loads after the session
   begins -- `ModuleFilter::All` over the pre-loaded set is largely empty.
-- **Mitigation:** `rizer-cover-live`'s native path maps mode -> level
+- **Mitigation:** `rizer-cover-blocking`'s native path maps mode -> level
   (`function`/`line`) for `get_coverage`, decodes the bare list per-level, and
   treats per-module not-instrumented replies as `NotCovered` (skip in the
   best-effort survey, not a hard error). The not-instrumented shape depends on
@@ -991,7 +991,7 @@ lives in our code (or "N/A: documented only").
     appear. These are preserved for completeness.
   A `{badrpc, <other>}` (e.g. `{badrpc, nodedown}`) is NOT mapped to
   `NotCovered`; it surfaces as `UnexpectedReply` to avoid hiding genuine
-  surprises. See `crates/rizer-cover-live/src/native.rs::parse_get_coverage`
+  surprises. See `crates/rizer-cover-blocking/src/native.rs::parse_get_coverage`
   and `is_exit_badarg`; the realotp suite loads a fresh module after `begin`
   rather than surveying boot-loaded stdlib.
 
@@ -1009,7 +1009,7 @@ lives in our code (or "N/A: documented only").
   Bit us in the chunk-1 `NodeError::HandshakeFailed` / `ConnectFailed`
   variants when the scope doc declared `source: String` -- the implementer
   worked around by renaming the field to `reason`, and the scope-doc
-  declarations had to follow. Same drift surfaced in `rizer-cover-live.md`'s
+  declarations had to follow. Same drift surfaced in `rizer-cover-blocking.md`'s
   `InstrumentationFailed` variant during the post-Wave-4 sweep.
 - **Mitigation:** use `reason: String` (or similar) for descriptive-string
   slots; reserve `source` for typed `impl Error` types where the error-chain

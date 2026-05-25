@@ -1,7 +1,7 @@
-//! Real-OTP integration tests for `rizer-cover-live` (native path).
+//! Real-OTP integration tests for `rizer-cover-blocking` (native path).
 //!
 //! Run alongside the workspace suite:
-//!   cargo test -p rizer-cover-live --test realotp
+//!   cargo test -p rizer-cover-blocking --test realotp
 //!
 //! Requires `epmd` and `erl` on PATH (from the `mise.toml`-pinned OTP
 //! toolchain, OTP 27+). Self-skip gracefully via the `if !epmd_available()`
@@ -32,7 +32,7 @@
 
 use std::time::Duration;
 
-use rizer_cover_live::{
+use rizer_cover_blocking::{
     AnchorPolicy, BranchKind, BranchLabel, CoverConfig, CoverPath, CoverSession, CoverageMode,
     ModuleFilter,
 };

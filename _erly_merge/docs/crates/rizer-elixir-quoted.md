@@ -55,7 +55,7 @@ can compose.
 
 Consumer note (corrected post-build): an earlier draft of this
 doc named the Elixir *branch* reverse-mapping in
-`rizer-cover-live` as the concrete consumer, on the assumption
+`rizer-cover-blocking` as the concrete consumer, on the assumption
 that mapping an instrumented branch back to an Elixir source
 position needed this source-text view joined with the compiled
 view. That turned out to be wrong: the reverse-mapping (tier-A:

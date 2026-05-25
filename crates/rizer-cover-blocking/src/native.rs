@@ -14,7 +14,7 @@
 use rizer_etf::{Term, term_to_u64};
 use rizer_symbols::Atom;
 
-use crate::error::CoverLiveError;
+use crate::error::CoverClientError;
 use crate::types::{
     CoverageMode, CoverageSnapshot, FunctionCoverage, LineCoverage, ModuleCoverage,
 };
@@ -91,12 +91,12 @@ pub fn args_coverage_support() -> Term {
 /// Parse the reply from `code:coverage_support/0`.
 ///
 /// Returns `true` when the peer replied `true`, `false` for `false`.
-/// Any other reply shape is `CoverLiveError::UnexpectedReply`.
-pub fn parse_coverage_support(reply: Term) -> Result<bool, CoverLiveError> {
+/// Any other reply shape is `CoverClientError::UnexpectedReply`.
+pub fn parse_coverage_support(reply: Term) -> Result<bool, CoverClientError> {
     match &reply {
         Term::Atom(a) if a.as_str() == "true" => Ok(true),
         Term::Atom(a) if a.as_str() == "false" => Ok(false),
-        _ => Err(CoverLiveError::UnexpectedReply {
+        _ => Err(CoverClientError::UnexpectedReply {
             context: "code:coverage_support/0",
             term: rizer_etf::describe_term(&reply),
         }),
@@ -156,10 +156,10 @@ pub fn args_set_coverage_mode(mode: CoverageMode) -> Term {
 ///
 /// OTP returns `PreviousMode :: coverage_mode()` (an atom). We accept any
 /// atom; we do not validate the previous mode since consumers do not need it.
-pub fn parse_set_coverage_mode(reply: Term) -> Result<(), CoverLiveError> {
+pub fn parse_set_coverage_mode(reply: Term) -> Result<(), CoverClientError> {
     match &reply {
         Term::Atom(_) => Ok(()),
-        _ => Err(CoverLiveError::UnexpectedReply {
+        _ => Err(CoverClientError::UnexpectedReply {
             context: "code:set_coverage_mode/1",
             term: rizer_etf::describe_term(&reply),
         }),
@@ -205,7 +205,7 @@ pub fn args_get_coverage(mode: CoverageMode, module: &Atom) -> Term {
 /// - **Direct-call path (e.g. some direct-MFA callers):** `{'EXIT', {badarg, _}}`
 ///   or `{error, _}` can also appear. These are preserved for completeness.
 ///
-/// All of these map to `CoverLiveError::NotCovered`; the survey caller skips
+/// All of these map to `CoverClientError::NotCovered`; the survey caller skips
 /// such modules rather than aborting the whole snapshot.
 ///
 /// A `{badrpc, _}` that does NOT contain a badarg EXIT (e.g. `{badrpc,
@@ -218,7 +218,7 @@ pub fn parse_get_coverage(
     module: Atom,
     reply: Term,
     snapshot: &mut CoverageSnapshot,
-) -> Result<(), CoverLiveError> {
+) -> Result<(), CoverClientError> {
     // Fast path: bare proper list (the normal OTP reply).
     if matches!(reply, Term::Nil | Term::List { .. }) {
         let mod_cov = decode_coverage_list(mode, module, &reply)?;
@@ -239,10 +239,10 @@ pub fn parse_get_coverage(
         let is_badrpc = matches!(&elems[0], Term::Atom(a) if a.as_str() == "badrpc");
         if is_badrpc {
             if is_exit_badarg(&elems[1]) {
-                return Err(CoverLiveError::NotCovered { module });
+                return Err(CoverClientError::NotCovered { module });
             }
             // {badrpc, <something-else>} -- not a not-covered signal.
-            return Err(CoverLiveError::UnexpectedReply {
+            return Err(CoverClientError::UnexpectedReply {
                 context: "code:get_coverage/2",
                 term: shape,
             });
@@ -254,11 +254,11 @@ pub fn parse_get_coverage(
         let is_exit = matches!(&elems[0], Term::Atom(a) if a.as_str() == "EXIT");
         let is_error = matches!(&elems[0], Term::Atom(a) if a.as_str() == "error");
         if is_exit || is_error {
-            return Err(CoverLiveError::NotCovered { module });
+            return Err(CoverClientError::NotCovered { module });
         }
     }
 
-    Err(CoverLiveError::UnexpectedReply {
+    Err(CoverClientError::UnexpectedReply {
         context: "code:get_coverage/2",
         term: shape,
     })
@@ -313,8 +313,8 @@ fn decode_coverage_list(
     mode: CoverageMode,
     module: Atom,
     list_term: &Term,
-) -> Result<ModuleCoverage, CoverLiveError> {
-    let items = collect_list(list_term).ok_or_else(|| CoverLiveError::UnexpectedReply {
+) -> Result<ModuleCoverage, CoverClientError> {
+    let items = collect_list(list_term).ok_or_else(|| CoverClientError::UnexpectedReply {
         context: "code:get_coverage/2 list",
         term: rizer_etf::describe_term(list_term),
     })?;
@@ -328,13 +328,13 @@ fn decode_coverage_list(
             let mut functions: Vec<FunctionCoverage> = Vec::new();
             for item in &items {
                 let Term::Tuple(kv) = item else {
-                    return Err(CoverLiveError::UnexpectedReply {
+                    return Err(CoverClientError::UnexpectedReply {
                         context: "code:get_coverage/2 function item",
                         term: rizer_etf::describe_term(item),
                     });
                 };
                 if kv.len() != 2 {
-                    return Err(CoverLiveError::UnexpectedReply {
+                    return Err(CoverClientError::UnexpectedReply {
                         context: "code:get_coverage/2 function item arity",
                         term: rizer_etf::describe_term(item),
                     });
@@ -375,13 +375,13 @@ fn decode_coverage_list(
             let mut line_coverage: Vec<LineCoverage> = Vec::new();
             for item in &items {
                 let Term::Tuple(kv) = item else {
-                    return Err(CoverLiveError::UnexpectedReply {
+                    return Err(CoverClientError::UnexpectedReply {
                         context: "code:get_coverage/2 line item",
                         term: rizer_etf::describe_term(item),
                     });
                 };
                 if kv.len() != 2 {
-                    return Err(CoverLiveError::UnexpectedReply {
+                    return Err(CoverClientError::UnexpectedReply {
                         context: "code:get_coverage/2 line item arity",
                         term: rizer_etf::describe_term(item),
                     });
@@ -422,15 +422,15 @@ fn decode_coverage_list(
     }
 }
 
-fn decode_fa_key(key: &Term) -> Result<(Atom, u32), CoverLiveError> {
+fn decode_fa_key(key: &Term) -> Result<(Atom, u32), CoverClientError> {
     let Term::Tuple(elems) = key else {
-        return Err(CoverLiveError::UnexpectedReply {
+        return Err(CoverClientError::UnexpectedReply {
             context: "code:get_coverage/2 FA key",
             term: rizer_etf::describe_term(key),
         });
     };
     if elems.len() != 2 {
-        return Err(CoverLiveError::UnexpectedReply {
+        return Err(CoverClientError::UnexpectedReply {
             context: "code:get_coverage/2 FA key arity",
             term: rizer_etf::describe_term(key),
         });
@@ -440,20 +440,20 @@ fn decode_fa_key(key: &Term) -> Result<(Atom, u32), CoverLiveError> {
     Ok((fname, arity))
 }
 
-fn decode_atom(t: &Term) -> Result<Atom, CoverLiveError> {
+fn decode_atom(t: &Term) -> Result<Atom, CoverClientError> {
     match t {
         Term::Atom(a) => Ok(a.clone()),
-        _ => Err(CoverLiveError::UnexpectedReply {
+        _ => Err(CoverClientError::UnexpectedReply {
             context: "code:get_coverage/2 atom key",
             term: rizer_etf::describe_term(t),
         }),
     }
 }
 
-fn decode_arity(t: &Term) -> Result<u32, CoverLiveError> {
+fn decode_arity(t: &Term) -> Result<u32, CoverClientError> {
     term_to_u64(t)
         .map(|v| v as u32)
-        .ok_or_else(|| CoverLiveError::UnexpectedReply {
+        .ok_or_else(|| CoverClientError::UnexpectedReply {
             context: "code:get_coverage/2 arity/line integer",
             term: rizer_etf::describe_term(t),
         })
@@ -467,14 +467,14 @@ fn decode_arity(t: &Term) -> Result<u32, CoverLiveError> {
 fn decode_bool_or_count(
     t: &Term,
     mode: CoverageMode,
-) -> Result<(bool, Option<u64>), CoverLiveError> {
+) -> Result<(bool, Option<u64>), CoverClientError> {
     match mode {
         CoverageMode::Function | CoverageMode::Line => {
             // OTP returns `true` or `false` atoms.
             match t {
                 Term::Atom(a) if a.as_str() == "true" => Ok((true, None)),
                 Term::Atom(a) if a.as_str() == "false" => Ok((false, None)),
-                _ => Err(CoverLiveError::UnexpectedReply {
+                _ => Err(CoverClientError::UnexpectedReply {
                     context: "code:get_coverage/2 boolean value",
                     term: rizer_etf::describe_term(t),
                 }),
@@ -482,7 +482,7 @@ fn decode_bool_or_count(
         }
         CoverageMode::FunctionCounters | CoverageMode::LineCounters => {
             // OTP returns an integer call count.
-            let count = term_to_u64(t).ok_or_else(|| CoverLiveError::UnexpectedReply {
+            let count = term_to_u64(t).ok_or_else(|| CoverClientError::UnexpectedReply {
                 context: "code:get_coverage/2 integer count",
                 term: rizer_etf::describe_term(t),
             })?;
@@ -523,21 +523,21 @@ pub fn args_reset_coverage(module: &Atom) -> Term {
 /// Parse the reply from `code:reset_coverage/1`.
 ///
 /// OTP returns `ok` on success, `{error, Reason}` on failure.
-pub fn parse_reset_coverage(reply: Term) -> Result<(), CoverLiveError> {
+pub fn parse_reset_coverage(reply: Term) -> Result<(), CoverClientError> {
     match &reply {
         Term::Atom(a) if a.as_str() == "ok" => Ok(()),
         Term::Tuple(elems) if elems.len() == 2 => {
             if matches!(&elems[0], Term::Atom(a) if a.as_str() == "error") {
                 let reason = format!("{:?}", rizer_etf::describe_term(&elems[1]));
-                Err(CoverLiveError::ResetFailed { reason })
+                Err(CoverClientError::ResetFailed { reason })
             } else {
-                Err(CoverLiveError::UnexpectedReply {
+                Err(CoverClientError::UnexpectedReply {
                     context: "code:reset_coverage/1",
                     term: rizer_etf::describe_term(&reply),
                 })
             }
         }
-        _ => Err(CoverLiveError::UnexpectedReply {
+        _ => Err(CoverClientError::UnexpectedReply {
             context: "code:reset_coverage/1",
             term: rizer_etf::describe_term(&reply),
         }),
@@ -575,7 +575,7 @@ mod tests {
         let reply = Term::Atom(known_atom("maybe"));
         assert!(matches!(
             parse_coverage_support(reply),
-            Err(CoverLiveError::UnexpectedReply { .. })
+            Err(CoverClientError::UnexpectedReply { .. })
         ));
     }
 
@@ -590,7 +590,7 @@ mod tests {
         let reply = Term::SmallInteger(42);
         assert!(matches!(
             parse_set_coverage_mode(reply),
-            Err(CoverLiveError::UnexpectedReply { .. })
+            Err(CoverClientError::UnexpectedReply { .. })
         ));
     }
 
@@ -608,7 +608,7 @@ mod tests {
         ]);
         assert!(matches!(
             parse_reset_coverage(reply),
-            Err(CoverLiveError::ResetFailed { .. })
+            Err(CoverClientError::ResetFailed { .. })
         ));
     }
 
@@ -635,7 +635,7 @@ mod tests {
                 reply,
                 &mut snap
             ),
-            Err(CoverLiveError::NotCovered { .. })
+            Err(CoverClientError::NotCovered { .. })
         ));
     }
 
@@ -659,7 +659,7 @@ mod tests {
                 reply,
                 &mut snap
             ),
-            Err(CoverLiveError::UnexpectedReply { .. })
+            Err(CoverClientError::UnexpectedReply { .. })
         ));
     }
 
@@ -684,7 +684,7 @@ mod tests {
                 reply,
                 &mut snap
             ),
-            Err(CoverLiveError::NotCovered { .. })
+            Err(CoverClientError::NotCovered { .. })
         ));
     }
 
@@ -708,7 +708,7 @@ mod tests {
                 reply,
                 &mut snap
             ),
-            Err(CoverLiveError::NotCovered { .. })
+            Err(CoverClientError::NotCovered { .. })
         ));
     }
 

@@ -1,4 +1,4 @@
-//! `rizer-cover-live` -- live runtime control plane for BEAM coverage.
+//! `rizer-cover-blocking` -- blocking runtime control plane for BEAM coverage.
 //!
 //! Points a Rust-side tool at a connected BEAM peer (or a pool of peers) and
 //! asks "what code is executing right now?"; handles instrumentation install,
@@ -22,7 +22,7 @@
 //!
 //! **Chunk A / chunk B:** The native path is fully operational in this release.
 //! The form-patch path is scaffolded; method bodies return
-//! [`CoverLiveError::FormPatchDeferred`] until chunk B lands the companion
+//! [`CoverClientError::FormPatchDeferred`] until chunk B lands the companion
 //! extension and implements the rewrite + reload pipeline.
 //!
 //! Layer 7 per `crates/xtask/src/main.rs::layer_map`. Lifecycle-oriented
@@ -30,7 +30,7 @@
 //! stay single-crate." The BIF codec lives in `rizer-cover` (sans-io); the
 //! value-add here is composition + lifecycle.
 //!
-//! See `docs/crates/rizer-cover-live.md` for scope, path selection logic,
+//! See `docs/crates/rizer-cover-blocking.md` for scope, path selection logic,
 //! behavioural guarantees, and design notes.
 
 #![forbid(unsafe_code)]
@@ -46,7 +46,7 @@ mod session;
 mod types;
 
 pub use cluster::ClusterCoverSession;
-pub use error::{CoverLiveError, TermDescription};
+pub use error::{CoverClientError, TermDescription};
 pub use recipe::CoverageWatcher;
 pub use session::CoverSession;
 pub use types::{

@@ -14,7 +14,7 @@ use std::panic::{self, AssertUnwindSafe};
 use std::time::Duration;
 
 use rizer_companion_beams::COMPANION_PROTOCOL_VSN;
-use rizer_cover_live::{
+use rizer_cover_blocking::{
     AnchorPolicy, CoverConfig, CoverPath, CoverSession, CoverageMode, ModuleFilter,
 };
 use rizer_erldist::DistMessage;
