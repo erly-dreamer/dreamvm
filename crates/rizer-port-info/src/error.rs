@@ -1,8 +1,8 @@
 //! Error type for the sans-io `port_info` codec.
 //!
 //! Per ADR 0017, the sans-io error captures codec-side failure modes only.
-//! Live-drive-loop failures (`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`,
-//! `PortDead`) live in `rizer_port_info_live::PortInfoLiveError`.
+//! Blocking-drive-loop failures (`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`,
+//! `PortDead`) live in `rizer_port_info_blocking::PortInfoClientError`.
 
 use rizer_etf::Term;
 
@@ -17,8 +17,8 @@ pub(crate) use rizer_etf::describe_term;
 ///
 /// Covers the failure modes that surface without I/O: the `{badrpc, Reason}`
 /// remote-crash envelope (`BadRpc`), decoder shape mismatches, and malformed
-/// property lists. Live-drive-loop failures live in
-/// `rizer_port_info_live::PortInfoLiveError`.
+/// property lists. Blocking-drive-loop failures live in
+/// `rizer_port_info_blocking::PortInfoClientError`.
 #[derive(Debug, thiserror::Error)]
 pub enum PortInfoError {
     /// The remote node wrapped the reply in a `{badrpc, Reason}` envelope.

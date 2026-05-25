@@ -1,4 +1,4 @@
-# rizer-port-info-live
+# rizer-port-info-blocking
 
 Status: ready
 Release: v0.1
@@ -8,34 +8,42 @@ Peer-OTP: 26.0+ (inherits from `rizer-port-info`)
 
 ## What this crate is
 
-The live client half of the ADR-0017 pair for OTP's port inspection
+The blocking client half of the ADR-0017 pair for OTP's port inspection
 BIFs. Pairs with `rizer-port-info` (the sans-io codec, layer 4); this
 crate owns the connection-driving wrapper:
 
-- `PortInfoLive<A: Adapter>` -- a connection-owning client generic over
+- `PortInfoClient<A: Adapter>` -- a connection-owning client generic over
   the `rizer-erldist::Adapter` trait (re-exported via
   `rizer-erldist-blocking`).
-- `PortInfoLive::connect(local, peer, cookie, options)` -- standalone
+- `PortInfoClient::connect(local, peer, cookie, options)` -- standalone
   Mode-A constructor per ADR 0022; opens its own
   `rizer-erldist-blocking` connection and fabricates `LocalCaller`
   identity.
-- `PortInfoLive::with_adapter(adapter, rpc, peer_info)` -- caller-built
+- `PortInfoClient::with_adapter(adapter, rpc, peer_info)` -- caller-built
   adapter, fabricated identity. First-class entry point for TLS dist
   and tests per ADR 0024.
 - Three typed methods: `ports`, `info`, `info_item`. Each encodes its
   arguments via the sans-io sibling's encoder, drives the RPC round
   trip, and decodes the reply via the sibling's decoder.
-- `PortInfoLiveError` -- wraps `PortInfoError` (the sans-io codec
-  error) via an explicit `From` impl plus the live-only variants:
+- `PortInfoClientError` -- wraps `PortInfoError` (the sans-io codec
+  error) via an explicit `From` impl plus the blocking-only variants:
   `Connect`, `Adapter`, `RpcTimeout`, `NodeDown`, `PortDead`,
   `ZeroCreation`. `BadRpc` is lifted to a top-level variant per the
-  canonical `-live` family pattern (see
+  canonical `-blocking` family pattern (see
   `docs/stewardship/capability-family-shape.md`); other codec variants flow
   through `Codec(_)`.
 
 Per ADR 0017, the sans-io codec is `rizer-port-info`. Tool builders
 that want only the encoders / decoders without the I/O stack compose
 against that crate directly.
+
+This crate is the blocking client half of the `rizer-port-info` capability
+triplet (ADR 0029). The sans-io codec is `rizer-port-info`; the tokio sibling
+is `rizer-port-info-tokio` (Wave 4 work). All three share the same wire shape
+and method names.
+
+See `docs/stewardship/capability-family-shape.md` for the cross-crate shape
+conventions (entry points, BadRpc lifting, group-leader handling, test strategy).
 
 Reference: `erts/preloaded/src/erlang.erl:5085-5087, 12248-12322` and
 `erts/doc/src/erlang_port_info.md`.
@@ -44,23 +52,23 @@ Reference: `erts/preloaded/src/erlang.erl:5085-5087, 12248-12322` and
 
 Per ADR 0024, three constructors serve three distinct consumer profiles:
 
-1. **`PortInfoLive::connect(local, peer, cookie, options)`** --
+1. **`PortInfoClient::connect(local, peer, cookie, options)`** --
    standalone Mode-A. Opens its own `rizer-erldist-blocking`
    connection, fabricates `LocalCaller` identity, owns the adapter.
    Simplest path; the right shape for one-shot tools and CLI
    invocations.
 
-2. **`PortInfoLive::with_adapter(adapter, rpc, peer_info)`** --
+2. **`PortInfoClient::with_adapter(adapter, rpc, peer_info)`** --
    caller-built adapter, fabricated identity. First-class entry point
    for TLS dist (`rizer_erldist_tls_blocking::TlsDistConnection`) and
    tests (`MockAdapter`). TLS does not live inside this crate; the
    `Adapter` trait at the sans-io tier is the seam.
 
 3. **Node-bound construction** lives on the host crate as
-   [`Node::start_port_info_live`](rizer-node.md), per ADR 0025.
-   Multiple `-live` clients from different BIF families share one
+   [`Node::start_port_info_blocking`](rizer-node.md), per ADR 0025.
+   Multiple `-blocking` clients from different BIF families share one
    dist connection through the Node; identity is real. The entry
-   point cannot live on `PortInfoLive` itself without violating the
+   point cannot live on `PortInfoClient` itself without violating the
    layer rule (`rizer-node` is layer 7, this crate is layer 5).
    Lands when the first Node-hosted consumer materialises.
 
@@ -73,21 +81,21 @@ performance budget, and design notes live in
 
 What this crate adds:
 
-- `PortInfoLive<A>` and its three constructors.
-- `ports(&mut self) -> Result<Vec<Port>, PortInfoLiveError>`.
-- `info(&mut self, port: Port) -> Result<PortInfo, PortInfoLiveError>`
-  -- returns `PortInfoLiveError::PortDead { port }` (a typed variant)
+- `PortInfoClient<A>` and its three constructors.
+- `ports(&mut self) -> Result<Vec<Port>, PortInfoClientError>`.
+- `info(&mut self, port: Port) -> Result<PortInfo, PortInfoClientError>`
+  -- returns `PortInfoClientError::PortDead { port }` (a typed variant)
   when OTP returns `undefined`. The named-variant signal is appropriate
   here because the caller asked for a full proplist and a dead port is
   a non-trivial result that should not silently disappear into `None`.
-- `info_item(&mut self, port: Port, item: Item) -> Result<Option<PortInfoItem>, PortInfoLiveError>`
+- `info_item(&mut self, port: Port, item: Item) -> Result<Option<PortInfoItem>, PortInfoClientError>`
   -- returns `Ok(None)` when the port is dead. The `None` shape is
   natural here: the caller asked for one key's value, and the answer
   (dead port, no value) is unambiguous from `None`.
 - `peer(&self) -> &PeerInfo` -- identity of the remote peer.
 - `close(self)` -- explicit drop for symmetry with `DistConnection`.
-- `PortInfoLiveError` with the full variant set.
-- Re-exports of the sans-io sibling's public surface so live-client
+- `PortInfoClientError` with the full variant set.
+- Re-exports of the sans-io sibling's public surface so blocking-client
   consumers do not need a second dep.
 
 **Cleanup story.** Port queries are read-only; no cleanup RPCs are
@@ -103,7 +111,7 @@ issued. Drop closes the dist connection via `DistConnection`'s `Drop`.
   this crate; the `AsyncAdapter` sibling (ADR 0030) backs the
   tokio variant.
 - **Salsa.** ADR 0003.
-- **Multi-node fan-out.** One `PortInfoLive` per peer. Use
+- **Multi-node fan-out.** One `PortInfoClient` per peer. Use
   `rizer-cluster` for membership; instantiate one client per node.
 - **Embedded TLS.** A `TlsDistConnection` passed to `with_adapter`
   provides TLS dist; TLS machinery does not live inside this crate.
@@ -115,36 +123,36 @@ issued. Drop closes the dist connection via `DistConnection`'s `Drop`.
 
 ### Deferred (with engineering reason)
 
-- **`Node::start_port_info_live` constructor.** Per ADR 0025, the
+- **`Node::start_port_info_blocking` constructor.** Per ADR 0025, the
   Node-bound entry point lives on `rizer-node` rather than
-  `PortInfoLive`. It lands in a sweep across `rizer-node`'s
-  `Node::start_X_live` surface once Wave 4 ships the adapter-borrow
+  `PortInfoClient`. It lands in a sweep across `rizer-node`'s
+  `Node::start_X_blocking` surface once Wave 4 ships the adapter-borrow
   primitive. The scope doc section above documents the constructor
   shape; implementation is blocked on `rizer-node`'s buildout.
 
 ## Definition of done for v0.1
 
-- [x] `PortInfoLive::connect` opens a dist connection and returns a
+- [x] `PortInfoClient::connect` opens a dist connection and returns a
   ready client.
-- [x] `PortInfoLive::with_adapter` accepts a caller-supplied adapter
+- [x] `PortInfoClient::with_adapter` accepts a caller-supplied adapter
   for tests and non-default transports.
 - [x] `ports()` -- encodes, drives RPC, decodes port list.
 - [x] `info(port)` -- encodes, drives RPC, decodes proplist; returns
   `PortDead` on `undefined`.
 - [x] `info_item(port, item)` -- encodes, drives RPC, decodes single
   item; returns `Ok(None)` on `undefined`.
-- [x] `PortInfoLiveError` variants cover all live-drive-loop failure
+- [x] `PortInfoClientError` variants cover all blocking-drive-loop failure
   modes and wrap `PortInfoError` via `#[from]`.
 - [x] `tests/lifecycle.rs` -- sequential calls, drop-no-envelope,
   decode-error-recovery, send-failure, NodeDown-after-close,
   PortDead / None signals.
 - [x] `tests/reply_unwrapping.rs` -- happy paths + malformed reply +
-  live-only error paths.
+  blocking-only error paths.
 - [x] `tests/realotp.rs` -- real-OTP round trip: `ports()` non-empty,
   `info(port)` with matching id, `info_item(port, Id)` matching id.
 - [x] Layer 5 entry in `crates/xtask/src/main.rs::layer_map`.
 - [x] `just gate` passes.
-- [x] `cargo clippy -p rizer-port-info-live --all-targets -- -D warnings`
+- [x] `cargo clippy -p rizer-port-info-blocking --all-targets -- -D warnings`
   passes.
 - [x] This scope doc present, sections complete.
 
@@ -167,14 +175,14 @@ after the initial handshake.
 
 ## Test strategy
 
-Per ADR 0017, the live crate owns:
+Per ADR 0017, the blocking crate owns:
 
 - `tests/lifecycle.rs` -- drive-loop invariants: reentrant-in-sequence,
   drop-sends-no-envelope, decode-error-recovery, send-failure,
   channel-close-surfaces-as-NodeDown, PortDead / None signals for info
   and info_item.
 - `tests/reply_unwrapping.rs` -- per-BIF happy paths through the drive
-  loop; malformed reply surfaces as `Codec(_)`; live-only variants
+  loop; malformed reply surfaces as `Codec(_)`; blocking-only variants
   (`Adapter`, `NodeDown`, `PortDead`).
 - `tests/realotp.rs` -- real-OTP integration test. Self-skips when
   `erl`/`epmd` absent. Asserts `ports()` non-empty, `info(port).id`

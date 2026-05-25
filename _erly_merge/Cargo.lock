@@ -2182,7 +2182,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "rizer-port-info-live"
+name = "rizer-port-info-blocking"
 version = "0.0.0"
 dependencies = [
  "rizer-epmd-blocking",

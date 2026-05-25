@@ -1,13 +1,13 @@
-//! Reply-unwrapping tests and live-only failure-path coverage.
+//! Reply-unwrapping tests and blocking-only failure-path coverage.
 //!
-//! The live wrapper's encode -> send -> decode chain connects end-to-end for
+//! The blocking wrapper's encode -> send -> decode chain connects end-to-end for
 //! the three reply shapes: port list, port_info proplist, port_info single
 //! item. Per-decoder edge cases live in `rizer-port-info`'s
 //! `tests/decoding.rs`; the drive-loop reentrancy and decode-error-recovery
 //! guarantees live in `tests/lifecycle.rs`. What stays here:
 //!
 //! - Happy-path "reply through drive loop" sanity tests for each BIF.
-//! - Live-only error variants the codec cannot exercise.
+//! - Blocking-only error variants the codec cannot exercise.
 
 use rizer_etf::Term;
 use rizer_otp_harness::mock::{
@@ -15,7 +15,7 @@ use rizer_otp_harness::mock::{
 };
 use rizer_symbols::{Pid, Port};
 
-use rizer_port_info_live::{Item, Locking, PortInfoItem, PortInfoLive, PortInfoLiveError};
+use rizer_port_info_blocking::{Item, Locking, PortInfoClient, PortInfoClientError, PortInfoItem};
 
 fn make_port() -> Port {
     Port::new(atom("nonode@nohost"), 1, 1)
@@ -25,14 +25,14 @@ fn make_pid() -> Pid {
     Pid::new(atom("nonode@nohost"), 0, 0, 1)
 }
 
-fn build_live(replies: Vec<Term>) -> PortInfoLive<MockAdapter> {
+fn build_live(replies: Vec<Term>) -> PortInfoClient<MockAdapter> {
     let (adapter, _sent) = MockAdapter::new(replies);
-    PortInfoLive::with_adapter(adapter, mock_rpc(), mock_peer_info())
+    PortInfoClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
 }
 
-fn build_failing_live() -> PortInfoLive<MockAdapter> {
+fn build_failing_live() -> PortInfoClient<MockAdapter> {
     let (adapter, _sent) = MockAdapter::failing();
-    PortInfoLive::with_adapter(adapter, mock_rpc(), mock_peer_info())
+    PortInfoClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
 }
 
 fn tuple2(a: Term, b: Term) -> Term {
@@ -105,7 +105,7 @@ fn info_undefined_reply_returns_port_dead() {
     let mut live = build_live(vec![atom_term("undefined")]);
     let err = live.info(port.clone()).unwrap_err();
     assert!(
-        matches!(err, PortInfoLiveError::PortDead { port: ref p } if *p == port),
+        matches!(err, PortInfoClientError::PortDead { port: ref p } if *p == port),
         "expected PortDead, got {err:?}"
     );
 }
@@ -167,7 +167,7 @@ fn ports_badrpc_reply_surfaces_as_top_level_bad_rpc() {
     assert!(
         matches!(
             err,
-            PortInfoLiveError::BadRpc {
+            PortInfoClientError::BadRpc {
                 call: "erlang:ports",
                 ..
             }
@@ -190,7 +190,7 @@ fn ports_non_list_reply_is_codec_error() {
     let mut live = build_live(vec![reply]);
     let err = live.ports().unwrap_err();
     assert!(
-        matches!(err, PortInfoLiveError::Codec(_)),
+        matches!(err, PortInfoClientError::Codec(_)),
         "expected Codec error, got {err:?}"
     );
 }
@@ -203,13 +203,13 @@ fn info_non_list_reply_is_codec_error() {
     let mut live = build_live(vec![reply]);
     let err = live.info(port).unwrap_err();
     assert!(
-        matches!(err, PortInfoLiveError::Codec(_)),
+        matches!(err, PortInfoClientError::Codec(_)),
         "expected Codec error, got {err:?}"
     );
 }
 
 // ---------------------------------------------------------------------------
-// Live-only failure paths
+// Blocking-only failure paths
 // ---------------------------------------------------------------------------
 
 /// Adapter `send` failure surfaces as `Adapter`.
@@ -218,7 +218,7 @@ fn adapter_send_error_surfaces_as_adapter_variant() {
     let mut live = build_failing_live();
     let err = live.ports().unwrap_err();
     assert!(
-        matches!(err, PortInfoLiveError::Adapter(_)),
+        matches!(err, PortInfoClientError::Adapter(_)),
         "expected Adapter error, got {err:?}"
     );
 }
@@ -232,7 +232,7 @@ fn rpc_timeout_surfaces_on_no_reply() {
     live.set_rpc_timeout(std::time::Duration::from_millis(50));
     let err = live.ports().unwrap_err();
     assert!(
-        matches!(err, PortInfoLiveError::RpcTimeout { .. }),
+        matches!(err, PortInfoClientError::RpcTimeout { .. }),
         "expected RpcTimeout, got {err:?}"
     );
 }
@@ -240,7 +240,7 @@ fn rpc_timeout_surfaces_on_no_reply() {
 /// `NodeDown` variant displays the call name.
 #[test]
 fn node_down_error_displays_call_name() {
-    let err = PortInfoLiveError::NodeDown {
+    let err = PortInfoClientError::NodeDown {
         call: "erlang:ports",
     };
     let msg = err.to_string();

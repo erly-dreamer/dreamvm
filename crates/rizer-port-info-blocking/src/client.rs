@@ -1,4 +1,4 @@
-//! `PortInfoLive` connection type and BIF wrappers.
+//! `PortInfoClient` connection type and BIF wrappers.
 
 use std::time::Duration;
 
@@ -13,9 +13,9 @@ use rizer_rpc::Rpc;
 use rizer_rpc_live::LiveClient;
 use rizer_symbols::{NodeName, Port};
 
-use crate::error::PortInfoLiveError;
+use crate::error::PortInfoClientError;
 
-/// A live connection to a remote BEAM node for querying port information.
+/// A blocking connection to a remote BEAM node for querying port information.
 ///
 /// Wraps `erlang:ports/0`, `erlang:port_info/1`, and `erlang:port_info/2`
 /// via the BEAM distribution protocol.
@@ -24,10 +24,10 @@ use crate::error::PortInfoLiveError;
 /// the RPC correlation state machine, and the per-call timeout); this type
 /// adds the typed port-info query surface. Generic over the control-plane
 /// adapter so tests can substitute a recording mock; production code uses the
-/// default [`DistConnection`] adapter via [`PortInfoLive::connect`].
-pub struct PortInfoLive<A: Adapter = DistConnection>(LiveClient<A, PortInfoLiveError>);
+/// default [`DistConnection`] adapter via [`PortInfoClient::connect`].
+pub struct PortInfoClient<A: Adapter = DistConnection>(LiveClient<A, PortInfoClientError>);
 
-impl PortInfoLive<DistConnection> {
+impl PortInfoClient<DistConnection> {
     /// Connect to a remote BEAM node and prepare for port-info queries.
     ///
     /// Performs the full EPMD lookup + dist handshake via
@@ -41,23 +41,23 @@ impl PortInfoLive<DistConnection> {
         peer: &NodeName,
         cookie: &str,
         options: &ConnectOptions,
-    ) -> Result<Self, PortInfoLiveError> {
+    ) -> Result<Self, PortInfoClientError> {
         LiveClient::connect(local, peer, cookie, options).map(Self)
     }
 }
 
-impl<A: Adapter> PortInfoLive<A> {
-    /// Build a `PortInfoLive` from caller-supplied parts.
+impl<A: Adapter> PortInfoClient<A> {
+    /// Build a `PortInfoClient` from caller-supplied parts.
     ///
     /// First-class entry point for non-default transports (TLS, bespoke
     /// adapters) and for tests using `MockAdapter`. Production code that
-    /// wants plaintext dist uses [`PortInfoLive::connect`].
+    /// wants plaintext dist uses [`PortInfoClient::connect`].
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         Self(LiveClient::with_adapter(adapter, rpc, peer_info))
     }
 
     /// The per-call RPC timeout (the round-trip deadline each query waits
-    /// for a reply before returning [`PortInfoLiveError::RpcTimeout`]).
+    /// for a reply before returning [`PortInfoClientError::RpcTimeout`]).
     /// Defaults to 5s.
     pub fn rpc_timeout(&self) -> Duration {
         self.0.rpc_timeout()
@@ -75,7 +75,7 @@ impl<A: Adapter> PortInfoLive<A> {
         self.0.peer()
     }
 
-    /// Explicit close. Equivalent to letting `PortInfoLive` drop;
+    /// Explicit close. Equivalent to letting `PortInfoClient` drop;
     /// surfaced for symmetry with `rizer-erldist-blocking::DistConnection`.
     pub fn close(self) {
         self.0.close();
@@ -88,7 +88,7 @@ impl<A: Adapter> PortInfoLive<A> {
     /// Returns the list of all live port identifiers on the remote node.
     ///
     /// Reference: `erts/preloaded/src/erlang.erl:5085-5087`.
-    pub fn ports(&mut self) -> Result<Vec<Port>, PortInfoLiveError> {
+    pub fn ports(&mut self) -> Result<Vec<Port>, PortInfoClientError> {
         let reply = self.0.run_rpc(encode_ports_call())?;
         parse_ports_reply(reply, "erlang:ports").map_err(Into::into)
     }
@@ -99,15 +99,15 @@ impl<A: Adapter> PortInfoLive<A> {
     ///
     /// Returns the typed proplist for the given port.
     ///
-    /// Returns `Err(PortInfoLiveError::PortDead { port })` when OTP returns
+    /// Returns `Err(PortInfoClientError::PortDead { port })` when OTP returns
     /// `undefined` (the port is not open). Use [`info_item`] if you only need
     /// one key and prefer a `None` signal for dead ports.
     ///
     /// Reference: `erts/preloaded/src/erlang.erl:12248-12267`.
-    pub fn info(&mut self, port: Port) -> Result<PortInfo, PortInfoLiveError> {
+    pub fn info(&mut self, port: Port) -> Result<PortInfo, PortInfoClientError> {
         let reply = self.0.run_rpc(encode_port_info_call_all(&port))?;
         let opt = parse_port_info_reply(reply, "erlang:port_info/1")?;
-        opt.ok_or(PortInfoLiveError::PortDead { port })
+        opt.ok_or(PortInfoClientError::PortDead { port })
     }
 
     // ----- info_item -----
@@ -126,7 +126,7 @@ impl<A: Adapter> PortInfoLive<A> {
         &mut self,
         port: Port,
         item: Item,
-    ) -> Result<Option<PortInfoItem>, PortInfoLiveError> {
+    ) -> Result<Option<PortInfoItem>, PortInfoClientError> {
         let reply = self.0.run_rpc(encode_port_info_call_item(&port, &item))?;
         parse_port_info_item_reply(reply, &item, "erlang:port_info/2").map_err(Into::into)
     }

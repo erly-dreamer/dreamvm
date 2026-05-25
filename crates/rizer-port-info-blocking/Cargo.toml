@@ -1,15 +1,15 @@
 [package]
-name = "rizer-port-info-live"
+name = "rizer-port-info-blocking"
 version = "0.0.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Live client for erlang:ports/0, erlang:port_info/1,2. Pairs with the sans-io rizer-port-info codec per ADR 0017."
+description = "Blocking client for erlang:ports/0, erlang:port_info/1,2. Pairs with the sans-io rizer-port-info codec per ADR 0017."
 
 # Layer 5 per crates/xtask/src/main.rs::layer_map. Same-layer DAG over
 # rizer-erldist-blocking (also layer 5) per ADR 0009. Sans-io rule: this
 # crate is I/O-allowed; std::net only, no tokio, no async-std.
-# See docs/crates/rizer-port-info-live.md for scope, behavioural guarantees,
+# See docs/crates/rizer-port-info-blocking.md for scope, behavioural guarantees,
 # and open questions.
 
 [dependencies]

@@ -22,7 +22,7 @@ BIFs. Covers three BIFs:
 
 No static-analysis counterpart. The wire shapes are simple enough that
 this crate is at once the codec and the "offline" representation. The
-live consumer `rizer-port-info-live` wraps this crate to drive the RPC
+blocking consumer `rizer-port-info-blocking` wraps this crate to drive the RPC
 round trips.
 
 Consumer profile: tool builders writing operator dashboards, port leak
@@ -44,7 +44,7 @@ reply types, and one error type. All functions are pure: `Term` in,
 `Result<T, PortInfoError>` out. No I/O, no `Adapter`, no connection
 management.
 
-The live consumer `rizer-port-info-live` calls these encoders, drives
+The blocking consumer `rizer-port-info-blocking` calls these encoders, drives
 the round trip through an `Adapter`, and feeds replies to these
 decoders.
 
@@ -140,8 +140,8 @@ Decoded to `Option<PortInfoItem>`:
 
 All error variants carry `TermDescription` (from `rizer-etf`) for
 diagnostic payloads -- never raw `Term` clones (too large) and never
-synthesised string fallbacks (fabrication). The live error type
-`PortInfoLiveError` wraps `PortInfoError` via `#[from]`.
+synthesised string fallbacks (fabrication). The blocking error type
+`PortInfoClientError` wraps `PortInfoError` via `#[from]`.
 
 ### Behavioural guarantees
 
@@ -179,7 +179,7 @@ synthesised string fallbacks (fabrication). The live error type
   testing for format / protocol crates. `port_info` is a BIF wrapper:
   the reply shapes are documented in the OTP source, the tests drive
   hand-built `Term` values that match the documented spec, and the
-  `realotp` integration test in `rizer-port-info-live` verifies the
+  `realotp` integration test in `rizer-port-info-blocking` verifies the
   round trip against a real BEAM. A committed oracle file (generated
   via `cargo xtask gen-port-info-oracle`) would add confidence at the
   ETF decode boundary. Deferred until the xtask oracle generator is
@@ -244,7 +244,7 @@ consumer whose performance profile makes the codec a bottleneck.
 
 **Unit tests in `tests/encoding.rs`.** Verify module, function, args,
 and label for all three encoders. Each `Item` variant wire atom is
-tested. Pure-function; no `Adapter`, no `PortInfoLive`.
+tested. Pure-function; no `Adapter`, no `PortInfoClient`.
 
 **Unit tests in `tests/decoding.rs`.** Verify happy paths and typed-
 error paths for all three parse functions. Covers:
@@ -255,7 +255,7 @@ error paths for all three parse functions. Covers:
 - `port_info/2`: all 14 `Item` variants; `undefined`; `[]` for
   registered_name; wrong key; wrong value types; non-pid in lists.
 
-Real-OTP integration test lives in `rizer-port-info-live`.
+Real-OTP integration test lives in `rizer-port-info-blocking`.
 
 ## Runtime stance
 

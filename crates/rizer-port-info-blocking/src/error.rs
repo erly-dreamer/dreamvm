@@ -1,11 +1,11 @@
-//! Error type for the live `port_info` wrapper.
+//! Error type for the blocking `port_info` wrapper.
 //!
 //! Wraps `rizer_port_info::PortInfoError` (the sans-io codec error) and
-//! adds the live-drive-loop failure modes: `Connect`, `Adapter`,
+//! adds the blocking-drive-loop failure modes: `Connect`, `Adapter`,
 //! `RpcTimeout`, `NodeDown`. Additionally carries `PortDead` for the
 //! `info` method, which is the typed signal that `port_info/1` returned
 //! `undefined`. `BadRpc` is lifted to top level from the codec for
-//! family uniformity (see `docs/stewardship/live-family-shape.md`).
+//! family uniformity (see `docs/stewardship/capability-family-shape.md`).
 
 use std::error::Error as StdError;
 
@@ -15,14 +15,14 @@ use rizer_port_info::PortInfoError;
 use rizer_symbols::Port;
 
 // ---------------------------------------------------------------------------
-// PortInfoLiveError
+// PortInfoClientError
 // ---------------------------------------------------------------------------
 
-/// Errors returned by [`PortInfoLive`](crate::PortInfoLive).
+/// Errors returned by [`PortInfoClient`](crate::PortInfoClient).
 #[derive(Debug, thiserror::Error)]
-pub enum PortInfoLiveError {
+pub enum PortInfoClientError {
     /// Connect / dist-handshake failure during
-    /// [`PortInfoLive::connect`](crate::PortInfoLive::connect).
+    /// [`PortInfoClient::connect`](crate::PortInfoClient::connect).
     #[error("dist connect failed: {0}")]
     Connect(#[source] DistBlockingError),
 
@@ -37,8 +37,8 @@ pub enum PortInfoLiveError {
     /// code_server crash, peer-side `nodedown`, etc.). Lifted from
     /// `rizer_port_info::PortInfoError::BadRpc` so consumers can match
     /// remote-failure shapes at top level rather than through the
-    /// `Codec(_)` wrapper. See `docs/stewardship/live-family-shape.md`
-    /// for the canonical lifted-BadRpc pattern across the `-live` family.
+    /// `Codec(_)` wrapper. See `docs/stewardship/capability-family-shape.md`
+    /// for the canonical lifted-BadRpc pattern across the `-blocking` family.
     #[error("remote RPC error in {call}: {{badrpc, {reason:?}}}")]
     BadRpc {
         /// The remote call we were waiting for.
@@ -70,7 +70,7 @@ pub enum PortInfoLiveError {
 
     /// The port is not open; `erlang:port_info/1` returned `undefined`.
     ///
-    /// Returned by [`PortInfoLive::info`](crate::PortInfoLive::info) when the
+    /// Returned by [`PortInfoClient::info`](crate::PortInfoClient::info) when the
     /// port is dead. The `info_item` method returns `Ok(None)` for the same
     /// condition because a missing key's answer is the natural `None`.
     #[error("port {port} is dead (port_info returned undefined)")]
@@ -87,7 +87,7 @@ pub enum PortInfoLiveError {
     ZeroCreation(rizer_rpc::ZeroCreation),
 }
 
-impl From<PortInfoError> for PortInfoLiveError {
+impl From<PortInfoError> for PortInfoClientError {
     fn from(e: PortInfoError) -> Self {
         match e {
             PortInfoError::BadRpc { call, reason } => Self::BadRpc { call, reason },
@@ -96,7 +96,7 @@ impl From<PortInfoError> for PortInfoLiveError {
     }
 }
 
-impl rizer_rpc_live::LiveError for PortInfoLiveError {
+impl rizer_rpc_live::LiveError for PortInfoClientError {
     fn from_connect(err: DistBlockingError) -> Self {
         Self::Connect(err)
     }
@@ -133,7 +133,7 @@ mod tests {
 
     #[test]
     fn rpc_timeout_displays_call_name() {
-        let err = PortInfoLiveError::RpcTimeout {
+        let err = PortInfoClientError::RpcTimeout {
             call: "erlang:ports",
         };
         assert!(err.to_string().contains("erlang:ports"));
@@ -141,7 +141,7 @@ mod tests {
 
     #[test]
     fn node_down_displays_call_name() {
-        let err = PortInfoLiveError::NodeDown {
+        let err = PortInfoClientError::NodeDown {
             call: "erlang:port_info/1",
         };
         assert!(err.to_string().contains("erlang:port_info/1"));
@@ -149,7 +149,7 @@ mod tests {
 
     #[test]
     fn port_dead_displays_port() {
-        let err = PortInfoLiveError::PortDead { port: make_port() };
+        let err = PortInfoClientError::PortDead { port: make_port() };
         let msg = err.to_string();
         assert!(msg.contains("dead"), "{msg}");
         assert!(msg.contains("nonode@nohost"), "{msg}");
@@ -166,13 +166,13 @@ mod tests {
         }
         impl std::error::Error for MockErr {}
 
-        let err = PortInfoLiveError::Adapter(Box::new(MockErr));
+        let err = PortInfoClientError::Adapter(Box::new(MockErr));
         assert!(err.to_string().contains("mock adapter failure"));
     }
 
     #[test]
     fn connect_error_displays_source_message() {
-        let err = PortInfoLiveError::Connect(DistBlockingError::Closed);
+        let err = PortInfoClientError::Connect(DistBlockingError::Closed);
         let msg = err.to_string();
         assert!(msg.contains("dist connect failed"), "{msg}");
     }
@@ -184,7 +184,7 @@ mod tests {
             call: "erlang:ports",
             got: TermDescription::Atom("badrpc".to_owned()),
         };
-        let live_err: PortInfoLiveError = codec_err.into();
+        let live_err: PortInfoClientError = codec_err.into();
         let msg = live_err.to_string();
         assert!(msg.contains("erlang:ports"), "{msg}");
     }
@@ -196,11 +196,11 @@ mod tests {
             call: "erlang:ports",
             reason: Box::new(atom_term("nodedown")),
         };
-        let live_err: PortInfoLiveError = codec_err.into();
+        let live_err: PortInfoClientError = codec_err.into();
         assert!(
             matches!(
                 live_err,
-                PortInfoLiveError::BadRpc {
+                PortInfoClientError::BadRpc {
                     call: "erlang:ports",
                     ..
                 }
@@ -220,9 +220,9 @@ mod tests {
             call: "erlang:ports",
             got: TermDescription::Atom("garbage".to_owned()),
         };
-        let live_err: PortInfoLiveError = codec_err.into();
+        let live_err: PortInfoClientError = codec_err.into();
         assert!(
-            matches!(live_err, PortInfoLiveError::Codec(_)),
+            matches!(live_err, PortInfoClientError::Codec(_)),
             "expected Codec(UnexpectedReply), got {live_err:?}"
         );
     }

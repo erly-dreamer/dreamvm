@@ -1,13 +1,13 @@
-//! Live client for `erlang:ports/0`, `erlang:port_info/1`, and
+//! Blocking client for `erlang:ports/0`, `erlang:port_info/1`, and
 //! `erlang:port_info/2`.
 //!
 //! Pairs with the sans-io codec in `rizer-port-info` per ADR 0017: the
 //! codec owns the wire shapes and decoders; this crate owns the
 //! connection-driving client. A tool builder calls
-//! [`PortInfoLive::connect`] and gets typed port information back without
+//! [`PortInfoClient::connect`] and gets typed port information back without
 //! hand-assembling RPC envelopes or per-reply term decoding.
 //!
-//! See `docs/crates/rizer-port-info-live.md` for full scope, behavioural
+//! See `docs/crates/rizer-port-info-blocking.md` for full scope, behavioural
 //! guarantees, performance budget, test strategy, and design notes.
 //!
 //! Layer 5 per `crates/xtask/src/main.rs::layer_map`. Same-layer DAG
@@ -16,7 +16,7 @@
 //! ## Quick start
 //!
 //! ```no_run
-//! use rizer_port_info_live::{PortInfoLive, ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole};
+//! use rizer_port_info_blocking::{PortInfoClient, ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole};
 //! use rizer_symbols::NodeName;
 //!
 //! let local = HandshakeIdentity::new(
@@ -26,14 +26,14 @@
 //!     DFlags::default(),
 //! );
 //! let peer = NodeName::parse("target@127.0.0.1").unwrap();
-//! let mut live = PortInfoLive::connect(&local, &peer, "cookie", &ConnectOptions::default()).unwrap();
+//! let mut client = PortInfoClient::connect(&local, &peer, "cookie", &ConnectOptions::default()).unwrap();
 //!
-//! let ports = live.ports().unwrap();
+//! let ports = client.ports().unwrap();
 //! for p in &ports {
 //!     eprintln!("port: {p}");
 //! }
 //!
-//! live.close();
+//! client.close();
 //! ```
 
 #![forbid(unsafe_code)]
@@ -42,11 +42,11 @@
 mod client;
 mod error;
 
-pub use client::PortInfoLive;
-pub use error::PortInfoLiveError;
+pub use client::PortInfoClient;
+pub use error::PortInfoClientError;
 pub use rizer_erldist_blocking::Adapter;
 
-// Re-export the sans-io sibling's public surface so live-client consumers
+// Re-export the sans-io sibling's public surface so blocking-client consumers
 // do not need a second dep just to name `PortInfoError`, `Item`, `PortInfo`,
 // `PortInfoItem`, `Locking`, etc. Per ADR 0017's API-stability commitment.
 pub use rizer_port_info::{

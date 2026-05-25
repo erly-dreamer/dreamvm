@@ -8,9 +8,9 @@
 //!
 //! Consumers compose the codec with their own I/O strategy:
 //!
-//! - The live consumer: `rizer-port-info-live` calls the encoders, drives the
-//!   round trips through a `rizer-erldist-blocking` adapter, and feeds replies
-//!   back through the decoders.
+//! - The blocking consumer: `rizer-port-info-blocking` calls the encoders,
+//!   drives the round trips through a `rizer-erldist-blocking` adapter, and
+//!   feeds replies back through the decoders.
 //! - Any sans-io consumer that wants to enumerate ports and inspect them
 //!   without owning a connection.
 //!

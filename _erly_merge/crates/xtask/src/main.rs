@@ -1965,7 +1965,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-code", 4),
         ("rizer-code-blocking", 5),
         ("rizer-port-info", 4),
-        ("rizer-port-info-live", 5),
+        ("rizer-port-info-blocking", 5),
         ("rizer-file", 4),
         ("rizer-file-blocking", 5),
         ("rizer-process-info", 4),

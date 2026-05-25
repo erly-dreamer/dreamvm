@@ -1,14 +1,14 @@
 //! Mock-adapter lifecycle tests.
 //!
 //! Per the scope doc DoD:
-//! - A sequence of `ports -> info -> info_item` on one `PortInfoLive`
+//! - A sequence of `ports -> info -> info_item` on one `PortInfoClient`
 //!   records three RPC envelopes in order with the correct
 //!   (module, function) pair each time (reentrant in sequence).
-//! - Dropping `PortInfoLive` does not send any extra envelopes.
+//! - Dropping `PortInfoClient` does not send any extra envelopes.
 //! - After a codec error, the next call still sends a fresh envelope
 //!   (connection remains usable).
 //! - A `MockAdapter::failing()` adapter surfaces as
-//!   `PortInfoLiveError::Adapter`.
+//!   `PortInfoClientError::Adapter`.
 //! - A channel close after send surfaces as `NodeDown`.
 
 use std::cell::RefCell;
@@ -19,7 +19,7 @@ use rizer_etf::Term;
 use rizer_otp_harness::mock::{
     MockAdapter, atom, atom_term, mock_peer_info, mock_rpc, proper_list,
 };
-use rizer_port_info_live::{Item, PortInfoLive, PortInfoLiveError};
+use rizer_port_info_blocking::{Item, PortInfoClient, PortInfoClientError};
 use rizer_symbols::Port;
 
 fn make_port() -> Port {
@@ -43,9 +43,9 @@ fn port_info_item_reply() -> Term {
 
 fn build_live_with_replies(
     replies: Vec<Term>,
-) -> (PortInfoLive<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
+) -> (PortInfoClient<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
     let (adapter, sent) = MockAdapter::new(replies);
-    let live = PortInfoLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let live = PortInfoClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     (live, sent)
 }
 
@@ -135,7 +135,7 @@ fn codec_error_connection_remains_usable() {
 
     let first = live.ports();
     assert!(
-        matches!(first, Err(PortInfoLiveError::Codec(_))),
+        matches!(first, Err(PortInfoClientError::Codec(_))),
         "first call should fail with Codec error, got {first:?}"
     );
 
@@ -151,14 +151,14 @@ fn codec_error_connection_remains_usable() {
     );
 }
 
-/// `MockAdapter::failing()` surfaces as `PortInfoLiveError::Adapter`.
+/// `MockAdapter::failing()` surfaces as `PortInfoClientError::Adapter`.
 #[test]
 fn send_failure_surfaces_as_adapter_variant() {
     let (adapter, _) = MockAdapter::failing();
-    let mut live = PortInfoLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let mut live = PortInfoClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     let err = live.ports().unwrap_err();
     assert!(
-        matches!(err, PortInfoLiveError::Adapter(_)),
+        matches!(err, PortInfoClientError::Adapter(_)),
         "expected Adapter error, got {err:?}"
     );
 }
@@ -171,14 +171,14 @@ fn peer_returns_constructed_peer_info() {
     assert_eq!(peer.name.as_str(), "target@127.0.0.1");
 }
 
-/// `Status::Unknown` -> `PortInfoLiveError::NodeDown` routing path.
+/// `Status::Unknown` -> `PortInfoClientError::NodeDown` routing path.
 #[test]
 fn channel_close_after_send_surfaces_as_nodedown() {
     let (adapter, _sent) = MockAdapter::dropping_after_send();
-    let mut live = PortInfoLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let mut live = PortInfoClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     let result = live.ports();
     assert!(
-        matches!(result, Err(PortInfoLiveError::NodeDown { .. })),
+        matches!(result, Err(PortInfoClientError::NodeDown { .. })),
         "expected NodeDown after channel closure, got {result:?}"
     );
 }
@@ -191,7 +191,7 @@ fn info_returns_port_dead_on_undefined_reply() {
     let (mut live, _) = build_live_with_replies(vec![atom_term("undefined")]);
     let err = live.info(port.clone()).unwrap_err();
     assert!(
-        matches!(err, PortInfoLiveError::PortDead { .. }),
+        matches!(err, PortInfoClientError::PortDead { .. }),
         "expected PortDead, got {err:?}"
     );
 }

@@ -1,8 +1,8 @@
-//! Real-OTP integration tests for `rizer-port-info-live`.
+//! Real-OTP integration tests for `rizer-port-info-blocking`.
 //!
 //! Tests self-skip via `OtpFixture::start` returning `None` when
 //! `epmd`/`erl` are absent. Run directly:
-//!   cargo test -p rizer-port-info-live --test realotp
+//!   cargo test -p rizer-port-info-blocking --test realotp
 //!
 //! Requires `epmd` and `erl` on PATH (from the `mise.toml`-pinned OTP
 //! toolchain). If either binary is absent the harness skips gracefully.
@@ -18,27 +18,27 @@
 use std::time::Duration;
 
 use rizer_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep};
-use rizer_port_info_live::{Item, PortInfo, PortInfoItem, PortInfoLive, PortInfoLiveError};
+use rizer_port_info_blocking::{Item, PortInfo, PortInfoClient, PortInfoClientError, PortInfoItem};
 
-fn connect_to_fixture(fixture: &OtpFixture) -> PortInfoLive {
+fn connect_to_fixture(fixture: &OtpFixture) -> PortInfoClient {
     fixture
         .connect_live_with_retry(
             "portinfoclient",
             Duration::from_secs(10),
-            |local, peer, cookie, opts| PortInfoLive::connect(local, peer, cookie, opts).ok(),
+            |local, peer, cookie, opts| PortInfoClient::connect(local, peer, cookie, opts).ok(),
             |live| match live.ports() {
                 Ok(_) => SentinelStep::Ready,
-                Err(PortInfoLiveError::NodeDown { .. })
-                | Err(PortInfoLiveError::RpcTimeout { .. }) => SentinelStep::Transient,
+                Err(PortInfoClientError::NodeDown { .. })
+                | Err(PortInfoClientError::RpcTimeout { .. }) => SentinelStep::Transient,
                 Err(e) => SentinelStep::Fatal(format!("ports sentinel: {e:?}")),
             },
         )
-        .expect("warmed PortInfoLive within 10s")
+        .expect("warmed PortInfoClient within 10s")
 }
 
 /// End-to-end test: ports / info / info_item against a real OTP node.
 #[test]
-fn port_info_live_against_real_otp() {
+fn port_info_blocking_against_real_otp() {
     let spec = OtpNodeSpec::new("portinfotest");
     let fixture = match OtpFixture::start(&spec) {
         Some(f) => f,

@@ -99,7 +99,7 @@ members = [
     "crates/rizer-code",
     "crates/rizer-code-blocking",
     "crates/rizer-port-info",
-    "crates/rizer-port-info-live",
+    "crates/rizer-port-info-blocking",
     "crates/rizer-file",
     "crates/rizer-file-blocking",
     "crates/rizer-process-info",
