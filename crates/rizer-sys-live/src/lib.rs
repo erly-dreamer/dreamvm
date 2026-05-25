@@ -53,8 +53,9 @@ pub use rizer_erldist_blocking::Adapter;
 pub use rizer_sys::{
     LogFlag, LogReply, RpcEnvelope, Statistics, StatisticsFlag, StatisticsReply, SysError,
     SysState, SysStatus, TermDescription, encode_get_state_call, encode_get_status_call,
-    encode_log_call, encode_statistics_call, name_local, name_pid, parse_get_state_reply,
-    parse_get_status_reply, parse_log_reply, parse_statistics_reply,
+    encode_log_call, encode_resume_call, encode_statistics_call, encode_suspend_call, name_local,
+    name_pid, parse_get_state_reply, parse_get_status_reply, parse_log_reply, parse_resume_reply,
+    parse_statistics_reply, parse_suspend_reply,
 };
 
 // Re-export upstream dist / connection types consumers compose with.

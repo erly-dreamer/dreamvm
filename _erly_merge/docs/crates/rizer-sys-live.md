@@ -28,10 +28,11 @@ layer 4); this crate owns the connection-driving wrapper:
   client to the Node-owned adapter, and returns
   `(SysLive, Pid)` so the consumer can `recv` on the mailbox.
   See *Identity sources* below.
-- Four typed methods, one per BIF (`get_status`, `get_state`,
-  `log`, `statistics`), each of which encodes its arguments via
-  the sans-io sibling's encoder, drives the RPC round trip, and
-  decodes the reply via the sibling's decoder.
+- Six typed methods, one per BIF (`get_status`, `get_state`,
+  `log`, `statistics`, `suspend`, `resume`), each of which
+  encodes its arguments via the sans-io sibling's encoder, drives
+  the RPC round trip, and decodes the reply via the sibling's
+  decoder.
 - `SysLiveError` -- the live error type, with ten variants
   covering both codec-side failures (re-surfaced via
   `From<SysError>`: `BadRpc`, `UnexpectedReply`, `DecodeStatus`,
@@ -94,7 +95,7 @@ not duplicated here: the codec doc is the authority.
 What this crate adds on top of the codec:
 
 - The `SysLive` type and its `connect` constructor.
-- The four live methods that drive each BIF round trip through
+- The six live methods that drive each BIF round trip through
   an `Adapter`.
 - The four live-only `SysLiveError` variants (`Connect`,
   `Adapter`, `RpcTimeout`, `NodeDown`).
@@ -142,9 +143,9 @@ the OTP type definition; `flag` arguments use the codec's typed
 
 ## Definition of done for v0.1
 
-- All four methods (`get_status`, `get_state`, `log`,
-  `statistics`) work end-to-end against a real OTP node
-  (realotp integration test).
+- All six methods (`get_status`, `get_state`, `log`,
+  `statistics`, `suspend`, `resume`) work end-to-end against a
+  real OTP node (realotp integration test).
 - Mock-adapter lifecycle tests confirm: reentrant in sequence,
   no extra envelopes on drop, connection remains usable after a
   decoder error, `MockAdapter::failing()` surfaces as
@@ -186,7 +187,7 @@ per ADR 0015).
   `rizer-sys::tests::decoding`; this crate covers the
   live-driven surface.
 - **Real-OTP integration test** (`tests/realotp.rs`): runs the
-  four BIFs end-to-end against an ephemeral `erl` node from
+  six BIFs end-to-end against an ephemeral `erl` node from
   `rizer-otp-harness::OtpFixture`. The realotp test queries
   `code_server`, which is always present on every OTP node
   (started by the kernel application) and implements the sys
