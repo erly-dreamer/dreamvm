@@ -40,5 +40,7 @@ pub use mailbox::{
     AsyncMailbox, MailboxError, MailboxEvent, MailboxOptions, MailboxOverflowPolicy,
 };
 pub use node::{Node, NodePeerHandle};
+// Re-export MonitorTarget so callers can use it without depending on rizer-erldist directly.
+pub use rizer_erldist::MonitorTarget;
 pub use send_target::SendTarget;
 pub use spawn::{SpawnDecision, SpawnHandler, SpawnMfa, SpawnOpts, SpawnRequest, SpawnResponse};

@@ -7,6 +7,7 @@ use rizer_etf::Term;
 use rizer_symbols::{Atom, Pid, Ref};
 
 /// The decoded tag from a `'$gen_call'` envelope.
+#[derive(Debug, Clone)]
 pub enum GenCallTag {
     /// Legacy path: monitor reference.
     Mref(Ref),
@@ -15,6 +16,7 @@ pub enum GenCallTag {
 }
 
 /// A fully-decoded `'$gen_call'` message.
+#[derive(Debug, Clone)]
 pub struct GenCallEnvelope {
     /// The calling pid.
     pub from_pid: Pid,

@@ -255,15 +255,36 @@ impl Node {
     }
 
     // -----------------------------------------------------------------------
-    // Monitor (stub -- v0.1 Mode A)
+    // Monitor / demonitor / exit
     // -----------------------------------------------------------------------
 
     /// Establish a monitor from `from` to `target`.
     ///
-    /// At v0.1 (Mode A) this allocates a reference and is a no-op for the
-    /// wire side. Full monitor semantics land with Mode B/C.
+    /// At v0.1 (Mode A) this allocates a reference and records the entry in
+    /// the monitor registry. `MonitorDown` events are fired for local-pid
+    /// targets when `Node::exit` is called on that pid.
     pub async fn monitor(&self, from: Pid, target: MonitorTarget) -> Result<Ref, NodeError> {
         self.core.lock().await.monitor(from, target)
+    }
+
+    /// Remove a monitor by reference.
+    ///
+    /// Suppresses future `MonitorDown` for the given ref. At v0.1 (Mode A)
+    /// no wire DemonitorP is sent for remote monitors.
+    pub async fn demonitor(&self, from: Pid, ref_: Ref) -> Result<(), NodeError> {
+        self.core.lock().await.demonitor(from, ref_)
+    }
+
+    /// Send an exit signal to `to`.
+    ///
+    /// For a local subscribed pid: if `trap_exit = true`, delivers
+    /// `MailboxEvent::Exit`; otherwise delivers `MailboxEvent::Killed` and
+    /// fires `MonitorDown` to all watchers of that pid.
+    ///
+    /// For a remote pid: sends `DistMessage::Exit2` if the peer is connected.
+    /// At v0.1 (Mode A) remote exits are silently dropped if no peer is live.
+    pub async fn exit(&self, to: Pid, reason: Term) -> Result<(), NodeError> {
+        self.core.lock().await.exit(to, reason)
     }
 
     // -----------------------------------------------------------------------

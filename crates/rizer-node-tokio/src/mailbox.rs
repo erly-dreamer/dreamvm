@@ -8,7 +8,7 @@
 use tokio::sync::mpsc;
 
 use rizer_etf::Term;
-use rizer_symbols::Pid;
+use rizer_symbols::{MonitorTarget, Pid};
 
 // ---------------------------------------------------------------------------
 // MailboxOverflowPolicy
@@ -53,6 +53,19 @@ pub enum MailboxEvent {
     /// The subscription was killed (KillSubscription policy fired, or a
     /// non-trapping EXIT terminated the mailbox).
     Killed {
+        /// The exit reason.
+        reason: Term,
+    },
+    /// A monitor fired: the monitored process or name went down.
+    ///
+    /// Delivered when a monitored local pid's mailbox subscription is removed
+    /// (via `Node::exit`) or when a remote monitor fires. At v0.1 (Mode A)
+    /// only local-pid monitors produce `MonitorDown` events.
+    MonitorDown {
+        /// The monitor reference returned by `Node::monitor`.
+        ref_: rizer_symbols::Ref,
+        /// The monitored target (pid or name) that went down.
+        target: MonitorTarget,
         /// The exit reason.
         reason: Term,
     },
@@ -193,5 +206,12 @@ impl MailboxManager {
     #[allow(dead_code)]
     pub(crate) fn contains(&self, pid: &Pid) -> bool {
         self.slots.contains_key(pid)
+    }
+
+    /// Return whether the mailbox for `pid` has `trap_exit = true`.
+    ///
+    /// Returns `false` if `pid` is not subscribed.
+    pub(crate) fn trap_exit_for(&self, pid: &Pid) -> bool {
+        self.slots.get(pid).map(|s| s.trap_exit).unwrap_or(false)
     }
 }

@@ -11,6 +11,16 @@ use rizer_erldist::{DFlags, DistMessage, MonitorTarget};
 use rizer_etf::Term;
 use rizer_symbols::{Atom, NodeName, Pid, Ref};
 
+// ---------------------------------------------------------------------------
+// MonitorEntry
+// ---------------------------------------------------------------------------
+
+/// A registered monitor: from_pid is watching target.
+struct MonitorEntry {
+    from: Pid,
+    target: MonitorTarget,
+}
+
 use crate::config::NodeMode;
 use crate::error::NodeError;
 use crate::identity::ProcessRegistry;
@@ -66,6 +76,10 @@ pub(crate) struct NodeCore {
     pub(crate) peer_senders: HashMap<NodeName, PeerSender>,
     /// Consumer-facing events queued during routing (disconnects, etc.).
     pub(crate) pending_events: VecDeque<crate::events::NodeEvent>,
+    /// Active monitors: ref -> (from_pid, target). Keyed by the monitor ref
+    /// returned to the caller. `MonitorDown` events are fired here when
+    /// a local pid is removed via `exit`.
+    monitor_registry: HashMap<Ref, MonitorEntry>,
 }
 
 impl NodeCore {
@@ -87,6 +101,7 @@ impl NodeCore {
             mailbox_overflow_default,
             peer_senders: HashMap::new(),
             pending_events: VecDeque::new(),
+            monitor_registry: HashMap::new(),
         }
     }
 
@@ -317,23 +332,103 @@ impl NodeCore {
     }
 
     // -----------------------------------------------------------------------
-    // Monitor (stubs -- Mode A has no inbound; outbound monitor support is
-    // deferred to the Mode B/C buildout when link/monitor registries land)
+    // Monitor / demonitor / exit
     // -----------------------------------------------------------------------
 
-    pub(crate) fn monitor(&mut self, _from: Pid, target: MonitorTarget) -> Result<Ref, NodeError> {
+    /// Establish a monitor from `from` to `target`.
+    ///
+    /// Allocates a reference and records the entry in the monitor registry.
+    /// At v0.1 (Mode A) the wire-send for remote monitors is deferred; only
+    /// local-pid monitors fire `MonitorDown` events (via `exit`).
+    pub(crate) fn monitor(&mut self, from: Pid, target: MonitorTarget) -> Result<Ref, NodeError> {
         let ref_ = self.process_registry.allocate_ref();
-        // Outbound monitor wire-send: deferred; log intent for completeness.
-        match &target {
-            MonitorTarget::Pid(to_pid) => {
-                if let Ok(node) = NodeName::parse(to_pid.node().as_str()) {
-                    // Would send MonitorP to peer here when monitor registry lands.
-                    let _ = node;
-                }
-            }
-            MonitorTarget::Name(_) => {}
-        }
+        self.monitor_registry
+            .insert(ref_.clone(), MonitorEntry { from, target });
         Ok(ref_)
+    }
+
+    /// Remove a monitor by reference.
+    ///
+    /// If the target was a remote pid, no wire DemonitorP is sent at v0.1
+    /// (Mode A). Removing a local monitor suppresses the pending `MonitorDown`
+    /// that would fire if the process exits later.
+    pub(crate) fn demonitor(&mut self, _from: Pid, ref_: Ref) -> Result<(), NodeError> {
+        self.monitor_registry.remove(&ref_);
+        Ok(())
+    }
+
+    /// Send an exit signal to `to`.
+    ///
+    /// For a local subscribed pid:
+    /// - If `trap_exit = true` on the mailbox: deliver `MailboxEvent::Exit`.
+    /// - Otherwise: deliver `MailboxEvent::Killed` (the mailbox closes).
+    ///
+    /// Fires `MailboxEvent::MonitorDown` to any `from` pid that was monitoring
+    /// the exiting pid.
+    ///
+    /// For a remote pid: deferred at v0.1 (Mode A has no outbound `Exit2` path
+    /// without a peer connection; silently dropped if no peer is connected).
+    pub(crate) fn exit(&mut self, to: Pid, reason: Term) -> Result<(), NodeError> {
+        if self.is_local_pid(&to) {
+            // Check if the target has a mailbox with trap_exit.
+            // The MailboxManager's slot carries the trap_exit flag.
+            let traps = self.mailbox_manager.trap_exit_for(&to);
+            if traps {
+                self.mailbox_manager.enqueue(
+                    &to,
+                    crate::mailbox::MailboxEvent::Exit {
+                        from: self.process_registry.allocate_pid(),
+                        reason: reason.clone(),
+                    },
+                );
+            } else {
+                self.mailbox_manager.enqueue(
+                    &to,
+                    crate::mailbox::MailboxEvent::Killed {
+                        reason: reason.clone(),
+                    },
+                );
+            }
+            // Fire MonitorDown to all watchers of this pid.
+            self.fire_monitor_down_for_pid(&to, reason);
+        } else if let Ok(node) = NodeName::parse(to.node().as_str()) {
+            // Outbound Exit2: silently drop if not connected (Mode A).
+            if self.peer_senders.contains_key(&node) {
+                let from_pid = self.process_registry.allocate_pid();
+                let msg = DistMessage::Exit2 {
+                    from: from_pid,
+                    to,
+                    reason,
+                    trace_token: None,
+                };
+                let _ = self.send_to_peer_tx(&node, msg);
+            }
+        }
+        Ok(())
+    }
+
+    /// Fire `MonitorDown` events to all pids that were watching `exited_pid`.
+    fn fire_monitor_down_for_pid(&mut self, exited_pid: &Pid, reason: Term) {
+        // Collect refs where target == Pid(exited_pid).
+        let firing: Vec<Ref> = self
+            .monitor_registry
+            .iter()
+            .filter(|(_, entry)| matches!(&entry.target, MonitorTarget::Pid(p) if p == exited_pid))
+            .map(|(r, _)| r.clone())
+            .collect();
+
+        for ref_ in firing {
+            if let Some(entry) = self.monitor_registry.remove(&ref_) {
+                self.mailbox_manager.enqueue(
+                    &entry.from,
+                    crate::mailbox::MailboxEvent::MonitorDown {
+                        ref_,
+                        target: entry.target,
+                        reason: reason.clone(),
+                    },
+                );
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
