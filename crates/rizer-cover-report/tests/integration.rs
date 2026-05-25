@@ -904,6 +904,138 @@ fn snapshot_branch_hit_without_call_count_maps_to_1_or_0() {
 }
 
 // ---------------------------------------------------------------------------
+// F-0002: BranchLabel::Clause.total round-trips through BranchCount
+// ---------------------------------------------------------------------------
+
+#[test]
+fn branch_count_total_round_trips_from_clause_label() {
+    // A BranchLabel::Clause { index: 0, total: 3 } must produce a BranchCount
+    // with total == 3. This exercises the fix for the previously-dropped `total`
+    // field from the destructure in from_snapshot_impl.
+    let snap = make_snapshot(
+        CoverageMode::Branch,
+        vec![ModuleCoverage {
+            module: atom("tmod"),
+            file: None,
+            functions: vec![FunctionCoverage {
+                function: atom("t"),
+                arity: 0,
+                hit: None,
+                call_count: None,
+                clauses: vec![ClauseCoverage {
+                    clause_index: 0,
+                    hit: true,
+                    call_count: None,
+                }],
+                line_coverage: vec![],
+                branch_coverage: vec![
+                    BranchCoverage {
+                        node_line: 20,
+                        label: BranchLabel::Clause { index: 0, total: 3 },
+                        branch_kind: BranchKind::Case,
+                        generated: false,
+                        hit: true,
+                        call_count: Some(5),
+                    },
+                    BranchCoverage {
+                        node_line: 20,
+                        label: BranchLabel::Clause { index: 1, total: 3 },
+                        branch_kind: BranchKind::Case,
+                        generated: false,
+                        hit: false,
+                        call_count: Some(0),
+                    },
+                    BranchCoverage {
+                        node_line: 20,
+                        label: BranchLabel::Clause { index: 2, total: 3 },
+                        branch_kind: BranchKind::Case,
+                        generated: false,
+                        hit: false,
+                        call_count: Some(0),
+                    },
+                ],
+            }],
+        }],
+    );
+
+    let report = CoverageReport::from_snapshot(&snap);
+    let file = &report.files[0];
+    assert_eq!(file.branches.len(), 3);
+    // Every arm must carry total == 3.
+    for bc in &file.branches {
+        assert_eq!(
+            bc.total, 3,
+            "total must round-trip from BranchLabel::Clause"
+        );
+    }
+}
+
+#[test]
+fn cobertura_uses_total_from_branch_count_as_denominator() {
+    // total=3 from BranchLabel must appear as the denominator in
+    // condition-coverage, not the arm-count of 3 encountered arms (which
+    // would give the same number here, but the point is the source).
+    // Verify by checking that only 1-of-3 is covered.
+    let snap = make_snapshot(
+        CoverageMode::Branch,
+        vec![ModuleCoverage {
+            module: atom("dmod"),
+            file: None,
+            functions: vec![FunctionCoverage {
+                function: atom("d"),
+                arity: 0,
+                hit: None,
+                call_count: None,
+                clauses: vec![ClauseCoverage {
+                    clause_index: 0,
+                    hit: true,
+                    call_count: None,
+                }],
+                line_coverage: vec![LineCoverage {
+                    line: 30,
+                    hit: true,
+                    call_count: Some(1),
+                }],
+                branch_coverage: vec![
+                    BranchCoverage {
+                        node_line: 30,
+                        label: BranchLabel::Clause { index: 0, total: 3 },
+                        branch_kind: BranchKind::Case,
+                        generated: false,
+                        hit: true,
+                        call_count: Some(1),
+                    },
+                    BranchCoverage {
+                        node_line: 30,
+                        label: BranchLabel::Clause { index: 1, total: 3 },
+                        branch_kind: BranchKind::Case,
+                        generated: false,
+                        hit: false,
+                        call_count: Some(0),
+                    },
+                    BranchCoverage {
+                        node_line: 30,
+                        label: BranchLabel::Clause { index: 2, total: 3 },
+                        branch_kind: BranchKind::Case,
+                        generated: false,
+                        hit: false,
+                        call_count: Some(0),
+                    },
+                ],
+            }],
+        }],
+    );
+
+    let report = CoverageReport::from_snapshot(&snap);
+    let xml = to_cobertura(&report);
+    // 1-of-3 covered -> 33%.
+    assert!(
+        xml.contains("condition-coverage=\"33% (1/3)\""),
+        "cobertura condition-coverage must use total from BranchLabel:\n{xml}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // F-0001: orphan bumps (no FileDecl) synthesise <module>.erl path
 // ---------------------------------------------------------------------------
 

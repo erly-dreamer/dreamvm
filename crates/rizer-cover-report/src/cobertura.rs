@@ -90,11 +90,26 @@ fn render_class(out: &mut String, file: &FileCoverage) {
     // A line is a branch point only if it actually has branch arms; only
     // those lines get branch="true" + condition-coverage (the DTD/consumers
     // expect the attribute whenever branch="true").
+    //
+    // Prefer `bc.total` (from BranchLabel::Clause::total) as the denominator
+    // because it reflects what the instrumentation declared. Fall back to
+    // arm-counting only when total is zero (defensive; not a realistic value
+    // from OTP instrumentation -- the cover-types contract is that total is
+    // populated for all Clause arms).
     let mut per_line: std::collections::BTreeMap<u32, (u32, u32)> =
         std::collections::BTreeMap::new();
     for bc in &file.branches {
         let e = per_line.entry(bc.line).or_insert((0, 0));
-        e.1 += 1;
+        if bc.total > 0 {
+            // total is declared: use it directly and track covered arms.
+            // Avoid double-counting total if multiple arms share the same line
+            // entry; total is the same for all arms in a node, so set rather
+            // than add only when it would increase (max is safe here).
+            e.1 = e.1.max(bc.total);
+        } else {
+            // Legacy / zero total: fall back to counting arms encountered.
+            e.1 += 1;
+        }
         if bc.taken > 0 {
             e.0 += 1;
         }

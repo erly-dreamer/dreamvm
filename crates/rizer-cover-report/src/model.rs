@@ -90,6 +90,11 @@ pub struct BranchCount {
     pub block: u32,
     /// Zero-based arm index within the branch node.
     pub branch: u32,
+    /// Total number of arms in this branch node, from
+    /// `BranchLabel::Clause::total`. Renderers should prefer this over
+    /// counting arms at render time; zero means the field was not populated
+    /// (not a realistic value from OTP instrumentation).
+    pub total: u32,
     /// Number of times this arm was taken (0 = not taken).
     pub taken: u64,
 }
@@ -315,8 +320,8 @@ fn from_snapshot_impl(
         for fn_cov in &mod_cov.functions {
             for bc in &fn_cov.branch_coverage {
                 let node_line = bc.node_line;
-                let branch_index = match bc.label {
-                    BranchLabel::Clause { index, .. } => index,
+                let (branch_index, total) = match bc.label {
+                    BranchLabel::Clause { index, total } => (index, total),
                 };
 
                 let entry = block_counter.entry(node_line).or_insert((0, u32::MAX));
@@ -333,6 +338,7 @@ fn from_snapshot_impl(
                     line: node_line,
                     block,
                     branch: branch_index,
+                    total,
                     taken,
                 });
             }
