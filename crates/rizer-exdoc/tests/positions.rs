@@ -130,9 +130,10 @@ fn heredoc_span_covers_closing_triple_quote() {
     // The slice must start with `@` and end with `"""`
     assert!(slice.starts_with('@'), "span must start with @");
     assert!(slice.ends_with("\"\"\""), "span must end with triple-quote");
-    // Also confirm body was properly extracted
+    // Also confirm body was properly extracted (trailing '\n' preserved per
+    // Elixir heredoc semantics).
     assert_eq!(
         attrs.attributes[0].body,
-        AttributeBody::String("body".to_owned())
+        AttributeBody::String("body\n".to_owned())
     );
 }

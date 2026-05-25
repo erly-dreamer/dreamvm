@@ -44,11 +44,13 @@ fn string_body_from_typedoc() {
 #[test]
 fn string_body_from_heredoc_strips_indent() {
     // Closing """ is at 2-space indent -> strip 2 spaces from each content line.
+    // Trailing '\n' is preserved: the '\n' before the closing indent belongs
+    // to the last content line (Elixir heredocs always end with '\n').
     let src = "@moduledoc \"\"\"\n  hello\n  world\n  \"\"\"";
     let attrs = extract_docs(src);
     assert_eq!(
         attrs.attributes[0].body,
-        AttributeBody::String("hello\nworld".to_owned()),
+        AttributeBody::String("hello\nworld\n".to_owned()),
         "heredoc content: {:?}",
         attrs.attributes[0].body
     );
@@ -57,11 +59,12 @@ fn string_body_from_heredoc_strips_indent() {
 #[test]
 fn string_body_from_heredoc_no_indent() {
     // Closing """ is at column 0 -> no stripping.
+    // Trailing '\n' is preserved.
     let src = "@moduledoc \"\"\"\nhello\nworld\n\"\"\"";
     let attrs = extract_docs(src);
     assert_eq!(
         attrs.attributes[0].body,
-        AttributeBody::String("hello\nworld".to_owned()),
+        AttributeBody::String("hello\nworld\n".to_owned()),
         "heredoc content: {:?}",
         attrs.attributes[0].body
     );
@@ -69,11 +72,12 @@ fn string_body_from_heredoc_no_indent() {
 
 #[test]
 fn string_body_from_heredoc_multiline_body() {
+    // Trailing '\n' is preserved.
     let src = "@doc \"\"\"\n  First paragraph.\n\n  Second paragraph.\n  \"\"\"";
     let attrs = extract_docs(src);
     assert_eq!(
         attrs.attributes[0].body,
-        AttributeBody::String("First paragraph.\n\nSecond paragraph.".to_owned()),
+        AttributeBody::String("First paragraph.\n\nSecond paragraph.\n".to_owned()),
         "heredoc content: {:?}",
         attrs.attributes[0].body
     );
@@ -99,12 +103,15 @@ fn empty_heredoc_body() {
 #[test]
 fn whitespace_only_heredoc_body() {
     // `@moduledoc """\n  \n  """` -- only whitespace between delimiters.
-    // The closing `"""` is at 2-space indent; stripping yields empty string.
+    // The closing `"""` is at 2-space indent. The content line is "  " (2
+    // spaces); trim_space strips those 2 spaces, leaving just the '\n' (the
+    // blank-line rule: consumed whitespace is discarded, '\n' is preserved).
+    // Elixir produces "\n" for this heredoc.
     let src = "@moduledoc \"\"\"\n  \n  \"\"\"";
     let attrs = extract_docs(src);
     assert_eq!(
         attrs.attributes[0].body,
-        AttributeBody::String(String::new()),
+        AttributeBody::String("\n".to_owned()),
         "whitespace-only heredoc body: {:?}",
         attrs.attributes[0].body
     );
@@ -113,12 +120,81 @@ fn whitespace_only_heredoc_body() {
 #[test]
 fn non_ascii_heredoc_body() {
     // Non-ASCII content must survive heredoc indent stripping unchanged.
+    // Trailing '\n' is preserved (no-indent case, closing """ at column 0).
     let src = "@doc \"\"\"\n\u{00E9}clair caf\u{00E9}\n\"\"\"";
     let attrs = extract_docs(src);
     assert_eq!(
         attrs.attributes[0].body,
-        AttributeBody::String("\u{00E9}clair caf\u{00E9}".to_owned()),
+        AttributeBody::String("\u{00E9}clair caf\u{00E9}\n".to_owned()),
         "non-ASCII heredoc body: {:?}",
+        attrs.attributes[0].body
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Heredoc trim_space semantics (Elixir elixir_tokenizer.erl:1195-1200)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn heredoc_trailing_newline_preserved() {
+    // F-0001: The '\n' before the closing indent belongs to the last content
+    // line. `"""\nheredoc\n  """` must produce body `"heredoc\n"`, not
+    // `"heredoc"`.
+    let src = "@doc \"\"\"\nheredoc\n  \"\"\"";
+    let attrs = extract_docs(src);
+    assert_eq!(
+        attrs.attributes[0].body,
+        AttributeBody::String("heredoc\n".to_owned()),
+        "trailing newline must be preserved: {:?}",
+        attrs.attributes[0].body
+    );
+}
+
+#[test]
+fn heredoc_blank_line_partial_indent_stripped() {
+    // F-0002: A blank line with fewer indent spaces than the closing `"""`
+    // should have its partial whitespace stripped down to '\n'. The previous
+    // strip_prefix approach left the partial spaces in place.
+    // Closing """ at 2-space indent; content blank line has only 1 space.
+    let src = "@doc \"\"\"\n  foo\n \n  bar\n  \"\"\"";
+    let attrs = extract_docs(src);
+    assert_eq!(
+        attrs.attributes[0].body,
+        AttributeBody::String("foo\n\nbar\n".to_owned()),
+        "partial-indent blank line must strip to empty: {:?}",
+        attrs.attributes[0].body
+    );
+}
+
+#[test]
+fn heredoc_tab_indent_single_tab() {
+    // F-0003: Closing """ preceded by a single tab (indent_count = 1).
+    // Content lines indented with 2 spaces: strip 1 horizontal-space char
+    // from each (tab and space are interchangeable for counting).
+    let src = "@doc \"\"\"\n  foo\n\t\"\"\"";
+    let attrs = extract_docs(src);
+    assert_eq!(
+        attrs.attributes[0].body,
+        AttributeBody::String(" foo\n".to_owned()),
+        "tab indent of 1 should strip 1 horizontal-space char: {:?}",
+        attrs.attributes[0].body
+    );
+}
+
+#[test]
+fn heredoc_content_tab_closing_space_indent() {
+    // F-0003 (reverse): Closing """ preceded by 2 spaces (indent_count = 2).
+    // Content line indented with a tab (counts as 1 horizontal-space char):
+    // strip 1 char (the tab) and leave 1 remaining indent to strip, but
+    // there is none -- so the rest of the line (the non-space content) is
+    // emitted as-is after consuming what is available.
+    // "\tfoo\n": consume '\t' (count=1), stop (count now 0), emit "foo\n".
+    let src = "@doc \"\"\"\n\tfoo\n  \"\"\"";
+    let attrs = extract_docs(src);
+    assert_eq!(
+        attrs.attributes[0].body,
+        AttributeBody::String("foo\n".to_owned()),
+        "space indent counts tabs interchangeably: {:?}",
         attrs.attributes[0].body
     );
 }

@@ -150,8 +150,11 @@ fn comprehensive_has_string_body() {
 fn comprehensive_heredoc_moduledoc_stripped() {
     let src = fixture("comprehensive_exdoc.ex");
     let attrs = extract_docs(&src);
-    // The first @moduledoc in the fixture is a heredoc. Its body should
-    // not start or end with whitespace from the closing indent.
+    // The first @moduledoc in the fixture is a heredoc. Its body should not
+    // start with a newline (the leading '\n' after the opening `"""` is
+    // stripped). It DOES end with '\n': Elixir heredoc bodies always include
+    // the trailing newline before the closing `"""`. The indent-only spaces
+    // after that last '\n' must not appear in the body.
     let moduledoc = attrs
         .attributes
         .iter()
@@ -165,8 +168,13 @@ fn comprehensive_heredoc_moduledoc_stripped() {
             "heredoc body should not start with newline after stripping: {body:?}"
         );
         assert!(
-            !body.ends_with('\n'),
-            "heredoc body should not end with newline after stripping: {body:?}"
+            body.ends_with('\n'),
+            "heredoc body should end with trailing newline (Elixir heredoc invariant): {body:?}"
+        );
+        // The indent spaces (2 spaces in the fixture) must not trail after '\n'.
+        assert!(
+            !body.ends_with("\n  "),
+            "heredoc body must not retain closing-indent spaces: {body:?}"
         );
     }
 }

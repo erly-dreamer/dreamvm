@@ -249,55 +249,121 @@ fn extract_inner_bytes(string_node: tree_sitter::Node<'_>, source: &str) -> Stri
     raw[open_len..raw.len() - close_len].to_owned()
 }
 
+/// Count the number of leading horizontal-space characters (`' '` or `'\t'`)
+/// in `s`. Mirrors `is_horizontal_space` from `elixir_tokenizer.hrl:21`.
+fn count_leading_horizontal_spaces(s: &str) -> usize {
+    s.chars().take_while(|&c| c == ' ' || c == '\t').count()
+}
+
+/// Strip up to `count` leading horizontal-space characters from the content
+/// portion of a line, then write the result plus the trailing newline (if any)
+/// into `out`. Mirrors `trim_space` from `elixir_tokenizer.erl:1195-1200`.
+///
+/// `line` is a single logical line's text WITHOUT any trailing `'\n'`.
+/// `has_newline` indicates whether the original line ended with `'\n'` (so the
+/// caller can re-append it to `out` as needed).
+///
+/// Blank-line rule: if a `'\n'` is encountered while consuming horizontal
+/// space, the consumed whitespace is discarded and the newline is preserved.
+/// Here we never see an embedded `'\n'` inside `line` because we split
+/// beforehand -- the "blank line" case manifests as an empty or
+/// whitespace-only `line` paired with `has_newline = true`.
+fn trim_space_into(line: &str, count: usize, has_newline: bool, out: &mut String) {
+    let mut remaining = count;
+    let mut chars = line.char_indices().peekable();
+    // Consume up to `count` horizontal-space chars.
+    while remaining > 0 {
+        match chars.peek() {
+            Some(&(_, c)) if c == ' ' || c == '\t' => {
+                chars.next();
+                remaining -= 1;
+            }
+            _ => break,
+        }
+    }
+    // If the entire line was horizontal whitespace and it has a trailing '\n',
+    // we discard the consumed whitespace (blank-line rule) and emit only '\n'.
+    // chars.peek() == None means we consumed the whole line.
+    if chars.peek().is_none() {
+        // Line was fully consumed (all horizontal whitespace or empty).
+        // Elixir discards the whitespace; the '\n' (if any) is preserved.
+        if has_newline {
+            out.push('\n');
+        }
+        return;
+    }
+    // Emit whatever remains after the stripped indent.
+    let rest_start = chars.peek().map(|&(i, _)| i).unwrap_or(line.len());
+    out.push_str(&line[rest_start..]);
+    if has_newline {
+        out.push('\n');
+    }
+}
+
 /// Strip heredoc leading indentation per Elixir's rule.
 ///
-/// The raw `quoted_content` for a heredoc starts with a `\n` immediately after
-/// the opening `"""`. The closing `"""` is on its own line, indented by the
-/// amount that should be stripped from each content line.
+/// The raw inner bytes for a heredoc are:
+///   `"\n  content line 1\n  content line 2\n  "`
 ///
-/// Algorithm:
-/// 1. The raw inner text starts with `\n` (the newline after `"""`).
-/// 2. The last line of the inner text is the indentation before the closing
-///    `"""` (which we stripped). That last "line" determines the indent prefix.
-/// 3. Strip that indent prefix from the start of every other line.
-/// 4. Drop the leading `\n` and the trailing empty line (the indent-only last line).
+/// The portion after the final `'\n'` is the indent-only line (spaces before
+/// the closing `"""`). Its character count is the indent level.
+///
+/// Algorithm (mirrors `elixir_tokenizer.erl` bin_heredoc + trim_space):
+/// 1. Split at the last `'\n'`: the content is everything up to AND INCLUDING
+///    that `'\n'` -- it belongs to the last content line, not the indent.
+///    The closing indent follows after it.
+/// 2. Count horizontal-space characters in the closing indent (`indent_count`).
+///    Tabs and spaces are interchangeable per `elixir_tokenizer.hrl:21`.
+/// 3. Strip the leading `'\n'` (the one immediately after the opening `"""`).
+/// 4. For each line, apply `trim_space` up to `indent_count` chars: consume
+///    horizontal space, stop at non-space or end-of-content. Blank lines with
+///    partial indentation get the partial stripped down to the newline.
+///
+/// The result preserves the trailing `'\n'` of the last content line, which
+/// Elixir heredocs always include.
 fn strip_heredoc_indent(inner: &str) -> String {
-    // `inner` is: "\n  content line 1\n  content line 2\n  "
-    // The trailing portion after the last "\n" is the indent-only piece.
-    let indent = match inner.rfind('\n') {
-        Some(idx) => &inner[idx + 1..],
+    // Find the last '\n': everything after it is the closing indent.
+    let last_nl = match inner.rfind('\n') {
+        Some(idx) => idx,
         None => {
             // No newline: tree-sitter shouldn't produce this for a heredoc,
-            // but if it ever does, return the inner verbatim rather than
-            // silently dropping the content.
+            // but return inner verbatim rather than silently drop content.
             return inner.to_owned();
         }
     };
 
-    // Collect content lines (everything before the last indent line).
-    let content_part = match inner.rfind('\n') {
-        Some(idx) => &inner[..idx],
-        None => inner,
-    };
+    // Closing indent: horizontal-space chars after the last '\n'.
+    let closing_indent = &inner[last_nl + 1..];
+    let indent_count = count_leading_horizontal_spaces(closing_indent);
 
-    // Drop the leading newline (the one after the opening `"""`).
-    let content_part = content_part.strip_prefix('\n').unwrap_or(content_part);
+    // Content = everything up to and INCLUDING the last '\n'.
+    let content_with_leading_nl = &inner[..=last_nl];
 
-    if indent.is_empty() {
+    // Drop the leading '\n' (the one after the opening `"""`).
+    let content = content_with_leading_nl
+        .strip_prefix('\n')
+        .unwrap_or(content_with_leading_nl);
+
+    if indent_count == 0 {
         // No indentation to strip.
-        return content_part.to_owned();
+        return content.to_owned();
     }
 
-    // Strip the indent prefix from each line.
-    let mut result = String::new();
-    for (i, line) in content_part.split('\n').enumerate() {
-        if i > 0 {
-            result.push('\n');
-        }
-        if let Some(stripped) = line.strip_prefix(indent) {
-            result.push_str(stripped);
-        } else {
-            result.push_str(line);
+    // Walk line-by-line, applying trim_space to each.
+    let mut result = String::with_capacity(content.len());
+    let mut remaining = content;
+    loop {
+        match remaining.find('\n') {
+            None => {
+                // No trailing newline: emit stripped remainder and stop.
+                trim_space_into(remaining, indent_count, false, &mut result);
+                break;
+            }
+            Some(nl_pos) => {
+                let line = &remaining[..nl_pos];
+                trim_space_into(line, indent_count, true, &mut result);
+                remaining = &remaining[nl_pos + 1..];
+            }
         }
     }
     result
