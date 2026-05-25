@@ -78,7 +78,7 @@ pub(crate) struct SiteInfo {
 }
 
 /// Everything retained for one instrumented module on the form-patch path.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct FormPatchModuleState {
     /// Module atom.
     pub module: Atom,
@@ -1070,34 +1070,48 @@ fn dbgi_is_elixir(beam_bytes: &[u8]) -> bool {
 /// 3. `rizer_companion:cover_instrument/3` to compile + load on the peer.
 ///
 /// Returns one `FormPatchModuleState` per successfully instrumented module.
-/// Modules that fail are wrapped in `InstrumentationFailed`; callers may
-/// choose best-effort or abort-on-first-error.
+///
+/// On error, returns `Err((partial_states, err))` where `partial_states`
+/// contains states for modules that were fully instrumented on the peer before
+/// the failure. The caller is responsible for uncovering those modules to avoid
+/// leaking instrumentation state on the remote node.
 pub(crate) fn fp_instrument_modules<A: rizer_erldist::Adapter>(
     rpc: &mut Rpc,
     adapter: &mut A,
     modules: &[Atom],
     mode: CoverageMode,
     timeout: Duration,
-) -> Result<Vec<FormPatchModuleState>, CoverLiveError> {
+) -> Result<Vec<FormPatchModuleState>, (Vec<FormPatchModuleState>, CoverLiveError)> {
     let mut states = Vec::with_capacity(modules.len());
 
     for module in modules {
         // Step 0: refuse to race another session's instrumentation of this
         // module (behavioural guarantee 3). Begin-path only; reset re-instruments.
-        rpc_check_not_instrumented(rpc, adapter, module, timeout)?;
+        rpc_check_not_instrumented(rpc, adapter, module, timeout)
+            .map_err(|e| (states.clone(), e))?;
 
         // Step 1: get original .beam bytes.
-        let original_beam = rpc_get_object_code(rpc, adapter, module, timeout)?;
+        let original_beam =
+            rpc_get_object_code(rpc, adapter, module, timeout).map_err(|e| (states.clone(), e))?;
 
         // Steps 2-5: parse, rewrite, print.
         // Route to the Elixir path when the Dbgi chunk uses the elixir_erl backend.
         let state = if dbgi_is_elixir(&original_beam) {
-            instrument_module_elixir(rpc, adapter, module.clone(), original_beam, mode, timeout)?
+            instrument_module_elixir(rpc, adapter, module.clone(), original_beam, mode, timeout)
+                .map_err(|e| (states.clone(), e))?
         } else {
-            instrument_module(module.clone(), original_beam, mode)?
+            instrument_module(module.clone(), original_beam, mode)
+                .map_err(|e| (states.clone(), e))?
         };
 
-        // Step 6: companion compile + load.
+        // Step 6: companion compile + load. The module is now live on the peer;
+        // push state BEFORE this call so that a cover_instrument failure still
+        // records the module as needing cleanup (the peer may have begun loading).
+        // Actually: rpc_cover_instrument either succeeds (module is live) or
+        // fails (the RPC was sent but may or may not have taken effect on the
+        // peer). We record the state only on success to keep cleanup conservative:
+        // a partial or failed compile+load does not create a persistent_term key,
+        // so there is nothing to uncover on failure of this step.
         rpc_cover_instrument(
             rpc,
             adapter,
@@ -1105,7 +1119,8 @@ pub(crate) fn fp_instrument_modules<A: rizer_erldist::Adapter>(
             &state.source,
             state.num_sites,
             timeout,
-        )?;
+        )
+        .map_err(|e| (states.clone(), e))?;
 
         states.push(state);
     }

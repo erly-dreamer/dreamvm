@@ -216,6 +216,9 @@ pub(crate) fn probe_companion_present<A: Adapter>(
 // CoverSession
 // ---------------------------------------------------------------------------
 
+/// Output of the post-anchor-install setup phase in `CoverSession::begin`.
+type AfterAnchorOut = (Vec<Atom>, Vec<FormPatchModuleState>, Option<(Pid, usize)>);
+
 /// A live coverage session attached to a single BEAM peer.
 ///
 /// Owns borrowed `Rpc` and `Adapter` for its lifetime. Instrumentation is
@@ -260,6 +263,14 @@ impl<'a, A: Adapter> CoverSession<'a, A> {
     /// (not the handle), then dropping the `Anchor` handle. The handle's `Drop`
     /// is fire-and-forget (no RPC); it does not issue a cleanup_now. On `end()`,
     /// we reconstruct the cleanup_now RPC manually using the stashed pid.
+    ///
+    /// # Partial-failure cleanup
+    ///
+    /// If any step after anchor installation fails, `begin` attempts a
+    /// best-effort `cleanup_anchor_now` before returning the original error.
+    /// This prevents leaking the remote anchor process when `Self` is never
+    /// constructed and `Drop` therefore never runs. Form-patch partial
+    /// instrumentation cleanup is handled inside `begin_after_anchor`.
     pub fn begin(
         rpc: &'a mut Rpc,
         adapter: &'a mut A,
@@ -321,11 +332,57 @@ impl<'a, A: Adapter> CoverSession<'a, A> {
             AnchorPolicy::NoAnchor => None,
         };
 
-        // Resolve the module filter.
+        // Steps 4-7: post-anchor setup. If any of these fail, we perform
+        // best-effort anchor cleanup before returning the error.
+        match Self::begin_after_anchor(rpc, adapter, &config, resolved_path, &anchor_pid, timeout) {
+            Ok((modules, form_patch_states, final_anchor_pid)) => Ok(Self {
+                rpc,
+                adapter,
+                resolved_path,
+                mode: config.mode,
+                instrumented: modules,
+                form_patch_states,
+                anchor_pid: final_anchor_pid,
+                ended: false,
+            }),
+            Err(setup_err) => {
+                // Best-effort cleanup: undo the anchor. The reply is ignored;
+                // the peer-side anchor will also clean up on nodedown if this
+                // call does not reach it.
+                if let Some((ref pid, action_count)) = anchor_pid {
+                    let _ = cleanup_anchor_now(rpc, adapter, pid, action_count, timeout);
+                }
+                Err(setup_err)
+            }
+        }
+    }
+
+    /// Run the post-anchor-install steps of `begin`.
+    ///
+    /// Covers steps 4-7:
+    ///   4. Query loaded modules.
+    ///   5. Probe companion presence (FormPatch + companion_required only).
+    ///   6. Instrument modules (native: set_coverage_mode; FormPatch: cover_instrument per module).
+    ///   7. Update anchor actions.
+    ///
+    /// On error, any partially-instrumented form-patch modules are uncovered
+    /// (best-effort) before the error is returned, so the caller's anchor
+    /// cleanup is sufficient to undo all remote state.
+    ///
+    /// Returns `(modules, form_patch_states, final_anchor_pid)` on success.
+    fn begin_after_anchor(
+        rpc: &mut Rpc,
+        adapter: &mut A,
+        config: &CoverConfig,
+        resolved_path: CoverPath,
+        anchor_pid: &Option<(Pid, usize)>,
+        timeout: Duration,
+    ) -> Result<AfterAnchorOut, CoverLiveError> {
+        // Step 4: Resolve the module filter.
         let loaded = query_loaded_modules(rpc, adapter, timeout)?;
         let modules = resolve_module_filter(&config.module_filter, &loaded);
 
-        // B2: When resolved_path is FormPatch and companion_required_for_form_patch is set,
+        // Step 5: When resolved_path is FormPatch and companion_required_for_form_patch is set,
         // probe companion presence BEFORE attempting instrumentation.  The probe runs after
         // anchor install so that RequireAnchor (which loads the companion) has already fired;
         // in that case the probe passes.  For NoAnchor/OptionalAnchor-without-companion the
@@ -334,14 +391,26 @@ impl<'a, A: Adapter> CoverSession<'a, A> {
             probe_companion_present(rpc, adapter, timeout)?;
         }
 
-        // Instrument per the resolved path.
+        // Step 6: Instrument per the resolved path.
         let form_patch_states = match resolved_path {
             CoverPath::Native => {
                 native_set_coverage_mode(rpc, adapter, config.mode, timeout)?;
                 vec![]
             }
             CoverPath::FormPatch => {
-                fp_instrument_modules(rpc, adapter, &modules, config.mode, timeout)?
+                match fp_instrument_modules(rpc, adapter, &modules, config.mode, timeout) {
+                    Ok(states) => states,
+                    Err((partial_states, instrument_err)) => {
+                        // Some modules were instrumented before the failure.
+                        // Best-effort uncover so we don't leak counter arrays on
+                        // the peer. The reply is ignored; errors here are secondary
+                        // to the original instrument_err.
+                        if !partial_states.is_empty() {
+                            let _ = fp_uncover_all(rpc, adapter, &partial_states, timeout);
+                        }
+                        return Err(instrument_err);
+                    }
+                }
             }
             CoverPath::Auto => {
                 // resolve_path never returns Auto.
@@ -349,10 +418,10 @@ impl<'a, A: Adapter> CoverSession<'a, A> {
             }
         };
 
-        // Update the anchor with the actual CleanupActions (one UncoverModule
+        // Step 7: Update the anchor with the actual CleanupActions (one UncoverModule
         // per instrumented module). If we stashed a pid, we update via
         // rizer_companion:update_anchor/2.
-        let anchor_pid = if let Some((ref pid, _)) = anchor_pid {
+        let final_anchor_pid = if let Some((pid, _)) = anchor_pid {
             let actions: Vec<CleanupAction> = modules
                 .iter()
                 .map(|m| CleanupAction::UncoverModule(m.clone()))
@@ -364,16 +433,7 @@ impl<'a, A: Adapter> CoverSession<'a, A> {
             None
         };
 
-        Ok(Self {
-            rpc,
-            adapter,
-            resolved_path,
-            mode: config.mode,
-            instrumented: modules,
-            form_patch_states,
-            anchor_pid,
-            ended: false,
-        })
+        Ok((modules, form_patch_states, final_anchor_pid))
     }
 
     /// Snapshot the current counters without resetting.

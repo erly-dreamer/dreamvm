@@ -882,3 +882,81 @@ fn fp_begin_already_covered_when_persistent_term_present() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Partial-failure cleanup: anchor leak prevention
+// ---------------------------------------------------------------------------
+
+/// If a post-anchor-install step fails (e.g. `erlang:loaded/0` returns an
+/// unexpected shape), `begin` must attempt `cleanup_anchor_now` before
+/// returning the original error. Without the fix, the anchor process leaks
+/// on the remote node because `Self` is never constructed so `Drop` never
+/// fires.
+#[test]
+fn begin_cleans_up_anchor_when_query_loaded_modules_fails() {
+    let pid = make_pid();
+
+    // Script:
+    //  1. coverage_support -> true  (probe succeeds, path resolves to Native)
+    //  2. system_info -> "27"       \ anchor install
+    //  3. version -> VSN            |
+    //  4. install_anchor -> {ok, P} / stashed anchor_pid is now Some((pid, 0))
+    //  5. erlang:loaded/0 -> integer 42  <- wrong shape; triggers UnexpectedReply
+    //  6. cleanup_anchor is sent here by begin's error path
+    let replies = vec![
+        // coverage_support
+        atom_term("true"),
+        // anchor install (probe-first, companion already loaded)
+        charlist("27"),
+        Term::SmallInteger(COMPANION_PROTOCOL_VSN as u8),
+        ok_reply(Term::Pid(pid.clone())),
+        // erlang:loaded/0 -> wrong shape (must be a list of atoms)
+        Term::Integer(42),
+        // cleanup_anchor reply (begin's error path sends this)
+        atom_term("ok"),
+    ];
+
+    let (adapter, sent) = MockAdapter::new(replies);
+    let mut rpc = mock_rpc();
+    let mut adapter = adapter;
+
+    let config = CoverConfig {
+        path: CoverPath::Native,
+        mode: CoverageMode::Function,
+        anchor_policy: AnchorPolicy::RequireAnchor,
+        module_filter: ModuleFilter::Include(vec![a("my_worker")]),
+        companion_required_for_form_patch: true,
+    };
+
+    let result = CoverSession::begin(&mut rpc, &mut adapter, config, TIMEOUT);
+
+    // begin must return the original setup error, not succeed.
+    let err = match result {
+        Err(e) => e,
+        Ok(_) => panic!("begin must fail when erlang:loaded/0 returns wrong shape"),
+    };
+    assert!(
+        matches!(err, CoverLiveError::UnexpectedReply { .. }),
+        "error must be UnexpectedReply from erlang:loaded/0, got {err:?}"
+    );
+
+    let msgs = sent.borrow();
+    // 1 coverage_support + 3 anchor + 1 loaded (fails) + 1 cleanup_anchor = 6
+    // The cleanup is the last sent message.
+    assert!(
+        msgs.len() >= 6,
+        "expected at least 6 messages (4 begin + 1 failed loaded + 1 cleanup), got {}",
+        msgs.len()
+    );
+
+    // The last RPC must be cleanup_anchor (sent by the error path in begin).
+    let (mlast, flast) = extract_mf(msgs.last().unwrap());
+    assert_eq!(
+        mlast, "rizer_companion",
+        "cleanup must go to rizer_companion"
+    );
+    assert_eq!(
+        flast, "cleanup_anchor",
+        "must send cleanup_anchor on partial failure"
+    );
+}

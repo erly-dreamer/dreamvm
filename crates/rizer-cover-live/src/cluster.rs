@@ -422,7 +422,17 @@ fn begin_peer<A: Adapter>(
         }
         CoverPath::FormPatch => {
             // B1: instrument modules via the form-patch path (same as CoverSession::begin).
-            fp_instrument_modules(rpc, adapter, &modules, config.mode, timeout)?
+            // On partial failure, uncover any already-instrumented modules before
+            // returning the error (same discipline as CoverSession::begin_after_anchor).
+            match fp_instrument_modules(rpc, adapter, &modules, config.mode, timeout) {
+                Ok(states) => states,
+                Err((partial_states, instrument_err)) => {
+                    if !partial_states.is_empty() {
+                        let _ = fp_uncover_all(rpc, adapter, &partial_states, timeout);
+                    }
+                    return Err(instrument_err);
+                }
+            }
         }
         CoverPath::Auto => unreachable!("resolve_path must not return CoverPath::Auto"),
     };
