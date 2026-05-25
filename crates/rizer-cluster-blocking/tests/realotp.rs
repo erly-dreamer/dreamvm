@@ -1,8 +1,8 @@
-//! Real-OTP integration tests for `rizer-cluster-live`.
+//! Real-OTP integration tests for `rizer-cluster-blocking`.
 //!
 //! Tests self-skip via `OtpFixture::start` returning `None` when
 //! `epmd`/`erl` are absent. Run directly:
-//!   cargo test -p rizer-cluster-live --test realotp
+//!   cargo test -p rizer-cluster-blocking --test realotp
 //!
 //! Requires `epmd` and `erl` on PATH (from the `mise.toml`-pinned OTP
 //! toolchain). If either binary is absent the harness skips the test
@@ -10,15 +10,15 @@
 //!
 //! Per the scope doc DoD:
 //! - Spins up `epmd` + an OTP node via `OtpFixture`.
-//! - Uses `OtpFixture::connect_live_with_retry` with `ClusterLive::probe`
+//! - Uses `OtpFixture::connect_live_with_retry` with `ClusterClient::probe`
 //!   as the readiness sentinel.
 //! - Exercises every v0.1 verb against the live peer, asserting a sane
 //!   structural shape per call.
 
 use std::time::Duration;
 
-use rizer_cluster_live::{
-    ClusterLive, ClusterLiveError, EtsFixation, EtsInfoKeys, EtsTableId, NetTicktime,
+use rizer_cluster_blocking::{
+    ClusterClient, ClusterClientError, EtsFixation, EtsInfoKeys, EtsTableId, NetTicktime,
     ProcessInfoKeys, SessionError, StartedKind, StatisticsKey, StatisticsValue, SupervisorRef,
     SystemInfoKey, SystemInfoValue,
 };
@@ -30,7 +30,7 @@ fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("test atom fits the OTP cap")
 }
 
-/// Establish a warmed `ClusterLive` against `fixture` using `probe` as the
+/// Establish a warmed [`ClusterClient`] against `fixture` using `probe` as the
 /// readiness sentinel.
 ///
 /// Absorbs the fresh-connection `NodeDown` race: under load, BEAM's
@@ -38,22 +38,24 @@ fn atom(s: &str) -> Atom {
 /// fully stable; the first RPC can see `Status::Unknown`.
 /// `connect_live_with_retry` retries the whole `connect + probe` sequence
 /// until probe returns `Ready`.
-fn connect_to_fixture(fixture: &OtpFixture, local_short: &str) -> ClusterLive {
+fn connect_to_fixture(fixture: &OtpFixture, local_short: &str) -> ClusterClient {
     fixture
         .connect_live_with_retry(
             local_short,
             Duration::from_secs(15),
-            |local, peer, cookie, opts| ClusterLive::connect(local, peer, cookie, opts).ok(),
+            |local, peer, cookie, opts| ClusterClient::connect(local, peer, cookie, opts).ok(),
             |live| match live.probe() {
                 Ok(_) => SentinelStep::Ready,
-                Err(ClusterLiveError::NodeDown { .. })
-                | Err(ClusterLiveError::RpcTimeout { .. })
-                | Err(ClusterLiveError::Cluster(SessionError::NodeDown { .. }))
-                | Err(ClusterLiveError::Cluster(SessionError::Timeout)) => SentinelStep::Transient,
+                Err(ClusterClientError::NodeDown { .. })
+                | Err(ClusterClientError::RpcTimeout { .. })
+                | Err(ClusterClientError::Cluster(SessionError::NodeDown { .. }))
+                | Err(ClusterClientError::Cluster(SessionError::Timeout)) => {
+                    SentinelStep::Transient
+                }
                 Err(e) => SentinelStep::Fatal(format!("probe sentinel: {e:?}")),
             },
         )
-        .expect("warmed ClusterLive within 15s")
+        .expect("warmed ClusterClient within 15s")
 }
 
 /// Walk every v0.1 cluster verb against a real OTP node.
@@ -282,7 +284,7 @@ fn cluster_live_verbs_against_real_otp() {
 ///
 /// Without `rizer_companion` on the peer, `Session::probe_companion` returns
 /// `Err(SessionError::Cluster(CompanionRequired { .. }))`, which maps to
-/// `ClusterLiveError::Cluster(SessionError::Cluster(CompanionRequired { .. }))`.
+/// `ClusterClientError::Cluster(SessionError::Cluster(CompanionRequired { .. }))`.
 ///
 /// The companion-loaded path (happy path) is covered by
 /// `rizer-cluster::tests::realotp::ets_first_keys_against_real_otp_with_companion`,
@@ -304,8 +306,8 @@ fn ets_first_keys_returns_companion_required_without_anchor() {
     // Without `rizer_companion` loaded, probe_companion returns
     // Err(SessionError::Cluster(CompanionRequired { .. })).
     match result {
-        Err(ClusterLiveError::Cluster(SessionError::Cluster(
-            rizer_cluster_live::ClusterError::CompanionRequired { .. },
+        Err(ClusterClientError::Cluster(SessionError::Cluster(
+            rizer_cluster_blocking::ClusterError::CompanionRequired { .. },
         ))) => {
             eprintln!("ets_first_keys correctly returned CompanionRequired without companion");
         }

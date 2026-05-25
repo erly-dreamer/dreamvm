@@ -1,8 +1,8 @@
-//! `ClusterLive` -- connection-owning live client over `rizer-cluster::Session`.
+//! `ClusterClient` -- connection-owning blocking client over `rizer-cluster::Session`.
 //!
-//! # Why this crate does not build on `rizer-rpc-live::LiveClient`
+//! # Why this crate does not build on `rizer-rpc-blocking::BlockingClient`
 //!
-//! Most `-live` crates are thin newtypes over `LiveClient<A, E>`, which owns
+//! Most `-blocking` crates are thin newtypes over `BlockingClient<A, E>`, which owns
 //! `adapter` + `rpc` and exposes `run_rpc(env)` for a single round-trip.
 //! That works when each verb is "build one envelope, send, decode reply".
 //!
@@ -10,13 +10,13 @@
 //! aggregator that constructs over `&'a mut Rpc` and `&'a mut A`. The session
 //! owns each verb's encode/drive/decode pipeline, including multi-step probes
 //! (`probe_companion` before `ets_first_keys`) and `drive_codec` delegation.
-//! Fitting Session into `LiveClient`'s `run_rpc(env)` slot would require
+//! Fitting Session into `BlockingClient`'s `run_rpc(env)` slot would require
 //! either a wrapper that re-implements Session's drive loop or a redesign of
 //! Session's internals -- both worse than owning the fields directly.
 //!
-//! `ClusterLive` therefore holds `adapter` and `rpc` directly and constructs
+//! `ClusterClient` therefore holds `adapter` and `rpc` directly and constructs
 //! a short-lived `Session<'_, A>` from `&mut self` borrows for each call.
-//! Same category as `rizer-cover-live`, which the roadmap notes "stays
+//! Same category as `rizer-cover-blocking`, which the roadmap notes "stays
 //! separate from the base" for analogous composition reasons.
 
 use std::time::Duration;
@@ -28,7 +28,7 @@ use rizer_etf::Term;
 use rizer_rpc::{LocalCaller, Rpc};
 use rizer_symbols::{Atom, NodeName, Pid};
 
-use crate::error::{ClusterLiveError, map_session_error};
+use crate::error::{ClusterClientError, map_session_error};
 
 /// Default per-call timeout: 5s (matches `Session`'s common pattern).
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -36,21 +36,21 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 /// A connection-owning live client for BEAM-cluster introspection.
 ///
 /// Wraps [`rizer_cluster::Session`], which is the canonical sans-io
-/// aggregator for cluster RPC verbs. Each method on `ClusterLive` constructs
+/// aggregator for cluster RPC verbs. Each method on `ClusterClient` constructs
 /// a local `Session` over `&mut self`'s borrows of `adapter` + `rpc`,
 /// delegates to the corresponding `Session` method, and maps the error.
 ///
 /// Generic over the dist-adapter `A` so tests can substitute a recording
 /// mock. Production code uses the default [`DistConnection`] adapter via
-/// [`ClusterLive::connect`].
-pub struct ClusterLive<A: Adapter = DistConnection> {
+/// [`ClusterClient::connect`].
+pub struct ClusterClient<A: Adapter = DistConnection> {
     adapter: A,
     rpc: Rpc,
     peer_info: PeerInfo,
     timeout: Duration,
 }
 
-impl ClusterLive<DistConnection> {
+impl ClusterClient<DistConnection> {
     /// Connect to a remote BEAM node and prepare for cluster queries.
     ///
     /// Performs the full EPMD lookup + dist handshake via
@@ -62,7 +62,7 @@ impl ClusterLive<DistConnection> {
         peer: &NodeName,
         cookie: &str,
         options: &ConnectOptions,
-    ) -> Result<Self, ClusterLiveError> {
+    ) -> Result<Self, ClusterClientError> {
         let conn = rizer_erldist_blocking::connect(local, peer, cookie, options)?;
         let peer_info = conn.peer().clone();
         let lc = LocalCaller::try_from(local).expect(
@@ -73,11 +73,11 @@ impl ClusterLive<DistConnection> {
     }
 }
 
-impl<A: Adapter> ClusterLive<A>
+impl<A: Adapter> ClusterClient<A>
 where
     A::Error: std::error::Error + Send + Sync + 'static,
 {
-    /// Build a `ClusterLive` from caller-supplied parts.
+    /// Build a `ClusterClient` from caller-supplied parts.
     ///
     /// Composition point for non-default adapters: tests substitute a
     /// recording [`rizer_otp_harness::mock::MockAdapter`]; Node-bound
@@ -124,7 +124,7 @@ where
     ///
     /// A probe call (typically wrapped in `connect_live_with_retry`) absorbs
     /// the fresh-connection `NodeDown` race documented on `Session::probe`.
-    pub fn probe(&mut self) -> Result<Atom, ClusterLiveError> {
+    pub fn probe(&mut self) -> Result<Atom, ClusterClientError> {
         let mut session = Session::new(&mut self.rpc, &mut self.adapter);
         session
             .probe(self.timeout)
@@ -136,7 +136,7 @@ where
     // ------------------------------------------------------------------
 
     /// Call `erlang:processes/0` and return the list of all pids.
-    pub fn process_list(&mut self) -> Result<Vec<Pid>, ClusterLiveError> {
+    pub fn process_list(&mut self) -> Result<Vec<Pid>, ClusterClientError> {
         let mut session = Session::new(&mut self.rpc, &mut self.adapter);
         session
             .process_list(self.timeout)
@@ -151,7 +151,7 @@ where
         &mut self,
         pid: Pid,
         keys: process::ProcessInfoKeys,
-    ) -> Result<Option<process::ProcessInfo>, ClusterLiveError> {
+    ) -> Result<Option<process::ProcessInfo>, ClusterClientError> {
         let mut session = Session::new(&mut self.rpc, &mut self.adapter);
         session
             .process_info(pid, keys, self.timeout)
@@ -159,7 +159,7 @@ where
     }
 
     /// Call `erlang:registered/0` and return the registered names.
-    pub fn registered(&mut self) -> Result<Vec<process::RegisteredEntry>, ClusterLiveError> {
+    pub fn registered(&mut self) -> Result<Vec<process::RegisteredEntry>, ClusterClientError> {
         let mut session = Session::new(&mut self.rpc, &mut self.adapter);
         session
             .registered(self.timeout)
@@ -173,7 +173,7 @@ where
     pub fn whereis(
         &mut self,
         name: Atom,
-    ) -> Result<Option<process::WhereisTarget>, ClusterLiveError> {
+    ) -> Result<Option<process::WhereisTarget>, ClusterClientError> {
         let mut session = Session::new(&mut self.rpc, &mut self.adapter);
         session
             .whereis(name, self.timeout)
@@ -181,7 +181,7 @@ where
     }
 
     /// Call `erlang:is_process_alive/1` for `pid`.
-    pub fn is_alive(&mut self, pid: Pid) -> Result<bool, ClusterLiveError> {
+    pub fn is_alive(&mut self, pid: Pid) -> Result<bool, ClusterClientError> {
         let mut session = Session::new(&mut self.rpc, &mut self.adapter);
         session
             .is_alive(pid, self.timeout)
@@ -193,7 +193,7 @@ where
     // ------------------------------------------------------------------
 
     /// Call `application:which_applications/0`.
-    pub fn which_applications(&mut self) -> Result<Vec<app::ApplicationEntry>, ClusterLiveError> {
+    pub fn which_applications(&mut self) -> Result<Vec<app::ApplicationEntry>, ClusterClientError> {
         let mut session = Session::new(&mut self.rpc, &mut self.adapter);
         session
             .which_applications(self.timeout)
@@ -201,7 +201,9 @@ where
     }
 
     /// Call `application:loaded_applications/0`.
-    pub fn loaded_applications(&mut self) -> Result<Vec<app::ApplicationEntry>, ClusterLiveError> {
+    pub fn loaded_applications(
+        &mut self,
+    ) -> Result<Vec<app::ApplicationEntry>, ClusterClientError> {
         let mut session = Session::new(&mut self.rpc, &mut self.adapter);
         session
             .loaded_applications(self.timeout)
@@ -212,7 +214,7 @@ where
     pub fn supervision_tree(
         &mut self,
         root: app::SupervisorRef,
-    ) -> Result<app::SupervisionTree, ClusterLiveError> {
+    ) -> Result<app::SupervisionTree, ClusterClientError> {
         let mut session = Session::new(&mut self.rpc, &mut self.adapter);
         session
             .supervision_tree(root, self.timeout)
@@ -220,7 +222,10 @@ where
     }
 
     /// Call `application_controller:get_master/1` for `app`.
-    pub fn application_master(&mut self, app_name: Atom) -> Result<Option<Pid>, ClusterLiveError> {
+    pub fn application_master(
+        &mut self,
+        app_name: Atom,
+    ) -> Result<Option<Pid>, ClusterClientError> {
         let mut session = Session::new(&mut self.rpc, &mut self.adapter);
         session
             .application_master(app_name, self.timeout)
@@ -232,7 +237,7 @@ where
     // ------------------------------------------------------------------
 
     /// Call `ets:all/0`.
-    pub fn ets_all(&mut self) -> Result<Vec<ets::EtsTableId>, ClusterLiveError> {
+    pub fn ets_all(&mut self) -> Result<Vec<ets::EtsTableId>, ClusterClientError> {
         let mut session = Session::new(&mut self.rpc, &mut self.adapter);
         session
             .ets_all(self.timeout)
@@ -244,7 +249,7 @@ where
         &mut self,
         table: ets::EtsTableId,
         keys: ets::EtsInfoKeys,
-    ) -> Result<ets::EtsInfo, ClusterLiveError> {
+    ) -> Result<ets::EtsInfo, ClusterClientError> {
         let mut session = Session::new(&mut self.rpc, &mut self.adapter);
         session
             .ets_info(table, keys, self.timeout)
@@ -258,7 +263,10 @@ where
     /// Included for parity with the actual `Session` surface: `ets_fixed` /
     /// `ets_fixation` post-date the scope doc's enumerated verb list (the doc
     /// count is updated to 25 to match).
-    pub fn ets_fixed(&mut self, table: ets::EtsTableId) -> Result<Option<bool>, ClusterLiveError> {
+    pub fn ets_fixed(
+        &mut self,
+        table: ets::EtsTableId,
+    ) -> Result<Option<bool>, ClusterClientError> {
         let mut session = Session::new(&mut self.rpc, &mut self.adapter);
         session
             .ets_fixed(table, self.timeout)
@@ -274,7 +282,7 @@ where
     pub fn ets_fixation(
         &mut self,
         table: ets::EtsTableId,
-    ) -> Result<Option<ets::EtsFixation>, ClusterLiveError> {
+    ) -> Result<Option<ets::EtsFixation>, ClusterClientError> {
         let mut session = Session::new(&mut self.rpc, &mut self.adapter);
         session
             .ets_fixation(table, self.timeout)
@@ -292,7 +300,7 @@ where
         &mut self,
         table: ets::EtsTableId,
         max: usize,
-    ) -> Result<Vec<Term>, ClusterLiveError> {
+    ) -> Result<Vec<Term>, ClusterClientError> {
         let mut session = Session::new(&mut self.rpc, &mut self.adapter);
         session
             .ets_first_keys(table, max, self.timeout)
@@ -307,7 +315,7 @@ where
     pub fn system_info_one(
         &mut self,
         key: system::SystemInfoKey,
-    ) -> Result<system::SystemInfoValue, ClusterLiveError> {
+    ) -> Result<system::SystemInfoValue, ClusterClientError> {
         let mut session = Session::new(&mut self.rpc, &mut self.adapter);
         session
             .system_info_one(key, self.timeout)
@@ -321,7 +329,7 @@ where
     pub fn system_info(
         &mut self,
         keys: &[system::SystemInfoKey],
-    ) -> Result<system::SystemInfo, ClusterLiveError> {
+    ) -> Result<system::SystemInfo, ClusterClientError> {
         let mut session = Session::new(&mut self.rpc, &mut self.adapter);
         session
             .system_info(keys, self.timeout)
@@ -329,7 +337,7 @@ where
     }
 
     /// Call `erlang:memory/0`.
-    pub fn memory(&mut self) -> Result<system::MemorySnapshot, ClusterLiveError> {
+    pub fn memory(&mut self) -> Result<system::MemorySnapshot, ClusterClientError> {
         let mut session = Session::new(&mut self.rpc, &mut self.adapter);
         session
             .memory(self.timeout)
@@ -340,7 +348,7 @@ where
     pub fn statistics(
         &mut self,
         key: system::StatisticsKey,
-    ) -> Result<system::StatisticsValue, ClusterLiveError> {
+    ) -> Result<system::StatisticsValue, ClusterClientError> {
         let mut session = Session::new(&mut self.rpc, &mut self.adapter);
         session
             .statistics(key, self.timeout)
@@ -348,7 +356,7 @@ where
     }
 
     /// Call `erlang:system_info(schedulers_online)`.
-    pub fn schedulers_online(&mut self) -> Result<u32, ClusterLiveError> {
+    pub fn schedulers_online(&mut self) -> Result<u32, ClusterClientError> {
         let mut session = Session::new(&mut self.rpc, &mut self.adapter);
         session
             .schedulers_online(self.timeout)
@@ -356,7 +364,7 @@ where
     }
 
     /// Call `erlang:nodes/0`.
-    pub fn nodes(&mut self) -> Result<Vec<rizer_symbols::NodeName>, ClusterLiveError> {
+    pub fn nodes(&mut self) -> Result<Vec<rizer_symbols::NodeName>, ClusterClientError> {
         let mut session = Session::new(&mut self.rpc, &mut self.adapter);
         session
             .nodes(self.timeout)
@@ -370,7 +378,7 @@ where
     /// Call `net_kernel:get_state/0` and decode the distribution state map.
     ///
     /// Requires OTP 25.0 or later.
-    pub fn net_kernel_state(&mut self) -> Result<rizer_net_kernel::DistState, ClusterLiveError> {
+    pub fn net_kernel_state(&mut self) -> Result<rizer_net_kernel::DistState, ClusterClientError> {
         let mut session = Session::new(&mut self.rpc, &mut self.adapter);
         session
             .net_kernel_state(self.timeout)
@@ -383,7 +391,7 @@ where
     /// `net_kernel` gen_server is running, or
     /// [`rizer_net_kernel::NodeName::Ignored`] when it is unavailable
     /// (the `ignored` sentinel from `retry_request_maybe/1`).
-    pub fn peer_node_name(&mut self) -> Result<rizer_net_kernel::NodeName, ClusterLiveError> {
+    pub fn peer_node_name(&mut self) -> Result<rizer_net_kernel::NodeName, ClusterClientError> {
         let mut session = Session::new(&mut self.rpc, &mut self.adapter);
         session
             .peer_node_name(self.timeout)
@@ -391,7 +399,7 @@ where
     }
 
     /// Call `net_kernel:get_net_ticktime/0` and return the tick-time setting.
-    pub fn net_ticktime(&mut self) -> Result<rizer_net_kernel::NetTicktime, ClusterLiveError> {
+    pub fn net_ticktime(&mut self) -> Result<rizer_net_kernel::NetTicktime, ClusterClientError> {
         let mut session = Session::new(&mut self.rpc, &mut self.adapter);
         session
             .net_ticktime(self.timeout)
@@ -404,7 +412,7 @@ where
 
     /// Call `global:registered_names/0` and return the list of globally
     /// registered names as raw terms.
-    pub fn globally_registered_names(&mut self) -> Result<Vec<Term>, ClusterLiveError> {
+    pub fn globally_registered_names(&mut self) -> Result<Vec<Term>, ClusterClientError> {
         let mut session = Session::new(&mut self.rpc, &mut self.adapter);
         session
             .globally_registered_names(self.timeout)
@@ -412,7 +420,7 @@ where
     }
 
     /// Call `global:whereis_name(name)` and return the registered pid if found.
-    pub fn whereis_globally(&mut self, name: Term) -> Result<Option<Pid>, ClusterLiveError> {
+    pub fn whereis_globally(&mut self, name: Term) -> Result<Option<Pid>, ClusterClientError> {
         let mut session = Session::new(&mut self.rpc, &mut self.adapter);
         session
             .whereis_globally(name, self.timeout)

@@ -657,7 +657,7 @@ E>`) handles the blocking common case; `rizer-rpc-tokio`
 ships a parallel `AsyncClient<A, E>` for tokio. Capability
 clients can opt into either base if their error type and
 lifecycle fit. Crates with distinct enough shapes
-(`rizer-cluster-blocking`'s `ClusterLive`, the lifecycle-
+(`rizer-cluster-blocking`'s `ClusterClient`, the lifecycle-
 shaped trace / fprof / eprof clients) keep rolling their own
 client struct against the codec directly. Generic over
 both runtime AND error type was the wrong abstraction at

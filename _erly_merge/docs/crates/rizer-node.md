@@ -1085,7 +1085,7 @@ return the allocated `Mailbox` alongside the `Pid`:
   per-family lines below show the family shape, not the literal
   full signature:
 - `Node::start_app_runtime_live(&self) -> (AppRuntimeLive, Pid)`
-- `Node::start_cluster_live(&self) -> (ClusterLive, Pid)`
+- `Node::start_cluster_blocking(&self) -> (ClusterClient, Pid)`
 - `Node::start_code_live(&self) -> (CodeLive, Pid)`
 - `Node::start_cprof_live(&self) -> (CprofLive, Pid)`
 - `Node::start_eprof_live(&self) -> (EprofLive, Pid)`
@@ -1116,9 +1116,9 @@ same `Node::start_X[_live]` pattern from day one.
 crates that take `&mut Adapter` rather than owning one (no
 `with_adapter(A, Rpc, PeerInfo)` seat) -- confirmed for
 `rizer-cover-live`, and the same test applies to
-`rizer-cluster-live` when it ships. These follow `rizer-cluster`'s
+`rizer-cluster-blocking` when it ships. These follow `rizer-cluster`'s
 borrow model, which ADR 0024/0025 already exclude. The
-`start_cluster_live` line above is provisional pending that crate's
+`start_cluster_blocking` line above is provisional pending that crate's
 shape.
 
 ### Internal subsystems

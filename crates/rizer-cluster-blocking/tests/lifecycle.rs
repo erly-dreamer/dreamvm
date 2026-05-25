@@ -1,4 +1,4 @@
-//! Mock-adapter lifecycle tests for `rizer-cluster-live`.
+//! Mock-adapter lifecycle tests for `rizer-cluster-blocking`.
 //!
 //! Covers:
 //! - `with_adapter` / `peer` / `close` lifecycle invariants.
@@ -20,7 +20,7 @@ use rizer_erldist::DistMessage;
 use rizer_etf::Term;
 use rizer_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
 
-use rizer_cluster_live::{ClusterLive, ClusterLiveError};
+use rizer_cluster_blocking::{ClusterClient, ClusterClientError};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -28,15 +28,15 @@ use rizer_cluster_live::{ClusterLive, ClusterLiveError};
 
 fn build_live_with_replies(
     replies: Vec<Term>,
-) -> (ClusterLive<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
+) -> (ClusterClient<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
     let (adapter, sent) = MockAdapter::new(replies);
-    let live = ClusterLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let live = ClusterClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     (live, sent)
 }
 
-fn build_failing_live() -> (ClusterLive<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
+fn build_failing_live() -> (ClusterClient<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
     let (adapter, sent) = MockAdapter::failing();
-    let live = ClusterLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let live = ClusterClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     (live, sent)
 }
 
@@ -160,18 +160,18 @@ fn sequential_calls_send_envelopes_in_order() {
     assert_eq!(f1, "processes");
 }
 
-/// `MockAdapter::failing()` surfaces as `ClusterLiveError::Adapter`.
+/// `MockAdapter::failing()` surfaces as `ClusterClientError::Adapter`.
 ///
 /// `SessionError::Adapter(e)` is promoted to the top-level `Adapter(Box<dyn
 /// Error>)` variant by `map_session_error`, so the adapter error is erased
 /// into a `Box` -- not nested inside `Cluster(SessionError::Adapter(...))`.
-/// This lets the generic `ClusterLive<A>` work with any adapter error type.
+/// This lets the generic `ClusterClient<A>` work with any adapter error type.
 #[test]
 fn send_failure_surfaces_as_adapter_variant() {
     let (mut live, _) = build_failing_live();
     let err = live.probe().unwrap_err();
     assert!(
-        matches!(err, ClusterLiveError::Adapter(_)),
+        matches!(err, ClusterClientError::Adapter(_)),
         "expected top-level Adapter(_), got {err:?}"
     );
 }
@@ -182,26 +182,26 @@ fn process_list_send_failure_surfaces_as_adapter_variant() {
     let (mut live, _) = build_failing_live();
     let err = live.process_list().unwrap_err();
     assert!(
-        matches!(err, ClusterLiveError::Adapter(_)),
+        matches!(err, ClusterClientError::Adapter(_)),
         "expected top-level Adapter(_), got {err:?}"
     );
 }
 
-/// `MockAdapter::dropping_after_send` surfaces as `ClusterLiveError::NodeDown`.
+/// `MockAdapter::dropping_after_send` surfaces as `ClusterClientError::NodeDown`.
 ///
 /// `dropping_after_send` emits `DistEvent::Closed` on the first `poll`,
 /// causing `Rpc::on_event` to mark all pending ids unknown. The `Session`
 /// drive loop sees `Status::Unknown` -> `SessionError::NodeDown`, which
-/// `map_session_error` promotes to `ClusterLiveError::NodeDown { call }`.
+/// `map_session_error` promotes to `ClusterClientError::NodeDown { call }`.
 #[test]
 fn channel_close_after_send_surfaces_as_nodedown() {
     let (adapter, _sent) = MockAdapter::dropping_after_send();
-    let mut live = ClusterLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let mut live = ClusterClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     let result = live.probe();
     assert!(
         matches!(
             result,
-            Err(ClusterLiveError::NodeDown { call: "probe", .. })
+            Err(ClusterClientError::NodeDown { call: "probe", .. })
         ),
         "expected NodeDown {{ call: \"probe\" }}, got {result:?}"
     );
@@ -241,18 +241,18 @@ fn decode_error_connection_remains_usable() {
 // Error-mapping invariants
 // ---------------------------------------------------------------------------
 
-/// `SessionError::Timeout` maps to `ClusterLiveError::RpcTimeout { call }`.
+/// `SessionError::Timeout` maps to `ClusterClientError::RpcTimeout { call }`.
 #[test]
 fn session_timeout_maps_to_rpc_timeout() {
     use rizer_cluster::SessionError;
-    use rizer_cluster_live::error::map_session_error;
+    use rizer_cluster_blocking::error::map_session_error;
 
     let err: SessionError<rizer_erldist_blocking::DistBlockingError> = SessionError::Timeout;
     let live_err = map_session_error(err, "process_list");
     assert!(
         matches!(
             live_err,
-            ClusterLiveError::RpcTimeout {
+            ClusterClientError::RpcTimeout {
                 call: "process_list"
             }
         ),
@@ -260,26 +260,26 @@ fn session_timeout_maps_to_rpc_timeout() {
     );
 }
 
-/// `SessionError::NodeDown` maps to `ClusterLiveError::NodeDown { call }`.
+/// `SessionError::NodeDown` maps to `ClusterClientError::NodeDown { call }`.
 #[test]
 fn session_node_down_maps_to_node_down() {
     use rizer_cluster::SessionError;
-    use rizer_cluster_live::error::map_session_error;
+    use rizer_cluster_blocking::error::map_session_error;
 
     let err: SessionError<rizer_erldist_blocking::DistBlockingError> =
         SessionError::NodeDown { reason: None };
     let live_err = map_session_error(err, "probe");
     assert!(
-        matches!(live_err, ClusterLiveError::NodeDown { call: "probe", .. }),
+        matches!(live_err, ClusterClientError::NodeDown { call: "probe", .. }),
         "expected NodeDown, got {live_err:?}"
     );
 }
 
-/// `SessionError::Cluster(_)` maps to `ClusterLiveError::Cluster(Cluster(_))`.
+/// `SessionError::Cluster(_)` maps to `ClusterClientError::Cluster(Cluster(_))`.
 #[test]
 fn session_cluster_error_maps_to_cluster_cluster() {
     use rizer_cluster::{ClusterError, SessionError};
-    use rizer_cluster_live::error::map_session_error;
+    use rizer_cluster_blocking::error::map_session_error;
 
     let inner: SessionError<rizer_erldist_blocking::DistBlockingError> =
         SessionError::Cluster(ClusterError::InvalidArgument { reason: "test" });
@@ -287,25 +287,28 @@ fn session_cluster_error_maps_to_cluster_cluster() {
     assert!(
         matches!(
             live_err,
-            ClusterLiveError::Cluster(SessionError::Cluster(
-                rizer_cluster_live::ClusterError::InvalidArgument { .. }
+            ClusterClientError::Cluster(SessionError::Cluster(
+                rizer_cluster_blocking::ClusterError::InvalidArgument { .. }
             ))
         ),
         "expected Cluster(Cluster(InvalidArgument)), got {live_err:?}"
     );
 }
 
-/// `SessionError::BadRpc(_)` maps to `ClusterLiveError::Cluster(BadRpc(_))`.
+/// `SessionError::BadRpc(_)` maps to `ClusterClientError::Cluster(BadRpc(_))`.
 #[test]
 fn session_bad_rpc_maps_to_cluster_bad_rpc() {
     use rizer_cluster::SessionError;
-    use rizer_cluster_live::error::map_session_error;
+    use rizer_cluster_blocking::error::map_session_error;
 
     let inner: SessionError<rizer_erldist_blocking::DistBlockingError> =
         SessionError::BadRpc(atom_term("undef"));
     let live_err = map_session_error(inner, "process_list");
     assert!(
-        matches!(live_err, ClusterLiveError::Cluster(SessionError::BadRpc(_))),
+        matches!(
+            live_err,
+            ClusterClientError::Cluster(SessionError::BadRpc(_))
+        ),
         "expected Cluster(BadRpc), got {live_err:?}"
     );
 }

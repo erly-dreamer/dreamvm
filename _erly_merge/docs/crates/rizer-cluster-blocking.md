@@ -1,4 +1,4 @@
-# rizer-cluster-live
+# rizer-cluster-blocking
 
 Status: ready (v0.1)
 Release: v0.1
@@ -9,29 +9,29 @@ Peer-OTP: inherits from `rizer-cluster`
 
 ## What this crate is
 
-The live client half of an ADR-0017-style sans-io / -live pair for the
+The blocking client half of an ADR-0017-style sans-io / -blocking pair for the
 read-only BEAM-cluster introspection toolkit. Pairs with `rizer-cluster`
 (the sans-io aggregator at layer 6, which itself composes codec siblings
 per ADR 0017); this crate owns the connection-driving wrapper:
 
-- `ClusterLive<A: Adapter = DistConnection>` -- a connection-owning
+- `ClusterClient<A: Adapter = DistConnection>` -- a connection-owning
   client generic over the `rizer-erldist::Adapter` trait.
-- `ClusterLive::connect(local, peer, cookie, options)` -- performs the
+- `ClusterClient::connect(local, peer, cookie, options)` -- performs the
   EPMD lookup + dist handshake + local-caller synthesis, returning a
   ready-to-use client. Standalone constructor per ADR 0022;
   fabricates a `self_pid`.
 - **Node-bound construction** lives on the host crate as
-  [`Node::start_cluster_live`](rizer-node.md), per ADR 0025. The
-  Node-bound entry point cannot live on `ClusterLive` itself without
+  [`Node::start_cluster_blocking`](rizer-node.md), per ADR 0025. The
+  Node-bound entry point cannot live on `ClusterClient` itself without
   violating the layer rule (`rizer-node` is layer 7, this crate is
-  layer 5); `Node::start_cluster_live` borrows a real local pid from
+  layer 5); `Node::start_cluster_blocking` borrows a real local pid from
   the Node's `ProcessRegistry`, wires this client to the Node-owned
-  adapter, and returns `(ClusterLive, Pid)` so the consumer can
+  adapter, and returns `(ClusterClient, Pid)` so the consumer can
   `recv` on the mailbox. Anticipated; lands when the first
   Node-hosted consumer materialises.
-- `ClusterLive::probe()` -- a zero-side-effect liveness check
+- `ClusterClient::probe()` -- a zero-side-effect liveness check
   (`erlang:node/0`), matching the convention adopted across the
-  `-live` family. Used as the sentinel for
+  `-blocking` family. Used as the sentinel for
   `rizer_otp_harness::OtpFixture::connect_live_with_retry`.
 - One typed method per `rizer-cluster::Session` verb, with the same
   signature minus the `timeout: Duration` arg (carried internally) and
@@ -42,13 +42,21 @@ per ADR 0017); this crate owns the connection-driving wrapper:
   `system_info_one`, `system_info`, `memory`, `statistics`,
   `schedulers_online`, `nodes`, `net_kernel_state`, `peer_node_name`,
   `net_ticktime`, `globally_registered_names`, `whereis_globally`.
-- `ClusterLiveError` -- the live error type, wrapping the sans-io
-  `SessionError` via `From` plus adding the standard live-only
+- `ClusterClientError` -- the blocking error type, wrapping the sans-io
+  `SessionError` via `From` plus adding the standard blocking-only
   variants (`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`).
 
 Per ADR 0017, the sans-io codec / aggregator is `rizer-cluster`. Tool
 builders that want only the encoders + decoders + borrow-based
 `Session` without the I/O stack compose against that crate directly.
+
+This crate is the blocking client half of the `rizer-cluster` capability
+triplet (ADR 0029). The sans-io codec is `rizer-cluster`; the tokio sibling
+is `rizer-cluster-tokio` (Wave 4 work). All three share the same wire shape
+and method names.
+
+See `docs/stewardship/capability-family-shape.md` for the cross-crate shape
+conventions (entry points, BadRpc lifting, group-leader handling, test strategy).
 
 ## Why this exists
 
@@ -73,11 +81,11 @@ where a tool just wants to issue cluster queries against a peer:
   `OtpFixture::connect_live_with_retry`, then re-construct a `Session`
   outside the helper.
 - A consumer like `rizer-explorer` already wraps roughly this shape
-  ad-hoc; promoting it to a typed `ClusterLive` retires the wrapper
+  ad-hoc; promoting it to a typed `ClusterClient` retires the wrapper
   and the boilerplate at every call site.
 - The `Session::probe_companion` and `Session::drive_codec` helpers
   are not externally callable when `Session` is borrow-scoped to a
-  single function; `ClusterLive` owns them across the connection
+  single function; `ClusterClient` owns them across the connection
   lifetime.
 
 Single-crate vs split was considered. The decision matches ADR 0017's
@@ -85,11 +93,11 @@ Single-crate vs split was considered. The decision matches ADR 0017's
 sans-io-friendly analyser (e.g. one that also handles trace events on
 the same dist channel) want the borrow-based `Session`; tool builders
 writing a "tool wants a typed connection to a cluster" want the
-owning `ClusterLive`. Two consumer profiles, one seam.
+owning `ClusterClient`. Two consumer profiles, one seam.
 
 ## Scope
 
-`ClusterLive` is a thin owning wrapper over `Session`. Each method
+`ClusterClient` is a thin owning wrapper over `Session`. Each method
 constructs a local `Session` over its `&mut self` borrows of `adapter`
 + `rpc`, delegates, and returns the result. No new RPC verbs are
 introduced -- the sans-io `Session` remains canonical.
@@ -97,23 +105,23 @@ introduced -- the sans-io `Session` remains canonical.
 ### Public surface
 
 ```text
-pub struct ClusterLive<A: Adapter = DistConnection> {
+pub struct ClusterClient<A: Adapter = DistConnection> {
     adapter: A,
     rpc: Rpc,
     peer_info: PeerInfo,
     timeout: Duration,  // default per-call timeout
 }
 
-impl ClusterLive<DistConnection> {
+impl ClusterClient<DistConnection> {
     pub fn connect(
         local: &HandshakeIdentity,
         peer: &NodeName,
         cookie: &str,
         options: &ConnectOptions,
-    ) -> Result<Self, ClusterLiveError>;
+    ) -> Result<Self, ClusterClientError>;
 }
 
-impl<A: Adapter> ClusterLive<A> {
+impl<A: Adapter> ClusterClient<A> {
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self;
     pub fn peer(&self) -> &PeerInfo;
     pub fn close(self);
@@ -124,22 +132,22 @@ impl<A: Adapter> ClusterLive<A> {
 
     /// Zero-side-effect liveness probe (`erlang:node/0`). Useful as
     /// the sentinel for OtpFixture::connect_live_with_retry.
-    pub fn probe(&mut self) -> Result<Atom, ClusterLiveError>;
+    pub fn probe(&mut self) -> Result<Atom, ClusterClientError>;
 
     // One method per Session verb. Each delegates internally:
-    pub fn process_list(&mut self) -> Result<Vec<Pid>, ClusterLiveError>;
+    pub fn process_list(&mut self) -> Result<Vec<Pid>, ClusterClientError>;
     pub fn process_info(
         &mut self,
         pid: Pid,
         keys: process::ProcessInfoKeys,
-    ) -> Result<Option<process::ProcessInfo>, ClusterLiveError>;
+    ) -> Result<Option<process::ProcessInfo>, ClusterClientError>;
     // ... (full set per the Session surface) ...
     pub fn ets_first_keys(
         &mut self,
         table: ets::EtsTableId,
         max: usize,
-    ) -> Result<Vec<Term>, ClusterLiveError>;
-    pub fn net_kernel_state(&mut self) -> Result<rizer_net_kernel::DistState, ClusterLiveError>;
+    ) -> Result<Vec<Term>, ClusterClientError>;
+    pub fn net_kernel_state(&mut self) -> Result<rizer_net_kernel::DistState, ClusterClientError>;
     // ... etc ...
 }
 ```
@@ -147,7 +155,7 @@ impl<A: Adapter> ClusterLive<A> {
 ### Error type
 
 ```text
-pub enum ClusterLiveError {
+pub enum ClusterClientError {
     Connect(rizer_erldist_blocking::DistBlockingError),
     Cluster(SessionError<rizer_erldist_blocking::DistBlockingError>),
     Adapter(Box<dyn std::error::Error + Send + Sync + 'static>),
@@ -158,7 +166,7 @@ pub enum ClusterLiveError {
 
 `Session::drive`'s `BadRpc(Term)` and `BadReply { reason }` flow
 through `Cluster(SessionError::BadRpc/BadReply)` unchanged. The
-explicit `Adapter` arm exists for parity with other `-live` crates
+explicit `Adapter` arm exists for parity with other `-blocking` crates
 even though `Session` already wraps adapter errors via
 `SessionError::Adapter`.
 
@@ -167,25 +175,24 @@ even though `Session` already wraps adapter errors via
 ### Out of domain
 
 - **Mutation operations.** Inherited from `rizer-cluster`. `cluster::Session`
-  is read-only at v0.1; `ClusterLive` reflects that. `rizer-cluster-mutate-live`
+  is read-only at v0.1; `ClusterClient` reflects that. `rizer-cluster-mutate-blocking`
   is its sibling for the mutating side once `rizer-cluster-mutate` lands.
 - **Multi-node fan-out.** `rizer-cluster-fanout` handles N-peer composition.
-  `ClusterLive` is single-peer; consumers wanting fan-out use
-  `rizer-dist-pool` + `rizer-cluster-fanout` over `ClusterLive`-shaped
+  `ClusterClient` is single-peer; consumers wanting fan-out use
+  `rizer-dist-pool` + `rizer-cluster-fanout` over `ClusterClient`-shaped
   composition.
-- **Trace streaming.** `rizer-trace-live` owns trace event subscription;
+- **Trace streaming.** `rizer-trace-blocking` owns trace event subscription;
   not in scope here.
 - **Salsa / incremental layers.** `rizer-cluster-salsa` would compose
-  over `ClusterLive` (or `Session`) when it lands.
+  over `ClusterClient` (or `Session`) when it lands.
 
 ### Deferred (with engineering reason)
 
-- **Async adapter (`rizer-cluster-tokio-live` or similar).** The
-  `Adapter` trait makes async straightforward when `rizer-erldist-tokio`
-  lands. Deferred until that adapter ships.
-- **`Node::start_cluster_live` constructor.** Per ADR 0025, the
+- **Tokio runtime -- handled by the sibling crate `rizer-cluster-tokio` per
+  ADR 0028. This crate is blocking-only.**
+- **`Node::start_cluster_blocking` constructor.** Per ADR 0025, the
   Node-bound entry point lives on `rizer-node` rather than
-  `ClusterLive`. Lands with the first Node-hosted consumer (likely
+  `ClusterClient`. Lands with the first Node-hosted consumer (likely
   alongside `rizer-node`'s Wave-4 buildout).
 - **Per-call timeout overrides.** v0.1 carries a single client-wide
   default plus the explicit `set_timeout` mutator. Per-call overrides
@@ -194,22 +201,22 @@ even though `Session` already wraps adapter errors via
 
 ## Definition of done for v0.1
 
-- `ClusterLive::connect`, `with_adapter`, `peer`, `close`, `probe`,
+- `ClusterClient::connect`, `with_adapter`, `peer`, `close`, `probe`,
   `set_timeout` implemented per the surface above.
 - One typed method per `rizer-cluster::Session` verb (25 methods: the
   original 23 plus `ets_fixed` / `ets_fixation`, which landed on
   `Session` after this list was first written, spanning process / app /
   ets / system / net_kernel / global domains). Each delegates by
   constructing a local `Session` over `&mut self`'s adapter + rpc borrows.
-- `ClusterLiveError` with `From<SessionError<DistBlockingError>>`,
-  `From<DistBlockingError>` (for `Connect`), and the live-only
+- `ClusterClientError` with `From<SessionError<DistBlockingError>>`,
+  `From<DistBlockingError>` (for `Connect`), and the blocking-only
   `RpcTimeout` / `NodeDown` variants.
 - No `unsafe`, no `panic!` on user input, no `unwrap` outside tests.
 - Real-OTP integration test at
-  `crates/rizer-cluster-live/tests/realotp.rs`: not `#[ignore]`-gated
+  `crates/rizer-cluster-blocking/tests/realotp.rs`: not `#[ignore]`-gated
   (per the live-tests-run-by-default discipline). Spins up `epmd` +
   an OTP node via `OtpFixture`, uses
-  `OtpFixture::connect_live_with_retry` with `ClusterLive::probe` as
+  `OtpFixture::connect_live_with_retry` with `ClusterClient::probe` as
   sentinel, exercises every v0.1 method against the live peer. This
   validates the I/O-tier path at the *wrapper* entry point;
   `rizer-cluster::tests::realotp` keeps its own realotp suite, which
@@ -241,17 +248,17 @@ earned.
   invariants.
 - **Mock-adapter tests** (`tests/lifecycle.rs`) confirm call
   sequencing for each method via `MockAdapter`. Mirrors the
-  established `-live` lifecycle pattern.
+  established `-blocking` lifecycle pattern.
 - **Real-OTP integration test** (`tests/realotp.rs`) exercises every
   v0.1 method against a live peer. Live-by-default per
   `docs/stewardship/test-discipline.md`; uses
-  `OtpFixture::connect_live_with_retry` with `ClusterLive::probe` as
+  `OtpFixture::connect_live_with_retry` with `ClusterClient::probe` as
   the sentinel.
 
 ## Runtime stance
 
 Std-only plus the deps named in the Layer header. No tokio /
-async-std (per ADR 0002 for the sans-io tier; this -live crate is the
+async-std (per ADR 0002 for the sans-io tier; this -blocking crate is the
 blocking-adapter shape).
 
 ## Open questions
@@ -259,33 +266,33 @@ blocking-adapter shape).
 1. **Should `process_info` return `Result<Option<ProcessInfo>>` or
    surface the "process exited" case as a distinct error variant?**
    `Session::process_info` returns `Option<ProcessInfo>` today. The
-   live wrapper inherits this. Revisit if a consumer pattern surfaces
+   blocking wrapper inherits this. Revisit if a consumer pattern surfaces
    that benefits from the distinct error.
 
-2. **Should `supervision_tree` walk recursively in `ClusterLive`?**
+2. **Should `supervision_tree` walk recursively in `ClusterClient`?**
    `Session::supervision_tree` walks one level. The recursive walk
    lives in `Session` per the cluster scope doc's Open Question 3.
    Lands here once it lands there.
 
 3. **Composition with `rizer-cluster-fanout`.** The fanout crate
    composes over the sans-io `Session` today; whether it should grow
-   a `ClusterLive`-shaped variant is its own scope question. Likely
+   a `ClusterClient`-shaped variant is its own scope question. Likely
    yes, but the surface lives in that crate, not here.
 
 ## Notes on design choices
 
-- **Owns adapter + rpc internally.** Matches every other `-live`
+- **Owns adapter + rpc internally.** Matches every other `-blocking`
   crate. Consumers that want to multiplex over the same channel
   continue to use the sans-io `Session` directly.
 - **One method per Session verb, no new verbs.** The sans-io aggregator
   is the canonical surface for verbs; this crate is purely an
   ownership / ergonomics shift. New verbs always go to
   `rizer-cluster` first.
-- **Re-export of typed shapes.** Like every other `-live`, this crate
+- **Re-export of typed shapes.** Like every other `-blocking`, this crate
   `pub use`s the relevant types from `rizer-cluster` so consumers
   don't need a second dep for the typed reply shapes.
 - **`probe()` as a first-class method, not a hidden helper.** Matches
-  the `TraceLive::probe` pattern. Useful both for the realotp test
+  the `TraceClient::probe` pattern. Useful both for the realotp test
   helper and for production consumers that need a liveness check.
 
 ## Cross-references
@@ -293,8 +300,11 @@ blocking-adapter shape).
 - ADR 0017 -- sans-io / -live split pattern.
 - ADR 0022 -- identity sources (standalone vs Node-bound
   constructors).
+- ADR 0029 -- capability triplet naming convention.
 - `docs/crates/rizer-cluster.md` -- the sans-io aggregator this
   crate wraps.
 - `docs/crates/rizer-cluster-fanout.md` -- multi-peer composition.
+- `docs/stewardship/capability-family-shape.md` -- cross-crate shape
+  conventions.
 - `docs/stewardship/test-discipline.md` -- live-tests-by-default and
   the `connect_live_with_retry` sentinel pattern.
