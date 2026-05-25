@@ -31,9 +31,10 @@ use crate::error::{PgError, describe_term};
 /// **Unknown scope is asymmetric with `get_members` / `get_local_members`.**
 /// `which_groups/1` (`pg.erl` lines 411-413) calls `ets:match` with **no
 /// `try`/`catch`** around it; an unknown scope therefore lets the ETS
-/// `badarg` escape, the rex worker exits, and the reply arrives as
-/// `{badrpc, {'EXIT', {badarg, _}}}`. This decoder surfaces that as
-/// `Err(PgError::UnexpectedReply)` -- it is **not** an empty-list reply.
+/// `badarg` escape, the rex worker exits, and OTP's `rpc:call/4` wraps
+/// the crash in `{badrpc, {'EXIT', {badarg, _}}}` (`rpc.erl::execute_call/3`
+/// lines 306-323). This decoder calls `is_badrpc` first and surfaces that
+/// envelope as `Err(PgError::BadRpc)` -- it is **not** an empty-list reply.
 /// Contrast with `get_members/2` (lines 369-375) and
 /// `get_local_members/2` (lines 391-398), which both wrap their
 /// `ets:lookup_element` in `try`/`catch error:badarg -> []` and so
@@ -41,8 +42,9 @@ use crate::error::{PgError, describe_term};
 /// not in this codec.
 ///
 /// Returns `Ok(vec![])` for an empty list (known scope, no groups).
-/// Returns `Err(PgError::UnexpectedReply)` when the term is not a list
-/// at all (including the unknown-scope `{badrpc, ...}` case above).
+/// Returns `Err(PgError::BadRpc)` when the term carries a `{badrpc, ...}`
+/// envelope (including the unknown-scope case described above).
+/// Returns `Err(PgError::UnexpectedReply)` for non-badrpc, non-list shapes.
 ///
 /// Reference: `lib/kernel/src/pg.erl::which_groups/1` spec, lines 403-413.
 pub fn parse_which_groups_reply(term: Term, call: &'static str) -> Result<Vec<Term>, PgError> {

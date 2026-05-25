@@ -117,6 +117,7 @@ adds no value over `Term`.
 
 ```text
 pub enum PgError {
+    BadRpc { call: &'static str, reason: Box<Term> },
     UnexpectedReply { call: &'static str, term: Box<Term> },
     DecodeMember {
         call: &'static str,
@@ -126,16 +127,18 @@ pub enum PgError {
 ```
 
 The live wrapping (`rizer-pg-live::PgLiveError`) re-surfaces
-these two variants verbatim and adds four live-only variants
+these three variants verbatim and adds four live-only variants
 (`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`).
 `From<PgError> for PgLiveError` lets live methods
 `?`-propagate.
 
-`UnexpectedReply` fires when the reply is not a proper list at
-all (e.g. `{badrpc, _}` from an unknown scope causing a server
-crash on older OTP, or a malformed envelope).
+`BadRpc` fires when the reply carries a `{badrpc, Reason}`
+envelope -- OTP's `rpc:call/4` wraps remote crashes and nodedown
+in this shape (`rpc.erl::execute_call/3` lines 306-323).
+`UnexpectedReply` fires when the reply is not a proper list and
+is not a badrpc envelope (malformed wire shape).
 `DecodeMember` fires when an element of the member list is not
-a `Pid`. Neither is expected from a healthy peer.
+a `Pid`. None of these is expected from a healthy peer.
 
 The former `RpcEncode` variant is gone: `Rpc::new` is
 infallible (`LocalCaller::creation` is `NonZeroU32`; ADR 0012),
@@ -169,20 +172,22 @@ so the encode path cannot fail.
    391-398, each wrapping `ets:lookup_element` in
    `try ... catch error:badarg -> []`). The decoder treats an
    empty list as a valid empty reply, not an error.
-4. **Unknown scope for `which_groups` -> `Err(UnexpectedReply)`.**
+4. **Unknown scope for `which_groups` -> `Err(BadRpc)`.**
    `pg:which_groups/1` (`pg.erl` lines 411-413) is the odd
    sibling: it calls `ets:match` with **no `try`/`catch`**
    around it, so an unknown scope lets the ETS `badarg`
-   propagate, the rex worker exits, and the reply arrives as
-   `{badrpc, {'EXIT', {badarg, _}}}`. The decoder surfaces that
-   as `Err(PgError::UnexpectedReply)` carrying the badrpc
-   tuple. This is the current, permanent OTP-23-through-29
-   behaviour -- the pg scope gen_server is not involved and
-   does not crash. The asymmetry with item 3 lives in OTP, not
-   in this codec; consumers that want a uniform "unknown scope
-   -> empty" view either pre-check the scope or treat
-   `UnexpectedReply` carrying a `badrpc / EXIT / badarg` tuple
-   as the same outcome at the call site.
+   propagate, the rex worker exits, and OTP's `rpc:call/4`
+   wraps the crash in `{badrpc, {'EXIT', {badarg, _}}}`
+   (`rpc.erl::execute_call/3` lines 306-323). The decoder
+   calls `is_badrpc` before the shape-level match and surfaces
+   that envelope as `Err(PgError::BadRpc)`. This is the
+   current, permanent OTP-23-through-29 behaviour -- the pg
+   scope gen_server is not involved and does not crash. The
+   asymmetry with item 3 lives in OTP, not in this codec;
+   consumers that want a uniform "unknown scope -> empty" view
+   either pre-check the scope or treat `BadRpc` carrying an
+   `{'EXIT', {badarg, _}}` reason as the same outcome at the
+   call site.
 5. **Group terms preserved verbatim.** `parse_which_groups_reply`
    returns `Vec<Term>` without any normalisation -- atoms stay
    atoms, tuples stay tuples, etc.
