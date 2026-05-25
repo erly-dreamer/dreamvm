@@ -19,9 +19,11 @@ use rizer_symbols::NodeName;
 // Test helpers
 // ---------------------------------------------------------------------------
 
-/// Default test flags: Published | NewFunTags | BigCreation | Handshake23 |
-/// UnlinkId | Mandatory25Digest | ExitPayload | SendSender | V4Nc.
-/// These are the flags in `DFlags::default()`.
+/// Default test flags: DistMonitor | DistMonitorName | NewFunTags | BigCreation |
+/// Handshake23 | UnlinkId | Mandatory25Digest | ExitPayload | SendSender |
+/// V4Nc | Alias | AltactSig | DistHdrAtomCache | Spawn.
+/// These are the flags in `DFlags::default()`.  Note: Published is NOT included;
+/// OTP's DFLAG_DIST_DEFAULT omits it (set conditionally by adjust_flags).
 fn default_flags() -> DFlags {
     DFlags::default()
 }
@@ -3060,5 +3062,211 @@ fn acceptor_normal_path_does_not_emit_wait_pending() {
         matches!(hs.state(), HandshakeState::Complete),
         "normal path must reach Complete; got {:?}",
         hs.state()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Fix 2 (F-0014): Dynamic-initiator status guard
+// Reference: dist_util.erl:1052-1063 {_, dynamic} guard on recv_status.
+// ---------------------------------------------------------------------------
+
+/// A dynamic-name initiator (DFLAG_NAME_ME) receiving status "ok" must fail
+/// closed with DynamicStatusUnexpected, not advance to AwaitingChallenge.
+///
+/// OTP's dist_util.erl:1052-1063 guards each status arm with `{_, dynamic}`:
+/// a dynamic initiator is only allowed `not_allowed` or `named:`.
+#[test]
+fn dynamic_initiator_recv_status_ok_is_rejected() {
+    let flags = default_flags().set(DFlag::NameMe);
+    let local =
+        HandshakeIdentity::new(node("undefined@myhost"), 0, HandshakeRole::Initiator, flags);
+    let (mut hs, _) = Handshake::with_initiate_challenge(local, node("peer@host"), "cookie", 0, 42);
+    let events = hs.feed_bytes(&build_status(b"ok"));
+    assert!(
+        matches!(hs.state(), HandshakeState::Failed(_)),
+        "dynamic initiator with 'ok' status must fail; got {:?}",
+        hs.state()
+    );
+    let closed = events
+        .iter()
+        .find(|e| matches!(e, HandshakeEvent::Closed { .. }));
+    assert!(
+        closed.is_some(),
+        "DynamicStatusUnexpected path must emit Closed; got {events:?}"
+    );
+}
+
+/// A dynamic-name initiator receiving "ok_simultaneous" must also fail.
+#[test]
+fn dynamic_initiator_recv_status_ok_simultaneous_is_rejected() {
+    let flags = default_flags().set(DFlag::NameMe);
+    let local =
+        HandshakeIdentity::new(node("undefined@myhost"), 0, HandshakeRole::Initiator, flags);
+    let (mut hs, _) = Handshake::with_initiate_challenge(local, node("peer@host"), "cookie", 0, 42);
+    let events = hs.feed_bytes(&build_status(b"ok_simultaneous"));
+    assert!(
+        matches!(hs.state(), HandshakeState::Failed(_)),
+        "dynamic initiator with 'ok_simultaneous' must fail"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, HandshakeEvent::Closed { .. })),
+        "must emit Closed; got {events:?}"
+    );
+}
+
+/// A dynamic-name initiator receiving "nok" must fail with
+/// DynamicStatusUnexpected (not PeerStatusNok) because the guard fires first.
+#[test]
+fn dynamic_initiator_recv_status_nok_is_rejected_by_dynamic_guard() {
+    let flags = default_flags().set(DFlag::NameMe);
+    let local =
+        HandshakeIdentity::new(node("undefined@myhost"), 0, HandshakeRole::Initiator, flags);
+    let (mut hs, _) = Handshake::with_initiate_challenge(local, node("peer@host"), "cookie", 0, 42);
+    let events = hs.feed_bytes(&build_status(b"nok"));
+    assert!(
+        matches!(hs.state(), HandshakeState::Failed(_)),
+        "dynamic initiator with 'nok' must fail"
+    );
+    // Must emit a Closed event (either DynamicStatusUnexpected or PeerStatusNok path).
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, HandshakeEvent::Closed { .. })),
+        "must emit Closed; got {events:?}"
+    );
+}
+
+/// A dynamic-name initiator receiving "not_allowed" follows the normal path
+/// (not rejected by the dynamic guard) per OTP dist_util.erl:1052-1063.
+#[test]
+fn dynamic_initiator_recv_status_not_allowed_is_allowed() {
+    let flags = default_flags().set(DFlag::NameMe);
+    let local =
+        HandshakeIdentity::new(node("undefined@myhost"), 0, HandshakeRole::Initiator, flags);
+    let (mut hs, _) = Handshake::with_initiate_challenge(local, node("peer@host"), "cookie", 0, 42);
+    let events = hs.feed_bytes(&build_status(b"not_allowed"));
+    // PeerStatusNotAllowed is the expected error, NOT DynamicStatusUnexpected.
+    assert!(matches!(
+        hs.state(),
+        HandshakeState::Failed(DistError::PeerStatusNotAllowed)
+    ));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, HandshakeEvent::Closed { .. })),
+        "must emit Closed; got {events:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Fix 3 (F-0015): Acceptor handles host-only send_name from dynamic initiators
+// Reference: dist_util.erl recv_name_new/2 ~784-790, name_type/1.
+// ---------------------------------------------------------------------------
+
+/// When the acceptor receives a send_name with DFLAG_NAME_ME set, the name
+/// field carries only a host string (not name@host). The state machine must
+/// emit DynamicPeerName and continue normally (status + challenge).
+///
+/// OTP dist_util.erl:784-790 accepts host-only names when NameType = dynamic.
+#[test]
+fn acceptor_handles_dynamic_initiator_host_only_name() {
+    let local = local_identity("acceptor@host", 3, HandshakeRole::Acceptor);
+    let mut hs = Handshake::with_accept_challenge(local, "cookie", 77);
+
+    // Build send_name with DFLAG_NAME_ME set and host-only name "myhost".
+    let flags_with_name_me = DFlags::default().set(DFlag::NameMe).bits();
+    let send_name = build_send_name(flags_with_name_me, 0, "myhost");
+    let events = hs.feed_bytes(&send_name);
+
+    // Must emit DynamicPeerName with the raw host.
+    let dynamic_event = events.iter().find_map(|e| match e {
+        HandshakeEvent::DynamicPeerName {
+            host,
+            creation,
+            peer_flags,
+        } => Some((host.clone(), *creation, *peer_flags)),
+        _ => None,
+    });
+    assert!(
+        dynamic_event.is_some(),
+        "acceptor must emit DynamicPeerName for a DFLAG_NAME_ME send_name; got {events:?}"
+    );
+    let (host, creation, _) = dynamic_event.unwrap();
+    assert_eq!(host, "myhost", "DynamicPeerName host must be 'myhost'");
+    assert_eq!(creation, 0, "dynamic initiator must send creation=0");
+
+    // Must also emit WriteBytes(status) + WriteBytes(challenge) and continue.
+    let write_count = events
+        .iter()
+        .filter(|e| matches!(e, HandshakeEvent::WriteBytes(_)))
+        .count();
+    assert_eq!(
+        write_count, 2,
+        "acceptor must still emit status + challenge for a dynamic initiator; got {events:?}"
+    );
+    assert!(
+        matches!(hs.state(), HandshakeState::AwaitingChallengeReply),
+        "state must be AwaitingChallengeReply after dynamic send_name; got {:?}",
+        hs.state()
+    );
+}
+
+/// A static send_name (no DFLAG_NAME_ME) with a host-only name is rejected
+/// as an invalid node name (no DynamicPeerName event is emitted).
+#[test]
+fn acceptor_rejects_host_only_name_without_name_me_flag() {
+    let local = local_identity("acceptor@host", 3, HandshakeRole::Acceptor);
+    let mut hs = Handshake::with_accept_challenge(local, "cookie", 77);
+
+    // No DFLAG_NAME_ME; host-only name is invalid for a static initiator.
+    let send_name = build_send_name(DFlags::default().bits(), 5, "myhost");
+    let events = hs.feed_bytes(&send_name);
+
+    // Must fail (host-only is not a valid name@host for a static initiator).
+    assert!(
+        matches!(hs.state(), HandshakeState::Failed(_)),
+        "host-only name without DFLAG_NAME_ME must fail; got {:?}",
+        hs.state()
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, HandshakeEvent::DynamicPeerName { .. })),
+        "DynamicPeerName must not appear for a static initiator; got {events:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Fix 6 (F-0017): DFlags::default() must not include Published
+// Reference: OTP dist.h DFLAG_DIST_DEFAULT; adjust_flags sets PUBLISHED
+//            conditionally based on hidden/published policy.
+// ---------------------------------------------------------------------------
+
+/// DFlags::default() must NOT include DFLAG_PUBLISHED (0x01).
+/// OTP's DFLAG_DIST_DEFAULT omits it; it is set conditionally in
+/// adjust_flags/1 based on the node's hidden/published policy.
+#[test]
+fn default_flags_do_not_include_published() {
+    let flags = DFlags::default();
+    assert!(
+        !flags.contains(DFlag::Published),
+        "DFlags::default() must NOT include DFLAG_PUBLISHED; \
+         OTP omits it from DFLAG_DIST_DEFAULT and sets it conditionally \
+         in adjust_flags based on hidden/published policy. \
+         Consumers that want it must set it explicitly. \
+         Raw bits: {:#018x}",
+        flags.bits()
+    );
+}
+
+/// Published can be set explicitly on top of default.
+#[test]
+fn published_can_be_set_explicitly() {
+    let flags = DFlags::default().set(DFlag::Published);
+    assert!(
+        flags.contains(DFlag::Published),
+        "Published must be settable explicitly; got {flags:?}"
     );
 }

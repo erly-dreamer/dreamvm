@@ -410,6 +410,34 @@ pub enum HandshakeEvent {
         peer_name: NodeName,
     },
 
+    /// The acceptor received a `send_name` from a dynamic-name initiator
+    /// (`DFLAG_NAME_ME`).
+    ///
+    /// Dynamic-name initiators send only their host in the name field of
+    /// `send_name` (OTP `dist_util.erl:784-790`). The acceptor is responsible
+    /// for assigning the full node name (via `epmd` registration or an
+    /// internal counter). In the sans-io model, the name field carries only a
+    /// raw host string; the consumer decides what full name to assign.
+    ///
+    /// After emitting this event the state machine stores the host-only string
+    /// internally and continues to send status + challenge as normal. The peer
+    /// identity reported in [`HandshakeEvent::HandshakeComplete`] carries the
+    /// host-only string as the `name` field (the acceptor did not assign a full
+    /// node name in rizer's sans-io model; that assignment is the consumer's
+    /// responsibility if needed for routing or tracking).
+    ///
+    /// Reference: `dist_util.erl` `recv_name_new/2` ~line 784-790,
+    /// `name_type/1`, and `dist_util.erl:248` `NameType = dynamic`.
+    DynamicPeerName {
+        /// The raw host string sent by the dynamic-name initiator.
+        host: String,
+        /// The creation value the dynamic initiator sent (always 0 per OTP
+        /// `dist_util.erl:696`; preserved here for completeness).
+        creation: u32,
+        /// The full `DFlags` the dynamic initiator announced.
+        peer_flags: DFlags,
+    },
+
     /// The peer closed the connection mid-handshake.
     Closed {
         /// The reason the connection closed.
@@ -535,6 +563,18 @@ pub struct Handshake {
     /// Set via [`Handshake::mark_up_pending`] before feeding any bytes.
     /// Has no effect on the initiator path.
     up_pending: bool,
+    /// Set when the acceptor's `handle_recv_name` detects a dynamic-name
+    /// initiator (`DFLAG_NAME_ME`): holds the raw host string the initiator
+    /// sent in place of a full `name@host`. A `DynamicPeerName` event is
+    /// emitted and this field is set; the acceptor's handshake continues
+    /// normally (emitting status + challenge). The `peer_name` field holds
+    /// a synthesised placeholder (`undefined@<host>`) for internal state
+    /// machine use; the consumer uses the host from the `DynamicPeerName`
+    /// event (or from this field via `peer_dynamic_host()`) to assign a
+    /// real name.
+    ///
+    /// `None` for static-name initiators and all initiator-side handshakes.
+    peer_dynamic_host: Option<String>,
     /// Stashed ack bytes and peer identity waiting for [`Handshake::resolve_pending`].
     ///
     /// Set when `handle_challenge_reply` validates the digest on the up_pending
@@ -899,6 +939,7 @@ impl Handshake {
             framing,
             buffer: Vec::new(),
             up_pending: false,
+            peer_dynamic_host: None,
             pending_resolution: None,
         };
         (hs, send_name_bytes)
@@ -923,6 +964,7 @@ impl Handshake {
             framing,
             buffer: Vec::new(),
             up_pending: false,
+            peer_dynamic_host: None,
             pending_resolution: None,
         }
     }
@@ -1019,7 +1061,22 @@ impl Handshake {
             });
         }
 
+        // OTP dist_util.erl:1052-1063 guards each status arm with `{_, dynamic}`
+        // matching.  A dynamic-name initiator (DFLAG_NAME_ME) is only allowed to
+        // receive `not_allowed` or a `named:` status -- any other status means the
+        // acceptor did not understand the dynamic-name request, which is a protocol
+        // violation: the acceptor should reject with `not_allowed` if it cannot
+        // assign a name. We mirror the guard before dispatching into the per-status
+        // arms so the arms themselves do not have to repeat the check.
+        let is_dynamic_initiator = self.local.dflags.contains(DFlag::NameMe);
+
         match body {
+            b"ok" | b"ok_simultaneous" | b"nok" | b"alive" if is_dynamic_initiator => {
+                // Dynamic initiator received a non-named: / non-not_allowed status.
+                // Fail closed with a typed error.
+                let stat = body.to_vec();
+                self.fail_closed(move || DistError::DynamicStatusUnexpected { stat: stat.clone() })
+            }
             b"ok" | b"ok_simultaneous" => {
                 self.state = HandshakeState::AwaitingChallenge;
                 vec![]
@@ -1370,19 +1427,54 @@ impl Handshake {
             }
         };
 
-        let peer_node = match NodeName::parse(&peer_name_str) {
-            Ok(n) => n,
-            Err(_) => {
-                events.extend(self.fail_closed(|| DistError::BadFraming {
-                    reason: "peer name in send_name is not a valid node name",
-                }));
-                return events;
+        // Dynamic-name initiators (DFLAG_NAME_ME) send only the host in the name
+        // field of `send_name` rather than a full `name@host` string.
+        // Reference: dist_util.erl recv_name_new/2 ~784-790, name_type/1,
+        //   and dist_util.erl:248 `NameType = dynamic`.
+        // In the sans-io model, the acceptor emits a DynamicPeerName event
+        // carrying the raw host so the consumer can assign a full name; the
+        // internal peer_name is set to a synthesised placeholder so that the
+        // rest of the state machine (challenge, ack) can proceed without changes.
+        let (peer_node, dynamic_host) = if peer_flags.contains(DFlag::NameMe) {
+            // The name field is a bare host string, not name@host. Synthesise a
+            // placeholder NodeName of the form `undefined@<host>` for internal
+            // use. The consumer uses the DynamicPeerName event's `host` field.
+            let placeholder_str = format!("undefined@{peer_name_str}");
+            match NodeName::parse(&placeholder_str) {
+                Ok(n) => (n, Some(peer_name_str)),
+                Err(_) => {
+                    events.extend(self.fail_closed(|| DistError::BadFraming {
+                        reason: "dynamic peer sent a host string that produces an invalid node name",
+                    }));
+                    return events;
+                }
+            }
+        } else {
+            match NodeName::parse(&peer_name_str) {
+                Ok(n) => (n, None),
+                Err(_) => {
+                    events.extend(self.fail_closed(|| DistError::BadFraming {
+                        reason: "peer name in send_name is not a valid node name",
+                    }));
+                    return events;
+                }
             }
         };
 
         self.peer_name = Some(peer_node.clone());
         self.peer_flags = Some(peer_flags);
         self.peer_creation = Some(creation);
+        self.peer_dynamic_host = dynamic_host.clone();
+
+        // If this is a dynamic-name peer, emit DynamicPeerName so the consumer
+        // knows the real host and can assign a full name if needed.
+        if let Some(host) = dynamic_host {
+            events.push(HandshakeEvent::DynamicPeerName {
+                host,
+                creation,
+                peer_flags,
+            });
+        }
 
         if self.up_pending {
             // Simultaneous-connect / up_pending path (dist_util.erl do_alive/1

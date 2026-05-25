@@ -149,9 +149,11 @@ pub enum DFlag {
     ///
     /// Set in [`DFlags::default`]. OTP 28+ includes this in
     /// `DFLAG_DIST_HOPEFULLY` / `DFLAG_DIST_DEFAULT`; OTP 26-27 defines the
-    /// flag but does not advertise it by default. Setting it in our outgoing
-    /// set is harmless against earlier peers (rejectable flag). When negotiated,
-    /// op 37 decodes to
+    /// flag (`DFLAG_ALTACT_SIG = 0x20 << 32`) but does NOT include it in
+    /// `DFLAG_DIST_HOPEFULLY` -- that addition was made in OTP 28. Setting it
+    /// in our outgoing set is harmless against OTP 26-27 peers because it is a
+    /// rejectable flag (masked out by the AND negotiation if the peer does not
+    /// set it). When negotiated, op 37 decodes to
     /// [`crate::DistMessage::AltactSigSend`] and a modern peer delivers
     /// alias-targeted and priority signals (e.g. `gen_server:call` replies)
     /// via this op rather than `ALIAS_SEND`.
@@ -163,9 +165,10 @@ pub enum DFlag {
     ///
     /// A forward-compat flag; we do not set it in our outgoing flag set
     /// and do not decode the `RECORD_EXT` tag (`'C'`). OTP 29+ adds this
-    /// to `DFLAG_DIST_HOPEFULLY`; we still leave it cleared in our outgoing
-    /// set so the AND negotiation masks it out (`RECORD_EXT` is out of domain
-    /// per the Cleared/out-of-domain section of the scope doc).
+    /// to `DFLAG_DIST_HOPEFULLY`; OTP 26-27 and OTP 28 do not include it.
+    /// We still leave it cleared in our outgoing set so the AND negotiation
+    /// masks it out (`RECORD_EXT` is out of domain per the Cleared/out-of-domain
+    /// section of the scope doc).
     ///
     /// `dist.h`: `DFLAG_NATIVE_RECORDS = 0x40 << 32` (bit 38)
     NativeRecords,
@@ -244,26 +247,30 @@ impl DFlags {
 impl Default for DFlags {
     /// The recommended outgoing flag set for v0.1.
     ///
-    /// Mirrors the spirit of `DFLAG_DIST_DEFAULT` in `dist.h` for a
-    /// modern (OTP 23+) peer, minus the flags we explicitly reject:
-    /// - Included: `PUBLISHED`, `DIST_MONITOR`, `DIST_MONITOR_NAME`,
-    ///   `NEW_FUN_TAGS`, `BIG_CREATION`, `HANDSHAKE_23`, `UNLINK_ID`,
-    ///   `MANDATORY_25_DIGEST`, `EXIT_PAYLOAD`, `SEND_SENDER`, `V4_NC`,
-    ///   `ALIAS`, `ALTACT_SIG`, `DIST_HDR_ATOM_CACHE`, `SPAWN`.
+    /// Mirrors `DFLAG_DIST_DEFAULT` in `dist.h` for a modern (OTP 23+) peer,
+    /// minus the flags we explicitly reject or that OTP sets conditionally:
+    /// - Included: `DIST_MONITOR`, `DIST_MONITOR_NAME`, `NEW_FUN_TAGS`,
+    ///   `BIG_CREATION`, `HANDSHAKE_23`, `UNLINK_ID`, `MANDATORY_25_DIGEST`,
+    ///   `EXIT_PAYLOAD`, `SEND_SENDER`, `V4_NC`, `ALIAS`, `ALTACT_SIG`,
+    ///   `DIST_HDR_ATOM_CACHE`, `SPAWN`.
     /// - Excluded: `FRAGMENTS` (fragmentation out of scope v0.1),
     ///   `HIDDEN_ATOM_CACHE`, `NAME_ME`.
+    /// - Excluded: `PUBLISHED`. OTP's `DFLAG_DIST_DEFAULT` does not include
+    ///   `DFLAG_PUBLISHED`; OTP sets it conditionally in `adjust_flags` based
+    ///   on the node's hidden/published policy (`dist_util.erl:adjust_flags/1`,
+    ///   `publish_flag/1`). Consumers that want the legacy node-publication
+    ///   marker should set it explicitly:
+    ///   `DFlags::default().set(DFlag::Published)`.
     ///
-    /// `ALTACT_SIG` is part of OTP's `DFLAG_DIST_HOPEFULLY` (and thus
-    /// `DFLAG_DIST_DEFAULT`); negotiating it is what a modern node does.
-    /// Once negotiated, an OTP-28+ peer delivers alias-targeted and
-    /// priority signals as `ALTACT_SIG_SEND` (op 37) rather than
-    /// `ALIAS_SEND` (op 33) -- in particular every `rpc:call` /
-    /// `gen_server:call` reply (which is sent to an alias). Consumers
-    /// that decode replies must handle [`crate::DistMessage::AltactSigSend`]
-    /// accordingly (`rizer-rpc` does).
+    /// `ALTACT_SIG` is part of OTP-28+'s `DFLAG_DIST_HOPEFULLY` (and thus
+    /// `DFLAG_DIST_DEFAULT` from OTP 28); negotiating it is what a modern node
+    /// does. Once negotiated, an OTP-28+ peer delivers alias-targeted and
+    /// priority signals as `ALTACT_SIG_SEND` (op 37) rather than `ALIAS_SEND`
+    /// (op 33) -- in particular every `rpc:call` / `gen_server:call` reply
+    /// (which is sent to an alias). Consumers that decode replies must handle
+    /// [`crate::DistMessage::AltactSigSend`] accordingly (`rizer-rpc` does).
     fn default() -> Self {
-        let bits = DFlag::Published.bits()
-            | DFlag::DistMonitor.bits()
+        let bits = DFlag::DistMonitor.bits()
             | DFlag::DistMonitorName.bits()
             | DFlag::NewFunTags.bits()
             | DFlag::BigCreation.bits()

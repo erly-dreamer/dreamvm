@@ -316,6 +316,11 @@ impl DistListener {
                     // WaitPending: only emitted on the up_pending path; not
                     // expected in the DistListener acceptor loop.
                     HandshakeEvent::WaitPending { .. } => {}
+                    // DynamicPeerName: emitted when the connecting peer requests a
+                    // dynamic name (DFLAG_NAME_ME). Informational; the DistListener
+                    // forwards the handshake. Consumers needing the raw host should
+                    // use the sans-io layer directly.
+                    HandshakeEvent::DynamicPeerName { .. } => {}
                 }
             }
         };
@@ -425,6 +430,11 @@ impl DistListener {
                     "WaitPending cannot fire from AwaitingName; \
                      only emitted after challenge_reply on the up_pending path"
                 ),
+                // DynamicPeerName: emitted from AwaitingName when the peer's
+                // send_name carries DFLAG_NAME_ME (host-only name field). The
+                // DistListener forwards the handshake; consumers needing the raw
+                // host for routing should use the sans-io layer directly.
+                HandshakeEvent::DynamicPeerName { .. } => {}
             }
         }
         Ok(())

@@ -286,6 +286,10 @@ fn run_handshake(
                 // WaitPending: only emitted on the acceptor up_pending path;
                 // not expected in the initiator loop.
                 HandshakeEvent::WaitPending { .. } => {}
+                // DynamicPeerName: only emitted on the acceptor path when the
+                // peer sends a DFLAG_NAME_ME send_name; not expected on the
+                // initiator path.
+                HandshakeEvent::DynamicPeerName { .. } => {}
             }
         }
     };
@@ -514,6 +518,11 @@ pub(crate) fn run_acceptor_state_machine_inner(
                 "WaitPending cannot fire from AwaitingName; \
                  only emitted after challenge_reply on the up_pending path"
             ),
+            // DynamicPeerName: emitted from AwaitingName when the peer's
+            // send_name carries DFLAG_NAME_ME (host-only name field).
+            // The blocking adapter forwards the handshake; consumers needing
+            // the raw host for routing should use the sans-io layer directly.
+            HandshakeEvent::DynamicPeerName { .. } => {}
         }
     }
 
@@ -578,6 +587,11 @@ pub(crate) fn run_acceptor_state_machine_inner(
                 // WaitPending: only emitted on the up_pending path; not
                 // expected on the normal acceptor path.
                 HandshakeEvent::WaitPending { .. } => {}
+                // DynamicPeerName: emitted when the connecting peer requests
+                // a dynamic name (DFLAG_NAME_ME). The blocking adapter
+                // forwards the handshake; consumers needing the host for
+                // routing should use the sans-io layer directly.
+                HandshakeEvent::DynamicPeerName { .. } => {}
             }
         }
     };
@@ -730,6 +744,11 @@ fn run_up_pending_state_machine_inner(
                 "WaitPending cannot fire from AwaitingName; \
                  only emitted after challenge_reply on the up_pending path"
             ),
+            // DynamicPeerName: emitted from AwaitingName when the peer's
+            // send_name carries DFLAG_NAME_ME (host-only name field).
+            // The blocking adapter forwards the handshake; consumers needing
+            // the raw host for routing should use the sans-io layer directly.
+            HandshakeEvent::DynamicPeerName { .. } => {}
         }
     }
 
@@ -803,6 +822,10 @@ fn run_up_pending_state_machine_inner(
                 HandshakeEvent::EarlyStatus { .. } => {}
                 HandshakeEvent::ChallengeReplyMismatch { .. } => {}
                 HandshakeEvent::FlagNegotiationFailed { .. } => {}
+                // DynamicPeerName: emitted when the connecting peer requests a
+                // dynamic name (DFLAG_NAME_ME). Informational; the consumer
+                // that needs the raw host should use the sans-io layer.
+                HandshakeEvent::DynamicPeerName { .. } => {}
                 // WaitPending: the sans-io machine paused after validating
                 // challenge_reply on the up_pending path, between
                 // challenge_reply validation and challenge_ack send. This

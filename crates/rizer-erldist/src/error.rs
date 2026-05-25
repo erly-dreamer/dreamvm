@@ -251,6 +251,21 @@ pub enum DistError {
         got: Vec<u8>,
     },
 
+    /// An initiator with `DFLAG_NAME_ME` set received a non-`named:` status.
+    ///
+    /// OTP's `dist_util.erl:1052-1063` guards each status arm with
+    /// `{_, dynamic}` matching: a dynamic-name initiator is only allowed to
+    /// receive `not_allowed` or a `named:` status. Any other status (including
+    /// `ok`, `ok_simultaneous`, `nok`, and `alive`) is a protocol violation when
+    /// the initiator has requested a dynamic name, because the acceptor should
+    /// have assigned a name via `named:` or rejected with `not_allowed`.
+    ///
+    /// Reference: `dist_util.erl` `recv_status` `{_, dynamic}` guard ~1052-1063.
+    DynamicStatusUnexpected {
+        /// The raw status bytes from the wire (after the `'s'` tag).
+        stat: Vec<u8>,
+    },
+
     /// The SEND opcode's Unused sentinel field was not `am_Empty` (empty atom).
     ///
     /// OTP's `dist.c:2532-2534` asserts (debug-only) that this position is
@@ -424,6 +439,14 @@ impl fmt::Display for DistError {
                     "unexpected reply to 'alive' status in up_pending path: \
                      expected 'true' or 'false', got {:?}",
                     got
+                )
+            }
+            Self::DynamicStatusUnexpected { stat } => {
+                write!(
+                    f,
+                    "dynamic-name initiator (DFLAG_NAME_ME) received unexpected status {:?}; \
+                     only 'not_allowed' or 'named:...' are valid for a dynamic initiator",
+                    stat
                 )
             }
             Self::SendUnusedNotEmpty { op, got } => {

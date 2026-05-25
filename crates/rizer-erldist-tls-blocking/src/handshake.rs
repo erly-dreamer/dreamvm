@@ -341,7 +341,10 @@ fn run_initiator_dist_handshake(
                 | HandshakeEvent::AcceptorUpPending { .. }
                 // WaitPending: only emitted on the acceptor up_pending path;
                 // not expected in the initiator loop.
-                | HandshakeEvent::WaitPending { .. } => {}
+                | HandshakeEvent::WaitPending { .. }
+                // DynamicPeerName: only emitted on the acceptor path when the
+                // peer sends DFLAG_NAME_ME; not expected in the initiator loop.
+                | HandshakeEvent::DynamicPeerName { .. } => {}
             }
         }
     };
@@ -634,6 +637,11 @@ fn run_acceptor_dist_handshake(
                 "WaitPending cannot fire from AwaitingName; \
                  only emitted after challenge_reply on the up_pending path"
             ),
+            // DynamicPeerName: emitted from AwaitingName when the peer's
+            // send_name carries DFLAG_NAME_ME (host-only name field).
+            // The TLS blocking adapter forwards the handshake; consumers
+            // needing the raw host for routing should use the sans-io layer.
+            HandshakeEvent::DynamicPeerName { .. } => {}
         }
     }
 
@@ -702,6 +710,11 @@ fn run_acceptor_dist_handshake(
                                  needs to be implemented (see rizer-erldist-blocking for the pattern).",
                     });
                 }
+                // DynamicPeerName: emitted when the connecting peer requests a
+                // dynamic name (DFLAG_NAME_ME). The TLS blocking adapter forwards
+                // the handshake; consumers needing the raw host should use the
+                // sans-io layer directly.
+                HandshakeEvent::DynamicPeerName { .. } => {}
             }
         }
     };
