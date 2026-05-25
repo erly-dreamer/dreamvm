@@ -150,9 +150,14 @@ pub struct CarrierEntry {
     /// `erl_alloc_util.c:8153-8175` builds the list by prepending with CONS).
     /// Consumers wanting alphabetical or any other ordering must sort.
     pub allocations: Vec<CarrierAllocation>,
-    /// Free-block histogram. Buckets follow the same scheme as
-    /// [`TypeHistogram::buckets`] but rooted at
-    /// [`Carriers::histogram_start`] (default 512).
+    /// Free-block histogram rooted at [`Carriers::histogram_start`]
+    /// (default 512). The carrier scan (`erl_alloc_util.c:8086-8089`)
+    /// adds a `+1` offset after computing the slot index, so bucket 0
+    /// is always zero (no free block produces slot 0). Bucket 1 covers
+    /// `[0, histogram_start)`; bucket `i` (for `i >= 2`) covers
+    /// `[histogram_start * 2^(i-2), histogram_start * 2^(i-1))`.
+    /// The last bucket has no upper bound (OTP clamps to
+    /// `histogram_width - 1`).
     pub free_blocks: Vec<u64>,
 }
 

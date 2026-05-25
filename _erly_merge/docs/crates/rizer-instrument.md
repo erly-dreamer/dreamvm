@@ -133,9 +133,10 @@ pub struct TypeHistogram {
     /// Open set: new types appear in nearly every OTP minor
     /// release. Preserved as `Atom` rather than a closed enum.
     pub block_type: Atom,
-    /// `histogram_width` non-negative bucket counts. Bucket
-    /// `i` contains blocks whose size is in
-    /// `(histogram_start * 2^i, histogram_start * 2^(i+1)]`,
+    /// `histogram_width` non-negative bucket counts. Bucket 0
+    /// holds blocks with size in `[0, histogram_start)`;
+    /// bucket `i` (for `i >= 1`) holds blocks with size in
+    /// `[histogram_start * 2^(i-1), histogram_start * 2^i)`,
     /// except the last bucket has no upper bound.
     pub buckets: Vec<u64>,
 }
@@ -195,9 +196,14 @@ pub struct CarrierEntry {
     /// Per-block-type aggregate `(count, total_bytes)` pairs.
     /// Empty when no blocks were attributed in this carrier.
     pub allocations: Vec<CarrierAllocation>,
-    /// Free-block histogram. Buckets follow the same scheme
-    /// as `TypeHistogram::buckets` but rooted at the
-    /// `Carriers::histogram_start` (default 512).
+    /// Free-block histogram rooted at
+    /// `Carriers::histogram_start` (default 512). The
+    /// carrier scan (`erl_alloc_util.c:8086-8089`) adds a
+    /// `+1` offset after computing the slot index: bucket 0
+    /// is always zero; bucket 1 covers
+    /// `[0, histogram_start)`; bucket `i` (for `i >= 2`)
+    /// covers `[histogram_start * 2^(i-2),
+    /// histogram_start * 2^(i-1))`. Last bucket unbounded.
     pub free_blocks: Vec<u64>,
 }
 
@@ -253,6 +259,19 @@ since the arity is dynamic. An empty histogram tuple (arity
 this type." The parser accepts arity 0 and exposes it as an
 empty `Vec<u64>`.
 
+**Histogram slot formula (OTP 27+).** The workspace is pinned
+to OTP 28 (`mise.toml`). The bucket-bound formulas throughout
+this doc describe OTP 27+ behaviour, where
+`get_hist_slot(v) = floor(log2(v)) + 1` for `v > 0`, and 0
+for `v == 0` (`erl_alloc_util.c:7567-7591`). OTP 26 used
+`u64_log2(v + 1)` (`erl_alloc_util.c:7612-7615` at the
+OTP-26.0 tag), which produces different slot assignments and
+therefore different bucket boundaries (OTP-26 boundaries would
+be 1, 3, 7, 15, ... rather than 1, 2, 4, 8, ...). Consumers
+reading OTP-26-generated `instrument` snapshots would see
+different bucket boundaries and should not use the formulas
+here. OTP 26 is outside the supported range for this crate.
+
 **Allocations origin shape.** `allocation_origin() =
 atom() | mfa() | pid() | port()`
 (`instrument.erl:87`). With default options (no `per_process` /
@@ -305,11 +324,12 @@ retrying.
   flame graphs.
 - **Histogram bucket bounds as concrete byte ranges.** The
   parser exposes `histogram_start` and the bucket vector;
-  computing the `(2^i * histogram_start, 2^(i+1) *
-  histogram_start]` range per bucket is a one-liner the
-  consumer writes once for their presentation. Adding it to
-  the typed surface would impose a presentation choice (open
-  vs closed last bucket) on every consumer.
+  computing the `[histogram_start * 2^(i-1), histogram_start
+  * 2^i)` range per bucket (i >= 1; bucket 0 is
+  `[0, histogram_start)`) is a one-liner the consumer writes
+  once for their presentation. Adding it to the typed surface
+  would impose a presentation choice (open vs closed last
+  bucket) on every consumer.
 - **Salsa, async.** ADR 0002 / 0003.
 - **Logging.** Foundation crates return data; they do not
   log.
