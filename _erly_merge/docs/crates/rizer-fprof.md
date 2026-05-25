@@ -432,8 +432,8 @@ Decoded via `rizer_trace_events::Timestamp::NowStyle`.
 - **Trace recording / control.** `fprof:trace/2`,
   `fprof:profile/1` start tracing on a live node; this crate
   reads what they write. The control surface belongs to a
-  sibling `rizer-fprof-live` crate at layer 5 (phase 9.5 of
-  the roadmap, status: candidate). The live crate composes
+  sibling `rizer-fprof-blocking` crate at layer 5 (phase 9.5 of
+  the roadmap, status: ready). The blocking crate composes
   `rizer-rpc` for the wire layer and feeds captured trace
   files back through this parser.
 - **`fprof.profile` (intermediate ETS dump).** Written by

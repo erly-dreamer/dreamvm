@@ -7,11 +7,11 @@ use rizer_etf::Term;
 use rizer_fprof::FprofError;
 use rizer_rpc::SpawnNotNegotiated;
 
-/// Errors returned by [`FprofLive`](crate::FprofLive).
+/// Errors returned by [`FprofClient`](crate::FprofClient).
 #[derive(Debug, thiserror::Error)]
-pub enum FprofLiveError {
+pub enum FprofClientError {
     /// Connect / dist-handshake failure during
-    /// [`FprofLive::connect`](crate::FprofLive::connect).
+    /// [`FprofClient::connect`](crate::FprofClient::connect).
     #[error("dist connect failed: {0}")]
     Connect(#[source] DistBlockingError),
 
@@ -57,7 +57,7 @@ pub enum FprofLiveError {
     /// Reserved for callers that obtain the remote trace file (via NFS,
     /// scp, or similar) and pass it to `rizer_fprof::open` / `parse`
     /// themselves. The [`From<FprofError>`] impl converts transparently
-    /// for callers composing `rizer-fprof-live` and `rizer-fprof` in a
+    /// for callers composing `rizer-fprof-blocking` and `rizer-fprof` in a
     /// single pipeline.
     #[error("fprof decode failed: {0}")]
     Decode(#[source] FprofError),
@@ -99,19 +99,19 @@ pub enum FprofLiveError {
     ZeroCreation(rizer_rpc::ZeroCreation),
 }
 
-impl From<SpawnNotNegotiated> for FprofLiveError {
+impl From<SpawnNotNegotiated> for FprofClientError {
     fn from(e: SpawnNotNegotiated) -> Self {
-        FprofLiveError::SpawnNotNegotiated(e)
+        FprofClientError::SpawnNotNegotiated(e)
     }
 }
 
-impl From<FprofError> for FprofLiveError {
+impl From<FprofError> for FprofClientError {
     fn from(e: FprofError) -> Self {
-        FprofLiveError::Decode(e)
+        FprofClientError::Decode(e)
     }
 }
 
-impl rizer_rpc_live::LiveError for FprofLiveError {
+impl rizer_rpc_live::LiveError for FprofClientError {
     fn from_connect(err: DistBlockingError) -> Self {
         Self::Connect(err)
     }
@@ -145,7 +145,7 @@ mod tests {
 
     #[test]
     fn bad_rpc_displays_call_name_and_badrpc() {
-        let err = FprofLiveError::BadRpc {
+        let err = FprofClientError::BadRpc {
             call: "fprof:trace/1 start",
             reason: Box::new(Term::Atom(known_atom("nodedown"))),
         };
@@ -156,7 +156,7 @@ mod tests {
 
     #[test]
     fn unexpected_reply_displays_call_name() {
-        let err = FprofLiveError::UnexpectedReply {
+        let err = FprofClientError::UnexpectedReply {
             call: "fprof:trace/1",
             term: Box::new(Term::Atom(known_atom("nope"))),
         };
@@ -166,27 +166,27 @@ mod tests {
 
     #[test]
     fn invalid_window_displays_message() {
-        let err = FprofLiveError::InvalidWindow("sample requires a non-zero window");
+        let err = FprofClientError::InvalidWindow("sample requires a non-zero window");
         let msg = err.to_string();
         assert!(msg.contains("non-zero"), "{msg}");
     }
 
     #[test]
     fn invalid_filename_displays_message() {
-        let err = FprofLiveError::InvalidFilename("trace filename must not be empty");
+        let err = FprofClientError::InvalidFilename("trace filename must not be empty");
         let msg = err.to_string();
         assert!(msg.contains("trace filename"), "{msg}");
     }
 
     #[test]
     fn spawn_not_negotiated_from_impl() {
-        let err = FprofLiveError::from(SpawnNotNegotiated);
-        assert!(matches!(err, FprofLiveError::SpawnNotNegotiated(_)));
+        let err = FprofClientError::from(SpawnNotNegotiated);
+        assert!(matches!(err, FprofClientError::SpawnNotNegotiated(_)));
     }
 
     #[test]
     fn rpc_timeout_displays_call_name() {
-        let err = FprofLiveError::RpcTimeout {
+        let err = FprofClientError::RpcTimeout {
             call: "fprof:trace/1",
         };
         assert!(err.to_string().contains("fprof:trace/1"));
@@ -194,7 +194,7 @@ mod tests {
 
     #[test]
     fn node_down_displays_call_name() {
-        let err = FprofLiveError::NodeDown {
+        let err = FprofClientError::NodeDown {
             call: "fprof:profile/0",
         };
         assert!(err.to_string().contains("fprof:profile/0"));
@@ -211,13 +211,13 @@ mod tests {
         }
         impl std::error::Error for MockErr {}
 
-        let err = FprofLiveError::Adapter(Box::new(MockErr));
+        let err = FprofClientError::Adapter(Box::new(MockErr));
         assert!(err.to_string().contains("mock adapter err"));
     }
 
     #[test]
     fn connect_error_displays_source_message() {
-        let err = FprofLiveError::Connect(DistBlockingError::Closed);
+        let err = FprofClientError::Connect(DistBlockingError::Closed);
         let msg = err.to_string();
         assert!(msg.contains("dist connect failed"), "{msg}");
     }

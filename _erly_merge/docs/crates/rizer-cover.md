@@ -43,7 +43,7 @@ runtime control surface (`cover:start/1`, `cover:compile/1`,
 `cover:analyse/1`, `cover:reset/0`) would belong to a planned
 sibling `rizer-cover-blocking` crate at layer 5 and is not part of
 this crate's scope. The intended split mirrors `rizer-cprof` /
-`rizer-cprof-blocking`, `rizer-fprof` / `rizer-fprof-live`, etc.
+`rizer-cprof-blocking`, `rizer-fprof` / `rizer-fprof-blocking`, etc.
 
 Forcing function: CI integrations, coverage dashboards, and
 regression-detection harnesses that want to aggregate coverage

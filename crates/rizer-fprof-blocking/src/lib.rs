@@ -1,10 +1,10 @@
 //! Typed live wrapper over OTP's fprof trace lifecycle.
 //!
-//! A tool builder calls [`FprofLive::sample`] to run a controlled
+//! A tool builder calls [`FprofClient::sample`] to run a controlled
 //! trace window -- start tracing, sleep remotely, stop tracing, profile
 //! the trace file -- in one call; or uses the fine-grained
-//! [`FprofLive::trace_start`] / [`FprofLive::trace_stop`] /
-//! [`FprofLive::profile_file`] controls for multi-step profiling passes.
+//! [`FprofClient::trace_start`] / [`FprofClient::trace_stop`] /
+//! [`FprofClient::profile_file`] controls for multi-step profiling passes.
 //!
 //! The trace file is written to the **remote node's filesystem**.
 //! File retrieval is out-of-domain: use NFS, scp, or a future
@@ -12,7 +12,7 @@
 //! pass the local path to [`rizer_fprof::open`] or
 //! [`rizer_fprof::parse`] to decode the event stream.
 //!
-//! See `docs/crates/rizer-fprof-live.md` for full scope, behavioural
+//! See `docs/crates/rizer-fprof-blocking.md` for full scope, behavioural
 //! guarantees, performance budget, test strategy, and design notes.
 //!
 //! Layer 5 per `crates/xtask/src/main.rs::layer_map`. Same-layer DAG
@@ -22,8 +22,8 @@
 //!
 //! ```no_run
 //! use std::time::Duration;
-//! use rizer_fprof_live::{
-//!     ConnectOptions, DFlags, FprofLive, FprofProcs, HandshakeIdentity, HandshakeRole,
+//! use rizer_fprof_blocking::{
+//!     ConnectOptions, DFlags, FprofClient, FprofProcs, HandshakeIdentity, HandshakeRole,
 //! };
 //! use rizer_symbols::NodeName;
 //!
@@ -34,7 +34,7 @@
 //!     DFlags::default(),
 //! );
 //! let peer = NodeName::parse("target@127.0.0.1").unwrap();
-//! let mut live = FprofLive::connect(
+//! let mut live = FprofClient::connect(
 //!     &local, &peer, "cookie", &ConnectOptions::default()
 //! ).unwrap();
 //!
@@ -64,8 +64,8 @@ mod error;
 mod procs;
 mod wire;
 
-pub use client::FprofLive;
-pub use error::FprofLiveError;
+pub use client::FprofClient;
+pub use error::FprofClientError;
 pub use procs::FprofProcs;
 pub use rizer_erldist_blocking::Adapter;
 

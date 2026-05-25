@@ -469,7 +469,7 @@ impl<'a, A: Adapter> Session<'a, A> {
     /// convention adopted across the `-live` family
     /// ([`rizer_trace_live::TraceLive::probe`],
     /// [`rizer_eprof_blocking::EprofClient::probe`],
-    /// [`rizer_fprof_live::FprofLive::probe`]).
+    /// [`rizer_fprof_blocking::FprofClient::probe`]).
     ///
     /// Useful for absorbing the fresh-connection `NodeDown` race: under
     /// load, BEAM's `net_kernel` accepts handshakes a beat before the

@@ -1,4 +1,4 @@
-# rizer-fprof-live
+# rizer-fprof-blocking
 
 Status: ready
 Release: v0.1
@@ -11,8 +11,8 @@ the minimum supported range per `mise.toml`)
 
 ## What this crate is
 
-A typed live wrapper over OTP's fprof trace lifecycle. A tool builder
-calls `FprofLive::sample(filename, duration)` to run a controlled
+A typed blocking wrapper over OTP's fprof trace lifecycle. A tool builder
+calls `FprofClient::sample(filename, duration)` to run a controlled
 trace window -- start tracing, sleep remotely, stop tracing, profile
 the trace file -- in one call. Alternatively the fine-grained controls
 (`trace_start`, `trace_stop`, `profile`, `profile_file`) are available
@@ -40,7 +40,7 @@ the codec.
 ### The file-on-remote design decision
 
 fprof writes the trace file to the **remote node's local filesystem**.
-The live wrapper drives the trace lifecycle and profiles the trace file
+The blocking wrapper drives the trace lifecycle and profiles the trace file
 in-process on the remote; it does not transfer the file back to the
 caller. File retrieval is out-of-domain (operator concern): NFS mounts,
 scp, a custom Erlang RPC chunk-reader, or a future
@@ -64,7 +64,7 @@ References:
 
 Tool builders reach for this crate when they need:
 
-- A live fprof lifecycle primitive that automates the
+- A blocking fprof lifecycle primitive that automates the
   trace-start / workload / trace-stop / profile sequence against a
   remote BEAM node.
 - A typed error surface for fprof BIF failures (dist errors,
@@ -90,27 +90,27 @@ pub enum FprofProcs {
 // ----- connection type -----------------------------------------------
 
 /// Generic over adapter; default is DistConnection.
-pub struct FprofLive<A: Adapter = DistConnection> { ... }
+pub struct FprofClient<A: Adapter = DistConnection> { ... }
 
-impl FprofLive<DistConnection> {
+impl FprofClient<DistConnection> {
     // Standalone constructor per ADR 0022 (fabricated self_pid).
     pub fn connect(
         local: &HandshakeIdentity,
         peer: &NodeName,
         cookie: &str,
         options: &ConnectOptions,
-    ) -> Result<Self, FprofLiveError>;
+    ) -> Result<Self, FprofClientError>;
 
     // Node-bound construction lives on the host crate per ADR 0025:
-    // see `Node::start_fprof_live` in `rizer-node`. It borrows a
+    // see `Node::start_fprof_blocking` in `rizer-node`. It borrows a
     // real local pid from the Node's ProcessRegistry, wires this
     // client to the Node-owned adapter, and returns
-    // `(FprofLive, Pid)`. The entry point cannot live on
-    // `FprofLive` itself without violating the layer rule
+    // `(FprofClient, Pid)`. The entry point cannot live on
+    // `FprofClient` itself without violating the layer rule
     // (rizer-node is layer 7, this crate is layer 5).
 }
 
-impl<A: Adapter> FprofLive<A> {
+impl<A: Adapter> FprofClient<A> {
     /// Test-only constructor; production code uses connect().
     #[doc(hidden)]
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self;
@@ -125,16 +125,16 @@ impl<A: Adapter> FprofLive<A> {
         &mut self,
         filename: &str,
         procs: &FprofProcs,
-    ) -> Result<(), FprofLiveError>;
+    ) -> Result<(), FprofClientError>;
 
     /// fprof:trace(stop) -> ok
-    pub fn trace_stop(&mut self) -> Result<(), FprofLiveError>;
+    pub fn trace_stop(&mut self) -> Result<(), FprofClientError>;
 
     /// fprof:profile() -> ok  (reads "fprof.trace" on remote)
-    pub fn profile(&mut self) -> Result<(), FprofLiveError>;
+    pub fn profile(&mut self) -> Result<(), FprofClientError>;
 
     /// fprof:profile([{file, Filename}]) -> ok
-    pub fn profile_file(&mut self, filename: &str) -> Result<(), FprofLiveError>;
+    pub fn profile_file(&mut self, filename: &str) -> Result<(), FprofClientError>;
 
     // ----- sample sugar ----------------------------------------------
 
@@ -155,13 +155,13 @@ impl<A: Adapter> FprofLive<A> {
         filename: &str,
         procs: &FprofProcs,
         duration: Duration,
-    ) -> Result<(), FprofLiveError>;
+    ) -> Result<(), FprofClientError>;
 }
 
 // ----- error type ----------------------------------------------------
 
 #[derive(Debug, thiserror::Error)]
-pub enum FprofLiveError {
+pub enum FprofClientError {
     Connect(DistBlockingError),
     Adapter(Box<dyn StdError + Send + Sync>),
     UnexpectedReply { call: &'static str, term: Box<Term> },
@@ -197,7 +197,7 @@ shape (no `rizer-node` present; identity is fabricated) and one
 for the **Node-bound** shape (a hosting `rizer-node`'s
 `ProcessRegistry` is the source of truth for the local pid).
 
-- **Standalone** (`FprofLive::connect`). Synthesises a
+- **Standalone** (`FprofClient::connect`). Synthesises a
   fabricated `self_pid` against the supplied `HandshakeIdentity`.
   The pid is never registered with any peer, serves only as the
   originator-slot value the wire format demands, and inherits
@@ -205,7 +205,7 @@ for the **Node-bound** shape (a hosting `rizer-node`'s
   Mode-A initiator-only consumers with no `rizer-node` use this
   path. This is the only constructor shipping today.
 
-- **Node-bound** (`Node::start_fprof_live`, anticipated; hosted
+- **Node-bound** (`Node::start_fprof_blocking`, anticipated; hosted
   on `rizer-node` per ADR 0025). When a
   consumer is running a `rizer_node::Node`, the Node-bound
   constructor borrows a real local pid from the Node's
@@ -242,7 +242,7 @@ constructor was used.
   introducing the apply-form complexity. A future caller with an
   apply-style workflow can compose `trace_start` + RPC-trigger +
   `trace_stop` directly.
-- **Streaming trace events at the live tier.** Would need a different
+- **Streaming trace events (async tier).** Would need a different
   abstraction (port driver, long-poll, etc.). Deferred until a
   consumer surfaces with this requirement.
 - **Salsa, async.** ADR 0002 / 0003.
@@ -261,7 +261,7 @@ constructor was used.
 
 ## Definition of done for v0.1
 
-- `FprofLive`, `FprofLiveError`, `FprofProcs` implemented as documented.
+- `FprofClient`, `FprofClientError`, `FprofProcs` implemented as documented.
 - Fine-grained BIFs: `trace_start(filename, procs)`, `trace_stop`,
   `profile`, `profile_file`.
 - `sample` sugar: `trace_start(filename, procs)` + sleep +
@@ -275,8 +275,8 @@ constructor was used.
   (all run without `#[ignore]`); `realotp` (all `#[ignore]` due to
   `fprof:profile/1` io:format hang).
 - Roadmap row flipped to `ready (v0.1)`.
-- `("rizer-fprof-live", 5)` in `crates/xtask/src/main.rs::layer_map`.
-- `crates/rizer-fprof-live` in root `Cargo.toml` members.
+- `("rizer-fprof-blocking", 5)` in `crates/xtask/src/main.rs::layer_map`.
+- `crates/rizer-fprof-blocking` in root `Cargo.toml` members.
 - All five preflight gates green.
 
 ## Trust model
@@ -321,16 +321,16 @@ never panics on unexpected input from the peer.
 
 ## Notes on design choices
 
-- **File-handling asymmetry with eprof-live.** fprof leaves its trace
-  file on the remote because fprof traces are unbounded binary streams;
+- **File-handling asymmetry with rizer-eprof-blocking.** fprof leaves its
+  trace file on the remote because fprof traces are unbounded binary streams;
   transferring them inline would couple this crate to OS/network
   assumptions incompatible with the single-responsibility principle.
-  eprof-live retrieves its log inline because eprof's output is bounded
-  text and `file:read_file/1` over RPC is reasonable for the sizes
+  rizer-eprof-blocking retrieves its log inline because eprof's output is
+  bounded text and `file:read_file/1` over RPC is reasonable for the sizes
   involved. The governing rule: when a standard OTP BIF closes the loop
   over RPC with a bounded payload, do it inline; otherwise leave
   retrieval as an operator-tier concern. See
-  `docs/crates/rizer-eprof-blocking.md` for the eprof-live side of this
+  `docs/crates/rizer-eprof-blocking.md` for the eprof-blocking side of this
   contrast.
 - **`FprofProcs::CallerSpawned` for backwards-compatible default.**
   When no `{procs, ...}` option is given, fprof traces the remote RPC
@@ -343,13 +343,13 @@ never panics on unexpected input from the peer.
 
 ## Cross-references
 
-Foundation primitives this live crate composes with:
+Foundation primitives this blocking crate composes with:
 
 - **Adapter trait.** Canonical at `rizer-erldist` (sans-io tier, next to
   `DistMessage` / `DistEvent`); concrete impls in
   `rizer-erldist-blocking::DistConnection` (plaintext) and
   `rizer-erldist-tls-blocking::TlsDistConnection` (TLS). The `A: Adapter`
-  generic on `FprofLive` accepts either transport without code change
+  generic on `FprofClient` accepts either transport without code change
   at the call site.
 - **Cleanup on disconnect (high relevance).** `fprof:trace(start, _)`
   installs call tracing on the remote node and opens an `fprof` server
@@ -360,7 +360,7 @@ Foundation primitives this live crate composes with:
   `fprof:trace(stop)` when the dist channel drops. `sample()` already
   wraps the stop in its drop path for graceful exits; anchor closes
   the kill-9 gap.
-- **Multi-peer.** Drive multiple `FprofLive` instances from a
+- **Multi-peer.** Drive multiple `FprofClient` instances from a
   `rizer-dist-pool::Pool` for cluster-wide fprof trace passes.
 - **Discovery + fan-out.** `rizer-cluster-strategy` for peer discovery;
   `rizer-cluster-fanout` for "trace every cluster member during this

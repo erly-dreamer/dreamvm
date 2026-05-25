@@ -1943,7 +1943,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-msacc-live", 5),
         ("rizer-cprof-blocking", 5),
         ("rizer-eprof-blocking", 5),
-        ("rizer-fprof-live", 5),
+        ("rizer-fprof-blocking", 5),
         // ADR 0017: phase-9.5 BIF-query wrappers ship as sans-io codec
         // (layer 4) + -live client (layer 5). rizer-app-runtime has
         // been split; rizer-process-info / rizer-system-info splits

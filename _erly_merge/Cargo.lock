@@ -1912,7 +1912,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "rizer-fprof-live"
+name = "rizer-fprof-blocking"
 version = "0.0.0"
 dependencies = [
  "rizer-erldist",

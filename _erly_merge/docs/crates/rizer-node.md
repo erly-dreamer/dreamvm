@@ -1090,7 +1090,7 @@ return the allocated `Mailbox` alongside the `Pid`:
 - `Node::start_cprof_blocking(&self) -> (CprofClient, Pid)`
 - `Node::start_eprof_blocking(&self) -> (EprofClient, Pid)`
 - `Node::start_file_blocking(&self) -> (FileClient, Pid)`
-- `Node::start_fprof_live(&self) -> (FprofLive, Pid)`
+- `Node::start_fprof_blocking(&self) -> (FprofClient, Pid)`
 - `Node::start_global_live(&self) -> (GlobalLive, Pid)`
 - `Node::start_instrument_live(&self) -> (InstrumentLive, Pid)`
 - `Node::start_msacc_live(&self) -> (MsaccLive, Pid)`

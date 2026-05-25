@@ -25,14 +25,14 @@ use std::time::Duration;
 
 use rizer_erldist::DistMessage;
 use rizer_etf::Term;
-use rizer_fprof_live::_internals::bootstrap_default_gleader;
-use rizer_fprof_live::{FprofLive, FprofLiveError, FprofProcs};
+use rizer_fprof_blocking::_internals::bootstrap_default_gleader;
+use rizer_fprof_blocking::{FprofClient, FprofClientError, FprofProcs};
 use rizer_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
 use rizer_rpc_live::LiveClient;
 
-fn build_live(replies: Vec<Term>) -> (FprofLive<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
+fn build_live(replies: Vec<Term>) -> (FprofClient<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
     let (adapter, sent) = MockAdapter::new(replies);
-    let live = FprofLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let live = FprofClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     (live, sent)
 }
 
@@ -57,7 +57,7 @@ fn trace_start_error_tuple_is_unexpected() {
     assert!(
         matches!(
             err,
-            FprofLiveError::UnexpectedReply {
+            FprofClientError::UnexpectedReply {
                 call: "fprof:trace/1 start",
                 ..
             }
@@ -73,7 +73,7 @@ fn trace_start_atom_non_ok_is_unexpected() {
         .trace_start("test.trace", &FprofProcs::CallerSpawned)
         .unwrap_err();
     assert!(
-        matches!(err, FprofLiveError::UnexpectedReply { .. }),
+        matches!(err, FprofClientError::UnexpectedReply { .. }),
         "expected UnexpectedReply, got {err:?}"
     );
 }
@@ -85,7 +85,7 @@ fn trace_start_empty_filename_is_invalid() {
         .trace_start("", &FprofProcs::CallerSpawned)
         .unwrap_err();
     assert!(
-        matches!(err, FprofLiveError::InvalidFilename(_)),
+        matches!(err, FprofClientError::InvalidFilename(_)),
         "expected InvalidFilename, got {err:?}"
     );
 }
@@ -108,7 +108,7 @@ fn trace_stop_non_ok_atom_is_unexpected() {
     assert!(
         matches!(
             err,
-            FprofLiveError::UnexpectedReply {
+            FprofClientError::UnexpectedReply {
                 call: "fprof:trace/1 stop",
                 ..
             }
@@ -136,7 +136,7 @@ fn profile_non_ok_is_unexpected() {
     assert!(
         matches!(
             err,
-            FprofLiveError::UnexpectedReply {
+            FprofClientError::UnexpectedReply {
                 call: "fprof:profile/0",
                 ..
             }
@@ -163,7 +163,7 @@ fn profile_file_non_ok_is_unexpected() {
     assert!(
         matches!(
             err,
-            FprofLiveError::UnexpectedReply {
+            FprofClientError::UnexpectedReply {
                 call: "fprof:profile/1",
                 ..
             }
@@ -177,7 +177,7 @@ fn profile_file_empty_filename_is_invalid() {
     let (mut live, _sent) = build_live(vec![]);
     let err = live.profile_file("").unwrap_err();
     assert!(
-        matches!(err, FprofLiveError::InvalidFilename(_)),
+        matches!(err, FprofClientError::InvalidFilename(_)),
         "expected InvalidFilename, got {err:?}"
     );
 }
@@ -210,7 +210,7 @@ fn sample_zero_duration_is_invalid_window() {
         .sample("test.trace", &FprofProcs::CallerSpawned, Duration::ZERO)
         .unwrap_err();
     assert!(
-        matches!(err, FprofLiveError::InvalidWindow(_)),
+        matches!(err, FprofClientError::InvalidWindow(_)),
         "expected InvalidWindow, got {err:?}"
     );
     assert!(
@@ -226,7 +226,7 @@ fn sample_empty_filename_is_invalid() {
         .sample("", &FprofProcs::CallerSpawned, Duration::from_millis(1))
         .unwrap_err();
     assert!(
-        matches!(err, FprofLiveError::InvalidFilename(_)),
+        matches!(err, FprofClientError::InvalidFilename(_)),
         "expected InvalidFilename, got {err:?}"
     );
     assert!(
@@ -249,7 +249,7 @@ fn expect_ok_badrpc_nodedown_surfaces_bad_rpc() {
         .trace_start("test.trace", &FprofProcs::CallerSpawned)
         .unwrap_err();
     match err {
-        FprofLiveError::BadRpc { call, reason } => {
+        FprofClientError::BadRpc { call, reason } => {
             assert_eq!(call, "fprof:trace/1 start");
             assert_eq!(*reason, atom_term("nodedown"));
         }
@@ -266,7 +266,7 @@ fn expect_ok_badrpc_exit_system_limit_surfaces_bad_rpc() {
     let (mut live, _sent) = build_live(vec![badrpc]);
     let err = live.trace_stop().unwrap_err();
     match err {
-        FprofLiveError::BadRpc { call, reason } => {
+        FprofClientError::BadRpc { call, reason } => {
             assert_eq!(call, "fprof:trace/1 stop");
             assert_eq!(*reason, exit_tuple);
         }
@@ -295,7 +295,7 @@ fn probe_badrpc_nodedown_surfaces_bad_rpc() {
     let (mut live, _sent) = build_live(vec![badrpc]);
     let err = live.probe().unwrap_err();
     match err {
-        FprofLiveError::BadRpc { call, reason } => {
+        FprofClientError::BadRpc { call, reason } => {
             assert_eq!(call, "erlang:node/0");
             assert_eq!(*reason, atom_term("nodedown"));
         }
@@ -312,7 +312,7 @@ fn probe_badrpc_exit_system_limit_surfaces_bad_rpc() {
     let (mut live, _sent) = build_live(vec![badrpc]);
     let err = live.probe().unwrap_err();
     match err {
-        FprofLiveError::BadRpc { call, reason } => {
+        FprofClientError::BadRpc { call, reason } => {
             assert_eq!(call, "erlang:node/0");
             assert_eq!(*reason, exit_tuple);
         }
@@ -332,7 +332,7 @@ fn probe_atom_reply_succeeds_with_badrpc_guard_in_place() {
 // BadRpc detection -- bootstrap_default_gleader path
 // ---------------------------------------------------------------------------
 
-fn build_live_client(replies: Vec<Term>) -> LiveClient<MockAdapter, FprofLiveError> {
+fn build_live_client(replies: Vec<Term>) -> LiveClient<MockAdapter, FprofClientError> {
     let (adapter, _sent) = MockAdapter::new(replies);
     LiveClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
 }
@@ -344,7 +344,7 @@ fn bootstrap_gleader_badrpc_nodedown_surfaces_bad_rpc() {
     let mut client = build_live_client(vec![badrpc]);
     let err = bootstrap_default_gleader(&mut client).unwrap_err();
     match err {
-        FprofLiveError::BadRpc { call, reason } => {
+        FprofClientError::BadRpc { call, reason } => {
             assert_eq!(call, "erlang:whereis(user)");
             assert_eq!(*reason, atom_term("nodedown"));
         }
@@ -361,7 +361,7 @@ fn bootstrap_gleader_badrpc_exit_system_limit_surfaces_bad_rpc() {
     let mut client = build_live_client(vec![badrpc]);
     let err = bootstrap_default_gleader(&mut client).unwrap_err();
     match err {
-        FprofLiveError::BadRpc { call, reason } => {
+        FprofClientError::BadRpc { call, reason } => {
             assert_eq!(call, "erlang:whereis(user)");
             assert_eq!(*reason, exit_tuple);
         }
@@ -391,13 +391,13 @@ fn unexpected_reply_does_not_prevent_subsequent_call() {
 
     let first = live.trace_start("test.trace", &FprofProcs::CallerSpawned);
     assert!(
-        matches!(first, Err(FprofLiveError::UnexpectedReply { .. })),
+        matches!(first, Err(FprofClientError::UnexpectedReply { .. })),
         "first call should fail with UnexpectedReply, got {first:?}"
     );
 
     let second = live.trace_start("test.trace", &FprofProcs::CallerSpawned);
     assert!(
         second.is_ok(),
-        "second call on same FprofLive should succeed; got {second:?}"
+        "second call on same FprofClient should succeed; got {second:?}"
     );
 }

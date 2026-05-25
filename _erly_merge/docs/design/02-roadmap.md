@@ -439,7 +439,7 @@ phase, and its status.
   `rizer-dialect`.
 - **Phase 9.5 -- live runtime adapters.** Live profiler
   adapters: `rizer-cprof-blocking`, `rizer-eprof-blocking`,
-  `rizer-fprof-live`, `rizer-msacc-live`,
+  `rizer-fprof-blocking`, `rizer-msacc-live`,
   `rizer-instrument-live`, `rizer-trace-live`. ADR-0017
   sans-io / -live pairs (shipped):
   `rizer-process-info`(+live), `rizer-system-info`(+live),
@@ -547,7 +547,7 @@ when the crate actually lands. Scope docs at
 | `rizer-rpc-live`               | 5    | 9.5   | ready (v0.1) |
 | `rizer-cprof-blocking`             | 5    | 9.5   | ready (v0.1) |
 | `rizer-eprof-blocking`             | 5    | 9.5   | ready (v0.1) |
-| `rizer-fprof-live`             | 5    | 9.5   | ready (v0.1) |
+| `rizer-fprof-blocking`         | 5    | 9.5   | ready (v0.1) |
 | `rizer-msacc-live`             | 5    | 9.5   | ready (v0.1) |
 | `rizer-instrument-live`        | 5    | 9.5   | ready (v0.1) |
 | `rizer-trace-live`             | 5    | 9.5   | ready (v0.1) |

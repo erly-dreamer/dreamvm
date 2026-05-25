@@ -1,4 +1,4 @@
-//! `FprofLive` connection type and BIF wrappers.
+//! `FprofClient` connection type and BIF wrappers.
 
 use std::time::Duration;
 
@@ -10,7 +10,7 @@ use rizer_rpc::{Rpc, is_badrpc};
 use rizer_rpc_live::LiveClient;
 use rizer_symbols::{Atom, NodeName};
 
-use crate::error::FprofLiveError;
+use crate::error::FprofClientError;
 use crate::procs::FprofProcs;
 use crate::wire::{
     self, RpcEnvelope, encode_profile0_call, encode_profile1_call, encode_sleep_call,
@@ -39,7 +39,7 @@ pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 /// the RPC correlation state machine, and the per-call timeout); this type
 /// adds the typed fprof query surface. Generic over the control-plane adapter
 /// so tests can substitute a recording mock; production code uses the default
-/// [`DistConnection`] adapter via [`FprofLive::connect`].
+/// [`DistConnection`] adapter via [`FprofClient::connect`].
 ///
 /// ## Lifecycle
 ///
@@ -55,7 +55,7 @@ pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 ///
 /// The trace file remains on the remote node's filesystem. Retrieval is
 /// the operator's concern (NFS, scp, etc.) -- the live wrapper does not
-/// transfer file contents. See `docs/crates/rizer-fprof-live.md` for
+/// transfer file contents. See `docs/crates/rizer-fprof-blocking.md` for
 /// the design rationale.
 ///
 /// The typical session via the `sample` sugar:
@@ -66,12 +66,12 @@ pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 ///
 /// Fine-grained access is also available for multi-step profiling passes.
 ///
-/// [`trace_start`]: FprofLive::trace_start
-/// [`trace_stop`]: FprofLive::trace_stop
-/// [`profile`]: FprofLive::profile
-pub struct FprofLive<A: Adapter = DistConnection>(LiveClient<A, FprofLiveError>);
+/// [`trace_start`]: FprofClient::trace_start
+/// [`trace_stop`]: FprofClient::trace_stop
+/// [`profile`]: FprofClient::profile
+pub struct FprofClient<A: Adapter = DistConnection>(LiveClient<A, FprofClientError>);
 
-impl FprofLive<DistConnection> {
+impl FprofClient<DistConnection> {
     /// Connect to a remote BEAM node and prepare for function-call profiling.
     ///
     /// Performs the full EPMD lookup + dist handshake via
@@ -110,7 +110,7 @@ impl FprofLive<DistConnection> {
         peer: &NodeName,
         cookie: &str,
         options: &ConnectOptions,
-    ) -> Result<Self, FprofLiveError> {
+    ) -> Result<Self, FprofClientError> {
         let mut inner = LiveClient::connect(local, peer, cookie, options)?;
         // LiveClient defaults to 5s; override to fprof's 30s budget before the
         // gleader bootstrap (which issues an RPC under this deadline).
@@ -123,12 +123,12 @@ impl FprofLive<DistConnection> {
     }
 }
 
-impl<A: Adapter> FprofLive<A> {
-    /// Build a `FprofLive` from caller-supplied parts.
+impl<A: Adapter> FprofClient<A> {
+    /// Build a `FprofClient` from caller-supplied parts.
     ///
     /// Test-only entry point used to drive the lifecycle through a
     /// recording mock adapter; production code calls
-    /// [`FprofLive::connect`].
+    /// [`FprofClient::connect`].
     #[doc(hidden)]
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         let mut inner = LiveClient::with_adapter(adapter, rpc, peer_info);
@@ -137,7 +137,7 @@ impl<A: Adapter> FprofLive<A> {
     }
 
     /// The per-call RPC timeout (the round-trip deadline each query waits
-    /// for a reply before returning [`FprofLiveError::RpcTimeout`]).
+    /// for a reply before returning [`FprofClientError::RpcTimeout`]).
     /// Defaults to [`DEFAULT_RPC_TIMEOUT`] (30s).
     pub fn rpc_timeout(&self) -> Duration {
         self.0.rpc_timeout()
@@ -154,7 +154,7 @@ impl<A: Adapter> FprofLive<A> {
         self.0.peer()
     }
 
-    /// Explicit close. Equivalent to letting `FprofLive` drop;
+    /// Explicit close. Equivalent to letting `FprofClient` drop;
     /// surfaced for symmetry with `rizer-erldist-blocking::DistConnection`.
     pub fn close(self) {
         self.0.close();
@@ -169,7 +169,7 @@ impl<A: Adapter> FprofLive<A> {
     /// realotp tests.
     ///
     /// Returns the peer's `node()` atom on success.
-    pub fn probe(&mut self) -> Result<Atom, FprofLiveError> {
+    pub fn probe(&mut self) -> Result<Atom, FprofClientError> {
         let env = RpcEnvelope {
             module: wire::atom("erlang"),
             function: wire::atom("node"),
@@ -178,14 +178,14 @@ impl<A: Adapter> FprofLive<A> {
         };
         let reply = self.0.run_rpc(env)?;
         if let Some(reason) = is_badrpc(&reply) {
-            return Err(FprofLiveError::BadRpc {
+            return Err(FprofClientError::BadRpc {
                 call: "erlang:node/0",
                 reason: Box::new(reason.clone()),
             });
         }
         match reply {
             Term::Atom(a) => Ok(a),
-            other => Err(FprofLiveError::UnexpectedReply {
+            other => Err(FprofClientError::UnexpectedReply {
                 call: "erlang:node/0",
                 term: Box::new(other),
             }),
@@ -218,7 +218,7 @@ impl<A: Adapter> FprofLive<A> {
     ///
     /// Returns `Ok(())` when fprof acknowledges the start. Any error
     /// reply from fprof (e.g. `{error, Reason}`) surfaces as
-    /// [`FprofLiveError::UnexpectedReply`].
+    /// [`FprofClientError::UnexpectedReply`].
     ///
     /// Reference: `fprof.erl` `trace/1` (line 896), option `start`,
     /// `pid_spec()` type (line 500), `{procs, _}` handling (lines 931-940).
@@ -226,9 +226,9 @@ impl<A: Adapter> FprofLive<A> {
         &mut self,
         filename: &str,
         procs: &FprofProcs,
-    ) -> Result<(), FprofLiveError> {
+    ) -> Result<(), FprofClientError> {
         if filename.is_empty() {
-            return Err(FprofLiveError::InvalidFilename(
+            return Err(FprofClientError::InvalidFilename(
                 "trace filename must not be empty",
             ));
         }
@@ -242,7 +242,7 @@ impl<A: Adapter> FprofLive<A> {
     /// Returns `Ok(())` on success.
     ///
     /// Reference: `fprof.erl` `trace/1` (line 882).
-    pub fn trace_stop(&mut self) -> Result<(), FprofLiveError> {
+    pub fn trace_stop(&mut self) -> Result<(), FprofClientError> {
         let reply = self.0.run_rpc(encode_trace_stop_call())?;
         expect_ok(reply, "fprof:trace/1 stop")
     }
@@ -258,8 +258,8 @@ impl<A: Adapter> FprofLive<A> {
     ///
     /// Reference: `fprof.erl` `profile/0` (line 958).
     ///
-    /// [`profile_file`]: FprofLive::profile_file
-    pub fn profile(&mut self) -> Result<(), FprofLiveError> {
+    /// [`profile_file`]: FprofClient::profile_file
+    pub fn profile(&mut self) -> Result<(), FprofClientError> {
         let reply = self.0.run_rpc(encode_profile0_call())?;
         expect_ok(reply, "fprof:profile/0")
     }
@@ -273,9 +273,9 @@ impl<A: Adapter> FprofLive<A> {
     /// `filename` must not be empty.
     ///
     /// Reference: `fprof.erl` `profile/1` (line 1056), option `{file, F}`.
-    pub fn profile_file(&mut self, filename: &str) -> Result<(), FprofLiveError> {
+    pub fn profile_file(&mut self, filename: &str) -> Result<(), FprofClientError> {
         if filename.is_empty() {
-            return Err(FprofLiveError::InvalidFilename(
+            return Err(FprofClientError::InvalidFilename(
                 "trace filename must not be empty",
             ));
         }
@@ -300,17 +300,17 @@ impl<A: Adapter> FprofLive<A> {
     ///
     /// The trace file is written to `filename` on the **remote node's
     /// filesystem**. This method does not transfer the file; retrieval
-    /// is the operator's concern. See `docs/crates/rizer-fprof-live.md`.
+    /// is the operator's concern. See `docs/crates/rizer-fprof-blocking.md`.
     ///
     /// The remote BEAM blocks for `duration` during the sleep step; the
     /// per-call RPC timeout for that step is `DEFAULT_RPC_TIMEOUT +
     /// duration` so the deadline is not exhausted by the window itself.
     ///
     /// `duration` must be non-zero; `Duration::ZERO` is rejected with
-    /// [`FprofLiveError::InvalidWindow`] without sending any RPC.
+    /// [`FprofClientError::InvalidWindow`] without sending any RPC.
     ///
     /// `filename` must not be empty; an empty string is rejected with
-    /// [`FprofLiveError::InvalidFilename`] without sending any RPC.
+    /// [`FprofClientError::InvalidFilename`] without sending any RPC.
     ///
     /// If `trace_start`'s reply is accepted and an error occurs during the
     /// sleep, stop, or profile step, `trace_stop` is attempted before the
@@ -318,20 +318,20 @@ impl<A: Adapter> FprofLive<A> {
     /// shape), `trace_stop` is attempted defensively before returning the
     /// step-1 error. If both calls fail, the first error is returned.
     ///
-    /// [`trace_start`]: FprofLive::trace_start
+    /// [`trace_start`]: FprofClient::trace_start
     pub fn sample(
         &mut self,
         filename: &str,
         procs: &FprofProcs,
         duration: Duration,
-    ) -> Result<(), FprofLiveError> {
+    ) -> Result<(), FprofClientError> {
         if duration.is_zero() {
-            return Err(FprofLiveError::InvalidWindow(
+            return Err(FprofClientError::InvalidWindow(
                 "sample requires a non-zero window",
             ));
         }
         if filename.is_empty() {
-            return Err(FprofLiveError::InvalidFilename(
+            return Err(FprofClientError::InvalidFilename(
                 "trace filename must not be empty",
             ));
         }
@@ -388,16 +388,16 @@ impl<A: Adapter> FprofLive<A> {
 /// `{badrpc, Reason}` is surfaced as `BadRpc` before any other pattern
 /// match so remote crashes are not conflated with legitimate reply shapes.
 /// Any other term is `UnexpectedReply`.
-fn expect_ok(reply: Term, call: &'static str) -> Result<(), FprofLiveError> {
+fn expect_ok(reply: Term, call: &'static str) -> Result<(), FprofClientError> {
     if let Some(reason) = is_badrpc(&reply) {
-        return Err(FprofLiveError::BadRpc {
+        return Err(FprofClientError::BadRpc {
             call,
             reason: Box::new(reason.clone()),
         });
     }
     match &reply {
         Term::Atom(a) if a.as_str() == "ok" => Ok(()),
-        _ => Err(FprofLiveError::UnexpectedReply {
+        _ => Err(FprofClientError::UnexpectedReply {
             call,
             term: Box::new(reply),
         }),
@@ -411,15 +411,15 @@ fn expect_ok(reply: Term, call: &'static str) -> Result<(), FprofLiveError> {
 /// Run `erlang:whereis(user)` on the just-connected peer and, if it returns
 /// a pid, install that pid as the [`LiveClient`]'s default group leader.
 ///
-/// Called once during `FprofLive::connect`: fprof's profile/analyse produce
+/// Called once during `FprofClient::connect`: fprof's profile/analyse produce
 /// IO that must reach the peer-side `user` server, so the default group leader
 /// is bootstrapped here before any profiling RPC is issued.
 ///
 /// Exposed as `pub` so that integration tests in `_internals` can exercise the
 /// `{badrpc, Reason}` path without going through the full `connect` handshake.
 pub fn bootstrap_default_gleader<A: Adapter>(
-    inner: &mut LiveClient<A, FprofLiveError>,
-) -> Result<(), FprofLiveError> {
+    inner: &mut LiveClient<A, FprofClientError>,
+) -> Result<(), FprofClientError> {
     const WHEREIS_LABEL: &str = "erlang:whereis(user)";
     let reply = inner.run_rpc(RpcEnvelope {
         module: wire::atom("erlang"),
@@ -431,7 +431,7 @@ pub fn bootstrap_default_gleader<A: Adapter>(
         label: WHEREIS_LABEL,
     })?;
     if let Some(reason) = is_badrpc(&reply) {
-        return Err(FprofLiveError::BadRpc {
+        return Err(FprofClientError::BadRpc {
             call: WHEREIS_LABEL,
             reason: Box::new(reason.clone()),
         });
@@ -440,7 +440,7 @@ pub fn bootstrap_default_gleader<A: Adapter>(
         Term::Pid(p) => inner.set_default_gleader(Some(p)),
         Term::Atom(a) if a.as_str() == "undefined" => {}
         other => {
-            return Err(FprofLiveError::UnexpectedReply {
+            return Err(FprofClientError::UnexpectedReply {
                 call: WHEREIS_LABEL,
                 term: Box::new(other),
             });

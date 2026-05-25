@@ -193,7 +193,7 @@ deferral.
 
 ##### Counter-example: a deferral that did not pass the bar
 
-`rizer-fprof-live` initially listed `{procs, PidSpec}` as a
+`rizer-fprof-blocking` initially listed `{procs, PidSpec}` as a
 deferred option. The reasoning was thin: it noted that
 without the option, `fprof:trace/1` defaults to tracing the
 calling process -- but did not articulate an engineering

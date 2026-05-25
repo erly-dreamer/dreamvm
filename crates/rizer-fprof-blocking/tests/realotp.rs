@@ -1,8 +1,8 @@
-//! Real-OTP integration tests for `rizer-fprof-live`.
+//! Real-OTP integration tests for `rizer-fprof-blocking`.
 //!
 //! Tests self-skip via `OtpFixture::start` returning `None` when
 //! `epmd`/`erl` are absent. Run directly:
-//!   cargo test -p rizer-fprof-live --test realotp
+//!   cargo test -p rizer-fprof-blocking --test realotp
 //!
 //! Requires `epmd` and `erl` on PATH (from the `mise.toml`-pinned OTP
 //! toolchain). If either binary is absent the harness skips the test
@@ -35,24 +35,24 @@
 
 use std::time::Duration;
 
-use rizer_fprof_live::{FprofLive, FprofLiveError, FprofProcs};
+use rizer_fprof_blocking::{FprofClient, FprofClientError, FprofProcs};
 use rizer_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep};
 
-fn connect_to_fixture(fixture: &OtpFixture) -> FprofLive {
+fn connect_to_fixture(fixture: &OtpFixture) -> FprofClient {
     fixture
         .connect_live_with_retry(
             "fproflive",
             Duration::from_secs(10),
-            |local, peer, cookie, opts| FprofLive::connect(local, peer, cookie, opts).ok(),
+            |local, peer, cookie, opts| FprofClient::connect(local, peer, cookie, opts).ok(),
             |live| match live.probe() {
                 Ok(_) => SentinelStep::Ready,
-                Err(FprofLiveError::NodeDown { .. })
-                | Err(FprofLiveError::RpcTimeout { .. })
-                | Err(FprofLiveError::UnexpectedReply { .. }) => SentinelStep::Transient,
+                Err(FprofClientError::NodeDown { .. })
+                | Err(FprofClientError::RpcTimeout { .. })
+                | Err(FprofClientError::UnexpectedReply { .. }) => SentinelStep::Transient,
                 Err(e) => SentinelStep::Fatal(format!("probe sentinel: {e:?}")),
             },
         )
-        .expect("warmed FprofLive within 10s")
+        .expect("warmed FprofClient within 10s")
 }
 
 /// Sample: trace 50ms to a named file, then profile. Assert ok.
@@ -70,7 +70,7 @@ fn sample_returns_ok() {
     let mut live = connect_to_fixture(&fixture);
 
     // Use a unique filename to avoid collisions with other test runs.
-    let trace_file = "rizer_fprof_live_test.trace";
+    let trace_file = "rizer_fprof_blocking_test.trace";
 
     let result = live.sample(trace_file, &FprofProcs::New, Duration::from_millis(50));
     eprintln!("sample result: {result:?}");
@@ -94,7 +94,7 @@ fn trace_start_stop_profile_against_real_otp() {
 
     let mut live = connect_to_fixture(&fixture);
 
-    let trace_file = "rizer_fprof_live_test2.trace";
+    let trace_file = "rizer_fprof_blocking_test2.trace";
 
     live.trace_start(trace_file, &FprofProcs::New)
         .expect("trace_start");

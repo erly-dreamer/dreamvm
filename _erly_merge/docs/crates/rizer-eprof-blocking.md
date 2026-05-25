@@ -452,7 +452,7 @@ no async-std, no salsa, no logging. `Send`; not `Sync`.
   single-responsibility principle. The governing rule: when a standard
   OTP BIF closes the loop over RPC with a bounded payload, do it inline;
   otherwise leave retrieval as an operator-tier concern. See
-  `docs/crates/rizer-fprof-live.md` for the fprof-live side of this
+  `docs/crates/rizer-fprof-blocking.md` for the fprof-blocking side of this
   contrast.
 - **`sample(scope, duration)` calls `timer:sleep/1` remotely.**
   eprof has no built-in windowed start (unlike `msacc:start/1`).

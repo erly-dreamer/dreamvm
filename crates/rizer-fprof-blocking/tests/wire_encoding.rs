@@ -5,10 +5,10 @@
 //! corresponding BIFs expect.
 //!
 //! These tests verify the call-to-RPC mapping (the actual value-add of
-//! rizer-fprof-live). Wire-format oracle lives in rizer-fprof / rizer-etf.
+//! rizer-fprof-blocking). Wire-format oracle lives in rizer-fprof / rizer-etf.
 
 use rizer_etf::Term;
-use rizer_fprof_live::_internals::{
+use rizer_fprof_blocking::_internals::{
     FprofProcs, encode_profile0_call, encode_profile1_call, encode_sleep_call,
     encode_trace_start_call, encode_trace_stop_call,
 };
@@ -27,7 +27,7 @@ fn atom_term(s: &str) -> Term {
 // ---------------------------------------------------------------------------
 
 /// Helper: extract the options list from a trace_start envelope.
-fn trace_start_options(env: &rizer_fprof_live::_internals::RpcEnvelope) -> &Vec<Term> {
+fn trace_start_options(env: &rizer_fprof_blocking::_internals::RpcEnvelope) -> &Vec<Term> {
     let outer = match &env.args {
         Term::List { elements, tail } => {
             assert_eq!(elements.len(), 1);
