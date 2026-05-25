@@ -501,6 +501,7 @@ when the crate actually lands. Scope docs at
 | `rizer-cluster-blocking`       | 7    | 5     | ready (v0.1) |
 | `rizer-cluster-fanout`         | 7    | 5     | ready (v0.1) |
 | `rizer-node-blocking`          | 7    | 5     | ready (v0.1) |
+| `rizer-node-tokio`             | 7    | 6     | anticipated (Mode A shipped; Mode B/C deferred) |
 | `rizer-cover-blocking`             | 7    | 5     | ready (v0.1) |
 | `rizer-cover-types`            | 4    | 9     | ready (v0.1) |
 | `rizer-cover-report`           | 5    | 9     | ready (v0.1) |

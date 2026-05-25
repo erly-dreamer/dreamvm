@@ -2820,6 +2820,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-node-tokio"
+version = "0.0.0"
+dependencies = [
+ "rizer-erldist",
+ "rizer-erldist-tokio",
+ "rizer-etf",
+ "rizer-otp-harness",
+ "rizer-symbols",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "rizer-otp-harness"
 version = "0.0.0"
 dependencies = [

@@ -1,0 +1,27 @@
+[package]
+name = "rizer-node-tokio"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Mode-A (initiator-only) tokio async BEAM node: identity allocation, named-process registry, async mailboxes, outbound dist connections, and the per-peer task-based drive loop."
+
+# Layer 7: composes rizer-symbols (layer 1), rizer-erldist (layer 4),
+# rizer-erldist-tokio (layer 5, same-layer DAG with rizer-epmd-tokio L5).
+# Rewrite of rizer-node-blocking with Arc<tokio::sync::Mutex<NodeCore>> per
+# ADR 0028 ("rizer-node-tokio is a rewrite, not a port"). Mode A (initiator-
+# only) ships in v0.1; Mode B/C deferred until the async acceptor handshake
+# bug in rizer-erldist-tokio is fixed.
+# Surface declared in docs/crates/rizer-node-tokio.md.
+
+[dependencies]
+rizer-symbols = { path = "../rizer-symbols" }
+rizer-etf = { path = "../rizer-etf" }
+rizer-erldist = { path = "../rizer-erldist" }
+rizer-erldist-tokio = { path = "../rizer-erldist-tokio" }
+tokio = { workspace = true, features = ["sync", "time", "rt", "macros", "net"] }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+rizer-otp-harness = { path = "../rizer-otp-harness", features = ["mock-tokio"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "time", "macros"] }

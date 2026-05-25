@@ -2007,6 +2007,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-cover-report", 5),
         ("rizer-hcr-safety", 7),
         ("rizer-node-blocking", 7),
+        ("rizer-node-tokio", 7),
         // Layer 8: host crates (genserver, supervisor-host).
         ("rizer-genserver-blocking", 8),
         ("rizer-supervisor-host-blocking", 8),
