@@ -35,7 +35,7 @@ Reference: `~/github/erlang/otp/lib/runtime_tools/src/dbg.erl`
 at lines 2667-2693 defines the `Op || Size:32` header and the
 Op == 0 (term) / Op == 1 (drop) discriminator),
 `~/github/erlang/otp/erts/preloaded/src/erl_tracer.erl` lines
-207-232 (enumerates 25 of the 26 trace tags; `gc_max_heap_size` is
+207-232 (enumerates 27 of the 28 trace tags; `gc_max_heap_size` is
 absent from that type spec but is a real emitter-side tag documented
 in `lib/kernel/src/trace.erl:581-586` and emitted from
 `erl_gc.c:3767`), and
@@ -239,7 +239,7 @@ pub enum Timestamp {
 }
 
 /// One enum per trace-tag *kind*, covering all known emitter-side
-/// tags. `erl_tracer:trace_tag()` (lines 207-232) enumerates 25 tags
+/// tags. `erl_tracer:trace_tag()` (lines 207-232) enumerates 27 tags
 /// across eight groups; `gc_max_heap_size` (documented in
 /// `trace.erl:581-586`, emitted from `erl_gc.c:3767`) is absent from
 /// that type spec but is a real tag this crate handles. Each variant
@@ -741,10 +741,10 @@ conversion is needed at this layer.
   input shape; never panic on user input; return `Result` for
   recoverable errors.
 - `TraceError` with all nine variants reachable via unit tests.
-- `TraceEventKind` covers all emitter-side trace tags: the 25 tag
+- `TraceEventKind` covers all emitter-side trace tags: the 27 tag
   atoms enumerated in `erl_tracer:trace_tag()` (lines 207-232 of
   `erl_tracer.erl`) plus `gc_max_heap_size` (documented in
-  `trace.erl:581-586`, absent from the type spec) -- 26 distinct
+  `trace.erl:581-586`, absent from the type spec) -- 28 distinct
   tag atoms across eight groups (send, receive, call, procs, ports,
   running_procs, running_ports, gc), expanding to 41 enum variants
   because the crate discriminates pid-tracee and port-tracee contexts
