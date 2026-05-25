@@ -33,6 +33,16 @@ pub struct Cstruct {
     pub record_name: Atom,
     pub index: Vec<IndexSpec>,
     pub version: Term,
+    /// The cookie identifying this schema generation.
+    ///
+    /// OTP's actual default (when the key is absent from the proplist) is
+    /// `?unique_cookie` -- a dynamic value computed at load time from
+    /// `monotonic_time`, `unique_integer`, and `node()` per
+    /// `mnesia.hrl:85-103`. That value cannot be reproduced at decode time,
+    /// so rizer uses `Atom("undefined")` as a sentinel meaning "key absent
+    /// in proplist." In practice, OTP's `cs2list/1` always writes the
+    /// `cookie` key for every cstruct it serialises; the sentinel only
+    /// appears for corrupted or non-standard `schema.DAT` files.
     pub cookie: Term,
     /// Forward-compat extras: cstruct keys we did not recognise.
     /// Preserved verbatim.
@@ -83,10 +93,21 @@ pub(crate) fn cstruct_from_proplist(
     // key at slot 2). We surface it on Cstruct for consumers building
     // DETS-style readers, but it is not encoded in the proplist.
     let keypos: u32 = 2;
-    let mut attributes: Vec<Atom> = Vec::new();
+    // OTP default: [key, val] per mnesia_schema.erl::list2cs/2 line 807.
+    let mut attributes: Vec<Atom> = vec![
+        Atom::from_latin1(b"key").expect("static"),
+        Atom::from_latin1(b"val").expect("static"),
+    ];
     let mut record_name: Option<Atom> = None;
     let mut index: Vec<IndexSpec> = Vec::new();
-    let mut version: Term = Term::Atom(Atom::from_latin1(b"undefined").expect("static"));
+    // OTP default: {{2,0},[]} per mnesia_schema.erl::list2cs/2 line 816.
+    let mut version: Term = Term::Tuple(vec![
+        Term::Tuple(vec![Term::SmallInteger(2), Term::SmallInteger(0)]),
+        Term::Nil,
+    ]);
+    // OTP default is ?unique_cookie (dynamic; cannot reproduce at decode
+    // time). Atom("undefined") is the sentinel for "key absent in proplist."
+    // See the field doc comment on Cstruct::cookie for details.
     let mut cookie: Term = Term::Atom(Atom::from_latin1(b"undefined").expect("static"));
     let mut extras: Vec<(Atom, Term)> = Vec::new();
 
@@ -575,6 +596,68 @@ mod tests {
         assert!(
             matches!(err, MnesiaError::CstructFieldShape { key: "index", .. }),
             "expected CstructFieldShape for index, got {err:?}"
+        );
+    }
+
+    // ----- cstruct_from_proplist defaults ---------------------------------
+
+    /// Minimal valid proplist: just `type` + one storage key so
+    /// `cstruct_from_proplist` can succeed. The three keys under test
+    /// (version, attributes, cookie) are deliberately omitted.
+    fn minimal_proplist() -> Vec<(Atom, Term)> {
+        vec![
+            (atom("type"), Term::Atom(atom("set"))),
+            (
+                atom("ram_copies"),
+                Term::List {
+                    elements: vec![Term::Atom(atom("nonode@nohost"))],
+                    tail: Box::new(Term::Nil),
+                },
+            ),
+        ]
+    }
+
+    // OTP's list2cs/2 (mnesia_schema.erl:816) defaults version to
+    // {{2,0},[]} when the key is absent from the proplist.
+    #[test]
+    fn cstruct_absent_version_defaults_to_otp_version_tuple() {
+        let cs = cstruct_from_proplist(atom("t"), &minimal_proplist())
+            .expect("minimal proplist is valid");
+        let expected = Term::Tuple(vec![
+            Term::Tuple(vec![Term::SmallInteger(2), Term::SmallInteger(0)]),
+            Term::Nil,
+        ]);
+        assert_eq!(
+            cs.version, expected,
+            "absent version must default to {{{{2,0}},[]}} per OTP list2cs/2"
+        );
+    }
+
+    // OTP's list2cs/2 (mnesia_schema.erl:807) defaults attributes to
+    // [key, val] when the key is absent from the proplist.
+    #[test]
+    fn cstruct_absent_attributes_defaults_to_key_val() {
+        let cs = cstruct_from_proplist(atom("t"), &minimal_proplist())
+            .expect("minimal proplist is valid");
+        assert_eq!(
+            cs.attributes,
+            vec![atom("key"), atom("val")],
+            "absent attributes must default to [key, val] per OTP list2cs/2"
+        );
+    }
+
+    // OTP's ?unique_cookie default is dynamic and cannot be reproduced at
+    // decode time. Atom("undefined") is the documented sentinel for "key
+    // absent in proplist." Pin it so future changes are deliberate.
+    #[test]
+    fn cstruct_absent_cookie_is_undefined_sentinel() {
+        let cs = cstruct_from_proplist(atom("t"), &minimal_proplist())
+            .expect("minimal proplist is valid");
+        assert_eq!(
+            cs.cookie,
+            Term::Atom(atom("undefined")),
+            "absent cookie must be the Atom(undefined) sentinel; \
+             see Cstruct::cookie doc for why"
         );
     }
 }
