@@ -13,6 +13,7 @@ const BEAM_FORMAT_INPUTS_REL: &str = "oracles/beam-format/inputs.toml";
 const BEAM_FORMAT_ORACLE_REL: &str = "../rizer-beam-format/tests/fixtures/beam_oracle.toml";
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct BeamFormatInput {
     description: String,
     path: String,
@@ -94,4 +95,16 @@ pub fn gen_beam_format_oracle() -> Result<(), String> {
         output.display()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BeamFormatInput;
+
+    #[test]
+    fn beam_format_input_rejects_unknown_field() {
+        let toml = "description = \"t\"\npath = \"a.beam\"\ntypo_field = true\n";
+        let result: Result<BeamFormatInput, _> = toml::from_str(toml);
+        assert!(result.is_err(), "BeamFormatInput must reject unknown field");
+    }
 }

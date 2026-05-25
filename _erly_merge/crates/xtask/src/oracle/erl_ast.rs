@@ -20,6 +20,7 @@ const ERL_AST_INPUTS_REL: &str = "oracles/erl-ast/inputs.toml";
 const ERL_AST_ORACLE_REL: &str = "../rizer-erl-ast/tests/fixtures/erl_ast_oracle.toml";
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ErlAstInput {
     description: String,
     source: String,
@@ -117,4 +118,16 @@ pub fn gen_erl_ast_oracle() -> Result<(), String> {
         output.display()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ErlAstInput;
+
+    #[test]
+    fn erl_ast_input_rejects_unknown_field() {
+        let toml = "description = \"t\"\nsource = \"f() -> ok.\"\ntypo = 1\n";
+        let result: Result<ErlAstInput, _> = toml::from_str(toml);
+        assert!(result.is_err(), "ErlAstInput must reject unknown field");
+    }
 }

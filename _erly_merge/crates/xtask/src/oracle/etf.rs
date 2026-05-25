@@ -13,6 +13,7 @@ const ETF_INPUTS_REL: &str = "oracles/etf/inputs.toml";
 const ETF_ORACLE_REL: &str = "../rizer-etf/tests/fixtures/etf_oracle.toml";
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct EtfInput {
     description: String,
     source: String,
@@ -99,4 +100,16 @@ pub fn gen_etf_oracle() -> Result<(), String> {
         output.display()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::EtfInput;
+
+    #[test]
+    fn etf_input_rejects_unknown_field() {
+        let toml = "description = \"t\"\nsource = \"42\"\ntypo = 1\n";
+        let result: Result<EtfInput, _> = toml::from_str(toml);
+        assert!(result.is_err(), "EtfInput must reject unknown field");
+    }
 }

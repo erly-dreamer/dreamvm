@@ -43,6 +43,7 @@ const ERLDIST_ORACLE_REL: &str = "../rizer-erldist/tests/fixtures/erldist_oracle
 
 /// One curated erldist input scenario.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ErldistInput {
     description: String,
     scenario_op: String,
@@ -196,4 +197,20 @@ pub fn gen_erldist_oracle() -> Result<(), String> {
         output.display()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ErldistInput;
+
+    #[test]
+    fn erldist_input_rejects_unknown_field() {
+        // A typo like `acceptr_cookie` instead of `acceptor_cookie` must fail.
+        let toml = "description = \"t\"\nscenario_op = \"handshake_ok\"\ncookie = \"x\"\nacceptr_cookie = \"y\"\n";
+        let result: Result<ErldistInput, _> = toml::from_str(toml);
+        assert!(
+            result.is_err(),
+            "ErldistInput must reject typo'd acceptr_cookie"
+        );
+    }
 }

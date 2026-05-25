@@ -24,6 +24,7 @@ const EPMD_ORACLE_REL: &str = "../rizer-epmd/tests/fixtures/epmd_oracle.toml";
 
 /// One pre-registration entry: a node to register before the main operation.
 #[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 struct EpmdPreregEntry {
     name: String,
     port: u16,
@@ -31,6 +32,7 @@ struct EpmdPreregEntry {
 
 /// One curated EPMD scenario from inputs.toml.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct EpmdInput {
     description: String,
     op: String,
@@ -188,4 +190,25 @@ pub fn gen_epmd_oracle() -> Result<(), String> {
         output.display()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EpmdInput, EpmdPreregEntry};
+
+    #[test]
+    fn epmd_input_rejects_unknown_field() {
+        let toml = "description = \"t\"\nop = \"register\"\ntypo_field = 1\n";
+        let result: Result<EpmdInput, _> = toml::from_str(toml);
+        assert!(result.is_err(), "EpmdInput must reject unknown field");
+    }
+
+    #[test]
+    fn epmd_prereg_entry_rejects_unknown_field() {
+        // EpmdPreregEntry is deserialized inline via serde; confirm deny_unknown_fields
+        // is active on the nested struct as well.
+        let toml = "name = \"foo\"\nport = 4369\ntypo = true\n";
+        let result: Result<EpmdPreregEntry, _> = toml::from_str(toml);
+        assert!(result.is_err(), "EpmdPreregEntry must reject unknown field");
+    }
 }

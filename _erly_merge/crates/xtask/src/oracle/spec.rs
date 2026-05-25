@@ -27,6 +27,7 @@ const SPEC_INPUTS_REL: &str = "oracles/spec/inputs.toml";
 const SPEC_ORACLE_REL: &str = "../rizer-spec/tests/fixtures/spec_oracle.toml";
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SpecInput {
     description: String,
     source: String,
@@ -127,4 +128,16 @@ pub fn gen_spec_oracle() -> Result<(), String> {
         output.display()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SpecInput;
+
+    #[test]
+    fn spec_input_rejects_unknown_field() {
+        let toml = "description = \"t\"\nsource = \"-spec f() -> ok.\"\ntypo = 1\n";
+        let result: Result<SpecInput, _> = toml::from_str(toml);
+        assert!(result.is_err(), "SpecInput must reject unknown field");
+    }
 }

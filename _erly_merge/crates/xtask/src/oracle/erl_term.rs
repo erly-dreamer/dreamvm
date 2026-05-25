@@ -21,6 +21,7 @@ const ERL_TERM_INPUTS_REL: &str = "oracles/erl-term/inputs.toml";
 const ERL_TERM_ORACLE_REL: &str = "../rizer-erl-term/tests/fixtures/erl_term_oracle.toml";
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ErlTermInput {
     description: String,
     source: String,
@@ -160,4 +161,16 @@ pub fn gen_release_fixtures() -> Result<(), String> {
 
     eprintln!("release fixtures regenerated in {}", fixtures_dir.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ErlTermInput;
+
+    #[test]
+    fn erl_term_input_rejects_unknown_field() {
+        let toml = "description = \"t\"\nsource = \"42\"\ntypo = 1\n";
+        let result: Result<ErlTermInput, _> = toml::from_str(toml);
+        assert!(result.is_err(), "ErlTermInput must reject unknown field");
+    }
 }

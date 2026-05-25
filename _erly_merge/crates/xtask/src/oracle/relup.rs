@@ -20,6 +20,7 @@ const RELUP_INPUTS_REL: &str = "oracles/relup/inputs.toml";
 const RELUP_ORACLE_REL: &str = "../rizer-relup/tests/fixtures/relup_fixtures.toml";
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RelupInput {
     description: String,
     path: String,
@@ -126,4 +127,16 @@ pub fn gen_relup_fixtures() -> Result<(), String> {
         output.display()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RelupInput;
+
+    #[test]
+    fn relup_input_rejects_unknown_field() {
+        let toml = "description = \"t\"\npath = \"foo.relup\"\ntypo = 1\n";
+        let result: Result<RelupInput, _> = toml::from_str(toml);
+        assert!(result.is_err(), "RelupInput must reject unknown field");
+    }
 }

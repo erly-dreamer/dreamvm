@@ -21,6 +21,7 @@ const COOKIE_INPUTS_REL: &str = "oracles/cookie/inputs.toml";
 const COOKIE_ORACLE_REL: &str = "../rizer-cookie/tests/fixtures/cookie_oracle.toml";
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CookieInput {
     description: String,
     content_hex: String,
@@ -179,4 +180,16 @@ pub fn gen_cookie_oracle() -> Result<(), String> {
         output.display()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CookieInput;
+
+    #[test]
+    fn cookie_input_rejects_unknown_field() {
+        let toml = "description = \"t\"\ncontent_hex = \"AABB\"\nmode = 384\ntypo = 1\n";
+        let result: Result<CookieInput, _> = toml::from_str(toml);
+        assert!(result.is_err(), "CookieInput must reject unknown field");
+    }
 }

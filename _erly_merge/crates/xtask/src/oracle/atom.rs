@@ -13,6 +13,7 @@ const ATOM_INPUTS_REL: &str = "oracles/atom/inputs.toml";
 const ATOM_ORACLE_REL: &str = "../rizer-symbols/tests/fixtures/atom_oracle.toml";
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AtomInput {
     description: String,
     encoding: String,
@@ -135,4 +136,21 @@ pub fn gen_atom_oracle() -> Result<(), String> {
         output.display()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AtomInput;
+
+    #[test]
+    fn atom_input_rejects_unknown_field() {
+        // A typo'd field name (e.g. `hex_inpt` instead of `hex_input`) must
+        // produce a deserialization error rather than silently dropping data.
+        let toml = "description = \"test\"\nencoding = \"utf8\"\nhex_inpt = \"DEADBEEF\"\n";
+        let result: Result<AtomInput, _> = toml::from_str(toml);
+        assert!(
+            result.is_err(),
+            "AtomInput must reject unknown field hex_inpt"
+        );
+    }
 }

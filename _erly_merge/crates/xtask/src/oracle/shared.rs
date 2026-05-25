@@ -20,6 +20,7 @@ where
     T: serde::de::DeserializeOwned,
 {
     #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
     struct File<T> {
         input: Vec<T>,
     }
@@ -216,4 +217,35 @@ pub(super) fn otp_release_for(vsn: &str) -> Result<String, String> {
     Ok(run_command(&mut cmd, &format!("erl@{vsn}"))?
         .trim()
         .to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde::Deserialize;
+
+    #[test]
+    fn file_wrapper_rejects_unknown_fields() {
+        // File<T> carries deny_unknown_fields; a TOML with an extra top-level
+        // key must fail deserialization.
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Inner {
+            #[allow(dead_code)]
+            val: String,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct File<T> {
+            #[allow(dead_code)]
+            input: Vec<T>,
+        }
+
+        let bad_toml = "[[input]]\nval = \"ok\"\n\n[unknown_top_level]\nx = 1\n";
+        let result: Result<File<Inner>, _> = toml::from_str(bad_toml);
+        assert!(
+            result.is_err(),
+            "File<T> with deny_unknown_fields must reject unknown top-level keys"
+        );
+    }
 }

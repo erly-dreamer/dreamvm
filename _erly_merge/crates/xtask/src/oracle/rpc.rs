@@ -26,6 +26,7 @@ const RPC_ORACLE_REL: &str = "../rizer-rpc/tests/fixtures/rpc_oracle.toml";
 
 /// One curated RPC input scenario.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RpcInput {
     description: String,
     scenario_op: String,
@@ -137,4 +138,16 @@ pub fn gen_rpc_oracle() -> Result<(), String> {
         output.display()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RpcInput;
+
+    #[test]
+    fn rpc_input_rejects_unknown_field() {
+        let toml = "description = \"t\"\nscenario_op = \"call\"\nmodule = \"erlang\"\nfunction = \"node\"\nargs = \"[]\"\ncookie = \"x\"\ntypo = 1\n";
+        let result: Result<RpcInput, _> = toml::from_str(toml);
+        assert!(result.is_err(), "RpcInput must reject unknown field");
+    }
 }

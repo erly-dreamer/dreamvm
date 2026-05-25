@@ -24,6 +24,7 @@ const ELIXIR_DBGI_ORACLE_REL: &str = "../rizer-elixir-dbgi/tests/fixtures/elixir
 const ELIXIR_EXPECTED_PREFIX: &str = "Elixir 1.19.4";
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ElixirDbgiInput {
     description: String,
     source: String,
@@ -178,4 +179,16 @@ pub fn gen_elixir_dbgi_oracle() -> Result<(), String> {
         output.display()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ElixirDbgiInput;
+
+    #[test]
+    fn elixir_dbgi_input_rejects_unknown_field() {
+        let toml = "description = \"t\"\nsource = \"x\"\nbeam_rel = \"a.beam\"\ntypo = 1\n";
+        let result: Result<ElixirDbgiInput, _> = toml::from_str(toml);
+        assert!(result.is_err(), "ElixirDbgiInput must reject unknown field");
+    }
 }

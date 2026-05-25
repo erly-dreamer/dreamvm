@@ -21,6 +21,7 @@ const APPUP_INPUTS_REL: &str = "oracles/appup/inputs.toml";
 const APPUP_ORACLE_REL: &str = "../rizer-appup/tests/fixtures/appup_fixtures.toml";
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AppupInput {
     description: String,
     path: String,
@@ -125,4 +126,16 @@ pub fn gen_appup_fixtures() -> Result<(), String> {
         output.display()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AppupInput;
+
+    #[test]
+    fn appup_input_rejects_unknown_field() {
+        let toml = "description = \"t\"\npath = \"foo.appup\"\ntypo = 1\n";
+        let result: Result<AppupInput, _> = toml::from_str(toml);
+        assert!(result.is_err(), "AppupInput must reject unknown field");
+    }
 }

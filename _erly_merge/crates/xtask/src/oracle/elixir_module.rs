@@ -14,6 +14,7 @@ const ELIXIR_INPUTS_REL: &str = "oracles/elixir-module/inputs.toml";
 const ELIXIR_ORACLE_REL: &str = "../rizer-symbols/tests/fixtures/elixir_module_oracle.toml";
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ElixirInput {
     description: String,
     module: String,
@@ -133,4 +134,16 @@ pub fn gen_elixir_module_oracle() -> Result<(), String> {
         output.display()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ElixirInput;
+
+    #[test]
+    fn elixir_input_rejects_unknown_field() {
+        let toml = "description = \"t\"\nmodule = \"Foo\"\ntypo = 1\n";
+        let result: Result<ElixirInput, _> = toml::from_str(toml);
+        assert!(result.is_err(), "ElixirInput must reject unknown field");
+    }
 }
