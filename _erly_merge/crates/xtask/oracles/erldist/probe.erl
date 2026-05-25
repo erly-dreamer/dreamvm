@@ -11,8 +11,8 @@
 %%        - Starts a named node with -setcookie.
 %%        - Calls net_kernel:connect_node('fake_node@<HOST>').
 %%        - For post_send: sends {rizer_test_name, FakeNode} ! hello.
-%%        - For post_link_unlink: spawns a process that calls link on a
-%%          remote Pid and then unlink_id.
+%%        - For post_monitor: monitors a remote registered name (MONITOR_P).
+%%        - For post_link: links to a fabricated fake_node Pid (LINK frame).
 %%        - Calls init:stop().
 %%   5. Accepts the TCP connection and plays the ACCEPTOR side of the OTP
 %%      distribution handshake by hand-encoding the wire bytes.
@@ -221,32 +221,45 @@ run_scenario("post_tick", Desc, Host, Cookie, _AcceptorCookie) ->
          <<FromPeer0/binary, FromPeer1/binary>>}
     end);
 
-%% post_link_unlink: handshake + OTP spawns a process that links to a remote Pid
-%% (which doesn't exist; OTP will send LINK and then UNLINK_ID).
+%% post_monitor: handshake + OTP monitors a remote registered name.
+%% OTP sends a MONITOR_P dist frame ({19, FromPid, ToProc, Ref}) to the probe.
 %%
-%% We fabricate a Pid on the fake node for the client to link to.
-%% Erlang dist link: the client sends LINK{from=ClientPid, to=RemotePid}.
-%% Erlang dist unlink: after OTP 26+, uses UNLINK_ID.
-%%
-%% Since we can't create a real Pid without a real process, we instead use
-%% a self-to-remote approach: spawn a local process on the OTP client that
-%% links to a Pid on the fake node.  The Pid won't respond so OTP just sends
-%% the link frame.  We then close the connection which will trigger
-%% nothing further from the link perspective.
-run_scenario("post_link_unlink", Desc, Host, Cookie, _AcceptorCookie) ->
+%% The OTP eval calls erlang:monitor(process, {Name, FakeNode}).  OTP
+%% translates the registered-name monitor into a MONITOR_P dist message.
+run_scenario("post_monitor", Desc, Host, Cookie, _AcceptorCookie) ->
     FakeNode = "fake_node@" ++ Host,
-    %% Build a Pid for fake_node. We use a well-known internal format.
-    %% Pid = <Node, Number, Serial, Creation>.
-    %% For fake_node we use creation=1, number=100, serial=0.
-    %% OTP erlang:list_to_pid/1 only accepts local-node pids.
-    %% Instead, we use the SEND mechanism: spawn a local process on the
-    %% client that monitors a remote registered name. OTP sends MONITOR_P.
-    LinkEval = "timer:sleep(200),"
-               " erlang:monitor(process, {rizer_test_name, '" ++ FakeNode ++ "'}),"
-               " timer:sleep(500)",
-    with_listener(Desc, Host, Cookie, LinkEval, fun(Sock) ->
+    MonitorEval = "timer:sleep(200),"
+                  " erlang:monitor(process, {rizer_test_name, '" ++ FakeNode ++ "'}),"
+                  " timer:sleep(500)",
+    with_listener(Desc, Host, Cookie, MonitorEval, fun(Sock) ->
         {ToPeer0, FromPeer0} = do_handshake(Sock, Cookie),
         %% Expect one MONITOR_P dist frame (monitor to registered name).
+        {_, FromPeer1} = recv_dist_frame(Sock),
+        {ToPeer0, <<FromPeer0/binary, FromPeer1/binary>>}
+    end);
+
+%% post_link: handshake + OTP links to a fabricated fake_node Pid.
+%% OTP sends a LINK dist frame ({1, FromPid, ToPid}) to the probe.
+%%
+%% We construct a fake_node Pid at runtime using NEW_PID_EXT binary encoding
+%% (tag 88: node-atom-term + ID:32 + Serial:32 + Creation:32).  The OTP process
+%% calls erlang:link/1 on the fabricated Pid; OTP sends LINK over the dist
+%% connection to fake_node.  We capture one frame and close.
+run_scenario("post_link", Desc, Host, Cookie, _AcceptorCookie) ->
+    FakeNode = "fake_node@" ++ Host,
+    %% Build a remote fake_node Pid via binary_to_term.
+    %% NEW_PID_EXT (tag 88): <<131, 88, NodeAtomTermBytes/binary, 0:32, 0:32, 1:32>>
+    %% where NodeAtomTermBytes is the encoding of the atom without the 131 tag.
+    LinkEval = "(fun() ->"
+               " FN = '" ++ FakeNode ++ "',"
+               " <<131, NB/binary>> = term_to_binary(FN),"
+               " FakePid = binary_to_term(<<131, 88, NB/binary, 0:32, 0:32, 1:32>>),"
+               " erlang:link(FakePid),"
+               " timer:sleep(500)"
+               " end)()",
+    with_listener(Desc, Host, Cookie, LinkEval, fun(Sock) ->
+        {ToPeer0, FromPeer0} = do_handshake(Sock, Cookie),
+        %% Expect one LINK dist frame ({1, FromPid, ToPid}).
         {_, FromPeer1} = recv_dist_frame(Sock),
         {ToPeer0, <<FromPeer0/binary, FromPeer1/binary>>}
     end);

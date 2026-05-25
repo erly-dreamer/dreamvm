@@ -166,9 +166,9 @@ pub fn gen_erldist_oracle() -> Result<(), String> {
          #   wire_to_peer_hex   -- hex-encoded bytes the probe (acceptor) sent\n\
          #   wire_from_peer_hex -- hex-encoded bytes the OTP node (initiator) sent\n\
          #\n\
-         # Reproducibility: 6 of 10 scenarios are byte-stable across\n\
+         # Reproducibility: 7 of 11 scenarios are byte-stable across\n\
          # regenerations (handshake_ok_basic, handshake_bad_cookie,\n\
-         # post_send_atom_message, post_link_then_unlink,\n\
+         # post_send_atom_message, post_monitor, post_link,\n\
          # spawn_request_basic, spawn_request_with_options).\n\
          #\n\
          # Layer 1 (probe): OTP node snames derive from the scenario\n\

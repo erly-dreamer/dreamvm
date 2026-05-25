@@ -197,7 +197,7 @@ fn check_entry(entry: &Entry) {
         // `features_request` REG_SEND that our Connection should decode
         // without erroring.
         // -------------------------------------------------------------------
-        "post_send_atom_message" | "post_tick" | "post_link_then_unlink" => {
+        "post_send_atom_message" | "post_tick" | "post_monitor" | "post_link" => {
             let mut hs = build_acceptor();
             let events = hs.feed_bytes(&from_peer);
             let complete_idx = find_handshake_complete(&events).unwrap_or_else(|| {
@@ -533,7 +533,8 @@ const REQUIRED_SCENARIOS: &[&str] = &[
     "handshake_bad_cookie",
     "post_send_atom_message",
     "post_tick",
-    "post_link_then_unlink",
+    "post_monitor",
+    "post_link",
     "atom_cache_cold",
     "atom_cache_warm",
     "atom_cache_full",
@@ -627,7 +628,8 @@ fn probe_to_peer_frames_are_well_formed() {
 /// these, so OTP (the initiator) negotiates cache-off and emits `'p'`.
 const ENCODE_P_PATH_SCENARIOS: &[&str] = &[
     "post_send_atom_message",
-    "post_link_then_unlink",
+    "post_monitor",
+    "post_link",
     "spawn_request_basic",
     "spawn_request_with_options",
 ];

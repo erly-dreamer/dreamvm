@@ -9,7 +9,8 @@
 #   2. Bad-cookie reject    -- probe uses wrong acceptor cookie; OTP disconnects.
 #   3. Post-handshake Send  -- single small message after a completed handshake.
 #   4. Post-tick            -- tick frame only (no message).
-#   5. Post-link/unlink     -- link + unlink_id pair after handshake.
+#   5. Post-monitor         -- MONITOR_P frame: OTP monitors remote registered name.
+#   6. Post-link            -- LINK frame: OTP links to a fabricated fake_node Pid.
 
 [[input]]
 description = "handshake_ok_basic"
@@ -35,8 +36,13 @@ scenario_op = "post_tick"
 cookie = "rizer_test_cookie_42"
 
 [[input]]
-description = "post_link_then_unlink"
-scenario_op = "post_link_unlink"
+description = "post_monitor"
+scenario_op = "post_monitor"
+cookie = "rizer_test_cookie_42"
+
+[[input]]
+description = "post_link"
+scenario_op = "post_link"
 cookie = "rizer_test_cookie_42"
 
 [[input]]
