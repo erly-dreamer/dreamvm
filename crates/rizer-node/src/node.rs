@@ -1283,8 +1283,19 @@ impl NodeCore {
     /// `alias_outstanding`: predicate supplied by the caller to check whether a
     /// given alias `Ref` has an outstanding RPC call registered against it.
     /// `Rpc::has_pending_alias` satisfies this. When the caller cannot access
-    /// `Rpc` (e.g. the `NodePeerHandle` Adapter impl), pass `|_| true` to
-    /// preserve the previous "accept all AliasSend" behaviour.
+    /// `Rpc` (e.g. the `NodePeerHandle` Adapter impl, where the hosted
+    /// client's `Rpc` is owned by the consumer that holds the adapter and is
+    /// therefore unreachable from inside `adapter.poll`), pass `|_| true`.
+    ///
+    /// The `|_| true` path is safe today for two reasons that compound:
+    /// rizer-node has no alias-minting API, so no inbound `AliasSend` carries
+    /// an alias the Node itself owns; and the hosted client's `Rpc::on_event`
+    /// drops any `AliasSend` whose alias is not in its `alias_index` via
+    /// `correlate_alias_reply`'s lookup (returns `None`, no consumer-side
+    /// effect). The predicate is the OTP-faithful shape for when Node-side
+    /// alias minting lands and a fallback routing destination becomes
+    /// available; until then it is forward-compatible scaffolding, not a
+    /// today-observable behaviour gap.
     pub(crate) fn is_rpc_reply(
         m: &DistMessage,
         self_pid: &Pid,
