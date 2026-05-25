@@ -76,6 +76,33 @@ F-XXXX" comments about native records.
 
 ---
 
+### OTP 29: `erlang:is_record/3` becomes a two-clause spec
+
+**Where:** `crates/rizer-types-stdlib/src/generated/erlang.rs::build_is_record_3`
+(generated against the OTP-pinned `mise.toml`).
+
+**Why deferred:** OTP-28's `is_record/3` has a single-clause spec
+`(Term, RecordTag :: atom(), Size :: non_neg_integer()) -> boolean()`.
+OTP-29 splits it into two clauses to accommodate native records:
+
+```erlang
+-spec is_record(Term :: dynamic(), Module :: module(), Name :: atom())
+        -> boolean();
+       (Term :: dynamic(), Name :: atom(), Arity :: non_neg_integer())
+        -> boolean().
+```
+
+The current corpus encodes only the OTP-28 single-clause shape.
+
+**Unblocks at:** OTP 29.
+
+**Action when pin bumps:** regenerate the stdlib corpus via
+`cargo xtask gen-types-stdlib`. The new two-clause shape lands
+automatically; verify `build_is_record_3` carries two `SigClause`s.
+Update any consumer relying on the old single-clause shape.
+
+---
+
 ### OTP 29: `DFLAG_NATIVE_RECORDS` joins `DFLAG_DIST_HOPEFULLY`
 
 **Where:** `crates/rizer-erldist/src/dflags.rs::DFlag::NativeRecords`
