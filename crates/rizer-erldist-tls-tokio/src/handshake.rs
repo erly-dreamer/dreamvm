@@ -1,0 +1,635 @@
+//! Async TLS dist handshake drivers: initiator (`connect`) and acceptor.
+//!
+//! TLS first, then the dist handshake, mirroring OTP's `inet_tls_dist`
+//! layering: `do_setup/7` (initiator) and `accept_one/3` (acceptor).
+//!
+//! Reference: `lib/kernel/src/inet_tls_dist.erl` (TLS dist),
+//! `lib/kernel/src/dist_util.erl` (dist handshake).
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Instant;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::time;
+use tokio_rustls::TlsStream;
+
+use rizer_epmd_tokio::{EpmdClient, PortResponse};
+use rizer_erldist::{
+    CloseReason, Connection, DFlags, Framing, Handshake, HandshakeEvent, HandshakeIdentity,
+    PeerInfo,
+};
+use rizer_symbols::NodeName;
+
+use crate::config::{TlsConnectOptions, build_client_config};
+use crate::connection::{TlsDistConnection, TlsDistState, flush_tls_write_buf};
+use crate::error::TlsDistTokioError;
+use crate::verifier::try_extract_verify_error;
+
+// ---------------------------------------------------------------------------
+// connect -- full initiator flow (EPMD + TCP + TLS + dist handshake)
+// ---------------------------------------------------------------------------
+
+/// Establish an async TLS Erlang distribution connection to `peer`.
+///
+/// Performs in order:
+/// 1. EPMD `port_please` lookup via `rizer-epmd-tokio`.
+/// 2. Async TCP connect with `options.connect_timeout`.
+/// 3. TLS handshake (client side, via tokio-rustls).
+/// 4. Optional additional cert verification hook.
+/// 5. Full initiator dist handshake over the TLS stream.
+///
+/// Returns a fully-established [`TlsDistConnection`].
+pub async fn connect(
+    local: &HandshakeIdentity,
+    peer: &NodeName,
+    cookie: &str,
+    options: &TlsConnectOptions,
+) -> Result<TlsDistConnection, TlsDistTokioError> {
+    options.validate()?;
+
+    // Step 1: EPMD lookup.
+    let epmd = EpmdClient::new(options.epmd_address);
+    let port_response = time::timeout(options.connect_timeout, epmd.port_please(peer.name()))
+        .await
+        .map_err(|_| TlsDistTokioError::Connect {
+            addr: options.epmd_address,
+            source: std::io::Error::new(std::io::ErrorKind::TimedOut, "EPMD lookup timed out"),
+        })?
+        .map_err(TlsDistTokioError::EpmdLookup)?;
+
+    let node_reg = match port_response {
+        PortResponse::Found(reg) => reg,
+        PortResponse::NotFound { .. } => {
+            return Err(TlsDistTokioError::PeerNotRegistered {
+                name: peer.to_string(),
+            });
+        }
+    };
+
+    let peer_port = node_reg.port;
+
+    // Step 2: TCP connect.
+    let peer_addr: SocketAddr = format!("{}:{}", peer.host(), peer_port)
+        .parse()
+        .or_else(|_| {
+            use std::net::ToSocketAddrs;
+            (peer.host(), peer_port)
+                .to_socket_addrs()
+                .map_err(|e| TlsDistTokioError::Connect {
+                    addr: SocketAddr::from(([127, 0, 0, 1], peer_port)),
+                    source: e,
+                })?
+                .next()
+                .ok_or_else(|| TlsDistTokioError::Connect {
+                    addr: SocketAddr::from(([127, 0, 0, 1], peer_port)),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::AddrNotAvailable,
+                        format!("no address found for {}:{}", peer.host(), peer_port),
+                    ),
+                })
+        })
+        .map_err(|_| TlsDistTokioError::Connect {
+            addr: SocketAddr::from(([127, 0, 0, 1], peer_port)),
+            source: std::io::Error::new(
+                std::io::ErrorKind::AddrNotAvailable,
+                format!("could not resolve {}:{}", peer.host(), peer_port),
+            ),
+        })?;
+
+    let tcp = time::timeout(options.connect_timeout, TcpStream::connect(peer_addr))
+        .await
+        .map_err(|_| TlsDistTokioError::Connect {
+            addr: peer_addr,
+            source: std::io::Error::new(std::io::ErrorKind::TimedOut, "TCP connect timed out"),
+        })?
+        .map_err(|e| TlsDistTokioError::Connect {
+            addr: peer_addr,
+            source: e,
+        })?;
+
+    tcp.set_nodelay(true).ok();
+
+    connect_over_tcp(tcp, local, peer, cookie, options).await
+}
+
+/// Test helper: bypass EPMD and connect directly to a known address.
+///
+/// **Not intended for production use.**
+#[doc(hidden)]
+pub async fn connect_at(
+    addr: SocketAddr,
+    local: &HandshakeIdentity,
+    peer: &NodeName,
+    cookie: &str,
+    options: &TlsConnectOptions,
+) -> Result<TlsDistConnection, TlsDistTokioError> {
+    options.validate()?;
+
+    let tcp = time::timeout(options.connect_timeout, TcpStream::connect(addr))
+        .await
+        .map_err(|_| TlsDistTokioError::Connect {
+            addr,
+            source: std::io::Error::new(std::io::ErrorKind::TimedOut, "TCP connect timed out"),
+        })?
+        .map_err(|e| TlsDistTokioError::Connect { addr, source: e })?;
+
+    tcp.set_nodelay(true).ok();
+    connect_over_tcp(tcp, local, peer, cookie, options).await
+}
+
+async fn connect_over_tcp(
+    tcp: TcpStream,
+    local: &HandshakeIdentity,
+    peer: &NodeName,
+    cookie: &str,
+    options: &TlsConnectOptions,
+) -> Result<TlsDistConnection, TlsDistTokioError> {
+    // Step 3: TLS handshake.
+    // OTP's do_setup calls ssl:connect/4 and only after that builds the dist
+    // HSData (inet_tls_dist.erl:664,686-694). Mirror that order.
+    let client_config = build_client_config(&options.tls, peer.clone())?;
+
+    let server_name: rustls::pki_types::ServerName<'static> =
+        if let Some(sn) = options.tls.server_name_override.clone() {
+            sn
+        } else {
+            // Use the peer's host portion as SNI, mirroring OTP's
+            // {server_name_indication, Host} in do_setup/7.
+            rustls::pki_types::ServerName::try_from(peer.host().to_owned()).map_err(|_| {
+                TlsDistTokioError::InvalidSni {
+                    hostname: peer.host().to_owned(),
+                }
+            })?
+        };
+
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
+
+    let tls_stream = time::timeout(
+        options.handshake_timeout,
+        connector.connect(server_name, tcp),
+    )
+    .await
+    .map_err(|_| {
+        TlsDistTokioError::TlsHandshakeIo(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "TLS handshake timed out",
+        ))
+    })?
+    .map_err(|e| {
+        if let Some(tls_err) = try_extract_verify_error(&e) {
+            tls_err
+        } else {
+            // The rustls::Error case and the IO case both map onto
+            // TlsHandshakeIo for now; differentiating is a future refinement.
+            TlsDistTokioError::TlsHandshakeIo(e)
+        }
+    })?;
+
+    // Step 4: dist initiator handshake over the TLS stream.
+    // TLS dist uses Packet4 (inet_tls_dist.erl:657); plaintext uses Packet2.
+    let tls_stream = TlsStream::Client(tls_stream);
+    run_initiator_dist_handshake(tls_stream, local, peer, cookie, options).await
+}
+
+// ---------------------------------------------------------------------------
+// Initiator dist handshake state machine
+// ---------------------------------------------------------------------------
+
+async fn run_initiator_dist_handshake(
+    mut stream: TlsStream<TcpStream>,
+    local: &HandshakeIdentity,
+    peer: &NodeName,
+    cookie: &str,
+    options: &TlsConnectOptions,
+) -> Result<TlsDistConnection, TlsDistTokioError> {
+    let hs_timeout = options.handshake_timeout;
+
+    // TLS dist uses Packet4 per inet_tls_dist.erl:657 (initiator).
+    let (mut handshake, initial_bytes) =
+        Handshake::initiate(local.clone(), peer.clone(), cookie, 0, Framing::Packet4);
+
+    time::timeout(hs_timeout, stream.write_all(&initial_bytes))
+        .await
+        .map_err(|_| {
+            TlsDistTokioError::Write(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "handshake write timed out",
+            ))
+        })?
+        .map_err(TlsDistTokioError::Write)?;
+
+    let mut read_buf = vec![0u8; 4096];
+
+    let (peer_info, negotiated_flags) = 'hs: loop {
+        let n = time::timeout(hs_timeout, stream.read(&mut read_buf))
+            .await
+            .map_err(|_| {
+                TlsDistTokioError::Read(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "handshake read timed out",
+                ))
+            })?
+            .map_err(TlsDistTokioError::Read)?;
+
+        if n == 0 {
+            return Err(TlsDistTokioError::ClosedDuringHandshake {
+                reason: CloseReason::Eof,
+            });
+        }
+
+        let events = handshake.feed_bytes(&read_buf[..n]);
+        for event in events {
+            match event {
+                HandshakeEvent::WriteBytes(bytes) => {
+                    time::timeout(hs_timeout, stream.write_all(&bytes))
+                        .await
+                        .map_err(|_| {
+                            TlsDistTokioError::Write(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "handshake write timed out",
+                            ))
+                        })?
+                        .map_err(TlsDistTokioError::Write)?;
+                }
+                HandshakeEvent::HandshakeComplete {
+                    peer,
+                    negotiated_flags,
+                } => break 'hs (peer, negotiated_flags),
+                HandshakeEvent::AuthFailed { stage } => {
+                    return Err(TlsDistTokioError::AuthFailed { stage });
+                }
+                HandshakeEvent::UnsupportedVersion { peer_supports } => {
+                    return Err(TlsDistTokioError::PeerVersionTooOld { peer_supports });
+                }
+                HandshakeEvent::MissingMandatoryFlag { flag } => {
+                    return Err(TlsDistTokioError::MissingMandatoryFlags {
+                        missing: DFlags::from_bits(flag.bits()),
+                    });
+                }
+                HandshakeEvent::Closed { reason } => {
+                    return Err(map_close_reason(reason));
+                }
+                // StatusAlive: Per OTP's dist_util.erl::recv_status, status "alive"
+                // means simultaneous-connect. The TLS initiator always accepts
+                // (resolve_alive(true) -> "strue" -> AwaitingChallenge).
+                // Mirrors rizer-erldist-tls-blocking's initiator handling.
+                HandshakeEvent::StatusAlive { .. } => {
+                    let resolve_events = handshake.resolve_alive(true);
+                    for rev in resolve_events {
+                        match rev {
+                            HandshakeEvent::WriteBytes(bytes) => {
+                                time::timeout(hs_timeout, stream.write_all(&bytes))
+                                    .await
+                                    .map_err(|_| {
+                                        TlsDistTokioError::Write(std::io::Error::new(
+                                            std::io::ErrorKind::TimedOut,
+                                            "handshake write timed out",
+                                        ))
+                                    })?
+                                    .map_err(TlsDistTokioError::Write)?;
+                            }
+                            HandshakeEvent::Closed { reason } => {
+                                return Err(map_close_reason(reason));
+                            }
+                            other => unreachable!(
+                                "resolve_alive(true) cannot emit {other:?}; \
+                                 sans-io contract: only WriteBytes"
+                            ),
+                        }
+                    }
+                }
+                HandshakeEvent::DynamicNameAssigned { .. }
+                | HandshakeEvent::EarlyStatus { .. }
+                | HandshakeEvent::ChallengeReplyMismatch { .. }
+                | HandshakeEvent::FlagNegotiationFailed { .. }
+                | HandshakeEvent::AcceptorUpPending { .. }
+                | HandshakeEvent::WaitPending { .. }
+                | HandshakeEvent::DynamicPeerName { .. } => {}
+            }
+        }
+    };
+
+    let connection = handshake
+        .into_connection()
+        .expect("Handshake::into_connection invariant: HandshakeComplete observed in loop");
+
+    let now = Instant::now();
+    build_tls_connection(
+        stream,
+        connection,
+        peer_info,
+        negotiated_flags,
+        options,
+        now,
+        local.node_name.clone(),
+        local.creation(),
+        vec![],
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Acceptor dist handshake state machine (called from listener.rs)
+// ---------------------------------------------------------------------------
+
+/// Run the dist acceptor handshake over an already-established TLS stream.
+///
+/// `initial_bytes` is the pre-read `send_name` frame (length prefix + body).
+pub(crate) async fn run_acceptor_dist_handshake(
+    mut stream: TlsStream<TcpStream>,
+    local: &HandshakeIdentity,
+    cookie: &str,
+    hs_timeout: std::time::Duration,
+    options: &TlsConnectOptions,
+) -> Result<TlsDistConnection, TlsDistTokioError> {
+    // TLS dist uses Packet4 per inet_tls_dist.erl:367 (acceptor).
+    let framing = Framing::Packet4;
+    let prefix_len = framing.prefix_len();
+    let mut len_buf = vec![0u8; prefix_len];
+    time::timeout(hs_timeout, stream.read_exact(&mut len_buf))
+        .await
+        .map_err(|_| {
+            TlsDistTokioError::Read(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "acceptor read timed out",
+            ))
+        })?
+        .map_err(TlsDistTokioError::Read)?;
+
+    let frame_len = framing
+        .decode_len(&len_buf)
+        .expect("read_exact filled prefix bytes; decode_len cannot fail here");
+    let mut frame_body = vec![0u8; frame_len];
+    time::timeout(hs_timeout, stream.read_exact(&mut frame_body))
+        .await
+        .map_err(|_| {
+            TlsDistTokioError::Read(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "acceptor read timed out",
+            ))
+        })?
+        .map_err(TlsDistTokioError::Read)?;
+
+    let mut full_frame = Vec::with_capacity(prefix_len + frame_len);
+    full_frame.extend_from_slice(&len_buf);
+    full_frame.extend_from_slice(&frame_body);
+
+    let mut handshake = Handshake::accept(local.clone(), cookie, framing);
+
+    // Feed the initial send_name frame.
+    let events = handshake.feed_bytes(&full_frame);
+    for event in events {
+        match event {
+            HandshakeEvent::WriteBytes(bytes) => {
+                time::timeout(hs_timeout, stream.write_all(&bytes))
+                    .await
+                    .map_err(|_| {
+                        TlsDistTokioError::Write(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "acceptor write timed out",
+                        ))
+                    })?
+                    .map_err(TlsDistTokioError::Write)?;
+            }
+            HandshakeEvent::Closed { reason } => return Err(map_close_reason(reason)),
+            HandshakeEvent::AuthFailed { stage } => {
+                return Err(TlsDistTokioError::AuthFailed { stage });
+            }
+            HandshakeEvent::MissingMandatoryFlag { flag } => {
+                return Err(TlsDistTokioError::MissingMandatoryFlags {
+                    missing: DFlags::from_bits(flag.bits()),
+                });
+            }
+            HandshakeEvent::UnsupportedVersion { peer_supports } => {
+                return Err(TlsDistTokioError::PeerVersionTooOld { peer_supports });
+            }
+            HandshakeEvent::FlagNegotiationFailed { .. } => {}
+            HandshakeEvent::HandshakeComplete { .. } => unreachable!(
+                "HandshakeComplete cannot fire from AwaitingName on the TLS acceptor path"
+            ),
+            HandshakeEvent::StatusAlive { .. } => {
+                unreachable!("StatusAlive is initiator-only; cannot fire on the acceptor path")
+            }
+            HandshakeEvent::DynamicNameAssigned { .. } => unreachable!(
+                "DynamicNameAssigned is initiator-only; cannot fire on the acceptor path"
+            ),
+            HandshakeEvent::EarlyStatus { .. } => {
+                unreachable!("EarlyStatus is initiator-only; cannot fire on the acceptor path")
+            }
+            HandshakeEvent::ChallengeReplyMismatch { .. } => {
+                unreachable!("ChallengeReplyMismatch cannot fire from AwaitingName")
+            }
+            HandshakeEvent::AcceptorUpPending { .. } => {
+                unreachable!("AcceptorUpPending cannot fire on this acceptor path")
+            }
+            HandshakeEvent::WaitPending { .. } => {
+                unreachable!("WaitPending cannot fire from AwaitingName")
+            }
+            HandshakeEvent::DynamicPeerName { .. } => {}
+        }
+    }
+
+    // Continue acceptor handshake loop.
+    let mut read_buf = vec![0u8; 4096];
+    let (peer_info, negotiated_flags) = 'hs: loop {
+        let n = time::timeout(hs_timeout, stream.read(&mut read_buf))
+            .await
+            .map_err(|_| {
+                TlsDistTokioError::Read(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "acceptor handshake read timed out",
+                ))
+            })?
+            .map_err(TlsDistTokioError::Read)?;
+
+        if n == 0 {
+            return Err(TlsDistTokioError::ClosedDuringHandshake {
+                reason: CloseReason::Eof,
+            });
+        }
+
+        let events = handshake.feed_bytes(&read_buf[..n]);
+        for event in events {
+            match event {
+                HandshakeEvent::WriteBytes(bytes) => {
+                    time::timeout(hs_timeout, stream.write_all(&bytes))
+                        .await
+                        .map_err(|_| {
+                            TlsDistTokioError::Write(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "acceptor handshake write timed out",
+                            ))
+                        })?
+                        .map_err(TlsDistTokioError::Write)?;
+                }
+                HandshakeEvent::HandshakeComplete {
+                    peer,
+                    negotiated_flags,
+                } => break 'hs (peer, negotiated_flags),
+                HandshakeEvent::AuthFailed { stage } => {
+                    return Err(TlsDistTokioError::AuthFailed { stage });
+                }
+                HandshakeEvent::UnsupportedVersion { peer_supports } => {
+                    return Err(TlsDistTokioError::PeerVersionTooOld { peer_supports });
+                }
+                HandshakeEvent::MissingMandatoryFlag { flag } => {
+                    return Err(TlsDistTokioError::MissingMandatoryFlags {
+                        missing: DFlags::from_bits(flag.bits()),
+                    });
+                }
+                HandshakeEvent::Closed { reason } => return Err(map_close_reason(reason)),
+                HandshakeEvent::StatusAlive { .. }
+                | HandshakeEvent::DynamicNameAssigned { .. }
+                | HandshakeEvent::EarlyStatus { .. }
+                | HandshakeEvent::ChallengeReplyMismatch { .. }
+                | HandshakeEvent::FlagNegotiationFailed { .. } => {}
+                HandshakeEvent::AcceptorUpPending { .. } | HandshakeEvent::WaitPending { .. } => {
+                    return Err(TlsDistTokioError::InvalidConfig {
+                        reason: "AcceptorUpPending/WaitPending unreachable on TLS acceptor; \
+                                 up_pending is not wired into run_acceptor_dist_handshake",
+                    });
+                }
+                HandshakeEvent::DynamicPeerName { .. } => {}
+            }
+        }
+    };
+
+    let connection = handshake
+        .into_connection()
+        .expect("Handshake::into_connection invariant: HandshakeComplete observed in loop");
+
+    let now = Instant::now();
+    build_tls_connection(
+        stream,
+        connection,
+        peer_info,
+        negotiated_flags,
+        options,
+        now,
+        local.node_name.clone(),
+        local.creation(),
+        vec![],
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Build TlsDistConnection
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn build_tls_connection(
+    stream: TlsStream<TcpStream>,
+    connection: Connection,
+    peer_info: PeerInfo,
+    negotiated_flags: DFlags,
+    options: &TlsConnectOptions,
+    now: Instant,
+    local_node_name: NodeName,
+    local_creation: u32,
+    remainder: Vec<u8>,
+) -> Result<TlsDistConnection, TlsDistTokioError> {
+    // Extract TLS-specific snapshot before moving the stream.
+    let tls_version = get_tls_version(&stream)
+        .expect("TLS version invariant: connection only built after handshake completes");
+    let cipher_suite = get_cipher_suite(&stream)
+        .expect("cipher suite invariant: connection only built after handshake completes");
+
+    let mut state = TlsDistState::new(
+        connection,
+        peer_info,
+        negotiated_flags,
+        options.net_ticktime,
+        options.tick_interval(),
+        options.max_pending_writes_bytes,
+        options.backpressure_warn_pct,
+        options.backpressure_recover_pct,
+        now,
+        local_node_name,
+        local_creation,
+    );
+
+    // Feed any bytes the peer pipelined after the final handshake frame.
+    if !remainder.is_empty() {
+        let events = state.feed_bytes(&remainder);
+        for event in events {
+            if let rizer_erldist::DistEvent::BadFrame { source } = event {
+                return Err(state.signal_bad_frame(source));
+            }
+            state.event_queue.push_back(event);
+        }
+    }
+
+    Ok(TlsDistConnection {
+        tls_stream: Some(stream),
+        state,
+        tls_version,
+        cipher_suite,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Wire helpers
+// ---------------------------------------------------------------------------
+
+pub(crate) fn map_close_reason(reason: CloseReason) -> TlsDistTokioError {
+    use rizer_erldist::DistError;
+    if let CloseReason::ProtocolError(ref err) = reason {
+        match err.as_ref() {
+            DistError::PeerStatusNok => return TlsDistTokioError::PeerStatusNok,
+            DistError::PeerStatusNotAllowed => return TlsDistTokioError::PeerStatusNotAllowed,
+            DistError::ConnectionAliveDeclined => {
+                return TlsDistTokioError::ConnectionAliveDeclined;
+            }
+            DistError::HandshakeFrameTooLarge { len, max } => {
+                return TlsDistTokioError::HandshakeFrameTooLarge {
+                    len: *len,
+                    max: *max,
+                };
+            }
+            DistError::PeerAbortedAlive => return TlsDistTokioError::PeerAbortedAlive,
+            DistError::BadAliveReply { got } => {
+                return TlsDistTokioError::BadAliveReply { got: got.clone() };
+            }
+            _ => {}
+        }
+    }
+    TlsDistTokioError::ClosedDuringHandshake { reason }
+}
+
+fn get_tls_version(stream: &TlsStream<TcpStream>) -> Option<rustls::ProtocolVersion> {
+    match stream {
+        TlsStream::Client(s) => s.get_ref().1.protocol_version(),
+        TlsStream::Server(s) => s.get_ref().1.protocol_version(),
+    }
+}
+
+fn get_cipher_suite(stream: &TlsStream<TcpStream>) -> Option<rustls::SupportedCipherSuite> {
+    match stream {
+        TlsStream::Client(s) => s.get_ref().1.negotiated_cipher_suite(),
+        TlsStream::Server(s) => s.get_ref().1.negotiated_cipher_suite(),
+    }
+}
+
+/// A `TlsConnectOptions` built from `AcceptOptions` for the shared
+/// `build_tls_connection` call on the acceptor path.
+pub(crate) fn accept_opts_as_connect_opts(
+    accept_opts: &crate::listener::TlsAcceptOptions,
+) -> TlsConnectOptions {
+    TlsConnectOptions {
+        epmd_address: accept_opts.epmd_address,
+        connect_timeout: accept_opts.handshake_timeout,
+        handshake_timeout: accept_opts.handshake_timeout,
+        net_ticktime: accept_opts.net_ticktime,
+        tick_intensity: accept_opts.tick_intensity,
+        max_pending_writes_bytes: accept_opts.max_pending_writes_bytes,
+        backpressure_warn_pct: accept_opts.backpressure_warn_pct,
+        backpressure_recover_pct: accept_opts.backpressure_recover_pct,
+        tls: crate::config::TlsConfig {
+            mode: crate::config::TlsClientMode::Insecure,
+            server_name_override: None,
+            allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+            require_ocsp_staple: false,
+        },
+    }
+}

@@ -1,0 +1,749 @@
+//! TLS configuration types for `rizer-erldist-tls-tokio`.
+//!
+//! Mirrors `rizer-erldist-tls-blocking::config` in public shape; differs in
+//! that it owns no std::net / blocking I/O types.
+
+use std::fmt;
+use std::io::BufReader;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls_pki_types::pem::PemObject;
+
+use rizer_symbols::NodeName;
+
+// ---------------------------------------------------------------------------
+// VerifyError
+// ---------------------------------------------------------------------------
+
+/// Error returned by consumer-supplied cert verifier callbacks.
+///
+/// Also produced synthetically when a verifier panics.
+#[derive(Debug, Clone)]
+pub struct VerifyError {
+    /// Human-readable reason for the verification failure.
+    pub reason: String,
+}
+
+impl fmt::Display for VerifyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "cert verification failed: {}", self.reason)
+    }
+}
+
+impl std::error::Error for VerifyError {}
+
+// ---------------------------------------------------------------------------
+// ServerCertVerifier (consumer-facing trait)
+// ---------------------------------------------------------------------------
+
+/// Additional server cert verification hook, equivalent to OTP's `verify_fun`.
+///
+/// Called *after* rustls's built-in X.509 chain validation passes. An `Err`
+/// return or a `panic!` inside the implementation both surface as
+/// [`TlsDistTokioError::TlsCertVerification`]; the connection is dropped
+/// before the dist handshake starts.
+pub trait ServerCertVerifier: Send + Sync {
+    /// Verify the server's leaf certificate and intermediate chain.
+    ///
+    /// `peer_node` is the `NodeName` of the target peer as supplied to
+    /// [`crate::connect`], not necessarily the same as any name in the cert.
+    fn verify(
+        &self,
+        peer_cert: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        peer_node: &NodeName,
+    ) -> Result<(), VerifyError>;
+}
+
+// ---------------------------------------------------------------------------
+// ClientCertVerifier (consumer-facing trait)
+// ---------------------------------------------------------------------------
+
+/// Additional client cert verification hook for the acceptor side.
+///
+/// Invoked after rustls's built-in X.509 chain validation passes.
+pub trait ClientCertVerifier: Send + Sync {
+    /// Verify the client's leaf certificate and intermediate chain.
+    ///
+    /// `peer_node` is always `None` in v0.1: the node name lives in the
+    /// dist-handshake `send_name` frame, which arrives only after TLS
+    /// completes.
+    fn verify(
+        &self,
+        peer_cert: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        peer_node: Option<&NodeName>,
+    ) -> Result<(), VerifyError>;
+}
+
+// ---------------------------------------------------------------------------
+// TlsClientMode
+// ---------------------------------------------------------------------------
+
+/// Verification posture for the initiator (connect) side.
+pub enum TlsClientMode {
+    /// One-way TLS: client verifies the server cert chain only.
+    ServerAuth {
+        /// Trust anchor store for server cert chain validation.
+        root_store: Arc<rustls::RootCertStore>,
+        /// Optional extra verification hook (CN/SAN match, fingerprint pin).
+        additional_verifier: Option<Arc<dyn ServerCertVerifier>>,
+    },
+    /// Mutual TLS: both client and server present and verify certs.
+    MutualAuth {
+        /// Trust anchor store for server cert chain validation.
+        root_store: Arc<rustls::RootCertStore>,
+        /// Client certificate chain presented during the TLS handshake.
+        client_cert_chain: Vec<CertificateDer<'static>>,
+        /// Client private key matching `client_cert_chain`.
+        client_private_key: PrivateKeyDer<'static>,
+        /// Optional extra verification hook.
+        additional_verifier: Option<Arc<dyn ServerCertVerifier>>,
+    },
+    /// No certificate verification.
+    ///
+    /// **Test fixtures only -- never use in production.**
+    Insecure,
+}
+
+impl fmt::Debug for TlsClientMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ServerAuth { .. } => write!(f, "TlsClientMode::ServerAuth"),
+            Self::MutualAuth { .. } => write!(f, "TlsClientMode::MutualAuth"),
+            Self::Insecure => write!(f, "TlsClientMode::Insecure"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TlsServerMode
+// ---------------------------------------------------------------------------
+
+/// Verification posture for the acceptor (TlsDistListener) side.
+pub enum TlsServerMode {
+    /// Server presents its cert; clients do not authenticate via cert.
+    ServerAuth,
+    /// Server presents its cert AND verifies the client's cert.
+    MutualAuth {
+        /// Trust anchor store used to validate the client cert chain.
+        client_cert_store: Arc<rustls::RootCertStore>,
+        /// Required client cert verification hook.
+        client_cert_verifier: Arc<dyn ClientCertVerifier>,
+    },
+    /// No client-cert verification.
+    ///
+    /// **Test fixtures only -- never use in production.**
+    Insecure,
+}
+
+impl Clone for TlsServerMode {
+    fn clone(&self) -> Self {
+        match self {
+            Self::ServerAuth => Self::ServerAuth,
+            Self::MutualAuth {
+                client_cert_store,
+                client_cert_verifier,
+            } => Self::MutualAuth {
+                client_cert_store: Arc::clone(client_cert_store),
+                client_cert_verifier: Arc::clone(client_cert_verifier),
+            },
+            Self::Insecure => Self::Insecure,
+        }
+    }
+}
+
+impl fmt::Debug for TlsServerMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ServerAuth => write!(f, "TlsServerMode::ServerAuth"),
+            Self::MutualAuth { .. } => write!(f, "TlsServerMode::MutualAuth"),
+            Self::Insecure => write!(f, "TlsServerMode::Insecure"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TlsConfig (initiator / client side)
+// ---------------------------------------------------------------------------
+
+/// TLS configuration for the initiator (`connect`) side.
+pub struct TlsConfig {
+    /// Verification posture.
+    pub mode: TlsClientMode,
+    /// Override the SNI hostname sent during the TLS handshake.
+    ///
+    /// By default the adapter uses the peer's host string extracted from
+    /// the `NodeName`, mirroring OTP's `{server_name_indication, Host}`
+    /// in `inet_tls_dist:do_setup/7`.
+    pub server_name_override: Option<ServerName<'static>>,
+    /// Allowed TLS protocol versions.
+    ///
+    /// Default: `[TLSv1.2, TLSv1.3]`.
+    pub allowed_versions: Vec<&'static rustls::SupportedProtocolVersion>,
+    /// Require the server to staple an OCSP response during the TLS handshake.
+    ///
+    /// Default: `false`.
+    pub require_ocsp_staple: bool,
+}
+
+impl fmt::Debug for TlsConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TlsConfig")
+            .field("mode", &self.mode)
+            .field("server_name_override", &self.server_name_override)
+            .field("require_ocsp_staple", &self.require_ocsp_staple)
+            .finish_non_exhaustive()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TlsServerConfig (acceptor side)
+// ---------------------------------------------------------------------------
+
+/// TLS configuration for the acceptor (`TlsDistListener`) side.
+pub struct TlsServerConfig {
+    /// Verification posture.
+    pub mode: TlsServerMode,
+    /// Server certificate chain in DER format.
+    pub server_cert_chain: Vec<CertificateDer<'static>>,
+    /// Server private key in DER format.
+    pub server_private_key: PrivateKeyDer<'static>,
+    /// Allowed TLS protocol versions.
+    ///
+    /// Default: `[TLSv1.2, TLSv1.3]`.
+    pub allowed_versions: Vec<&'static rustls::SupportedProtocolVersion>,
+    /// DER-encoded OCSP response to staple to the server's certificate.
+    ///
+    /// Default: `None` (no staple).
+    pub ocsp_response: Option<Vec<u8>>,
+}
+
+impl fmt::Debug for TlsServerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TlsServerConfig")
+            .field("mode", &self.mode)
+            .finish_non_exhaustive()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TlsConnectOptions
+// ---------------------------------------------------------------------------
+
+/// Options for [`crate::connect`].
+pub struct TlsConnectOptions {
+    /// Address of the EPMD daemon to query. Default: `127.0.0.1:4369`.
+    pub epmd_address: std::net::SocketAddr,
+    /// TCP connect timeout. Default: 10 s.
+    pub connect_timeout: Duration,
+    /// Handshake timeout. Default: 10 s.
+    pub handshake_timeout: Duration,
+    /// How long without inbound data before the peer is declared dead.
+    ///
+    /// Default: 60 s. Matches OTP's `net_ticktime`.
+    pub net_ticktime: Duration,
+    /// Divisor controlling how often ticks are sent. Default: 4.
+    pub tick_intensity: u32,
+    /// Maximum bytes allowed in the write buffer before backpressure. Default: 16 MiB.
+    pub max_pending_writes_bytes: usize,
+    /// Backpressure warning threshold percentage. Default: 50.
+    pub backpressure_warn_pct: u8,
+    /// Backpressure recovery threshold percentage. Default: 25.
+    pub backpressure_recover_pct: u8,
+    /// TLS configuration.
+    pub tls: TlsConfig,
+}
+
+impl Default for TlsConnectOptions {
+    fn default() -> Self {
+        Self {
+            epmd_address: std::net::SocketAddr::from(([127, 0, 0, 1], 4369)),
+            connect_timeout: Duration::from_secs(10),
+            handshake_timeout: Duration::from_secs(10),
+            net_ticktime: Duration::from_secs(60),
+            tick_intensity: 4,
+            max_pending_writes_bytes: 16 * 1024 * 1024,
+            backpressure_warn_pct: 50,
+            backpressure_recover_pct: 25,
+            tls: TlsConfig {
+                mode: TlsClientMode::Insecure,
+                server_name_override: None,
+                allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+                require_ocsp_staple: false,
+            },
+        }
+    }
+}
+
+impl TlsConnectOptions {
+    pub(crate) fn validate(&self) -> Result<(), crate::error::TlsDistTokioError> {
+        let intensity = self.tick_intensity;
+        if !(4..=1000).contains(&intensity) {
+            return Err(crate::error::TlsDistTokioError::InvalidConfig {
+                reason: "tick_intensity must be in the range 4..=1000 per dist_util.erl",
+            });
+        }
+        let warn = self.backpressure_warn_pct;
+        let recover = self.backpressure_recover_pct;
+        if !(1..=99).contains(&warn) || !(1..=99).contains(&recover) || warn <= recover {
+            return Err(crate::error::TlsDistTokioError::InvalidConfig {
+                reason: "backpressure_warn_pct must be in 1..=99 and strictly greater than backpressure_recover_pct",
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn tick_interval(&self) -> Duration {
+        self.net_ticktime / self.tick_intensity
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ConfigError
+// ---------------------------------------------------------------------------
+
+/// Error produced by TLS configuration helpers.
+#[derive(Debug)]
+pub enum ConfigError {
+    /// File I/O failed reading a PEM file.
+    Io {
+        /// Path that caused the failure.
+        path: std::path::PathBuf,
+        /// Underlying I/O error.
+        source: std::io::Error,
+    },
+    /// The PEM data at `path` could not be parsed.
+    InvalidPem {
+        /// Path that caused the failure.
+        path: std::path::PathBuf,
+        /// Reason string from the PEM parser.
+        reason: String,
+    },
+    /// The PEM file exists and is valid PEM but contains no certificates.
+    NoCertsInChain {
+        /// Path that was parsed.
+        path: std::path::PathBuf,
+    },
+    /// The PEM bytes supplied in memory could not be parsed.
+    InvalidPemBytes {
+        /// Human-readable label for the source.
+        label: &'static str,
+        /// Reason string from the PEM parser.
+        reason: String,
+    },
+    /// The PEM bytes supplied in memory are valid PEM but contain no certificates.
+    NoCertsInBytes {
+        /// Human-readable label for the source.
+        label: &'static str,
+    },
+    /// rustls's WebPki verifier builder rejected the configured root store.
+    VerifierBuild {
+        /// Underlying rustls verifier-builder error.
+        source: rustls::server::VerifierBuilderError,
+    },
+    /// rustls rejected the TLS configuration.
+    TlsConfig {
+        /// Underlying rustls error.
+        source: rustls::Error,
+    },
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io { path, source } => {
+                write!(f, "I/O error reading {}: {source}", path.display())
+            }
+            Self::InvalidPem { path, reason } => {
+                write!(f, "invalid PEM at {}: {reason}", path.display())
+            }
+            Self::NoCertsInChain { path } => {
+                write!(f, "no certificates found in {}", path.display())
+            }
+            Self::InvalidPemBytes { label, reason } => {
+                write!(f, "invalid PEM in {label} bytes: {reason}")
+            }
+            Self::NoCertsInBytes { label } => {
+                write!(f, "no certificates found in {label} bytes")
+            }
+            Self::VerifierBuild { source } => {
+                write!(f, "rustls WebPki verifier build failed: {source}")
+            }
+            Self::TlsConfig { source } => {
+                write!(f, "rustls configuration error: {source}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io { source, .. } => Some(source),
+            Self::VerifierBuild { source } => Some(source),
+            Self::TlsConfig { source } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Build rustls ClientConfig from TlsConfig
+// ---------------------------------------------------------------------------
+
+/// Build a [`rustls::ClientConfig`] from a [`TlsConfig`].
+pub(crate) fn build_client_config(
+    tls: &TlsConfig,
+    verifier_node: NodeName,
+) -> Result<rustls::ClientConfig, crate::error::TlsDistTokioError> {
+    use rustls::ClientConfig;
+
+    let versions = if tls.allowed_versions.is_empty() {
+        vec![&rustls::version::TLS12, &rustls::version::TLS13]
+    } else {
+        tls.allowed_versions.clone()
+    };
+
+    let config = match &tls.mode {
+        TlsClientMode::Insecure => {
+            let verifier = Arc::new(crate::verifier::NoOpServerVerifier);
+            ClientConfig::builder_with_protocol_versions(&versions)
+                .dangerous()
+                .with_custom_certificate_verifier(verifier)
+                .with_no_client_auth()
+        }
+        TlsClientMode::ServerAuth {
+            root_store,
+            additional_verifier,
+        } => {
+            let inner_verifier =
+                rustls::client::WebPkiServerVerifier::builder(Arc::clone(root_store))
+                    .build()
+                    .map_err(|e| {
+                        crate::error::TlsDistTokioError::TlsConfiguration(
+                            ConfigError::VerifierBuild { source: e },
+                        )
+                    })?;
+
+            let verifier: Arc<dyn rustls::client::danger::ServerCertVerifier> =
+                if additional_verifier.is_some() || tls.require_ocsp_staple {
+                    Arc::new(crate::verifier::CatchUnwindServerVerifier {
+                        inner: inner_verifier,
+                        extra: additional_verifier.clone(),
+                        peer_node: verifier_node,
+                        require_ocsp_staple: tls.require_ocsp_staple,
+                    })
+                } else {
+                    inner_verifier
+                };
+
+            ClientConfig::builder_with_protocol_versions(&versions)
+                .dangerous()
+                .with_custom_certificate_verifier(verifier)
+                .with_no_client_auth()
+        }
+        TlsClientMode::MutualAuth {
+            root_store,
+            client_cert_chain,
+            client_private_key,
+            additional_verifier,
+        } => {
+            let inner_verifier =
+                rustls::client::WebPkiServerVerifier::builder(Arc::clone(root_store))
+                    .build()
+                    .map_err(|e| {
+                        crate::error::TlsDistTokioError::TlsConfiguration(
+                            ConfigError::VerifierBuild { source: e },
+                        )
+                    })?;
+
+            let verifier: Arc<dyn rustls::client::danger::ServerCertVerifier> =
+                if additional_verifier.is_some() || tls.require_ocsp_staple {
+                    Arc::new(crate::verifier::CatchUnwindServerVerifier {
+                        inner: inner_verifier,
+                        extra: additional_verifier.clone(),
+                        peer_node: verifier_node,
+                        require_ocsp_staple: tls.require_ocsp_staple,
+                    })
+                } else {
+                    inner_verifier
+                };
+
+            let builder = ClientConfig::builder_with_protocol_versions(&versions)
+                .dangerous()
+                .with_custom_certificate_verifier(verifier);
+
+            builder
+                .with_client_auth_cert(client_cert_chain.clone(), client_private_key.clone_key())
+                .map_err(|e| {
+                    crate::error::TlsDistTokioError::TlsConfiguration(ConfigError::TlsConfig {
+                        source: e,
+                    })
+                })?
+        }
+    };
+
+    Ok(config)
+}
+
+/// Build a [`rustls::ServerConfig`] from a [`TlsServerConfig`].
+pub(crate) fn build_server_config(
+    tls: TlsServerConfig,
+) -> Result<rustls::ServerConfig, crate::error::TlsDistTokioError> {
+    use rustls::ServerConfig;
+
+    let versions = if tls.allowed_versions.is_empty() {
+        vec![&rustls::version::TLS12, &rustls::version::TLS13]
+    } else {
+        tls.allowed_versions.clone()
+    };
+
+    let config = match tls.mode {
+        TlsServerMode::Insecure => {
+            let client_verifier = Arc::new(crate::verifier::NoOpClientVerifier);
+            ServerConfig::builder_with_protocol_versions(&versions)
+                .with_client_cert_verifier(client_verifier)
+                .with_single_cert(tls.server_cert_chain, tls.server_private_key)
+                .map_err(|e| {
+                    crate::error::TlsDistTokioError::TlsConfiguration(ConfigError::TlsConfig {
+                        source: e,
+                    })
+                })?
+        }
+        TlsServerMode::ServerAuth => {
+            let builder =
+                ServerConfig::builder_with_protocol_versions(&versions).with_no_client_auth();
+            if let Some(ocsp) = tls.ocsp_response {
+                builder
+                    .with_single_cert_with_ocsp(tls.server_cert_chain, tls.server_private_key, ocsp)
+                    .map_err(|e| {
+                        crate::error::TlsDistTokioError::TlsConfiguration(ConfigError::TlsConfig {
+                            source: e,
+                        })
+                    })?
+            } else {
+                builder
+                    .with_single_cert(tls.server_cert_chain, tls.server_private_key)
+                    .map_err(|e| {
+                        crate::error::TlsDistTokioError::TlsConfiguration(ConfigError::TlsConfig {
+                            source: e,
+                        })
+                    })?
+            }
+        }
+        TlsServerMode::MutualAuth {
+            client_cert_store,
+            client_cert_verifier,
+        } => {
+            let chain_verifier = rustls::server::WebPkiClientVerifier::builder(client_cert_store)
+                .build()
+                .map_err(|e| {
+                    crate::error::TlsDistTokioError::TlsConfiguration(ConfigError::VerifierBuild {
+                        source: e,
+                    })
+                })?;
+
+            let client_verifier: Arc<dyn rustls::server::danger::ClientCertVerifier> =
+                Arc::new(crate::verifier::CatchUnwindClientVerifier {
+                    chain: chain_verifier,
+                    extra: client_cert_verifier,
+                });
+
+            let builder = ServerConfig::builder_with_protocol_versions(&versions)
+                .with_client_cert_verifier(client_verifier);
+
+            if let Some(ocsp) = tls.ocsp_response {
+                builder
+                    .with_single_cert_with_ocsp(tls.server_cert_chain, tls.server_private_key, ocsp)
+                    .map_err(|e| {
+                        crate::error::TlsDistTokioError::TlsConfiguration(ConfigError::TlsConfig {
+                            source: e,
+                        })
+                    })?
+            } else {
+                builder
+                    .with_single_cert(tls.server_cert_chain, tls.server_private_key)
+                    .map_err(|e| {
+                        crate::error::TlsDistTokioError::TlsConfiguration(ConfigError::TlsConfig {
+                            source: e,
+                        })
+                    })?
+            }
+        }
+    };
+
+    Ok(config)
+}
+
+// ---------------------------------------------------------------------------
+// PEM file helpers
+// ---------------------------------------------------------------------------
+
+/// Build a [`TlsConfig`] for `ServerAuth` from a CA PEM file.
+pub fn tls_config_server_auth_from_pem_files(ca_pem: &Path) -> Result<TlsConfig, ConfigError> {
+    let root_store = load_ca_store(ca_pem)?;
+    Ok(TlsConfig {
+        mode: TlsClientMode::ServerAuth {
+            root_store: Arc::new(root_store),
+            additional_verifier: None,
+        },
+        server_name_override: None,
+        allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        require_ocsp_staple: false,
+    })
+}
+
+/// Build a [`TlsConfig`] for `MutualAuth` from PEM files.
+pub fn tls_config_mutual_auth_from_pem_files(
+    ca_pem: &Path,
+    cert_pem: &Path,
+    key_pem: &Path,
+) -> Result<TlsConfig, ConfigError> {
+    let root_store = load_ca_store(ca_pem)?;
+    let client_cert_chain = load_cert_chain(cert_pem)?;
+    let client_private_key = load_private_key(key_pem)?;
+    Ok(TlsConfig {
+        mode: TlsClientMode::MutualAuth {
+            root_store: Arc::new(root_store),
+            client_cert_chain,
+            client_private_key,
+            additional_verifier: None,
+        },
+        server_name_override: None,
+        allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        require_ocsp_staple: false,
+    })
+}
+
+/// Build a [`TlsServerConfig`] for `ServerAuth` from PEM files.
+pub fn tls_server_config_server_auth_from_pem_files(
+    cert_pem: &Path,
+    key_pem: &Path,
+) -> Result<TlsServerConfig, ConfigError> {
+    let chain = load_cert_chain(cert_pem)?;
+    let key = load_private_key(key_pem)?;
+    Ok(TlsServerConfig {
+        mode: TlsServerMode::ServerAuth,
+        server_cert_chain: chain,
+        server_private_key: key,
+        allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+        ocsp_response: None,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+fn load_ca_store(ca_pem: &Path) -> Result<rustls::RootCertStore, ConfigError> {
+    let data = std::fs::read(ca_pem).map_err(|source| ConfigError::Io {
+        path: ca_pem.to_owned(),
+        source,
+    })?;
+    let mut reader = BufReader::new(data.as_slice());
+    let certs = CertificateDer::pem_reader_iter(&mut reader)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| ConfigError::InvalidPem {
+            path: ca_pem.to_owned(),
+            reason: e.to_string(),
+        })?;
+    if certs.is_empty() {
+        return Err(ConfigError::NoCertsInChain {
+            path: ca_pem.to_owned(),
+        });
+    }
+    let mut store = rustls::RootCertStore::empty();
+    for cert in certs {
+        store
+            .add(cert)
+            .map_err(|source| ConfigError::TlsConfig { source })?;
+    }
+    Ok(store)
+}
+
+fn load_cert_chain(cert_pem: &Path) -> Result<Vec<CertificateDer<'static>>, ConfigError> {
+    let data = std::fs::read(cert_pem).map_err(|source| ConfigError::Io {
+        path: cert_pem.to_owned(),
+        source,
+    })?;
+    let mut reader = BufReader::new(data.as_slice());
+    let certs = CertificateDer::pem_reader_iter(&mut reader)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| ConfigError::InvalidPem {
+            path: cert_pem.to_owned(),
+            reason: e.to_string(),
+        })?;
+    if certs.is_empty() {
+        return Err(ConfigError::NoCertsInChain {
+            path: cert_pem.to_owned(),
+        });
+    }
+    Ok(certs)
+}
+
+fn load_private_key(key_pem: &Path) -> Result<PrivateKeyDer<'static>, ConfigError> {
+    let data = std::fs::read(key_pem).map_err(|source| ConfigError::Io {
+        path: key_pem.to_owned(),
+        source,
+    })?;
+    let mut reader = BufReader::new(data.as_slice());
+    PrivateKeyDer::from_pem_reader(&mut reader).map_err(|e| ConfigError::InvalidPem {
+        path: key_pem.to_owned(),
+        reason: e.to_string(),
+    })
+}
+
+pub(crate) fn parse_ca_store_from_bytes(
+    bytes: &[u8],
+    label: &'static str,
+) -> Result<rustls::RootCertStore, ConfigError> {
+    let mut reader = BufReader::new(std::io::Cursor::new(bytes));
+    let certs = CertificateDer::pem_reader_iter(&mut reader)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| ConfigError::InvalidPemBytes {
+            label,
+            reason: e.to_string(),
+        })?;
+    if certs.is_empty() {
+        return Err(ConfigError::NoCertsInBytes { label });
+    }
+    let mut store = rustls::RootCertStore::empty();
+    for cert in certs {
+        store
+            .add(cert)
+            .map_err(|source| ConfigError::TlsConfig { source })?;
+    }
+    Ok(store)
+}
+
+pub(crate) fn parse_cert_chain_from_bytes(
+    bytes: &[u8],
+    label: &'static str,
+) -> Result<Vec<CertificateDer<'static>>, ConfigError> {
+    let mut reader = BufReader::new(std::io::Cursor::new(bytes));
+    let certs = CertificateDer::pem_reader_iter(&mut reader)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| ConfigError::InvalidPemBytes {
+            label,
+            reason: e.to_string(),
+        })?;
+    if certs.is_empty() {
+        return Err(ConfigError::NoCertsInBytes { label });
+    }
+    Ok(certs)
+}
+
+pub(crate) fn parse_private_key_from_bytes(
+    bytes: &[u8],
+    label: &'static str,
+) -> Result<PrivateKeyDer<'static>, ConfigError> {
+    let mut reader = BufReader::new(std::io::Cursor::new(bytes));
+    PrivateKeyDer::from_pem_reader(&mut reader).map_err(|e| ConfigError::InvalidPemBytes {
+        label,
+        reason: e.to_string(),
+    })
+}

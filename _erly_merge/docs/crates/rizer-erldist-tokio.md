@@ -1,7 +1,6 @@
 # rizer-erldist-tokio
 
-Status: anticipated (lands in Wave 2 of the concurrency
-buildout, after ADR 0028)
+Status: anticipated (Wave 2 of the concurrency buildout)
 Release: v0.1
 Layer: 3
 Peer-OTP: tracks `rizer-erldist`'s pinned range

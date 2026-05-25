@@ -1888,6 +1888,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-erldist-tls-tokio"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "rcgen",
+ "rizer-epmd-tokio",
+ "rizer-erldist",
+ "rizer-erldist-tls-blocking",
+ "rizer-erldist-tokio",
+ "rizer-otp-harness",
+ "rizer-rpc",
+ "rizer-symbols",
+ "rustls",
+ "rustls-pki-types",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+]
+
+[[package]]
 name = "rizer-erldist-tokio"
 version = "0.0.0"
 dependencies = [
@@ -2998,6 +3019,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn",
+]
+
+[[package]]
+name = "tokio-rustls"
+version = "0.26.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1729aa945f29d91ba541258c8df89027d5792d85a8841fb65e8bf0f4ede4ef61"
+dependencies = [
+ "rustls",
+ "tokio",
 ]
 
 [[package]]

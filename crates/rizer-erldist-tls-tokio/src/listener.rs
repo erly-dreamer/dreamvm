@@ -1,0 +1,401 @@
+//! Async TLS dist listener -- accepts inbound TLS distribution connections.
+//!
+//! Mirrors `rizer-erldist-tokio::listener` in shape; adds TLS server-side
+//! handshake before the dist handshake.
+
+use std::fmt;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::net::TcpListener;
+use tokio::time;
+use tokio_rustls::TlsStream;
+
+use rizer_epmd_tokio::{EpmdClient, EpmdRegistration, RegisterRequest};
+use rizer_erldist::HandshakeIdentity;
+
+use crate::config::{TlsServerConfig, build_server_config};
+use crate::connection::TlsDistConnection;
+use crate::error::TlsDistTokioError;
+use crate::handshake::{accept_opts_as_connect_opts, run_acceptor_dist_handshake};
+
+// ---------------------------------------------------------------------------
+// TlsAcceptOptions
+// ---------------------------------------------------------------------------
+
+/// Options for [`bind`] and [`TlsDistListener::accept`].
+#[derive(Debug)]
+pub struct TlsAcceptOptions {
+    /// Address of the EPMD daemon for registration. Default: `127.0.0.1:4369`.
+    pub epmd_address: SocketAddr,
+    /// Per-accept TLS + dist handshake timeout. Default: 30 s.
+    pub handshake_timeout: Duration,
+    /// How long without inbound data before the peer is declared dead.
+    /// Default: 60 s.
+    pub net_ticktime: Duration,
+    /// Tick divisor. Default: 4.
+    pub tick_intensity: u32,
+    /// Maximum write-buffer bytes. Default: 16 MiB.
+    pub max_pending_writes_bytes: usize,
+    /// Backpressure warn percentage. Default: 50.
+    pub backpressure_warn_pct: u8,
+    /// Backpressure recover percentage. Default: 25.
+    pub backpressure_recover_pct: u8,
+    /// TLS server configuration.
+    pub tls: TlsServerConfig,
+}
+
+impl Default for TlsAcceptOptions {
+    fn default() -> Self {
+        Self {
+            epmd_address: SocketAddr::from(([127, 0, 0, 1], 4369)),
+            handshake_timeout: Duration::from_secs(30),
+            net_ticktime: Duration::from_secs(60),
+            tick_intensity: 4,
+            max_pending_writes_bytes: 16 * 1024 * 1024,
+            backpressure_warn_pct: 50,
+            backpressure_recover_pct: 25,
+            tls: TlsServerConfig {
+                mode: crate::config::TlsServerMode::Insecure,
+                server_cert_chain: vec![],
+                server_private_key: rustls::pki_types::PrivateKeyDer::Pkcs8(
+                    rustls::pki_types::PrivatePkcs8KeyDer::from(vec![]),
+                ),
+                allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+                ocsp_response: None,
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TlsDistListener
+// ---------------------------------------------------------------------------
+
+/// A listening TLS Erlang distribution node that accepts incoming connections.
+///
+/// Created by [`bind`]. Keeps the EPMD registration alive via the held
+/// [`EpmdRegistration`]; dropping `TlsDistListener` deregisters the node.
+pub struct TlsDistListener {
+    listener: TcpListener,
+    local: HandshakeIdentity,
+    cookie: String,
+    options: TlsAcceptOptions,
+    /// Kept alive to maintain the EPMD registration.
+    #[allow(dead_code)]
+    epmd_reg: EpmdRegistration,
+    epmd_port: u16,
+    /// Built once at bind time; shared across accept() calls.
+    server_config: Arc<rustls::ServerConfig>,
+}
+
+impl fmt::Debug for TlsDistListener {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TlsDistListener")
+            .field("local", &self.local)
+            .field("epmd_port", &self.epmd_port)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TlsDistListener {
+    /// The local address the listener is bound to.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.listener
+            .local_addr()
+            .expect("TlsDistListener: listener still bound")
+    }
+
+    /// The port registered with EPMD.
+    pub fn epmd_registered_port(&self) -> u16 {
+        self.epmd_port
+    }
+
+    /// Accept the next incoming TLS distribution connection, waiting indefinitely.
+    ///
+    /// Completes the TLS handshake (server side), then runs the dist acceptor
+    /// handshake, and returns a fully-established [`TlsDistConnection`].
+    pub async fn accept(&mut self) -> Result<TlsDistConnection, TlsDistTokioError> {
+        let (tcp, _peer_addr) = self
+            .listener
+            .accept()
+            .await
+            .map_err(TlsDistTokioError::Accept)?;
+
+        tcp.set_nodelay(true).ok();
+
+        self.run_tls_accept(tcp).await
+    }
+
+    /// Accept the next incoming TLS connection, waiting at most `timeout`.
+    ///
+    /// Returns `Ok(None)` if `timeout` elapses before a connection arrives.
+    pub async fn accept_with_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<TlsDistConnection>, TlsDistTokioError> {
+        match time::timeout(timeout, self.accept()).await {
+            Ok(result) => result.map(Some),
+            Err(_elapsed) => Ok(None),
+        }
+    }
+
+    async fn run_tls_accept(
+        &self,
+        tcp: tokio::net::TcpStream,
+    ) -> Result<TlsDistConnection, TlsDistTokioError> {
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::clone(&self.server_config));
+
+        let tls_stream = time::timeout(self.options.handshake_timeout, acceptor.accept(tcp))
+            .await
+            .map_err(|_| {
+                TlsDistTokioError::TlsHandshakeIo(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "TLS handshake timed out",
+                ))
+            })?
+            .map_err(|e| {
+                if let Some(tls_err) = crate::verifier::try_extract_verify_error(&e) {
+                    tls_err
+                } else {
+                    TlsDistTokioError::TlsHandshakeIo(e)
+                }
+            })?;
+
+        let stream = TlsStream::Server(tls_stream);
+        let connect_opts = accept_opts_as_connect_opts(&self.options);
+
+        run_acceptor_dist_handshake(
+            stream,
+            &self.local,
+            &self.cookie,
+            self.options.handshake_timeout,
+            &connect_opts,
+        )
+        .await
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TlsDistListenerNoEpmd
+// ---------------------------------------------------------------------------
+
+/// A TLS distribution listener without an EPMD registration.
+///
+/// Useful for testing or for nodes that manage EPMD registration externally.
+pub struct TlsDistListenerNoEpmd {
+    listener: TcpListener,
+    local: HandshakeIdentity,
+    cookie: String,
+    options: TlsAcceptOptions,
+    actual_port: u16,
+    server_config: Arc<rustls::ServerConfig>,
+}
+
+impl TlsDistListenerNoEpmd {
+    /// The local address the listener is bound to.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.listener
+            .local_addr()
+            .expect("TlsDistListenerNoEpmd: listener still bound")
+    }
+
+    /// The actual port bound.
+    pub fn listen_port(&self) -> u16 {
+        self.actual_port
+    }
+
+    /// Accept the next incoming TLS distribution connection.
+    pub async fn accept(&mut self) -> Result<TlsDistConnection, TlsDistTokioError> {
+        let (tcp, _peer_addr) = self
+            .listener
+            .accept()
+            .await
+            .map_err(TlsDistTokioError::Accept)?;
+
+        tcp.set_nodelay(true).ok();
+
+        self.run_tls_accept(tcp).await
+    }
+
+    async fn run_tls_accept(
+        &self,
+        tcp: tokio::net::TcpStream,
+    ) -> Result<TlsDistConnection, TlsDistTokioError> {
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::clone(&self.server_config));
+
+        let tls_stream = time::timeout(self.options.handshake_timeout, acceptor.accept(tcp))
+            .await
+            .map_err(|_| {
+                TlsDistTokioError::TlsHandshakeIo(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "TLS handshake timed out",
+                ))
+            })?
+            .map_err(|e| {
+                if let Some(tls_err) = crate::verifier::try_extract_verify_error(&e) {
+                    tls_err
+                } else {
+                    TlsDistTokioError::TlsHandshakeIo(e)
+                }
+            })?;
+
+        let stream = TlsStream::Server(tls_stream);
+        let connect_opts = accept_opts_as_connect_opts(&self.options);
+
+        run_acceptor_dist_handshake(
+            stream,
+            &self.local,
+            &self.cookie,
+            self.options.handshake_timeout,
+            &connect_opts,
+        )
+        .await
+    }
+}
+
+// ---------------------------------------------------------------------------
+// bind
+// ---------------------------------------------------------------------------
+
+/// Bind a TLS distribution listener and register with EPMD.
+///
+/// Binds a `TcpListener` on `listen_addr`, registers the node name with EPMD
+/// at `options.epmd_address`, and returns a [`TlsDistListener`].
+///
+/// Building the rustls `ServerConfig` is done eagerly here so configuration
+/// errors (bad cert chain, missing verifier) surface from `bind`, not lazily
+/// from the first `accept`.
+pub async fn bind(
+    local: &HandshakeIdentity,
+    cookie: &str,
+    listen_addr: SocketAddr,
+    options: TlsAcceptOptions,
+) -> Result<TlsDistListener, TlsDistTokioError> {
+    validate_accept_options(&options)?;
+
+    // Build rustls ServerConfig eagerly.
+    let tls_for_build = clone_tls_server_config(&options.tls);
+    let server_config = Arc::new(build_server_config(tls_for_build)?);
+
+    let listener = TcpListener::bind(listen_addr)
+        .await
+        .map_err(|e| TlsDistTokioError::Bind {
+            addr: listen_addr,
+            source: e,
+        })?;
+
+    let actual_port = listener
+        .local_addr()
+        .map_err(|e| TlsDistTokioError::Bind {
+            addr: listen_addr,
+            source: e,
+        })?
+        .port();
+
+    let epmd_client = EpmdClient::new(options.epmd_address);
+    let request = RegisterRequest {
+        name: local.node_name.name().to_owned(),
+        port: actual_port,
+        node_type: rizer_epmd_tokio::NodeType::Normal,
+        protocol: rizer_epmd_tokio::Protocol::TcpIpv4,
+        highest_version: rizer_epmd_tokio::OUR_DIST_HIGH,
+        lowest_version: rizer_epmd_tokio::OUR_DIST_LOW,
+        extra: vec![],
+    };
+
+    let epmd_reg = epmd_client
+        .register(&request)
+        .await
+        .map_err(TlsDistTokioError::EpmdRegister)?;
+
+    Ok(TlsDistListener {
+        listener,
+        local: local.clone(),
+        cookie: cookie.to_owned(),
+        options,
+        epmd_reg,
+        epmd_port: actual_port,
+        server_config,
+    })
+}
+
+/// Bind a TLS distribution listener **without** EPMD registration.
+///
+/// Useful for testing or for nodes that manage EPMD registration externally.
+///
+/// **Not intended for production use** unless EPMD is managed externally.
+#[doc(hidden)]
+pub async fn bind_without_epmd(
+    local: &HandshakeIdentity,
+    cookie: &str,
+    listen_addr: SocketAddr,
+    options: TlsAcceptOptions,
+) -> Result<TlsDistListenerNoEpmd, TlsDistTokioError> {
+    validate_accept_options(&options)?;
+
+    let tls_for_build = clone_tls_server_config(&options.tls);
+    let server_config = Arc::new(build_server_config(tls_for_build)?);
+
+    let listener = TcpListener::bind(listen_addr)
+        .await
+        .map_err(|e| TlsDistTokioError::Bind {
+            addr: listen_addr,
+            source: e,
+        })?;
+
+    let actual_port = listener
+        .local_addr()
+        .map_err(|e| TlsDistTokioError::Bind {
+            addr: listen_addr,
+            source: e,
+        })?
+        .port();
+
+    Ok(TlsDistListenerNoEpmd {
+        listener,
+        local: local.clone(),
+        cookie: cookie.to_owned(),
+        options,
+        actual_port,
+        server_config,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn validate_accept_options(opts: &TlsAcceptOptions) -> Result<(), TlsDistTokioError> {
+    let intensity = opts.tick_intensity;
+    if !(4..=1000).contains(&intensity) {
+        return Err(TlsDistTokioError::InvalidConfig {
+            reason: "tick_intensity must be in the range 4..=1000 per dist_util.erl",
+        });
+    }
+    let warn = opts.backpressure_warn_pct;
+    let recover = opts.backpressure_recover_pct;
+    if !(1..=99).contains(&warn) || !(1..=99).contains(&recover) || warn <= recover {
+        return Err(TlsDistTokioError::InvalidConfig {
+            reason: "backpressure_warn_pct must be in 1..=99 and strictly greater than backpressure_recover_pct",
+        });
+    }
+    Ok(())
+}
+
+/// Clone the TlsServerConfig for eager server config building.
+///
+/// `TlsServerConfig` fields are not automatically `Clone` because
+/// `TlsServerMode` contains trait objects (non-Clone). We clone what we
+/// can and move the rest via helper; mirrors the blocking TLS sibling's
+/// pattern in `TlsListener::bind`.
+fn clone_tls_server_config(tls: &TlsServerConfig) -> TlsServerConfig {
+    TlsServerConfig {
+        mode: tls.mode.clone(),
+        server_cert_chain: tls.server_cert_chain.clone(),
+        server_private_key: tls.server_private_key.clone_key(),
+        allowed_versions: tls.allowed_versions.clone(),
+        ocsp_response: tls.ocsp_response.clone(),
+    }
+}
