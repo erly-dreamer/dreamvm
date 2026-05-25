@@ -280,9 +280,21 @@ fn from_snapshot_impl(
     let mut files: Vec<FileCoverage> = Vec::with_capacity(snap.modules.len());
 
     for mod_cov in &snap.modules {
+        // Precedence:
+        //   1. caller-supplied `paths` map (from_snapshot_with_paths) -- wins
+        //      because the caller has the most context (e.g. a build system
+        //      that knows the resolved source path);
+        //   2. `mod_cov.file` populated by the producer (e.g. a future
+        //      cover-live session that resolved the path via `code:which/1`
+        //      or `cover:is_compiled/1`);
+        //   3. fall back to the module atom string -- `from_cover_data`'s
+        //      orphan-bump path synthesises `<module>.erl` in the same way.
         let name = match paths.and_then(|p| p.get(&mod_cov.module)) {
             Some(p) => p.clone(),
-            None => mod_cov.module.as_str().to_string(),
+            None => mod_cov
+                .file
+                .clone()
+                .unwrap_or_else(|| mod_cov.module.as_str().to_string()),
         };
 
         // Accumulate line counts across all functions in this module.

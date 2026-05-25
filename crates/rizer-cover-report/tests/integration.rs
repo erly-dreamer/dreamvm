@@ -1060,6 +1060,66 @@ fn cobertura_uses_total_from_branch_count_as_denominator() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn snapshot_module_file_populates_filecoverage_name_without_paths_map() {
+    // When ModuleCoverage.file is Some, from_snapshot (no paths map) must
+    // use it for FileCoverage.name rather than synthesising <module>.erl.
+    // Precedence: caller-supplied paths > module.file > <module>.erl.
+    let snap = make_snapshot(
+        CoverageMode::Function,
+        vec![ModuleCoverage {
+            module: atom("mymod"),
+            file: Some("src/foo.erl".to_string()),
+            functions: vec![FunctionCoverage {
+                function: atom("f"),
+                arity: 0,
+                hit: Some(true),
+                call_count: None,
+                clauses: vec![],
+                line_coverage: vec![],
+                branch_coverage: vec![],
+            }],
+        }],
+    );
+
+    let report = CoverageReport::from_snapshot(&snap);
+    assert_eq!(report.files.len(), 1);
+    assert_eq!(
+        report.files[0].name, "src/foo.erl",
+        "ModuleCoverage.file must populate FileCoverage.name when paths map absent"
+    );
+}
+
+#[test]
+fn snapshot_paths_map_overrides_module_file_when_both_present() {
+    // Precedence sanity: an explicit paths-map entry wins over ModuleCoverage.file.
+    let snap = make_snapshot(
+        CoverageMode::Function,
+        vec![ModuleCoverage {
+            module: atom("mymod"),
+            file: Some("src/wrong.erl".to_string()),
+            functions: vec![FunctionCoverage {
+                function: atom("f"),
+                arity: 0,
+                hit: Some(true),
+                call_count: None,
+                clauses: vec![],
+                line_coverage: vec![],
+                branch_coverage: vec![],
+            }],
+        }],
+    );
+
+    let mut paths = std::collections::BTreeMap::new();
+    paths.insert(atom("mymod"), "src/right.erl".to_string());
+    let report = CoverageReport::from_snapshot_with_paths(&snap, &paths);
+    assert_eq!(report.files.len(), 1);
+    assert_eq!(
+        report.files[0].name, "src/right.erl",
+        "caller-supplied paths map must win over ModuleCoverage.file"
+    );
+}
+
+#[test]
 fn snapshot_metadata_round_trips_into_coverage_report() {
     // A snapshot with mode=Branch, path_used=FormPatch, and a known `at`
     // must have those values present in the report returned by from_snapshot.
