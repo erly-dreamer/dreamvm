@@ -335,11 +335,34 @@ impl MailboxManager {
     /// drained below their `low_water`. If so, remove them from the paused set
     /// and return `true` (reads should resume). Returns `false` if any mailbox
     /// on `peer` is still above its `low_water`.
+    ///
+    /// Dead-slot path: if every paused slot for `peer` is dead (`killed_reason`
+    /// set), the peer is removed from `backpressure_paused` **without** emitting
+    /// a `BackpressureReleased` signal (return value `false`). Dead slots never
+    /// held a live queue; there is nothing to release. The caller distinguishes
+    /// "true release" from "dead-only cleanup" via the return value.
     pub(crate) fn check_backpressure_release(&mut self, peer: &NodeName) -> bool {
         let paused = match self.backpressure_paused.get(peer) {
             Some(p) if !p.is_empty() => p.clone(),
             _ => return false,
         };
+
+        // Count live paused slots before the loop. If none are live, the only
+        // thing left is dead-slot cleanup -- no real release happened.
+        let live_paused_count = paused
+            .iter()
+            .filter(|pid| {
+                self.slots
+                    .get(pid)
+                    .map(|arc| {
+                        arc.lock()
+                            .expect("mailbox slot lock poisoned")
+                            .killed_reason
+                            .is_none()
+                    })
+                    .unwrap_or(false)
+            })
+            .count();
 
         let mut still_paused: Vec<Pid> = Vec::new();
         for pid in &paused {
@@ -349,8 +372,10 @@ impl MailboxManager {
                     // Dead slot: no longer contributes to backpressure.
                     continue;
                 }
+                // OTP releases busy when qsize < erts_dist_buf_busy_limit
+                // (strict <, dist.c:4171). At exactly low_water, release fires.
                 if let MailboxOverflowPolicy::Backpressure { low_water, .. } = &slot.policy
-                    && slot.queue.len() >= *low_water
+                    && slot.queue.len() > *low_water
                 {
                     still_paused.push(pid.clone());
                 }
@@ -359,7 +384,10 @@ impl MailboxManager {
 
         if still_paused.is_empty() {
             self.backpressure_paused.remove(peer);
-            true
+            // Only signal a true release when at least one live slot was paused
+            // at the start of this call. If all paused slots were already dead,
+            // this is dead-slot cleanup, not a backpressure release.
+            live_paused_count > 0
         } else {
             *self.backpressure_paused.get_mut(peer).unwrap() = still_paused;
             false
@@ -375,5 +403,126 @@ impl MailboxManager {
     /// All currently-subscribed pids.
     pub(crate) fn all_pids(&self) -> Vec<Pid> {
         self.slots.keys().cloned().collect()
+    }
+}
+
+#[cfg(test)]
+mod backpressure_tests {
+    use super::*;
+    use rizer_symbols::Atom;
+
+    fn node(s: &str) -> NodeName {
+        NodeName::parse(s).expect("valid node name")
+    }
+
+    fn pid(id: u32) -> Pid {
+        let a = Atom::from_utf8(b"n@h").expect("valid atom");
+        Pid::new(a, id, 0, 1)
+    }
+
+    fn bp_policy(high_water: usize, low_water: usize) -> MailboxOverflowPolicy {
+        MailboxOverflowPolicy::Backpressure {
+            high_water,
+            low_water,
+        }
+    }
+
+    fn msg() -> MailboxEvent {
+        MailboxEvent::Message(rizer_etf::Term::Nil)
+    }
+
+    /// F-0003: at exactly low_water, release fires (OTP strict-< semantic).
+    ///
+    /// Before the fix, the condition was `>= low_water`, so a queue at exactly
+    /// `low_water` kept the peer paused. After the fix it is `> low_water`, so
+    /// a queue of exactly `low_water` passes the threshold and releases.
+    #[test]
+    fn release_fires_at_exactly_low_water() {
+        let peer = node("peer@127.0.0.1");
+        let p = pid(1);
+        let mut mgr = MailboxManager::new();
+        let _opts = MailboxOptions {
+            policy: bp_policy(3, 5),
+            trap_exit: false,
+        };
+        // Use high_water=5, low_water=2 so filling to 5 triggers pause and
+        // draining to exactly 2 should release.
+        let opts = MailboxOptions {
+            policy: bp_policy(5, 2),
+            trap_exit: false,
+        };
+        mgr.subscribe(p.clone(), opts);
+
+        // Fill past high_water to engage backpressure.
+        for _ in 0..5 {
+            mgr.enqueue(&p, msg(), Some(&peer));
+        }
+        assert!(
+            mgr.is_paused_for_peer(&peer),
+            "expected paused after filling to high_water"
+        );
+
+        // Drain queue down to exactly low_water = 2 by removing 3 items.
+        {
+            let arc = mgr.slots.get(&p).unwrap();
+            let mut slot = arc.lock().unwrap();
+            slot.queue.drain(..3);
+            assert_eq!(slot.queue.len(), 2);
+        }
+
+        // At exactly low_water, check_backpressure_release must return true and
+        // remove the peer from the paused set.
+        let released = mgr.check_backpressure_release(&peer);
+        assert!(released, "expected release at exactly low_water");
+        assert!(
+            !mgr.is_paused_for_peer(&peer),
+            "peer should no longer be paused after release"
+        );
+    }
+
+    /// F-0004: dead-only paused slots do not emit a spurious
+    /// MailboxBackpressureReleased signal (check_backpressure_release returns
+    /// false when all paused slots are dead).
+    ///
+    /// Before the fix the loop skipped dead slots with `continue`, left
+    /// `still_paused` empty, and the `is_empty()` branch returned `true` --
+    /// firing a spurious release event even though no live buffer drained.
+    #[test]
+    fn dead_only_paused_slots_do_not_release() {
+        let peer = node("peer@127.0.0.1");
+        let p = pid(2);
+        let mut mgr = MailboxManager::new();
+        let opts = MailboxOptions {
+            policy: bp_policy(5, 2),
+            trap_exit: false,
+        };
+        mgr.subscribe(p.clone(), opts);
+
+        // Fill past high_water to engage backpressure.
+        for _ in 0..5 {
+            mgr.enqueue(&p, msg(), Some(&peer));
+        }
+        assert!(mgr.is_paused_for_peer(&peer), "expected paused");
+
+        // Kill the slot (simulates KillSubscription or EXIT).
+        {
+            let arc = mgr.slots.get(&p).unwrap();
+            let mut slot = arc.lock().unwrap();
+            slot.killed_reason = Some(rizer_etf::Term::Nil);
+        }
+
+        // check_backpressure_release must return false (no live buffer drained)
+        // even though the peer is removed from the paused map.
+        let released = mgr.check_backpressure_release(&peer);
+        assert!(
+            !released,
+            "dead-only paused slots must not emit a spurious release"
+        );
+        // The peer should still be removed from the paused map (cleanup still
+        // happens).
+        assert!(
+            !mgr.is_paused_for_peer(&peer),
+            "peer should be removed from paused map even on dead-only path"
+        );
     }
 }
