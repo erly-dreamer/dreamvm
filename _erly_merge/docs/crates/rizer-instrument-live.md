@@ -478,22 +478,13 @@ logging. `Send` (the underlying adapters are `Send`); not
    open-set treatment (`AllocationOrigin::Named(Atom)`).
    Revisit if a closed-enum view earns its place under a
    future analyzer crate that classifies allocator types.
-3. **`+Mim true` emu flag required for OTP 28 `allocations/1`.**
-   `instrument:allocations/1` crashes with `badarg` on OTP 28 unless
-   the node is started with `+Mim true` (instrument-aware
-   allocators). `OtpNodeSpec` has no `emu_flags` field today; adding
-   one unblocks the instrument realotp tests and is generally useful
-   for any future test needing custom emu flags. Trigger: the
-   `emu_flags` field is added to `OtpNodeSpec` in `rizer-otp-harness`.
-
-4. **Auto-include the `EXIT` shape in `UnexpectedReply`.**
-   When `dispatch_gather` rejects bad histogram-knob
-   values via `error(badarg)`, the wire reply lands as an
-   `{badrpc, {EXIT, _}}` term. v0.1 carries that verbatim
-   in `UnexpectedReply`. A future helper could parse the
-   shape into a `BadArg { call }` variant; not earned at
-   v0.1 because the verbatim term is informative enough
-   for diagnostic logging.
+3. **Auto-include the `EXIT` shape as a typed `BadArg` variant.**
+   When `dispatch_gather` rejects bad histogram-knob values via
+   `error(badarg)`, the wire reply lands as `{badrpc, {'EXIT', badarg}}`.
+   `is_badrpc` extracts the reason and `InstrumentLiveError::BadRpc`
+   carries it verbatim; a future helper could further parse the EXIT shape
+   into a `BadArg { call }` variant. Not earned at v0.1 because the
+   verbatim reason term is informative enough for diagnostic logging.
 
 ## Notes on design choices
 

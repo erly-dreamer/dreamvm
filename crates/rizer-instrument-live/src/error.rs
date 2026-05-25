@@ -59,6 +59,20 @@ pub enum InstrumentLiveError {
         source: InstrumentError,
     },
 
+    /// The remote `rpc:call/4` returned a `{badrpc, Reason}` envelope
+    /// indicating remote-side failure (system_limit, nodedown, BIF crash,
+    /// etc.) per ~/github/erlang/otp/lib/kernel/src/rpc.erl::rpcify_exception/1
+    /// lines 540-563.
+    #[error("remote call returned {{badrpc, _}}: {call}: {reason:?}")]
+    BadRpc {
+        /// The remote function whose call returned `{badrpc, Reason}`.
+        call: &'static str,
+        /// The `Reason` extracted from the `{badrpc, Reason}` tuple.
+        /// Boxed so error variants stay small (the [`Term`] graph can
+        /// be arbitrarily large).
+        reason: Box<Term>,
+    },
+
     /// Spawn was not negotiated for this connection but an erpc call
     /// was attempted (ADR 0012).
     #[error("rpc encode failed: {0}")]
@@ -145,6 +159,16 @@ mod tests {
         };
         let msg = err.to_string();
         assert!(msg.contains("instrument:carriers"), "{msg}");
+    }
+
+    #[test]
+    fn badrpc_displays_call_name_and_reason() {
+        let err = InstrumentLiveError::BadRpc {
+            call: "instrument:allocations",
+            reason: Box::new(Term::Atom(known_atom("nodedown"))),
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("instrument:allocations"), "{msg}");
     }
 
     #[test]

@@ -7,7 +7,7 @@ use rizer_erldist::PeerInfo;
 use rizer_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use rizer_etf::Term;
 use rizer_instrument::{Allocations, Carriers, parse_allocations_term, parse_carriers_term};
-use rizer_rpc::Rpc;
+use rizer_rpc::{Rpc, is_badrpc};
 use rizer_rpc_live::LiveClient;
 use rizer_symbols::NodeName;
 
@@ -136,6 +136,12 @@ fn check_not_enabled_or_unexpected(
     term: &Term,
     call: &'static str,
 ) -> Result<(), InstrumentLiveError> {
+    if let Some(reason) = is_badrpc(term) {
+        return Err(InstrumentLiveError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
     match term {
         Term::Tuple(elems) if elems.len() == 2 => match &elems[0] {
             Term::Atom(tag) if tag.as_str() == "ok" => Ok(()),

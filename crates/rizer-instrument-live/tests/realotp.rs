@@ -27,14 +27,15 @@ fn connect_to_fixture(fixture: &OtpFixture) -> InstrumentLive {
             "ilclient",
             Duration::from_secs(10),
             |local, peer, cookie, opts| InstrumentLive::connect(local, peer, cookie, opts).ok(),
-            // `carriers` with default options is read-only and works without
-            // +Mim true; safe sentinel that doesn't trigger the `allocations`
-            // badarg.
+            // `carriers` with default options is read-only and safe to use
+            // as a sentinel; it doesn't require any special emu flags and
+            // will not trigger the histogram-knob badarg path.
             |live| match live.carriers(&CarriersOptions::default()) {
                 Ok(_) => SentinelStep::Ready,
                 Err(InstrumentLiveError::NodeDown { .. })
                 | Err(InstrumentLiveError::RpcTimeout { .. })
-                | Err(InstrumentLiveError::UnexpectedReply { .. }) => SentinelStep::Transient,
+                | Err(InstrumentLiveError::UnexpectedReply { .. })
+                | Err(InstrumentLiveError::BadRpc { .. }) => SentinelStep::Transient,
                 Err(e) => SentinelStep::Fatal(format!("carriers sentinel: {e:?}")),
             },
         )
@@ -87,10 +88,12 @@ fn allocations_and_carriers_default_options() {
 }
 
 /// Negative path: `histogram_width: Some(0)` violates the `>= 1` guard in
-/// the BIF, which returns `{badrpc, {EXIT, _}}`. The scope doc claims this
-/// surfaces as `InstrumentLiveError::UnexpectedReply`.
+/// the BIF, which triggers `error(badarg)` inside `dispatch_gather`. OTP's
+/// `rpc:call/4` wraps the exception as `{badrpc, {'EXIT', badarg}}` via
+/// `rpcify_exception/1` (rpc.erl lines 540-563), so the live wrapper
+/// surfaces `InstrumentLiveError::BadRpc` with the EXIT tuple as the reason.
 #[test]
-fn allocations_zero_histogram_width_surfaces_unexpected_reply() {
+fn allocations_zero_histogram_width_surfaces_badrpc() {
     let fixture = match OtpFixture::start(&OtpNodeSpec::new("instrumentbadargtest")) {
         Some(f) => f,
         None => return,
@@ -104,12 +107,12 @@ fn allocations_zero_histogram_width_surfaces_unexpected_reply() {
     };
     let result = live.allocations(&opts);
     match result {
-        Err(InstrumentLiveError::UnexpectedReply { call, term }) => {
-            eprintln!("UnexpectedReply call: {call:?}");
-            eprintln!("UnexpectedReply term: {term:?}");
+        Err(InstrumentLiveError::BadRpc { call, reason }) => {
+            eprintln!("BadRpc call: {call:?}");
+            eprintln!("BadRpc reason: {reason:?}");
         }
         other => {
-            panic!("expected Err(InstrumentLiveError::UnexpectedReply {{ .. }}), got: {other:?}");
+            panic!("expected Err(InstrumentLiveError::BadRpc {{ .. }}), got: {other:?}");
         }
     }
 

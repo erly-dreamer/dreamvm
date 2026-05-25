@@ -179,6 +179,66 @@ fn carriers_bad_inner_term_yields_decode_error() {
 }
 
 // ---------------------------------------------------------------------------
+// BadRpc detection
+// ---------------------------------------------------------------------------
+
+#[test]
+fn allocations_badrpc_nodedown_surfaces_badrpc_variant() {
+    // {badrpc, nodedown} -- remote node went away mid-call.
+    let term = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
+    let (mut live, _sent) = build_live(vec![term]);
+    let err = live
+        .allocations(&AllocationsOptions::default())
+        .unwrap_err();
+    match err {
+        InstrumentLiveError::BadRpc { call, reason } => {
+            assert_eq!(call, "instrument:allocations");
+            // reason should be the `nodedown` atom.
+            assert!(
+                matches!(*reason, Term::Atom(_)),
+                "expected Atom reason, got {reason:?}"
+            );
+        }
+        other => panic!("expected BadRpc, got {other:?}"),
+    }
+}
+
+#[test]
+fn allocations_badrpc_exit_tuple_surfaces_badrpc_variant() {
+    // {badrpc, {'EXIT', badarg}} -- the shape rpc:call/4 emits when the BIF
+    // crashes with badarg (e.g. histogram_width 0 triggering dispatch_gather).
+    let exit_tuple = Term::Tuple(vec![atom_term("EXIT"), atom_term("badarg")]);
+    let term = Term::Tuple(vec![atom_term("badrpc"), exit_tuple]);
+    let (mut live, _sent) = build_live(vec![term]);
+    let err = live
+        .allocations(&AllocationsOptions::default())
+        .unwrap_err();
+    match err {
+        InstrumentLiveError::BadRpc { call, reason } => {
+            assert_eq!(call, "instrument:allocations");
+            assert!(
+                matches!(*reason, Term::Tuple(_)),
+                "expected EXIT tuple as reason, got {reason:?}"
+            );
+        }
+        other => panic!("expected BadRpc, got {other:?}"),
+    }
+}
+
+#[test]
+fn carriers_badrpc_nodedown_surfaces_badrpc_variant() {
+    let term = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
+    let (mut live, _sent) = build_live(vec![term]);
+    let err = live.carriers(&CarriersOptions::default()).unwrap_err();
+    match err {
+        InstrumentLiveError::BadRpc { call, .. } => {
+            assert_eq!(call, "instrument:carriers");
+        }
+        other => panic!("expected BadRpc, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Decode-error does not invalidate connection (Behavioural guarantee 5)
 // ---------------------------------------------------------------------------
 
