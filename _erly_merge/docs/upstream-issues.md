@@ -254,3 +254,21 @@ or `fixed: <release>` (merged + shipped).
   current spec causes Dialyzer to consider `time_offset` an
   impossible tag in code that pattern-matches on the `monitors`
   proplist value.
+
+## OTP `inet_tls_dist:check_ip/1` uses `sockname` twice (should be `peername`)
+
+In `lib/ssl/src/inet_tls_dist.erl::check_ip/1` (lines 717-728 at
+the inspected revision), the function calls `inet:sockname(Socket)`
+twice -- once intending the local IP and once intending the peer
+IP. Both calls return the server's local address, so the
+`mask(IP, Netmask) =:= mask(PeerIP, Netmask)` comparison is always
+true. The second call should be `inet:peername(Socket)`. The
+effect is that `check_ip = true` provides no actual subnet
+filtering on the acceptor side; any peer can connect regardless of
+subnet.
+
+Verified at the inspected OTP revision; likely present across all
+supported OTP versions. `rizer-erldist-tls-blocking` implements
+`check_ip` correctly (uses `peer_addr.ip()` from
+`TcpListener::accept`), so the crate is not affected; this is a
+report to file upstream.
