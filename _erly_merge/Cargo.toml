@@ -97,7 +97,7 @@ members = [
     "crates/rizer-eprof-live",
     "crates/rizer-fprof-live",
     "crates/rizer-code",
-    "crates/rizer-code-live",
+    "crates/rizer-code-blocking",
     "crates/rizer-port-info",
     "crates/rizer-port-info-live",
     "crates/rizer-file",

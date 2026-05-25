@@ -1,11 +1,11 @@
-//! Error type for the live `code` wrapper.
+//! Error type for the blocking `code` wrapper.
 //!
 //! Wraps `rizer_code::CodeError` (the sans-io codec error) and adds the
-//! live-drive-loop failure modes: `Connect`, `Adapter`, `RpcTimeout`,
+//! blocking-drive-loop failure modes: `Connect`, `Adapter`, `RpcTimeout`,
 //! `NodeDown`. `From<CodeError>` flattens decoder errors into the matching
 //! variants so call sites can `?`-propagate naturally. `CodeError::BadRpc`
 //! is lifted to the top-level `BadRpc` variant for consumer-uniform retry
-//! logic across the `-live` family.
+//! logic across the `-blocking` family.
 //!
 //! Note: `BlockedByProcess` from `soft_purge` is NOT an error variant here.
 //! It is a typed success state surfaced as `SoftPurgeResult::BlockedByProcess`
@@ -18,14 +18,14 @@ use rizer_erldist_blocking::DistBlockingError;
 use rizer_etf::Term;
 
 // ---------------------------------------------------------------------------
-// CodeLiveError
+// CodeClientError
 // ---------------------------------------------------------------------------
 
-/// Errors returned by [`CodeLive`](crate::CodeLive).
+/// Errors returned by [`CodeClient`](crate::CodeClient).
 #[derive(Debug, thiserror::Error)]
-pub enum CodeLiveError {
+pub enum CodeClientError {
     /// Connect / dist-handshake failure during
-    /// [`CodeLive::connect`](crate::CodeLive::connect).
+    /// [`CodeClient::connect`](crate::CodeClient::connect).
     #[error("dist connect failed: {0}")]
     Connect(#[source] DistBlockingError),
 
@@ -75,7 +75,7 @@ pub enum CodeLiveError {
     ZeroCreation(rizer_rpc::ZeroCreation),
 }
 
-impl rizer_rpc_live::LiveError for CodeLiveError {
+impl rizer_rpc_live::LiveError for CodeClientError {
     fn from_connect(err: DistBlockingError) -> Self {
         Self::Connect(err)
     }
@@ -93,7 +93,7 @@ impl rizer_rpc_live::LiveError for CodeLiveError {
     }
 }
 
-impl From<CodeError> for CodeLiveError {
+impl From<CodeError> for CodeClientError {
     fn from(e: CodeError) -> Self {
         match e {
             CodeError::BadRpc { call, reason } => Self::BadRpc { call, reason },
@@ -114,7 +114,7 @@ mod tests {
 
     #[test]
     fn rpc_timeout_displays_call_name() {
-        let err = CodeLiveError::RpcTimeout {
+        let err = CodeClientError::RpcTimeout {
             call: "code:all_loaded",
         };
         assert!(err.to_string().contains("code:all_loaded"));
@@ -122,7 +122,7 @@ mod tests {
 
     #[test]
     fn node_down_displays_call_name() {
-        let err = CodeLiveError::NodeDown {
+        let err = CodeClientError::NodeDown {
             call: "code:module_status",
         };
         assert!(err.to_string().contains("code:module_status"));
@@ -139,13 +139,13 @@ mod tests {
         }
         impl std::error::Error for MockErr {}
 
-        let err = CodeLiveError::Adapter(Box::new(MockErr));
+        let err = CodeClientError::Adapter(Box::new(MockErr));
         assert!(err.to_string().contains("mock adapter failure"));
     }
 
     #[test]
     fn connect_error_displays_source_message() {
-        let err = CodeLiveError::Connect(DistBlockingError::Closed);
+        let err = CodeClientError::Connect(DistBlockingError::Closed);
         let msg = err.to_string();
         assert!(msg.contains("dist connect failed"), "{msg}");
     }
@@ -156,7 +156,7 @@ mod tests {
             call: "code:all_loaded",
             got: TermDescription::Atom("badrpc".to_owned()),
         };
-        let live_err: CodeLiveError = codec_err.into();
+        let live_err: CodeClientError = codec_err.into();
         let msg = live_err.to_string();
         assert!(msg.contains("code:all_loaded"), "{msg}");
     }
@@ -167,9 +167,9 @@ mod tests {
             call: "code:which",
             reason: Box::new(atom_term("nodedown")),
         };
-        let live_err: CodeLiveError = codec_err.into();
+        let live_err: CodeClientError = codec_err.into();
         match live_err {
-            CodeLiveError::BadRpc { call, .. } => {
+            CodeClientError::BadRpc { call, .. } => {
                 assert_eq!(call, "code:which");
             }
             other => panic!("expected BadRpc, got {other:?}"),
@@ -182,9 +182,9 @@ mod tests {
             call: "code:all_loaded",
             got: TermDescription::Integer(42),
         };
-        let live_err: CodeLiveError = codec_err.into();
+        let live_err: CodeClientError = codec_err.into();
         assert!(
-            matches!(live_err, CodeLiveError::Codec(_)),
+            matches!(live_err, CodeClientError::Codec(_)),
             "expected Codec variant for non-BadRpc error, got {live_err:?}"
         );
     }

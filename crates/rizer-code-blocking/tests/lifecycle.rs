@@ -2,19 +2,19 @@
 //!
 //! Per the scope doc DoD:
 //! - A sequence of `all_loaded -> which -> module_status -> purge ->
-//!   soft_purge` on one `CodeLive` records five RPC envelopes in order
+//!   soft_purge` on one `CodeClient` records five RPC envelopes in order
 //!   with the correct (module, function) pair each time.
-//! - Dropping `CodeLive` does not send any extra envelopes.
+//! - Dropping `CodeClient` does not send any extra envelopes.
 //! - After a codec error, the next call still sends a fresh envelope
 //!   (connection remains usable).
 //! - A `MockAdapter::failing()` adapter surfaces as
-//!   `CodeLiveError::Adapter`.
+//!   `CodeClientError::Adapter`.
 //! - A channel close after send surfaces as `NodeDown`.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use rizer_code_live::{CodeLive, CodeLiveError};
+use rizer_code_blocking::{CodeClient, CodeClientError};
 use rizer_erldist::DistMessage;
 use rizer_etf::Term;
 use rizer_otp_harness::mock::{
@@ -53,9 +53,9 @@ fn soft_purge_reply() -> Term {
 
 fn build_live_with_replies(
     replies: Vec<Term>,
-) -> (CodeLive<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
+) -> (CodeClient<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
     let (adapter, sent) = MockAdapter::new(replies);
-    let live = CodeLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let live = CodeClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     (live, sent)
 }
 
@@ -155,7 +155,7 @@ fn codec_error_connection_remains_usable() {
 
     let first = live.all_loaded();
     assert!(
-        matches!(first, Err(CodeLiveError::Codec(_))),
+        matches!(first, Err(CodeClientError::Codec(_))),
         "first call should fail with Codec error, got {first:?}"
     );
 
@@ -171,14 +171,14 @@ fn codec_error_connection_remains_usable() {
     );
 }
 
-/// `MockAdapter::failing()` surfaces as `CodeLiveError::Adapter`.
+/// `MockAdapter::failing()` surfaces as `CodeClientError::Adapter`.
 #[test]
 fn send_failure_surfaces_as_adapter_variant() {
     let (adapter, _) = MockAdapter::failing();
-    let mut live = CodeLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let mut live = CodeClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     let err = live.all_loaded().unwrap_err();
     assert!(
-        matches!(err, CodeLiveError::Adapter(_)),
+        matches!(err, CodeClientError::Adapter(_)),
         "expected Adapter error, got {err:?}"
     );
 }
@@ -191,14 +191,14 @@ fn peer_returns_constructed_peer_info() {
     assert_eq!(peer.name.as_str(), "target@127.0.0.1");
 }
 
-/// `Status::Unknown` -> `CodeLiveError::NodeDown` routing path.
+/// `Status::Unknown` -> `CodeClientError::NodeDown` routing path.
 #[test]
 fn channel_close_after_send_surfaces_as_nodedown() {
     let (adapter, _sent) = MockAdapter::dropping_after_send();
-    let mut live = CodeLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let mut live = CodeClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     let result = live.all_loaded();
     assert!(
-        matches!(result, Err(CodeLiveError::NodeDown { .. })),
+        matches!(result, Err(CodeClientError::NodeDown { .. })),
         "expected NodeDown after channel closure, got {result:?}"
     );
 }
@@ -210,7 +210,7 @@ fn unknown_module_status_atom_surfaces_as_codec_error() {
     let (mut live, _) = build_live_with_replies(vec![atom_term("totally_unknown_status")]);
     let err = live.module_status(&m).unwrap_err();
     assert!(
-        matches!(err, CodeLiveError::Codec(_)),
+        matches!(err, CodeClientError::Codec(_)),
         "expected Codec error for unknown atom, got {err:?}"
     );
 }

@@ -2,7 +2,7 @@
 //!
 //! Per ADR 0017, the sans-io error captures codec-side failure modes only.
 //! Live-drive-loop failures (`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`)
-//! live in `rizer_code_live::CodeLiveError`.
+//! live in `rizer_code_blocking::CodeClientError`.
 
 use rizer_etf::Term;
 
@@ -17,7 +17,7 @@ pub(crate) use rizer_etf::describe_term;
 ///
 /// Covers failure modes that surface without I/O: decoder shape mismatches
 /// and unrecognised atoms. Live-drive-loop failures live in
-/// `rizer_code_live::CodeLiveError`.
+/// `rizer_code_blocking::CodeClientError`.
 #[derive(Debug, thiserror::Error)]
 pub enum CodeError {
     /// The remote node wrapped the reply in a `{badrpc, Reason}` envelope.

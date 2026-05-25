@@ -59,7 +59,7 @@ architectural commitment.
 **Daniel's call this session: collapse the split.** Mutations
 land in the existing `rizer-sys`, `rizer-sys-live`,
 `rizer-supervisor`, `rizer-supervisor-live` crates. Same for the
-new `rizer-code` / `rizer-code-live` pair (reads + `purge` /
+new `rizer-code` / `rizer-code-blocking` pair (reads + `purge` /
 `soft_purge` in one pair). Future work: tier-based crate feature
 flags ("compile as read-only") if a consumer surfaces who wants
 that property. Not earned yet. Don't pre-author.
@@ -120,7 +120,7 @@ that doesn't exist yet.
 | cookie resolution | Tool-level concern | Declined upstream; future `rizer-cli-common` if a second tool surfaces. |
 | hidden node connection | Already available | Via `HandshakeIdentity` dflags. |
 | local node name gen | Tool-level concern | Same as cookie resolution. |
-| code-live | **New pair**: `rizer-code` + `rizer-code-live` | all_loaded, which, module_status, purge, soft_purge. |
+| code-live | **New pair**: `rizer-code` + `rizer-code-blocking` | all_loaded, which, module_status, purge, soft_purge. |
 | logger-live | Out of scope | Not in v1; revisit when a log-shipping tool surfaces. |
 | Port type | Already done | `rizer-symbols::Port` exists. |
 | sys:suspend/resume | **Extension** to `rizer-sys` + `rizer-sys-live` | No new crate. |
@@ -207,7 +207,7 @@ existing read-only sibling fresh).
 - Live: trigger-and-collect; `client.list()`, `client.info(port)`,
   `client.info_item(port, item)`.
 
-### rizer-code / rizer-code-live
+### rizer-code / rizer-code-blocking
 
 - `code:all_loaded/0` -> `Vec<ModuleEntry { module: Atom, source:
   ModuleSource }>` where `ModuleSource = File(String) | Preloaded |

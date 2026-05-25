@@ -1,4 +1,4 @@
-# rizer-code-live
+# rizer-code-blocking
 
 Status: ready
 Release: v0.1
@@ -8,11 +8,11 @@ Peer-OTP: 26.0+ (see `rizer-code` scope doc)
 
 ## What this crate is
 
-The live-client half of the ADR-0017 pair for OTP's `code` module BIFs.
+The blocking client half of the ADR-0017 pair for OTP's `code` module BIFs.
 Pairs with the sans-io codec in `rizer-code`: the codec owns the wire
 shapes and decoders; this crate owns the connection-driving client.
 
-A tool builder calls `CodeLive::connect` and gets typed code-server
+A tool builder calls `CodeClient::connect` and gets typed code-server
 information back without hand-assembling RPC envelopes or per-reply term
 decoding. The eight methods cover all eight BIFs in `rizer-code`:
 
@@ -30,36 +30,45 @@ Destructive:
   sum (`SoftPurgeResult`) not a boolean.
 
 Consumer profile: same as `rizer-code` -- deployment orchestration tools,
-HCR safety auditors, module-state dashboards. The live client is the
+HCR safety auditors, module-state dashboards. The blocking client is the
 default way to reach those tools; the sans-io codec is available for
 consumers with their own I/O strategy.
 
+This crate is the blocking client half of the `rizer-code` capability
+triplet (ADR 0029). The sans-io codec is `rizer-code`; the tokio sibling
+client is `rizer-code-tokio`. All three share the same wire shape and
+method names.
+
 Reference: `docs/crates/rizer-code.md` (codec scope);
 `lib/kernel/src/code.erl`.
+
+See `docs/stewardship/capability-family-shape.md` for the cross-crate
+shape conventions (entry points, BadRpc lifting, group-leader handling,
+test strategy).
 
 ## Scope
 
 ### Crate-wide shape
 
-One struct (`CodeLive<A: Adapter>`), three entry-point constructors, eight
-BIF-wrapper methods, one error type (`CodeLiveError`), and re-exports of
+One struct (`CodeClient<A: Adapter>`), three entry-point constructors, eight
+BIF-wrapper methods, one error type (`CodeClientError`), and re-exports of
 the codec's public surface.
 
 ### Entry points
 
-- **`CodeLive::connect(local, peer, cookie, options)`** -- standalone
+- **`CodeClient::connect(local, peer, cookie, options)`** -- standalone
   Mode-A consumer per ADR 0022. Fabricates the local caller identity from
   the `HandshakeIdentity`; no `rizer-node` needed. Returns
-  `CodeLive<DistConnection>`.
-- **`CodeLive::with_adapter(adapter, rpc, peer_info)`** -- generic over
+  `CodeClient<DistConnection>`.
+- **`CodeClient::with_adapter(adapter, rpc, peer_info)`** -- generic over
   the adapter; the first-class entry point for TLS, bespoke adapters, and
   tests using `MockAdapter`.
 - **Node-bound construction** lives on the host crate as
-  [`Node::start_code_live`](rizer-node.md), per ADR 0025. Multiple
-  `-live` clients from different BIF families share one dist connection
+  [`Node::start_code_blocking`](rizer-node.md), per ADR 0025. Multiple
+  `-blocking` clients from different BIF families share one dist connection
   through the Node; identity is real (peer-side `process_info` sees a
   live pid, IO routing is honest). The entry point cannot live on
-  `CodeLive` itself without violating the layer rule (`rizer-node` is
+  `CodeClient` itself without violating the layer rule (`rizer-node` is
   layer 7, this crate is layer 5). Lands when the first Node-hosted
   consumer materialises.
 
@@ -67,19 +76,19 @@ the codec's public surface.
 
 `purge` and `soft_purge` are exposed here with explicit doc-comments
 marking them as destructive. The method signatures are not restricted by
-type; tool builders calling them have already opted into the `CodeLive`
+type; tool builders calling them have already opted into the `CodeClient`
 client. The distinction from `port_info`-style read-only pairs is
 documented in each method's doc-comment.
 
 `soft_purge` returns `Ok(SoftPurgeResult::BlockedByProcess)` when a
 process is still using the old version. This is NOT an error variant in
-`CodeLiveError`. Callers must handle `BlockedByProcess` explicitly; the
+`CodeClientError`. Callers must handle `BlockedByProcess` explicitly; the
 type system enforces it.
 
 ### Error type
 
-`CodeLiveError` wraps `CodeError` via an explicit `From<CodeError>` impl
-and adds live-layer failure modes. Six variants:
+`CodeClientError` wraps `CodeError` via an explicit `From<CodeError>` impl
+and adds blocking-layer failure modes. Six variants:
 
 - `Connect(DistBlockingError)` -- dist handshake failed.
 - `Adapter(Box<dyn Error + Send + Sync>)` -- mid-call control-plane
@@ -87,7 +96,7 @@ and adds live-layer failure modes. Six variants:
 - `BadRpc { call, reason: Box<Term> }` -- the remote node returned a
   `{badrpc, Reason}` envelope. Lifted top-level from
   `CodeError::BadRpc` for consumer-uniform retry logic across the
-  `-live` family (see `docs/stewardship/capability-family-shape.md`).
+  `-blocking` family (see `docs/stewardship/capability-family-shape.md`).
 - `Codec(CodeError)` -- transparent; codec-side decode failure for any
   non-BadRpc codec error.
 - `RpcTimeout { call }` -- round-trip exceeded the 5-second budget.
@@ -100,19 +109,22 @@ the codec, not errors at this layer.
 ## Out of scope
 
 See `docs/crates/rizer-code.md` *Out of scope*; all entries there apply
-here. The live client does not add new verbs beyond the codec's eight.
+here. The blocking client does not add new verbs beyond the codec's eight.
+
+**Tokio runtime** -- handled by the sibling crate `rizer-code-tokio` per ADR 0028.
+This crate is blocking-only.
 
 ## Definition of done for v0.1
 
-- [x] `CodeLive::connect`, `with_adapter` present; `connect` uses
+- [x] `CodeClient::connect`, `with_adapter` present; `connect` uses
   fabricated `LocalCaller` per ADR 0022.
 - [x] `all_loaded`, `which`, `module_status`, `module_status_all`,
   `get_path`, `get_mode`, `purge`, `soft_purge` methods implemented
   and tested.
 - [x] `purge` and `soft_purge` have doc-comments marking them destructive.
 - [x] `soft_purge` returns `Ok(BlockedByProcess)` for a `false` wire
-  reply; `BlockedByProcess` is not an error variant in `CodeLiveError`.
-- [x] `CodeLiveError` wraps `CodeError` via explicit `From<CodeError>`; lifts
+  reply; `BlockedByProcess` is not an error variant in `CodeClientError`.
+- [x] `CodeClientError` wraps `CodeError` via explicit `From<CodeError>`; lifts
   `BadRpc` top-level; adds `Connect`, `Adapter`, `RpcTimeout`, `NodeDown`.
 - [x] `tests/lifecycle.rs` -- reentrant-in-sequence, drop, codec-error
   recovery, adapter-failure, peer accessor, NodeDown routing.
@@ -122,7 +134,7 @@ here. The live client does not add new verbs beyond the codec's eight.
   the purge / soft_purge compile-and-load round trips.
 - [x] Layer 5 entry in `crates/xtask/src/main.rs::layer_map`.
 - [x] `just gate` passes.
-- [x] `cargo clippy -p rizer-code-live --all-targets -- -D warnings`
+- [x] `cargo clippy -p rizer-code-blocking --all-targets -- -D warnings`
   passes.
 - [x] This scope doc present, sections complete.
 
@@ -130,13 +142,13 @@ here. The live client does not add new verbs beyond the codec's eight.
 
 Inherits from `rizer-code` (format-crate tier) and from
 `rizer-erldist-blocking` (authenticated-peer tier for the connection).
-The live client trusts the remote node is one the consumer chose to
+The blocking client trusts the remote node is one the consumer chose to
 connect to. Decode errors surface as typed values; no panics on malformed
 replies.
 
 ## Performance budget
 
-Same workload as `rizer-code`. The live layer adds one round-trip latency
+Same workload as `rizer-code`. The blocking layer adds one round-trip latency
 per call (5-second timeout, 200ms poll interval). No caching; stateless
 per-call. Benchmarks deferred-with-trigger per ADR 0015.
 
@@ -189,11 +201,11 @@ version: `false` from `soft_purge/1` is a meaningful, recoverable outcome
 ("come back later or alert"), not a transport or codec failure. Surfacing
 it as an error variant would force callers to treat a normal condition as
 an exception-path and make them write matching logic against a
-`CodeLiveError` variant rather than reading a clear sum-type result.
+`CodeClientError` variant rather than reading a clear sum-type result.
 
 **`rizer-cluster-mutate` substrate.** The roadmap notes a future
 cross-family orchestration crate that composes per-family mutating verbs
-for cluster-wide hot-code-reload sequences. `CodeLive::purge` and
+for cluster-wide hot-code-reload sequences. `CodeClient::purge` and
 `soft_purge` are the per-node substrate for that orchestration layer.
-Nothing about the current design prevents composition; `CodeLive` is
+Nothing about the current design prevents composition; `CodeClient` is
 generic over the adapter and holds no module-specific state across calls.

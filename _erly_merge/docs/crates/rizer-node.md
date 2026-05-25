@@ -1086,7 +1086,7 @@ return the allocated `Mailbox` alongside the `Pid`:
   full signature:
 - `Node::start_app_runtime_blocking(&self) -> (AppRuntimeClient, Pid)`
 - `Node::start_cluster_blocking(&self) -> (ClusterClient, Pid)`
-- `Node::start_code_live(&self) -> (CodeLive, Pid)`
+- `Node::start_code_blocking(&self) -> (CodeClient, Pid)`
 - `Node::start_cprof_live(&self) -> (CprofLive, Pid)`
 - `Node::start_eprof_live(&self) -> (EprofLive, Pid)`
 - `Node::start_file_live(&self) -> (FileLive, Pid)`

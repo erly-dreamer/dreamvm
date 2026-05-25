@@ -1,8 +1,8 @@
-//! Real-OTP integration tests for `rizer-code-live`.
+//! Real-OTP integration tests for `rizer-code-blocking`.
 //!
 //! Tests self-skip via `OtpFixture::start` returning `None` when
 //! `epmd`/`erl` are absent. Run directly:
-//!   cargo test -p rizer-code-live --test realotp
+//!   cargo test -p rizer-code-blocking --test realotp
 //!
 //! Requires `epmd` and `erl` on PATH (from the `mise.toml`-pinned OTP
 //! toolchain). If either binary is absent the harness skips gracefully.
@@ -31,27 +31,27 @@
 
 use std::time::Duration;
 
-use rizer_code_live::{
-    CodeLive, CodeLiveError, CodeMode, ModuleStatus, PurgeResult, SoftPurgeResult,
+use rizer_code_blocking::{
+    CodeClient, CodeClientError, CodeMode, ModuleStatus, PurgeResult, SoftPurgeResult,
 };
 use rizer_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep};
 use rizer_symbols::Atom;
 
-fn connect_to_fixture(fixture: &OtpFixture) -> CodeLive {
+fn connect_to_fixture(fixture: &OtpFixture) -> CodeClient {
     fixture
         .connect_live_with_retry(
             "codeclient",
             Duration::from_secs(10),
-            |local, peer, cookie, opts| CodeLive::connect(local, peer, cookie, opts).ok(),
+            |local, peer, cookie, opts| CodeClient::connect(local, peer, cookie, opts).ok(),
             |live| match live.all_loaded() {
                 Ok(_) => SentinelStep::Ready,
-                Err(CodeLiveError::NodeDown { .. }) | Err(CodeLiveError::RpcTimeout { .. }) => {
+                Err(CodeClientError::NodeDown { .. }) | Err(CodeClientError::RpcTimeout { .. }) => {
                     SentinelStep::Transient
                 }
                 Err(e) => SentinelStep::Fatal(format!("all_loaded sentinel: {e:?}")),
             },
         )
-        .expect("warmed CodeLive within 10s")
+        .expect("warmed CodeClient within 10s")
 }
 
 fn known_atom(s: &str) -> Atom {

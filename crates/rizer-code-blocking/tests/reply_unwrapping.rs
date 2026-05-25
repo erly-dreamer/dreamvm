@@ -15,22 +15,22 @@ use rizer_etf::Term;
 use rizer_otp_harness::mock::{MockAdapter, atom, atom_term, mock_peer_info, mock_rpc};
 use rizer_symbols::Atom;
 
-use rizer_code_live::{
-    CodeLive, CodeLiveError, CodeMode, ModuleSource, ModuleStatus, PurgeResult, SoftPurgeResult,
+use rizer_code_blocking::{
+    CodeClient, CodeClientError, CodeMode, ModuleSource, ModuleStatus, PurgeResult, SoftPurgeResult,
 };
 
 fn make_atom(s: &str) -> Atom {
     atom(s)
 }
 
-fn build_live(replies: Vec<Term>) -> CodeLive<MockAdapter> {
+fn build_live(replies: Vec<Term>) -> CodeClient<MockAdapter> {
     let (adapter, _sent) = MockAdapter::new(replies);
-    CodeLive::with_adapter(adapter, mock_rpc(), mock_peer_info())
+    CodeClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
 }
 
-fn build_failing_live() -> CodeLive<MockAdapter> {
+fn build_failing_live() -> CodeClient<MockAdapter> {
     let (adapter, _sent) = MockAdapter::failing();
-    CodeLive::with_adapter(adapter, mock_rpc(), mock_peer_info())
+    CodeClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
 }
 
 fn charlist(s: &str) -> Term {
@@ -197,7 +197,7 @@ fn all_loaded_non_list_reply_is_codec_error() {
     let mut live = build_live(vec![reply]);
     let err = live.all_loaded().unwrap_err();
     assert!(
-        matches!(err, CodeLiveError::Codec(_)),
+        matches!(err, CodeClientError::Codec(_)),
         "expected Codec error, got {err:?}"
     );
 }
@@ -210,7 +210,7 @@ fn which_unknown_atom_reply_is_codec_error() {
     let mut live = build_live(vec![reply]);
     let err = live.which(&m).unwrap_err();
     assert!(
-        matches!(err, CodeLiveError::Codec(_)),
+        matches!(err, CodeClientError::Codec(_)),
         "expected Codec error, got {err:?}"
     );
 }
@@ -223,7 +223,7 @@ fn module_status_unknown_atom_reply_is_codec_error() {
     let mut live = build_live(vec![reply]);
     let err = live.module_status(&m).unwrap_err();
     assert!(
-        matches!(err, CodeLiveError::Codec(_)),
+        matches!(err, CodeClientError::Codec(_)),
         "expected Codec error, got {err:?}"
     );
 }
@@ -238,7 +238,7 @@ fn adapter_send_error_surfaces_as_adapter_variant() {
     let mut live = build_failing_live();
     let err = live.all_loaded().unwrap_err();
     assert!(
-        matches!(err, CodeLiveError::Adapter(_)),
+        matches!(err, CodeClientError::Adapter(_)),
         "expected Adapter error, got {err:?}"
     );
 }
@@ -252,7 +252,7 @@ fn rpc_timeout_surfaces_on_no_reply() {
     live.set_rpc_timeout(std::time::Duration::from_millis(50));
     let err = live.all_loaded().unwrap_err();
     assert!(
-        matches!(err, CodeLiveError::RpcTimeout { .. }),
+        matches!(err, CodeClientError::RpcTimeout { .. }),
         "expected RpcTimeout, got {err:?}"
     );
 }
@@ -260,7 +260,7 @@ fn rpc_timeout_surfaces_on_no_reply() {
 /// `NodeDown` variant displays the call name.
 #[test]
 fn node_down_error_displays_call_name() {
-    let err = CodeLiveError::NodeDown {
+    let err = CodeClientError::NodeDown {
         call: "code:all_loaded",
     };
     let msg = err.to_string();
@@ -347,7 +347,7 @@ fn get_mode_unknown_atom_surfaces_typed_error() {
     let mut live = build_live(vec![atom_term("frobnicated")]);
     let err = live.get_mode().expect_err("unknown mode should error");
     assert!(
-        matches!(err, CodeLiveError::Codec(_)),
+        matches!(err, CodeClientError::Codec(_)),
         "expected codec-error wrap, got {err:?}"
     );
 }
@@ -363,7 +363,7 @@ fn get_path_non_list_reply_is_codec_error() {
     let mut live = build_live(vec![reply]);
     let err = live.get_path().unwrap_err();
     assert!(
-        matches!(err, CodeLiveError::Codec(_)),
+        matches!(err, CodeClientError::Codec(_)),
         "expected Codec error for non-list get_path reply, got {err:?}"
     );
 }

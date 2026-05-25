@@ -153,7 +153,7 @@ applies uniformly to:
   `rizer-msacc-live`, `rizer-instrument-live`,
   `rizer-trace-live`.
 - New `-live` crates landing in the tool-builder wishlist
-  sweep: `rizer-port-info-live`, `rizer-code-live`,
+  sweep: `rizer-port-info-live`, `rizer-code-blocking`,
   `rizer-file-live`.
 - `rizer-cluster`'s `Session<'a, A>` already follows a
   borrow-based shape (`Session::new(&mut Rpc, &mut Adapter)`);

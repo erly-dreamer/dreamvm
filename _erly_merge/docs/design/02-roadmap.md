@@ -271,7 +271,7 @@ design contract.
   references: `rizer-anchor`'s scope doc *Public surface* for
   the `CleanupAction::Apply` variant, and the destructive-verb
   doc-comments in `rizer-sys-live`, `rizer-supervisor-live`,
-  `rizer-code-live`.
+  `rizer-code-blocking`.
 
 ### Application-tier candidates
 
@@ -340,7 +340,7 @@ Shipped pairs and single-crate live wrappers are listed in the
 
 Three further ADR-0017 pairs are queued by the tool-builder
 wishlist sweep (consumer profile: the rizer-node operator tool in
-`rizer-tools`): `rizer-code` + `rizer-code-live` (code-server
+`rizer-tools`): `rizer-code` + `rizer-code-blocking` (code-server
 reads + purge mutations), `rizer-port-info` + `rizer-port-info-live`
 (port enumeration and per-port info), and `rizer-file` +
 `rizer-file-live` (file:read_file / list_dir / read_file_info).

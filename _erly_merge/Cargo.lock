@@ -1429,7 +1429,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "rizer-code-live"
+name = "rizer-code-blocking"
 version = "0.0.0"
 dependencies = [
  "rizer-code",

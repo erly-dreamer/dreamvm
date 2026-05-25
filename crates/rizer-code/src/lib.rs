@@ -8,13 +8,13 @@
 //! no I/O, no connection management, no `Adapter`.
 //!
 //! The nine BIF surfaces span read-only inspection and destructive mutation.
-//! All are encoded and decoded here; the `-live` sibling `rizer-code-live`
+//! All are encoded and decoded here; the `-live` sibling `rizer-code-blocking`
 //! drives the RPC round trips and exposes the live client with
 //! clearly-labelled destructive methods.
 //!
 //! Consumers compose the codec with their own I/O strategy:
 //!
-//! - The live consumer: `rizer-code-live` calls the encoders, drives the
+//! - The live consumer: `rizer-code-blocking` calls the encoders, drives the
 //!   round trips through a `rizer-erldist-blocking` adapter, and feeds
 //!   replies back through the decoders.
 //! - Any sans-io consumer that wants to query code-server state without

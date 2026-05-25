@@ -3,7 +3,7 @@
 //! Happy paths and typed-error paths for all eight parse functions.
 //! Per ADR 0017's test-allocation discipline these tests are pure-function
 //! sans-io; they build `Term` values by hand and assert the decoded output.
-//! The real-OTP round-trip lives in `rizer-code-live/tests/realotp.rs`.
+//! The real-OTP round-trip lives in `rizer-code-blocking/tests/realotp.rs`.
 
 use rizer_code::{
     CodeError, CodeMode, ModuleEntry, ModuleSource, ModuleStatus, PurgeResult, SoftPurgeResult,

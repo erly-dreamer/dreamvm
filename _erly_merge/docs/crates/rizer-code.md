@@ -39,7 +39,7 @@ Destructive mutation (code-server side-effects):
 
 No static-analysis counterpart. The wire shapes are straightforward; this
 crate is at once the codec and the offline representation. The live
-consumer `rizer-code-live` wraps this crate to drive the RPC round trips.
+consumer `rizer-code-blocking` wraps this crate to drive the RPC round trips.
 
 Consumer profile: tool builders writing hot-code-reload safety auditors,
 deployment orchestration tools, module-state dashboards, or any Rust
@@ -59,7 +59,7 @@ Nine public encoders, nine public decoders, one shared error type. All
 functions are pure: `Term` in, `Result<T, CodeError>` out. No I/O, no
 `Adapter`, no connection management.
 
-The live consumer `rizer-code-live` calls these encoders, drives the
+The live consumer `rizer-code-blocking` calls these encoders, drives the
 round trip through an `Adapter`, and feeds replies to these decoders.
 
 ### Encoders
@@ -217,7 +217,7 @@ consolidation discipline.
   testing for format / protocol crates. `code` is a BIF wrapper: the
   reply shapes are documented in the OTP source, the tests drive
   hand-built `Term` values that match the documented spec, and the
-  `realotp` integration test in `rizer-code-live` verifies the round
+  `realotp` integration test in `rizer-code-blocking` verifies the round
   trip against a real BEAM. A committed oracle file (generated via
   `cargo xtask gen-code-oracle`) would add confidence at the ETF decode
   boundary. Deferred until the xtask oracle generator is extended to
@@ -294,7 +294,7 @@ consumer whose performance profile makes the codec a bottleneck.
 ## Test strategy
 
 **Unit tests in `tests/encoding.rs`.** Verify module, function, args, and
-label for all nine encoders. Pure-function; no `Adapter`, no `CodeLive`.
+label for all nine encoders. Pure-function; no `Adapter`, no `CodeClient`.
 
 **Unit tests in `tests/decoding.rs`.** Verify happy paths and typed-error
 paths for all nine parse functions. Covers:
@@ -311,7 +311,7 @@ paths for all nine parse functions. Covers:
 - `soft_purge/1`: `true` -> Purged, `false` -> BlockedByProcess (not
   error), unexpected term, unknown atom.
 
-Real-OTP integration test lives in `rizer-code-live`.
+Real-OTP integration test lives in `rizer-code-blocking`.
 
 ## Runtime stance
 

@@ -118,7 +118,7 @@ cover:
 - All 15 `-live` wrappers ADR 0024 enumerated -- one
   `Node::start_X_live` method per crate.
 - New `-live` crates landing in subsequent waves
-  (`rizer-port-info-live`, `rizer-code-live`,
+  (`rizer-port-info-live`, `rizer-code-blocking`,
   `rizer-file-live`, `rizer-cover-live`) -- same pattern from
   day one, declared in their scope docs.
 
