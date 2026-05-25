@@ -6,9 +6,12 @@
 //!
 //! ## App name heuristic (single-app, in order)
 //!
-//! 1. `{app_name, my_app}.` in `rebar.config`.
-//! 2. `{application, my_app, [...]}` in `src/*.app.src`.
-//! 3. Directory name fallback.
+//! 1. `{application, my_app, [...]}` in `src/*.app.src`.
+//! 2. Directory name fallback.
+//!
+//! rebar3 derives the app name exclusively from `.app.src` per
+//! `rebar_app_discover.erl::create_app_info/3`; `{app_name, _}` is not a
+//! recognised `rebar.config` key and is not used as a heuristic here.
 //!
 //! ## Multi-app detection heuristic
 //!
@@ -63,25 +66,6 @@ fn sniff_multi_app(root: &Path, content: &str) -> bool {
     content.contains("apps_dirs") || content.contains("libs_dirs") || root.join("apps").is_dir()
 }
 
-/// Scan `rebar.config` for `{app_name, <name>}.` at the top level.
-fn sniff_app_name_from_config(content: &str) -> Option<String> {
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("{app_name,") {
-            let name = rest
-                .trim()
-                .trim_end_matches("}.")
-                .trim_end_matches('}')
-                .trim()
-                .to_string();
-            if !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_') {
-                return Some(name);
-            }
-        }
-    }
-    None
-}
-
 /// Scan `src/*.app.src` for the application name in
 /// `{application, <name>, [...]}`.
 fn sniff_app_name_from_app_src(src_dir: &Path) -> Option<String> {
@@ -109,6 +93,12 @@ fn sniff_app_name_from_app_src(src_dir: &Path) -> Option<String> {
 /// Iterates lines and skips those whose first non-whitespace character is `%`
 /// (Erlang line comment) so a commented-out `% {application, old_app, ...}.`
 /// above the live tuple does not shadow the real declaration.
+///
+/// Accepts both unquoted atoms (`my_app`) and Erlang quoted atoms
+/// (`'My-App'`, `'my_app@host'`). Quoted atoms may contain any character
+/// except a closing single-quote; the surrounding quotes are stripped.
+/// Unquoted atoms are validated to contain only alphanumeric characters and
+/// underscores (the set `file:consult/1` emits for bare atom literals).
 fn parse_app_tuple_name(content: &str) -> Option<String> {
     for line in content.lines() {
         if line.trim_start().starts_with('%') {
@@ -118,15 +108,26 @@ fn parse_app_tuple_name(content: &str) -> Option<String> {
             continue;
         };
         let rest = &line[idx + "{application,".len()..];
-        let name = rest
+        let candidate = rest
             .split_whitespace()
             .next()?
             .trim_end_matches(',')
             .trim_end_matches('}')
-            .trim()
-            .to_string();
-        if !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_') {
-            return Some(name);
+            .trim();
+
+        // Quoted atom: `'...'`. Extract the content between the quotes.
+        if let Some(inner) = candidate.strip_prefix('\'') {
+            let end = inner.find('\'')?;
+            let name = &inner[..end];
+            if !name.is_empty() {
+                return Some(name.to_string());
+            }
+            continue;
+        }
+
+        // Unquoted atom: alphanumeric + underscore only.
+        if !candidate.is_empty() && candidate.chars().all(|c| c.is_alphanumeric() || c == '_') {
+            return Some(candidate.to_string());
         }
     }
     None
@@ -137,16 +138,12 @@ fn dir_name_str(path: &Path) -> Option<String> {
 }
 
 /// Resolve the app name for a single-app project. Priority:
-/// 1. `{app_name, ...}` in rebar.config
-/// 2. `{application, ...}` in src/*.app.src
-/// 3. Directory name
+/// 1. `{application, ...}` in src/*.app.src
+/// 2. Directory name
 ///
-/// Returns `Err(Rebar3AppNameUnknown)` only when all three fail (non-UTF-8
+/// Returns `Err(Rebar3AppNameUnknown)` only when both fail (non-UTF-8
 /// directory name).
-fn resolve_app_name(root: &Path, config_content: &str) -> Result<String, ProjectError> {
-    if let Some(name) = sniff_app_name_from_config(config_content) {
-        return Ok(name);
-    }
+fn resolve_app_name(root: &Path, _config_content: &str) -> Result<String, ProjectError> {
     if let Some(name) = sniff_app_name_from_app_src(&root.join("src")) {
         return Ok(name);
     }
@@ -222,17 +219,10 @@ fn load_multi_app(root: &Path) -> Result<Project, ProjectError> {
                 continue;
             }
 
-            // Resolve: child rebar.config -> app.src -> dir name.
-            let child_rebar = entry_path.join("rebar.config");
-            let app_name: String = child_rebar
-                .is_file()
-                .then(|| {
-                    std::fs::read_to_string(&child_rebar)
-                        .ok()
-                        .and_then(|c| sniff_app_name_from_config(&c))
-                })
-                .flatten()
-                .or_else(|| sniff_app_name_from_app_src(&entry_path.join("src")))
+            // Resolve: app.src -> dir name. rebar3 derives app name from
+            // .app.src exclusively; {app_name, _} in rebar.config is not
+            // a recognised key.
+            let app_name: String = sniff_app_name_from_app_src(&entry_path.join("src"))
                 .unwrap_or_else(|| dir_str.clone());
 
             apps.push(App {
@@ -310,18 +300,18 @@ mod tests {
         assert_eq!(parse_app_tuple_name(src), None);
     }
 
-    // sniff_app_name_from_config -----------------------------------------------
-
     #[test]
-    fn sniff_app_name_from_config_basic() {
-        let src = "{app_name, my_app}.\n{erl_opts, [debug_info]}.\n";
-        assert_eq!(sniff_app_name_from_config(src), Some("my_app".to_string()));
+    fn parse_app_tuple_name_quoted_atom_hyphenated() {
+        // Erlang quoted atom with a hyphen -- valid but rejected by unquoted path.
+        let src = "{application, 'My-App', [{vsn, \"1.0.0\"}]}.\n";
+        assert_eq!(parse_app_tuple_name(src), Some("My-App".to_string()));
     }
 
     #[test]
-    fn sniff_app_name_from_config_missing() {
-        let src = "{erl_opts, [debug_info]}.\n";
-        assert_eq!(sniff_app_name_from_config(src), None);
+    fn parse_app_tuple_name_quoted_atom_at_sign() {
+        // Quoted atom with '@' -- another character outside unquoted range.
+        let src = "{application, 'my_app@host', [{vsn, \"1.0.0\"}]}.\n";
+        assert_eq!(parse_app_tuple_name(src), Some("my_app@host".to_string()));
     }
 
     // detect_rebar3 ------------------------------------------------------------

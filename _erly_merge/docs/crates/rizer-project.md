@@ -68,9 +68,11 @@ pub fn detect_gleam(root: &Path) -> Result<Option<Project>, ProjectError>;
 
 `detect` tries the three per-tool detectors in order:
 `gleam.toml -> mix.exs -> rebar.config`. Gleam goes first because
-a Gleam package can sit inside a Mix umbrella (Gleam generates
-`mix.exs` for Erlang interop); checking Gleam first ensures we
-detect such projects as Gleam rather than Mix.
+`gleam.toml` is the authoritative project marker for a Gleam
+project, and a Gleam package may sit inside a directory tree that
+also contains a `mix.exs` (e.g. for downstream Elixir consumers,
+or as part of a larger workspace). Checking Gleam first ensures we
+detect such trees as Gleam rather than Mix.
 
 `Ok(None)` means no recognised marker file at the root.
 `Ok(Some(project))` means a recognised project was found.
@@ -152,9 +154,8 @@ pub enum ProjectError {
     /// AND the directory name was non-UTF-8 (so we cannot fall
     /// back to it).
     MixAppNameUnknown { root: PathBuf },
-    /// `rebar.config` heuristic scan could not find an
-    /// `app_name` AND no `.app.src` was readable AND the
-    /// directory name was non-UTF-8.
+    /// No `.app.src` was readable AND the directory name was
+    /// non-UTF-8.
     Rebar3AppNameUnknown { root: PathBuf },
 }
 ```
@@ -164,6 +165,14 @@ pub enum ProjectError {
 ## Out of scope
 
 ### Out of domain
+
+- **JavaScript-target Gleam build artefacts.** Gleam supports both
+  Erlang and JavaScript targets; this crate enumerates Erlang-target
+  artefacts under `build/<env>/erlang/<pkg>/` only. JavaScript-target
+  build directories (`build/<env>/javascript/<pkg>/`) are out of domain
+  for a BEAM toolbox. A consumer needing JS-target discovery would
+  belong in a separate JS-ecosystem tool, not in the BEAM-focused
+  rizer surface.
 
 - **Subprocess invocation of `mix`, `rebar3`, or `gleam`.** v0.1
   ships heuristic detection. A future "probe-tool" adapter (a
@@ -213,7 +222,7 @@ pub enum ProjectError {
   contain arbitrary Erlang including macros and includes (e.g.
   `{include_lib, "..."}`), and the heuristic scan handles the
   90% case (`{deps, [...]}`, `{apps_dirs, [...]}`,
-  `{app_name, name}`). A `rizer-erl-term`-driven full parse
+  `{erl_opts, [...]}`). A `rizer-erl-term`-driven full parse
   earns its place when a real-world project trips the heuristic;
   add it then.
 - **Per-environment Mix/rebar3 build profile selection.** v0.1
@@ -247,11 +256,12 @@ pub enum ProjectError {
   literal, detects umbrellas via `apps_path:` or presence of
   `apps/`. Falls back to directory name for app name when atom
   literal is absent.
-- Heuristic rebar3 detection: reads `rebar.config`, extracts
-  `app_name`, detects multi-app via `apps_dirs:` /
-  `libs_dirs:` / presence of `apps/`. Falls back to
-  `src/*.app.src` `{application, name, ...}` scan, then
-  directory name.
+- Heuristic rebar3 detection: reads `rebar.config`, detects
+  multi-app via `apps_dirs:` / `libs_dirs:` / presence of
+  `apps/`. Resolves app name from `src/*.app.src`
+  `{application, name, ...}` scan, falling back to directory
+  name. (`{app_name, _}` is not a recognised `rebar.config`
+  key; rebar3 derives app name from `.app.src` exclusively.)
 - Gleam detection: reads `gleam.toml` via the `toml` crate,
   extracts `name`. Falls back to directory name on missing key.
   Enumerates `build/*/erlang/<pkg>/ebin` and

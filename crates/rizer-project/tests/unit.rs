@@ -74,7 +74,11 @@ fn mix_umbrella_detection_via_apps_dir() {
 // == rebar3 ====================================================================
 
 #[test]
-fn rebar3_happy_path_explicit_name_from_config() {
+fn rebar3_app_name_key_in_config_is_not_recognised() {
+    // {app_name, _} is not a rebar.config key rebar3 recognises; it derives
+    // the app name from .app.src exclusively (rebar_app_discover.erl).
+    // A rebar.config containing only {app_name, ...} falls through to the
+    // directory-name fallback.
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("rebar.config"),
@@ -83,7 +87,9 @@ fn rebar3_happy_path_explicit_name_from_config() {
     .unwrap();
 
     let project = detect_rebar3(dir.path()).unwrap().unwrap();
-    assert_eq!(project.name, "my_explicit_app");
+    // Falls back to directory name, NOT to "my_explicit_app".
+    assert_ne!(project.name, "my_explicit_app");
+    assert!(!project.name.is_empty());
     assert_eq!(project.build_tool, BuildTool::Rebar3);
     assert_eq!(project.apps.len(), 1);
 }

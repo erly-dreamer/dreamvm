@@ -136,6 +136,20 @@ fn dir_name_str(path: &Path) -> Option<String> {
 fn load_single_app(root: &Path, content: &str) -> Result<Project, ProjectError> {
     let name = resolve_name(root, content)?;
 
+    // Mix's default `erlc_paths` is `["src"]`, so Mix projects with Erlang
+    // sources in `src/` (NIFs, performance-critical code, etc.) are common.
+    // Emit `src/` alongside `lib/` when the directory exists.
+    let mut source_roots = vec![SourceRoot {
+        path: root.join("lib"),
+        app: Some(name.clone()),
+    }];
+    if root.join("src").is_dir() {
+        source_roots.push(SourceRoot {
+            path: root.join("src"),
+            app: Some(name.clone()),
+        });
+    }
+
     Ok(Project {
         name: name.clone(),
         root: root.to_path_buf(),
@@ -145,10 +159,7 @@ fn load_single_app(root: &Path, content: &str) -> Result<Project, ProjectError> 
             root: root.to_path_buf(),
         }],
         deps: Vec::new(),
-        source_roots: vec![SourceRoot {
-            path: root.join("lib"),
-            app: Some(name.clone()),
-        }],
+        source_roots,
         beam_dirs: vec![BeamDir {
             path: root
                 .join("_build")
@@ -232,6 +243,13 @@ fn load_umbrella(root: &Path) -> Result<Project, ProjectError> {
                 path: entry_path.join("lib"),
                 app: Some(child_name.clone()),
             });
+            // Mix's default `erlc_paths` includes `src/`; emit it when present.
+            if entry_path.join("src").is_dir() {
+                source_roots.push(SourceRoot {
+                    path: entry_path.join("src"),
+                    app: Some(child_name.clone()),
+                });
+            }
 
             // Mix uses the filesystem directory name under `apps/` for the
             // build tree, not the atom name from `mix.exs`.
@@ -456,5 +474,41 @@ mod tests {
             .join("alpha")
             .join("ebin");
         assert!(beam_paths.contains(&&expected_alpha));
+    }
+
+    #[test]
+    fn detect_mix_single_app_with_src_dir() {
+        // A Mix project with both `lib/` (Elixir) and `src/` (Erlang/NIF)
+        // should report both as source roots. Mix's default erlc_paths is
+        // ["src"]; .erl files in src/ are invisible without this.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("mix.exs"),
+            "defmodule MyNif.MixProject do\n  def project do\n    [app: :my_nif, version: \"0.1.0\"]\n  end\nend\n",
+        )
+        .unwrap();
+        std::fs::create_dir(dir.path().join("lib")).unwrap();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+
+        let project = detect_mix(dir.path()).unwrap().unwrap();
+        assert_eq!(project.name, "my_nif");
+        // Both lib/ and src/ must appear as source roots.
+        let root_paths: Vec<_> = project.source_roots.iter().map(|r| &r.path).collect();
+        assert!(
+            root_paths.iter().any(|p| p.ends_with("lib")),
+            "expected lib/ in source roots"
+        );
+        assert!(
+            root_paths.iter().any(|p| p.ends_with("src")),
+            "expected src/ in source roots"
+        );
+        assert_eq!(project.source_roots.len(), 2);
+        // All source roots belong to the app.
+        assert!(
+            project
+                .source_roots
+                .iter()
+                .all(|r| r.app.as_deref() == Some("my_nif"))
+        );
     }
 }
