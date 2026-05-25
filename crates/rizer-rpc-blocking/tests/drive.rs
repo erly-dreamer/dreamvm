@@ -100,6 +100,81 @@ fn node_down_when_connection_closes_mid_call() {
 }
 
 #[test]
+fn node_down_short_circuits_outbound_drain_after_close() {
+    // After `on_event(Closed)` fires, any auto-reply the Rpc would queue
+    // (e.g. MONITOR_P_EXIT for a peer monitor) must NOT be attempted via
+    // `adapter.send` -- the adapter rejects post-close sends with its
+    // own typed error, which would surface as `DriveError::Adapter`
+    // instead of `DriveError::NodeDown`, breaking the consistent
+    // post-close shape the cluster / -live wrappers rely on.
+    //
+    // Stub adapter:
+    //   - first poll emits a MONITOR_P targeting our self_pid (queues an
+    //     auto-reply on the Rpc) AND a DistEvent::Closed in the same batch
+    //   - send fails loudly if called (it must not be called)
+    #[derive(Debug, thiserror::Error)]
+    #[error("send must not be called after close")]
+    struct SendForbidden;
+
+    struct PostCloseStub {
+        self_pid: rizer_symbols::Pid,
+        emitted: bool,
+    }
+    impl Adapter for PostCloseStub {
+        type Error = SendForbidden;
+        fn send(&mut self, _: DistMessage) -> Result<(), Self::Error> {
+            Err(SendForbidden)
+        }
+        fn poll(&mut self, _: Duration) -> Result<Vec<DistEvent>, Self::Error> {
+            if self.emitted {
+                return Ok(vec![]);
+            }
+            self.emitted = true;
+            // The Rpc queues an auto-MONITOR_P_EXIT in response to an
+            // inbound MONITOR_P against our self_pid. Combining it with
+            // the Closed in the same batch lets the outbound drain
+            // attempt to send the auto-reply on a closed channel.
+            let ref_ = rizer_symbols::Ref::new(
+                rizer_symbols::Atom::from_utf8(b"peer@host").unwrap(),
+                1,
+                &[1, 0, 0],
+            )
+            .expect("valid Ref");
+            let peer_pid = rizer_symbols::Pid::new(
+                rizer_symbols::Atom::from_utf8(b"peer@host").unwrap(),
+                42,
+                0,
+                1,
+            );
+            Ok(vec![
+                DistEvent::Message(Box::new(DistMessage::MonitorP {
+                    from: peer_pid,
+                    to: rizer_erldist::MonitorTarget::Pid(self.self_pid.clone()),
+                    ref_,
+                })),
+                DistEvent::Closed {
+                    reason: rizer_erldist::NodeDownReason::ConnectionClosed,
+                },
+            ])
+        }
+    }
+
+    let mut rpc = mock_rpc();
+    let mut adapter = PostCloseStub {
+        self_pid: rpc.self_pid().clone(),
+        emitted: false,
+    };
+    let (pending_id, _msg) = rpc.call(atom("erlang"), atom("node"), Term::Nil);
+
+    let err = drive(&mut adapter, &mut rpc, pending_id, Duration::from_secs(1))
+        .expect_err("drive should report node down");
+    assert!(
+        matches!(err, DriveError::NodeDown),
+        "must surface NodeDown, not Adapter(_); got {err:?}"
+    );
+}
+
+#[test]
 fn surfaces_adapter_poll_error() {
     // The shared harness has no poll-failing mode; a local adapter that fails
     // poll is the documented exception (a failure shape the harness does not

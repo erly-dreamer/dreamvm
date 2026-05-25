@@ -67,6 +67,15 @@ pub fn drive<A: Adapter>(
         for ev in &events {
             rpc.on_event(ev);
         }
+        // Short-circuit if the channel closed: the adapter's `send` will
+        // reject any queued auto-reply with its own closed error type,
+        // which would surface as `Adapter(_)` instead of `NodeDown`,
+        // breaking the consistent post-close shape the cluster/-live
+        // wrappers rely on. The pending we are waiting for has already
+        // been drained by `on_event(Closed) -> on_disconnect`.
+        if rpc.close_reason().is_some() {
+            return Err(DriveError::NodeDown);
+        }
         while let Some(out) = rpc.take_outbound() {
             adapter.send(out).map_err(DriveError::Adapter)?;
         }
