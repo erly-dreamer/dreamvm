@@ -2824,18 +2824,19 @@ fn honest_stub_sends_init_connect_ack_then_in_sync() {
     );
 
     // First message must be the init_connect_ack with HisTag echoed back.
+    // Per OTP's `gns_volatile_send`, init_connect_ack is sent as a PLAIN
+    // message (handled by `handle_info`), NOT wrapped in `{$gen_cast, ...}`
+    // -- the prior wrap landed on `handle_cast`'s catch-all and the peer
+    // logged "global_name_server received an unexpected message."
     let first = &reg_sends[0];
     let ack_inner = match first {
-        Term::Tuple(els) if els.len() == 2 => match &els[1] {
-            Term::Tuple(inner) if inner.len() == 4 => inner,
-            other => panic!("expected 4-element inner tuple in ack; got {other:?}"),
-        },
-        other => panic!("expected {{$gen_cast, inner}} ack message; got {other:?}"),
+        Term::Tuple(els) if els.len() == 4 => els,
+        other => panic!("expected bare 4-tuple init_connect_ack; got {other:?}"),
     };
     assert_eq!(
         ack_inner[0],
         Term::Atom(atom("init_connect_ack")),
-        "first message inner[0] must be init_connect_ack; got {:?}",
+        "first message [0] must be init_connect_ack; got {:?}",
         ack_inner[0]
     );
     assert_eq!(

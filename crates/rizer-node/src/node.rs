@@ -2270,28 +2270,32 @@ impl NodeCore {
         }
     }
 
-    /// Send `{init_connect_ack, OurNode, HisTag, MyTag}` as a gen_cast to
-    /// `global_name_server` on `peer`.
+    /// Send `{init_connect_ack, OurNode, HisTag, MyTag}` as a plain message
+    /// to `global_name_server` on `peer`.
     ///
     /// OTP 26+ peers expect this ack before the `in_sync` cast; without it
     /// the peer keeps us in `{pending, OurNode}` and may cancel the sync.
-    /// Wire shape per `global.erl:1849-1855` (sender) and
-    /// `global.erl:1597-1612` (receiver).
+    /// Wire shape per `global.erl::gns_volatile_send/2` (sender) and
+    /// `global.erl::handle_info({init_connect_ack, ...}, ...)` (receiver):
+    /// the handler is `handle_info`, NOT `handle_cast`, so the message must
+    /// be sent as a bare term -- wrapping it in `{$gen_cast, ...}` would
+    /// land on `handle_cast`'s catch-all and the peer would log
+    /// "global_name_server received an unexpected message" instead of
+    /// matching the ack against its pending-connect state.
     ///
     /// `his_tag` = the `HisTag` term extracted from the peer's
     /// `{init_connect, {Vsn, HisTag}, ...}` message.
-    /// `my_tag` = a fresh term (reference) identifying this sync session.
+    /// `my_tag` = a fresh term identifying this sync session.
     fn send_global_init_connect_ack(&mut self, peer: &NodeName, his_tag: Term, my_tag: Term) {
         let our_node = Term::Atom(
             Atom::from_utf8(self.name.as_str().as_bytes())
                 .expect("NodeName already validated UTF-8"),
         );
-        let gen_cast_atom = Atom::from_utf8(b"$gen_cast").expect("valid atom");
         let ack_atom = Atom::from_utf8(b"init_connect_ack").expect("valid atom");
         let global_ns_atom = Atom::from_utf8(b"global_name_server").expect("valid atom");
-        // Message: {$gen_cast, {init_connect_ack, OurNode, HisTag, MyTag}}
-        let inner = Term::Tuple(vec![Term::Atom(ack_atom), our_node, his_tag, my_tag]);
-        let message = Term::Tuple(vec![Term::Atom(gen_cast_atom), inner]);
+        // Message: bare {init_connect_ack, OurNode, HisTag, MyTag} -- no
+        // gen_cast envelope (OTP routes via handle_info).
+        let message = Term::Tuple(vec![Term::Atom(ack_atom), our_node, his_tag, my_tag]);
         let self_pid = self.process_registry.peek_or_synthetic_pid(&self.name);
         if let Some(entry) = self.peer_registry.get_mut(peer) {
             let msg = DistMessage::RegSend {
@@ -2965,9 +2969,16 @@ fn make_handshake_identity(config: &NodeConfig) -> HandshakeIdentity {
 }
 
 fn mode_dflags(mode: NodeMode) -> DFlags {
+    // `DFlags::default()` does NOT include `DFLAG_PUBLISHED`: OTP's
+    // `DFLAG_DIST_DEFAULT` excludes it and `dist_util.erl::adjust_flags/1`
+    // sets it conditionally via `publish_flag/1` based on the node's
+    // hidden/published policy. The Visible mode is precisely that policy
+    // decision -- set the flag here so the peer sees us as a published
+    // node (and lists us in `erlang:nodes/0`). The Hidden clear is
+    // defensive (default already lacks the flag) and stays for symmetry.
     match mode {
         NodeMode::Hidden => DFlags::default().clear(DFlag::Published),
-        NodeMode::Visible => DFlags::default(),
+        NodeMode::Visible => DFlags::default().set(DFlag::Published),
     }
 }
 
