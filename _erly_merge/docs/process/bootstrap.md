@@ -17,16 +17,30 @@ common pitfalls.
 
 ## Current state
 
-Foundation tier is scope-doc-complete. Nine new scope docs landed
-plus four widened in place: `rizer-anchor`, `rizer-dist-pool`,
-`rizer-cluster-strategy`, `rizer-cluster-fanout`, `rizer-
-erldist-tls-blocking`, `rizer-node`, `rizer-erl-rewrite`, `rizer-
-cover-live`, plus the `rizer_companion` Erlang library; widened:
-`rizer-erldist`, `rizer-erldist-blocking`, `rizer-rpc`,
-`rizer-cluster`. Implementation is queued in five waves. The
-current *Now* item in `plan.md` may be a different in-flight
-buildout (the loop runs one stream at a time); the foundation
-waves are *Up next*.
+Foundation tier is scope-doc-complete and largely implemented.
+The next major buildout adopts tokio at the I/O adapter, pool,
+client, and node tiers per ADR 0028. Sequencing per the
+roadmap:
+1. Naming sweep: `-live` -> `-blocking` workspace-wide; `rizer-
+   dist-pool` and `rizer-node` gain `-blocking` suffix
+   (ADR 0032).
+2. Async adapter tier: `rizer-erldist-tokio`,
+   `rizer-erldist-tls-tokio`, `rizer-epmd-tokio`,
+   `rizer-rpc-tokio`.
+3. Async pool: `rizer-dist-pool-tokio`.
+4. Async capability clients: one `rizer-X-tokio` per
+   existing capability codec.
+5. Host tier 1 (blocking): `rizer-genserver-blocking`,
+   `rizer-supervisor-host-blocking` -- surfaces Node API
+   extensions in `rizer-node-blocking`.
+6. `rizer-node-tokio` rewrite against the now-stable API.
+7. Host tier 1 (tokio).
+8-9. Host tier 2 and 3.
+
+The current *Now* item in `plan.md` may be a different in-
+flight buildout (the loop runs one stream at a time); the
+concurrency-direction waves are *Up next* unless `plan.md`
+indicates otherwise.
 
 ## Environment setup
 
@@ -41,7 +55,9 @@ A fresh agent needs the following before driving implementation:
   and oracle probe authoring; full history is useful for "when
   did this change" questions.
 - **Rust toolchain.** Standard `rustup` install; `Cargo.toml`
-  pins the edition. No nightly features in use.
+  pins the edition. MSRV is 1.75 (per ADR 0028 to support
+  `async fn` in traits via `trait-variant`). No nightly
+  features in use.
 - **`just`.** Install via package manager. `just gate` is the
   pre-commit gate (~3s: fmt-check + check-layers); `just
   preflight` is the pre-push gate (full five-gate sweep).
@@ -82,9 +98,22 @@ Design context:
   at head, scope-doc pointers, status table.
 - `docs/design/03-axes-of-growth.md` -- framework for evaluating
   proposed crates.
+- `docs/design/04-analysis-substrate.md` -- generic type-
+  analysis machinery vs analysis policy.
 - `docs/design/05-production-patterns.md` -- shutdown
   coordination, deployment shapes, observability hooks, pool
   sharing, resource limits.
+- `docs/design/06-concurrency-direction.md` -- the master
+  concurrency strategy. Crosses the existing layer-axis with a
+  runtime axis (sans-io / blocking / tokio). Read this if you
+  are touching anything at or above the I/O adapter tier.
+- `docs/design/07-concurrency-patterns.md` -- 8 consumer-facing
+  patterns mapped to use cases.
+- `docs/design/08-cluster-member-walkthrough.md` -- worked
+  example for the most ambitious pattern (Pattern H, cluster
+  member).
+- `docs/design/glossary.md` -- concurrency-specific term
+  definitions.
 
 Per-task:
 
@@ -113,39 +142,26 @@ Disciplines and decisions:
 
 ## First implementation steps
 
-If you are starting implementation of the foundation buildout
-today and `plan.md` *Now* is at DoD, the literal next action is
-to land the first skeleton from Wave 1 (its workspace
-`Cargo.toml` entry, `crates/xtask/src/main.rs::layer_map` entry,
-and skeleton crate together in one commit). The canonical
-sequence lives in `docs/design/02-roadmap.md` "First steps"
-section (under "Foundation buildout (current)"). Summary:
+If you are starting implementation today, the literal next
+action depends on what's already done. Check `plan.md` *Now*
+first. Likely Wave 1 of the concurrency buildout (the rename
+sweep per ADR 0032 + `docs/process/concurrency-buildout-plan.md`)
+is the head of the queue:
 
-- Add the nine new crates to the workspace `Cargo.toml`
-  `members` list as their skeletons land.
-- Add the new crates to `crates/xtask/src/main.rs::layer_map`.
-- Scaffold the `companion/rizer_companion/` Erlang library.
-- Wave 1: atom cache + SPAWN family on `rizer-erldist`;
-  acceptor / lifecycle / backpressure / clock / health / stats /
-  send_blocking on `rizer-erldist-blocking`; `erpc_call` +
-  `server_call` + `gen_server_call` + cancel on `rizer-rpc`;
-  `ets::first_keys` + Session-level codec delegation on
-  `rizer-cluster`.
-- Differential oracle probes for each new wire-format addition.
-- `MockAdapter` feature additions in `rizer-otp-harness` for
-  shapes new wrappers need.
-- `OtpFixture` extensions where new boot / shutdown races emerge.
-- Multi-OTP CI matrix when the second drift incident or
-  contributor-onboarding need lands.
+- Pick a `-live` crate; rename to `-blocking` per ADR 0032.
+- Update `Cargo.toml` package name, workspace member entry,
+  all transitive dep references, all `use rizer_X_live::` ->
+  `use rizer_X_blocking::`.
+- Update scope-doc filename and reference.
+- `just preflight` must pass.
+- Commit per the loop.
 
-Per-crate scope docs are the design contract for each crate;
-read the relevant scope doc before touching the crate. The
-roadmap "First steps" section is the canonical home for the
-sequence above; plan.md and this doc cross-reference it.
+Each rename is a focused mechanical PR. Parallelise across
+agents per the sweep doc.
 
-Subsequent waves (orchestration, multi-node + TLS, node
-participation, live-coverage capstone) sequence in `plan.md` *Up
-next*.
+After the sweep settles, async adapter tier (Wave 2 of the
+roadmap) is the next forcing function. See
+`docs/design/02-roadmap.md` for the per-wave detail.
 
 ## Project disciplines
 
@@ -153,7 +169,9 @@ Pointers; the details live in `CLAUDE.md` and `docs/stewardship/`.
 
 - Layered architecture; `cargo xtask check-layers` enforces
   (ADR 0001 + 0009).
-- Sans-io for foundation and protocol crates (ADR 0002).
+- Sans-io for foundation, protocol, and capability codec
+  tiers (ADR 0002 narrowed by ADR 0028). Tokio is first-
+  class at the I/O adapter, pool, client, and node tiers.
 - Salsa opt-in via `<base>-salsa` adapter crates (ADR 0003).
 - Identity types live once in `rizer-symbols` (ADR 0004 + 0011
   + 0012 + 0019).
@@ -161,8 +179,15 @@ Pointers; the details live in `CLAUDE.md` and `docs/stewardship/`.
 - All crates use the `rizer-` prefix (ADR 0006).
 - Differential testing against OTP for format / protocol crates
   (ADR 0008 + 0010 + 0016).
-- ADR 0017 sans-io / `-live` split for phase-9.5 BIF wrappers
-  whose seam is load-bearing.
+- Capability triplet (codec + `-blocking` + `-tokio`) per
+  ADR 0029, which broadens ADR 0017's discipline workspace-
+  wide.
+- Adapter-suffix naming convention (`-blocking`, `-tokio`,
+  `-host-{blocking,tokio}`) per ADR 0032.
+- Host crates for local protocol participation per ADR 0031
+  (layer 8, distinct from capability-client crates).
+- Blocking pool uses adapter wakers + thread-per-peer per
+  ADR 0030 (closes the audit findings about serial polling).
 - ADR 0014 optional-`serde` feature with `try_from`-validating
   deserialize for identity types.
 - ADR 0018 probe convention for OTP behaviour verification.
@@ -178,13 +203,18 @@ Pointers; the details live in `CLAUDE.md` and `docs/stewardship/`.
 ## Common pitfalls
 
 The full pitfall list lives in `CLAUDE.md` under "Common
-pitfalls." Read it. The recurring categories: putting salsa /
-tokio into a foundation crate; redefining identity types; making
-a phase-9.5 BIF codec live; coercing malformed input at a format
-boundary; treating a self-flag as a reviewer's problem; bumping
-to ready without walking ADR 0005's release-readiness checklist;
-naming SHAs in durable docs; citing ADR 0010 ("view-crate
-oracle inheritance") for a source-text scanner.
+pitfalls." Read it. Recurring categories include: putting
+salsa or tokio into a sans-io tier crate (foundation,
+protocol, or capability codec); redefining identity types;
+treating `rizer-node-tokio` as a port instead of a rewrite
+of `rizer-node-blocking`; mistaking state-safe for promptly-
+cancellable in async APIs; mixing `|a| async move` (stable)
+with `async |a|` (nightly-only) closure syntax; coercing
+malformed input at a format boundary; treating a self-flag as
+a reviewer's problem; bumping to ready without walking ADR
+0005's release-readiness checklist; naming SHAs in durable
+docs; citing ADR 0010 for a source-text scanner; using pre-
+rename `-live` crate names in new code.
 
 ## Decisions you can make autonomously
 

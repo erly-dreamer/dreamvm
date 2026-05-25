@@ -34,18 +34,31 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**No chunk in flight.** The analysis-substrate campaign is at a clean
-stopping point: substrate built + ready, Track B (diarizer adoption)
-merged into diarizer/main, and the post-merge polish + review-driven
-fixes have all landed. Maintainer's call on the next chunk.
+**Now: Concurrency-direction merge.** The concurrency-direction
+docs are landing per `docs/design/06-concurrency-direction.md`,
+ADRs 0028 -- 0032, and `docs/process/concurrency-buildout-plan.md`.
 
-The substrate (`rizer-types`, `rizer-spec-lower`, `rizer-types-stdlib`)
-stays as the analysis-tier foundation. The "tier above" (`rizer-ir`,
-IR-callgraph, signature inference) remains **shaped-now, built-at-wiring**
-per design doc 04. The first wiring consumer is diarizer (now done at the
-type-lattice + stdlib seam); the next slice (migrate IR/callgraph/
-inference into rizer / `erly-*`) is unscheduled and awaits a forcing
-function.
+The merge sequence:
+1. Apply edits to existing repo docs (CLAUDE.md, bootstrap.md,
+   stewardship docs, ADR 0002 / 0017 status footers,
+   live-family-shape rewrite, by-design entries, decisions/
+   README, design docs 01/02/03/05). Edit drafts are staged
+   in the rizer-concurrency directory (see README for paths).
+2. Place new ADRs 0028 -- 0032 in `docs/decisions/`.
+3. Place new design docs 06 / 07 / 08 + glossary in
+   `docs/design/`.
+4. Place `concurrency-buildout-plan.md` in `docs/process/`.
+5. Place new scope docs in `docs/crates/` (rizer-dist-pool-
+   {blocking,tokio}, rizer-erldist-tokio, rizer-erldist-tls-
+   tokio, rizer-epmd-tokio, rizer-rpc-tokio).
+6. Begin Wave 1 (per buildout plan): the `-live` -> `-blocking`
+   rename sweep across the workspace.
+
+Pilot crate for Wave 1: `rizer-cluster-live` -- the
+least-uniform of the 21 `-live` crates (rolls its own
+client struct, not LiveClient<A, E>). Renaming it first
+surfaces the most varied transitions and refines the
+sweep template before the parallel fan-out.
 
 ## Last completed
 
@@ -104,24 +117,29 @@ salsa<->arena seam; the campaign-living doc is archived at
 
 ## Up next
 
-### Unblocked by `rizer-types` + PrimedType pattern
+- Wave 1: complete the `-live` -> `-blocking` rename
+  workspace-wide (~21 crates plus `rizer-dist-pool` and
+  `rizer-node`). Parallelisable across agents per the
+  buildout plan.
+- Wave 2: async adapter tier (`rizer-erldist-tokio`,
+  `rizer-erldist-tls-tokio`, `rizer-epmd-tokio`,
+  `rizer-rpc-tokio`). Scope docs already drafted; copy
+  in alongside the buildout.
+- Wave 3: `rizer-dist-pool-tokio`.
+- Wave 4: per-capability `rizer-X-tokio` clients (~17 crates).
+- Wave 5: host tier 1 blocking (`rizer-genserver-blocking`,
+  `rizer-supervisor-host-blocking`). Surfaces `rizer-node-
+  blocking` API extensions for handler registration.
+- Wave 6: `rizer-node-tokio` rewrite (not a port -- the
+  blocking node is `!Send` by construction; the tokio
+  variant uses Arc<Mutex<>> or actor pattern; choice made
+  against Wave 5's stabilised API).
+- Wave 7: host tier 1 tokio.
+- Wave 8 + 9: host tiers 2 and 3.
 
-`rizer-types` shipping ready (and Track B proving out the PrimedType
-serializable-projection pattern in diarizer) flipped a real blocker:
-
-- **`rizer-spec-diff` per-position data** -- the per-position
-  `ParameterNarrowed` data was blocked on "needs a `rizer-types`
-  `PrimedType`-style projection that rizer-types itself defers." That
-  pattern now exists *in diarizer*. If a rizer-side equivalent (or
-  outright hoisting of `PrimedType` from diarizer-types to a rizer
-  crate) is desired, the design path is no longer guesswork. Decide:
-  hoist `PrimedType` to a `rizer-types-projection` (or similar) crate,
-  or define a leaner echo for spec-diff's narrower needs. Detail in
-  `docs/crates/rizer-spec-diff.md` Deferred.
-- **`rizer-beam-disasm` `Type`-chunk decode** -- only *partially*
-  unblocked: the lattice to decode into now exists, but decoding OTP's
-  internal `beam_types` chunk remains its own crate's-worth-of-work
-  blocker. (`rizer-beam-disasm.md`.)
+See `docs/process/concurrency-buildout-plan.md` for the
+per-wave detail and `docs/design/02-roadmap.md` for the
+new-crate descriptions.
 
 ### Other active threads (parked behind the buildout)
 
@@ -130,8 +148,8 @@ serializable-projection pattern in diarizer) flipped a real blocker:
   `simplicity` / `AGENTS`; axis-1 ready/must-build now CI-enforced by
   `check-roadmap-status`); `docs/process/periodic-audit.md` is the
   maintainer-triggered standing audit. Honest deferrals still parked with
-  real blockers: `-live` async loop (`rizer-erldist-tokio`), tls-blocking
-  native-certs (CI-matrix), epmd-blocking auto-reconnect (creation drift).
+  real blockers: tls-blocking native-certs (CI-matrix), epmd-blocking
+  auto-reconnect (creation drift).
   Per-finding detail (erldist FRAGMENTS, encode-oracle coverage, rpc
   alias-ref) lives in the relevant scope-doc Open questions.
 - **OTP-`inet_tls` inbound differential test (rizer-node).** Deferred:
@@ -164,7 +182,7 @@ serializable-projection pattern in diarizer) flipped a real blocker:
   exdoc. The deferred multi-version CI matrix (needs
   `.github/workflows/matrix.yml`, a `just preflight-matrix`
   recipe, a per-version `oracles/fixture-compile/` oracle) is
-  likely to be promoted by the foundation buildout itself.
+  likely to be promoted by the buildout itself.
 - **Serde adoption (ADR 0014).** Shipped on rizer-symbols,
   rizer-crashdump, rizer-etf, rizer-trace-events, plus
   fprof's siblings. Remaining candidates wait for a non-test
@@ -174,9 +192,23 @@ serializable-projection pattern in diarizer) flipped a real blocker:
   which no longer exists in `gleam_stdlib`; filtered out by
   `check-fixtures-compile` today. Needs an upstream-version-
   pinned regeneration pass eventually. Not blocking.
+- **Analysis substrate.** `rizer-types` + `rizer-spec-lower` +
+  `rizer-types-stdlib` are ready. The tier above (`rizer-ir`,
+  IR-callgraph, signature inference) is shaped-now / built-at-
+  wiring per design doc 04; unscheduled, awaits forcing function.
+  `rizer-spec-diff` per-position data: trigger met (PrimedType
+  pattern proven in diarizer); hoist vs local-echo decision
+  deferred. `rizer-beam-disasm` Type-chunk: lattice exists,
+  beam_types decode is its own work-unit.
 
 ## Recent discoveries
 
+- **Concurrency direction settled pool-tier audit findings.** The
+  connector-blocks-tick, serial-per-peer-poll, and synchronous-
+  probe-blocks-tick audit findings are all resolved by ADR 0030's
+  thread-per-peer + adapter-waker design. The audit
+  `false-positives.md` stanzas get a "resolved" annotation; the
+  underlying soft-decline lifts.
 - **Per-clause coverage attribution (rizer-cover-report).** Surfaced
   by a cross-cutting adapter data-loss sweep (PM-side, not an audit
   finding). `Bump.clause` (the 1-based clause index within a function)
