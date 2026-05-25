@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use rizer_anchor::{Anchor, AnchorError, CleanupAction};
 use rizer_cluster_fanout::{FleetError, FleetResult};
-use rizer_dist_pool::{FanOutResult, PeerState, Pool};
+use rizer_dist_pool_blocking::{FanOutResult, PeerState, Pool};
 use rizer_erldist::{Adapter, DistMessage};
 use rizer_etf::{Term, TermDescription};
 use rizer_rpc::{LocalCaller, PendingId, Rpc, is_badrpc};
@@ -183,7 +183,7 @@ where
     /// Keep the pool's connections alive and reconnect any that dropped while
     /// the session was idle, before an operation that fans out over them.
     ///
-    /// `rizer-dist-pool` is sans-io with no background tick thread: connections
+    /// `rizer-dist-pool-blocking` is sans-io with no background tick thread: connections
     /// are only serviced when the consumer calls `Pool::tick`. A
     /// `ClusterCoverSession` that sits idle between `begin` and a survey (e.g. a
     /// consumer doing other work, or this crate's realotp tests driving the

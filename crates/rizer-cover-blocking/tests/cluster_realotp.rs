@@ -47,7 +47,7 @@ use std::time::{Duration, Instant};
 use rizer_cover_blocking::{
     AnchorPolicy, ClusterCoverSession, CoverConfig, CoverPath, CoverageMode, ModuleFilter,
 };
-use rizer_dist_pool::{ConnectError, Pool, PoolConfig, PoolEvent, ReconnectPolicy};
+use rizer_dist_pool_blocking::{ConnectError, Pool, PoolConfig, PoolEvent, ReconnectPolicy};
 use rizer_erldist_blocking::{DFlags, DistConnection, HandshakeIdentity, HandshakeRole};
 use rizer_etf::Term;
 use rizer_otp_harness::{OtpFixture, OtpNodeSpec, epmd_available, erl_available};

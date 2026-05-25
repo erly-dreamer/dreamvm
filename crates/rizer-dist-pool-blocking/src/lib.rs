@@ -7,7 +7,7 @@
 //! Shape: blocking and tick-driven. No threads are spawned; the consumer
 //! drives state via [`Pool::tick`] from their event loop.
 //!
-//! See `docs/crates/rizer-dist-pool.md` for scope, reconnect math, design
+//! See `docs/crates/rizer-dist-pool-blocking.md` for scope, reconnect math, design
 //! rationale, and composability notes with `rizer-anchor`.
 //!
 //! Layer 6 per `crates/xtask/src/main.rs::layer_map`. Generic over

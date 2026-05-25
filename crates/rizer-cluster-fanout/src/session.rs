@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use rizer_cluster::{Session, SessionError};
-use rizer_dist_pool::{FanOutResult, Pool};
+use rizer_dist_pool_blocking::{FanOutResult, Pool};
 use rizer_rpc::{LocalCaller, Rpc};
 use rizer_symbols::{Atom, NodeName};
 
@@ -88,7 +88,7 @@ where
             .pool
             .peers()
             .into_iter()
-            .filter(|s| matches!(s.state, rizer_dist_pool::PeerState::Up))
+            .filter(|s| matches!(s.state, rizer_dist_pool_blocking::PeerState::Up))
             .map(|s| s.node)
             .collect();
 

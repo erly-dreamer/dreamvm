@@ -123,7 +123,7 @@ enum Mode {
     /// close event on a send having fired first, which suits RPC-style
     /// consumers that always send before polling. This mode fires
     /// `Closed` unconditionally on the first poll, which suits pool-
-    /// style consumers (e.g. `rizer-dist-pool`) that drive owned
+    /// style consumers (e.g. `rizer-dist-pool-blocking`) that drive owned
     /// adapters via `poll` in their lifecycle loop without ever calling
     /// `send` on the adapter being closed.
     Closing {
@@ -212,7 +212,7 @@ impl MockAdapter {
     /// constructor predicates the close event on a send having fired,
     /// which suits RPC-style consumers that always send before polling.
     /// This constructor fires `Closed` on the first poll regardless,
-    /// which suits pool-style consumers (e.g. `rizer-dist-pool`) that
+    /// which suits pool-style consumers (e.g. `rizer-dist-pool-blocking`) that
     /// drive owned adapters via `poll` in their lifecycle loop without
     /// calling `send` on the adapter being closed. `send` silently
     /// records into `sent` so non-pool consumers that send before
@@ -245,7 +245,7 @@ impl MockAdapter {
     /// [`DistEvent::Tick`], modelling a healthy idle peer that sends
     /// periodic dist ticks without application traffic.
     ///
-    /// Pool-style consumers (`rizer-dist-pool`) use this to assert that
+    /// Pool-style consumers (`rizer-dist-pool-blocking`) use this to assert that
     /// inbound ticks register as liveness -- e.g. that a peer ticking
     /// faster than the periodic-liveness-probe interval is never probed.
     /// `send` silently records into `sent`.

@@ -1,4 +1,4 @@
-//! Mock-connector lifecycle tests for `rizer-dist-pool`.
+//! Mock-connector lifecycle tests for `rizer-dist-pool-blocking`.
 //!
 //! Covers state-machine transitions, reconnect policy timing, `PoolEvent`
 //! emission order, `fan_out` failure isolation, and `get_or_connect`
@@ -13,8 +13,8 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use rizer_dist_pool::Pool;
-use rizer_dist_pool::{
+use rizer_dist_pool_blocking::Pool;
+use rizer_dist_pool_blocking::{
     ConnectError, FanOutResult, PeerDownReason, PeerState, PoolConfig, PoolEvent, ReconnectPolicy,
     SkipReason,
 };
@@ -831,7 +831,10 @@ fn get_or_connect_unknown_peer_errors() {
 
     let result = pool.get_or_connect(&node("unknown@127.0.0.1"));
     assert!(
-        matches!(result, Err(rizer_dist_pool::PoolError::NoSuchPeer { .. })),
+        matches!(
+            result,
+            Err(rizer_dist_pool_blocking::PoolError::NoSuchPeer { .. })
+        ),
         "expected NoSuchPeer"
     );
 }
@@ -867,7 +870,10 @@ fn get_or_connect_after_gave_up_returns_connect_error() {
 
     let result = pool.get_or_connect(&n);
     assert!(
-        matches!(result, Err(rizer_dist_pool::PoolError::Connect { .. })),
+        matches!(
+            result,
+            Err(rizer_dist_pool_blocking::PoolError::Connect { .. })
+        ),
         "expected Connect error"
     );
 }
@@ -934,7 +940,10 @@ fn get_or_connect_reconnecting_exhausted_returns_connect_error() {
     // Spin fires the retry after ~10ms; retry fails -> Failed -> Connect error.
     let result = pool.get_or_connect(&n);
     assert!(
-        matches!(result, Err(rizer_dist_pool::PoolError::Connect { .. })),
+        matches!(
+            result,
+            Err(rizer_dist_pool_blocking::PoolError::Connect { .. })
+        ),
         "expected Connect error after exhaustion"
     );
 }

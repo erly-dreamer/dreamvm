@@ -102,7 +102,7 @@ impl<A> PeerEntry<A> {
 /// `Pool<A>: Send` when `A: Send`. `Pool<A>: !Sync` -- concurrent `get` and
 /// `tick` would race on the internal state map.
 ///
-/// See `docs/crates/rizer-dist-pool.md` for scope, design rationale, and
+/// See `docs/crates/rizer-dist-pool-blocking.md` for scope, design rationale, and
 /// composability notes with `rizer-anchor`.
 pub struct Pool<A: Adapter> {
     config: PoolConfig,

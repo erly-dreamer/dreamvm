@@ -10,7 +10,7 @@ description = "Blocking runtime control plane for BEAM coverage (native OTP 27+ 
 # single crate (ADR 0017 sans-io / -blocking split does NOT apply; the
 # value-add is the composition + lifecycle layer, not BIF wrapping).
 # The BIF codec lives in rizer-cover (sans-io); this crate composes
-# rizer-anchor, rizer-rpc, rizer-cluster-fanout, rizer-dist-pool, and
+# rizer-anchor, rizer-rpc, rizer-cluster-fanout, rizer-dist-pool-blocking, and
 # rizer-erl-rewrite into the consumer-facing session surface.
 # See docs/crates/rizer-cover-blocking.md for scope, behavioural guarantees,
 # path selection logic, and design notes.
@@ -22,7 +22,7 @@ rizer-erldist = { path = "../rizer-erldist" }
 rizer-rpc = { path = "../rizer-rpc" }
 rizer-rpc-blocking = { path = "../rizer-rpc-blocking" }
 rizer-cluster-fanout = { path = "../rizer-cluster-fanout" }
-rizer-dist-pool = { path = "../rizer-dist-pool" }
+rizer-dist-pool-blocking = { path = "../rizer-dist-pool-blocking" }
 rizer-anchor = { path = "../rizer-anchor" }
 rizer-beam-format = { path = "../rizer-beam-format" }
 rizer-erl-ast = { path = "../rizer-erl-ast" }

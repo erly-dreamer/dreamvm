@@ -1,8 +1,8 @@
-//! Real-OTP integration tests for `rizer-dist-pool`.
+//! Real-OTP integration tests for `rizer-dist-pool-blocking`.
 //!
 //! Tests self-skip via `OtpFixture::start` returning `None` when
 //! `epmd`/`erl` are absent. Run directly:
-//!   cargo test -p rizer-dist-pool --test realotp
+//!   cargo test -p rizer-dist-pool-blocking --test realotp
 //!
 //! Requires `epmd` and `erl` on PATH (from the `mise.toml`-pinned OTP
 //! toolchain). If either binary is absent the harness skips gracefully via
@@ -16,7 +16,9 @@
 
 use std::time::Duration;
 
-use rizer_dist_pool::{ConnectError, PeerState, Pool, PoolConfig, PoolEvent, ReconnectPolicy};
+use rizer_dist_pool_blocking::{
+    ConnectError, PeerState, Pool, PoolConfig, PoolEvent, ReconnectPolicy,
+};
 use rizer_erldist_blocking::DistConnection;
 use rizer_otp_harness::{OtpFixture, OtpNodeSpec, epmd_available, erl_available};
 use rizer_symbols::NodeName;

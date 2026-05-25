@@ -18,7 +18,9 @@ use std::time::Duration;
 
 use rizer_cluster::SessionError;
 use rizer_cluster_fanout::{FleetError, FleetSession};
-use rizer_dist_pool::{ConnectError, PeerState, Pool, PoolConfig, PoolEvent, ReconnectPolicy};
+use rizer_dist_pool_blocking::{
+    ConnectError, PeerState, Pool, PoolConfig, PoolEvent, ReconnectPolicy,
+};
 use rizer_otp_harness::mock::{MockAdapter, mock_local_caller};
 use rizer_symbols::{Atom, NodeName};
 

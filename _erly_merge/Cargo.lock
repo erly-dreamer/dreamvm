@@ -1398,7 +1398,7 @@ name = "rizer-cluster-fanout"
 version = "0.0.0"
 dependencies = [
  "rizer-cluster",
- "rizer-dist-pool",
+ "rizer-dist-pool-blocking",
  "rizer-epmd-blocking",
  "rizer-erldist",
  "rizer-erldist-blocking",
@@ -1514,7 +1514,7 @@ dependencies = [
  "rizer-cluster-fanout",
  "rizer-companion-beams",
  "rizer-cover-types",
- "rizer-dist-pool",
+ "rizer-dist-pool-blocking",
  "rizer-erl-ast",
  "rizer-erl-rewrite",
  "rizer-erldist",
@@ -1650,7 +1650,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "rizer-dist-pool"
+name = "rizer-dist-pool-blocking"
 version = "0.0.0"
 dependencies = [
  "rand",

@@ -1,4 +1,4 @@
-//! Public types for `rizer-dist-pool`: events, snapshots, and fan-out results.
+//! Public types for `rizer-dist-pool-blocking`: events, snapshots, and fan-out results.
 
 use std::time::{Duration, Instant};
 

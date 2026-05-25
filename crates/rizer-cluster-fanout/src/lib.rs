@@ -1,6 +1,6 @@
 //! Fleet-wide cluster query layer.
 //!
-//! Composes [`rizer_dist_pool::Pool`] (multi-connection management) with
+//! Composes [`rizer_dist_pool_blocking::Pool`] (multi-connection management) with
 //! [`rizer_cluster::Session`] (per-node typed introspection verbs) to
 //! produce fleet-level queries: fan a typed verb across every healthy peer
 //! with per-target failure isolation.
@@ -16,7 +16,7 @@
 //! use rizer_rpc::LocalCaller;
 //! use rizer_cluster_fanout::FleetSession;
 //!
-//! # fn example<A: rizer_erldist::Adapter>(pool: &mut rizer_dist_pool::Pool<A>, local: LocalCaller) {
+//! # fn example<A: rizer_erldist::Adapter>(pool: &mut rizer_dist_pool_blocking::Pool<A>, local: LocalCaller) {
 //! let mut fleet = FleetSession::new(pool, local);
 //! let result = fleet.process_count(Duration::from_secs(5));
 //! for (node, count) in &result.successes {

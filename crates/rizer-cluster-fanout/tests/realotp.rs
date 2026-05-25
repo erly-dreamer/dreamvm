@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 static TEST_SERIAL_LOCK: Mutex<()> = Mutex::new(());
 
 use rizer_cluster_fanout::FleetSession;
-use rizer_dist_pool::{ConnectError, Pool, PoolConfig, PoolEvent, ReconnectPolicy};
+use rizer_dist_pool_blocking::{ConnectError, Pool, PoolConfig, PoolEvent, ReconnectPolicy};
 use rizer_erldist_blocking::{DFlags, DistConnection, HandshakeIdentity, HandshakeRole};
 use rizer_otp_harness::{OtpFixture, OtpNodeSpec, epmd_available, erl_available};
 use rizer_rpc::LocalCaller;
@@ -421,7 +421,7 @@ fn one_node_down_mid_survey() {
         let snap = pool.peers();
         if snap
             .iter()
-            .any(|s| s.node == peer3 && !matches!(s.state, rizer_dist_pool::PeerState::Up))
+            .any(|s| s.node == peer3 && !matches!(s.state, rizer_dist_pool_blocking::PeerState::Up))
         {
             break;
         }

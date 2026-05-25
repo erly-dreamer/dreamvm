@@ -1,4 +1,4 @@
-//! Error types for `rizer-dist-pool`.
+//! Error types for `rizer-dist-pool-blocking`.
 
 use rizer_symbols::NodeName;
 
