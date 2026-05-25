@@ -23,11 +23,16 @@ use rizer_symbols::{Atom, Pid};
 /// lines 1182-1191 for the standard case). The four fields map directly.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChildInfo {
-    /// The child specification id.
+    /// The child specification id, preserved verbatim from the wire.
     ///
-    /// `None` when the id is the atom `undefined`, which OTP uses for
-    /// `simple_one_for_one` supervisors where children share one spec.
-    pub id: Option<Term>,
+    /// OTP's `child_id() :: term()` (`supervisor.erl:343`) allows any term.
+    /// The atom `undefined` appears in two cases: `simple_one_for_one`
+    /// supervisors use it automatically as a sentinel (all dynamic children
+    /// share one spec), and standard supervisors may use it when a child
+    /// spec sets `id := undefined`. From the wire alone these are
+    /// indistinguishable; consumers needing to distinguish them should query
+    /// the supervisor's `restart_strategy` separately.
+    pub id: Term,
     /// Current state of the child process.
     pub child: ChildState,
     /// Whether this child is a worker or a supervisor.

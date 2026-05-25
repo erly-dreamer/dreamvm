@@ -99,10 +99,11 @@ fn supervisor_live_against_real_otp() {
         "kernel_sup should have children; got empty list"
     );
 
-    // kernel_sup is not simple_one_for_one, so all child ids should be Some.
+    // kernel_sup is not simple_one_for_one, so all child ids should be
+    // non-undefined atoms (i.e. not the `undefined` sentinel).
     for child in &children {
         assert!(
-            child.id.is_some(),
+            !matches!(&child.id, Term::Atom(a) if a.as_str() == "undefined"),
             "kernel_sup children should have non-undefined ids; got {child:?}"
         );
         eprintln!(
@@ -129,7 +130,8 @@ fn supervisor_live_against_real_otp() {
     );
 
     // -- get_childspec(kernel_sup, first_child_id) -> Some(spec) --
-    if let Some(first_id) = &children[0].id {
+    {
+        let first_id = &children[0].id;
         let spec_result = live
             .get_childspec(sup.clone(), first_id.clone())
             .expect("get_childspec");
@@ -443,7 +445,7 @@ fn supervisor_live_destructive_verbs_against_real_otp() {
     );
     assert_eq!(
         worker1_before.id,
-        Some(worker1_id.clone()),
+        worker1_id.clone(),
         "child id should be worker1 atom"
     );
     assert!(

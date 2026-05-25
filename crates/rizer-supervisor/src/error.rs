@@ -74,6 +74,24 @@ pub enum SupervisorError {
         key: &'static str,
     },
 
+    /// A counter value in the `count_children` proplist was present but had
+    /// an unexpected shape (e.g. a string, negative integer, or atom where a
+    /// non-negative integer is required).
+    ///
+    /// Distinct from [`MissingCountKey`]: the key was present but the value
+    /// could not be decoded as a non-negative integer.
+    ///
+    /// [`MissingCountKey`]: Self::MissingCountKey
+    #[error("malformed count value for key `{key}` in {call}: got {got:?}")]
+    MalformedCountValue {
+        /// The remote call whose reply contained the malformed value.
+        call: &'static str,
+        /// The key whose value was malformed.
+        key: &'static str,
+        /// A description of the offending term.
+        got: TermDescription,
+    },
+
     /// A child-mutating BIF (`restart_child`, `terminate_child`,
     /// `delete_child`) returned a documented `{error, Reason}` per its
     /// type spec. The `reason` carries the typed reason atom (or a

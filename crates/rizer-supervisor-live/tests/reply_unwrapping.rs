@@ -85,7 +85,7 @@ fn which_children_single_worker_decodes_correctly() {
     assert_eq!(children.len(), 1);
     assert_eq!(children[0].child_type, ChildType::Worker);
     assert_eq!(children[0].child, ChildState::Pid(pid));
-    assert_eq!(children[0].id, Some(atom_term("my_worker")));
+    assert_eq!(children[0].id, atom_term("my_worker"));
 }
 
 /// `count_children` returns the correct counts.

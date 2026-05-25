@@ -90,7 +90,7 @@ fn which_children_single_worker_pid() {
     let result = parse_which_children_reply(reply, WHICH_CHILDREN).expect("which_children");
     assert_eq!(result.len(), 1);
     let info = &result[0];
-    assert_eq!(info.id, Some(atom_term("my_worker")));
+    assert_eq!(info.id, atom_term("my_worker"));
     assert_eq!(info.child, ChildState::Pid(pid));
     assert_eq!(info.child_type, ChildType::Worker);
     assert_eq!(
@@ -113,8 +113,10 @@ fn which_children_supervisor_type() {
 }
 
 #[test]
-fn which_children_simple_one_for_one_undefined_id() {
-    // simple_one_for_one supervisors return `undefined` for id.
+fn which_children_undefined_id_preserved_verbatim() {
+    // simple_one_for_one supervisors return `undefined` for id; standard
+    // supervisors may also use {id => undefined, ...} child specs. In
+    // both cases the literal atom must be preserved, not mapped to None.
     let entry = child_tuple(
         atom_term("undefined"),
         pid_term(),
@@ -123,7 +125,11 @@ fn which_children_simple_one_for_one_undefined_id() {
     );
     let reply = proper_list(vec![entry]);
     let result = parse_which_children_reply(reply, WHICH_CHILDREN).expect("which_children");
-    assert_eq!(result[0].id, None, "undefined id should decode to None");
+    assert_eq!(
+        result[0].id,
+        atom_term("undefined"),
+        "undefined id must be preserved verbatim on the wire"
+    );
 }
 
 #[test]
@@ -184,8 +190,8 @@ fn which_children_multiple_entries_preserved_in_order() {
     let reply = proper_list(vec![e1, e2]);
     let result = parse_which_children_reply(reply, WHICH_CHILDREN).expect("which_children");
     assert_eq!(result.len(), 2);
-    assert_eq!(result[0].id, Some(atom_term("child_a")));
-    assert_eq!(result[1].id, Some(atom_term("child_b")));
+    assert_eq!(result[0].id, atom_term("child_a"));
+    assert_eq!(result[1].id, atom_term("child_b"));
 }
 
 #[test]
@@ -371,6 +377,85 @@ fn count_children_nil_reply_surfaces_missing_keys() {
     let reply = Term::Nil;
     let err = parse_count_children_reply(reply, COUNT_CHILDREN).expect_err("should fail");
     assert!(matches!(err, SupervisorError::MissingCountKey { .. }));
+}
+
+// ---------------------------------------------------------------------------
+// count_children: malformed value vs missing key distinction (F-0002)
+// ---------------------------------------------------------------------------
+
+/// A string value where a non-negative integer is required must surface
+/// `MalformedCountValue`, NOT `MissingCountKey`.
+#[test]
+fn count_children_string_value_is_malformed_not_missing() {
+    let reply = proper_list(vec![
+        Term::Tuple(vec![atom_term("specs"), atom_term("not_an_integer")]),
+        count_pair("active", 1),
+        count_pair("supervisors", 0),
+        count_pair("workers", 1),
+    ]);
+    let err = parse_count_children_reply(reply, COUNT_CHILDREN).expect_err("should fail");
+    assert!(
+        matches!(
+            err,
+            SupervisorError::MalformedCountValue { key: "specs", .. }
+        ),
+        "expected MalformedCountValue(specs), got {err:?}"
+    );
+}
+
+/// A negative integer is not a valid counter value; must surface
+/// `MalformedCountValue`, NOT `MissingCountKey`.
+#[test]
+fn count_children_negative_value_is_malformed_not_missing() {
+    // Term::Integer is i32; -1 is negative, must be rejected.
+    let reply = proper_list(vec![
+        Term::Tuple(vec![atom_term("specs"), Term::Integer(-1)]),
+        count_pair("active", 1),
+        count_pair("supervisors", 0),
+        count_pair("workers", 1),
+    ]);
+    let err = parse_count_children_reply(reply, COUNT_CHILDREN).expect_err("should fail");
+    assert!(
+        matches!(
+            err,
+            SupervisorError::MalformedCountValue { key: "specs", .. }
+        ),
+        "expected MalformedCountValue(specs) for negative value, got {err:?}"
+    );
+}
+
+/// Omitting `active` while all other keys are present must surface
+/// `MissingCountKey { key: "active" }`, not a malformed-value error.
+#[test]
+fn count_children_missing_active_key_is_missing_not_malformed() {
+    let reply = proper_list(vec![
+        count_pair("specs", 2),
+        count_pair("supervisors", 1),
+        count_pair("workers", 1),
+    ]);
+    let err = parse_count_children_reply(reply, COUNT_CHILDREN).expect_err("should fail");
+    assert!(
+        matches!(err, SupervisorError::MissingCountKey { key: "active", .. }),
+        "expected MissingCountKey(active), got {err:?}"
+    );
+}
+
+/// A non-tuple entry in the proplist must surface `UnexpectedReply`, not
+/// silently skip or surface `MissingCountKey`.
+#[test]
+fn count_children_non_tuple_entry_is_unexpected_reply() {
+    let reply = proper_list(vec![
+        atom_term("not_a_tuple"),
+        count_pair("specs", 1),
+        count_pair("active", 1),
+        count_pair("supervisors", 0),
+        count_pair("workers", 1),
+    ]);
+    let err = parse_count_children_reply(reply, COUNT_CHILDREN).expect_err("should fail");
+    assert!(
+        matches!(err, SupervisorError::UnexpectedReply { .. }),
+        "expected UnexpectedReply for a non-tuple entry, got {err:?}"
+    );
 }
 
 // ===========================================================================

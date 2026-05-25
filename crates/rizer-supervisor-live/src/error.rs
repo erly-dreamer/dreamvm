@@ -72,6 +72,20 @@ pub enum SupervisorLiveError {
         key: &'static str,
     },
 
+    /// A counter value in the `count_children` proplist was present but had
+    /// an unexpected shape (not a non-negative integer).
+    ///
+    /// Mirrors `SupervisorError::MalformedCountValue`.
+    #[error("malformed count value for key `{key}` in {call}: got {got:?}")]
+    MalformedCountValue {
+        /// The remote call whose reply contained the malformed value.
+        call: &'static str,
+        /// The key whose value was malformed.
+        key: &'static str,
+        /// A description of the offending term.
+        got: TermDescription,
+    },
+
     /// Round-trip exceeded the per-call timeout.
     #[error("rpc round-trip timed out for {call}")]
     RpcTimeout {
@@ -130,6 +144,9 @@ impl From<SupervisorError> for SupervisorLiveError {
             SupervisorError::UnexpectedReply { call, term } => Self::UnexpectedReply { call, term },
             SupervisorError::DecodeChild { call, got } => Self::DecodeChild { call, got },
             SupervisorError::MissingCountKey { call, key } => Self::MissingCountKey { call, key },
+            SupervisorError::MalformedCountValue { call, key, got } => {
+                Self::MalformedCountValue { call, key, got }
+            }
             SupervisorError::ChildMutationFailed { call, reason } => {
                 Self::ChildMutationFailed { call, reason }
             }

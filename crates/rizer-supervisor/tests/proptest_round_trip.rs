@@ -12,8 +12,8 @@
 //   - `get_childspec`:   `Option<Term>` from `{ok, Spec} | {error, not_found}`
 //
 // `which_children` is the most complex: each 4-tuple encodes an `Id`
-// (Option<Term>), `Child` (ChildState), `Type` (ChildType), and `Modules`
-// (ChildModules). The generator covers all variant combinations.
+// (Term, preserved verbatim), `Child` (ChildState), `Type` (ChildType),
+// and `Modules` (ChildModules). The generator covers all variant combinations.
 
 use proptest::prelude::*;
 use rizer_etf::Term;
@@ -65,15 +65,18 @@ fn arb_child_modules() -> impl Strategy<Value = ChildModules> {
     ]
 }
 
-/// Child id: `Some(Term)` for a named id, `None` for `undefined`
-/// (simple_one_for_one).
-fn arb_child_id() -> impl Strategy<Value = Option<Term>> {
+/// Child id: any Term preserved verbatim. Covers `undefined` (the sentinel
+/// for `simple_one_for_one`), named atom ids, and small integer ids.
+fn arb_child_id() -> impl Strategy<Value = Term> {
     prop_oneof![
-        // undefined -> None
-        Just(None),
-        // named id: atom or small integer
-        arb_atom().prop_map(|a| Some(Term::Atom(a))),
-        any::<u8>().prop_map(|n| Some(Term::SmallInteger(n))),
+        // undefined atom -- simple_one_for_one sentinel or user-supplied id
+        Just(Term::Atom(
+            rizer_symbols::Atom::from_utf8(b"undefined").expect("atom")
+        )),
+        // named atom id
+        arb_atom().prop_map(Term::Atom),
+        // small integer id
+        any::<u8>().prop_map(Term::SmallInteger),
     ]
 }
 
@@ -100,11 +103,8 @@ fn atom_term(s: &'static str) -> Term {
     Term::Atom(Atom::from_utf8(s.as_bytes()).expect("atom"))
 }
 
-fn build_child_id_term(id: &Option<Term>) -> Term {
-    match id {
-        None => atom_term("undefined"),
-        Some(t) => t.clone(),
-    }
+fn build_child_id_term(id: &Term) -> Term {
+    id.clone()
 }
 
 fn build_child_state_term(state: &ChildState) -> Term {

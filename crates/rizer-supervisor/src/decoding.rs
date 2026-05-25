@@ -30,8 +30,12 @@ use crate::types::{
 /// and standard-supervisor shapes).
 ///
 /// Each entry is decoded into a [`ChildInfo`] struct:
-/// - `Id` is `undefined` (mapped to `None`) for `simple_one_for_one`
-///   supervisors; otherwise preserved verbatim as `Some(Term)`.
+/// - `Id` is preserved verbatim as a `Term`. The atom `undefined` appears
+///   in two cases: `simple_one_for_one` supervisors use it automatically
+///   as a sentinel, and standard supervisors may use it when a child spec
+///   sets `id := undefined`. From the wire alone these are indistinguishable;
+///   consumers needing to distinguish them should query the supervisor's
+///   `restart_strategy` separately.
 /// - `Child` is decoded as [`ChildState`]: `pid()` -> `Pid(p)`,
 ///   `restarting` atom -> `Restarting`, `undefined` atom -> `Undefined`.
 /// - `Type` is decoded as [`ChildType`]: `worker` -> `Worker`,
@@ -88,7 +92,7 @@ fn decode_child_tuple(elem: Term, call: &'static str) -> Result<ChildInfo, Super
         });
     }
 
-    let id = decode_child_id(&fields[0]);
+    let id = fields[0].clone();
     let child = decode_child_state(&fields[1], call, &elem)?;
     let child_type = decode_child_type(&fields[2], call, &elem)?;
     let modules = decode_child_modules(&fields[3], call, &elem)?;
@@ -99,15 +103,6 @@ fn decode_child_tuple(elem: Term, call: &'static str) -> Result<ChildInfo, Super
         child_type,
         modules,
     })
-}
-
-/// Map the `Id` field to `Option<Term>`: `undefined` atom -> `None`,
-/// anything else -> `Some(term.clone())`.
-fn decode_child_id(id: &Term) -> Option<Term> {
-    match id {
-        Term::Atom(a) if a.as_str() == "undefined" => None,
-        other => Some(other.clone()),
-    }
 }
 
 /// Map the `Child` field to [`ChildState`].
@@ -187,7 +182,11 @@ fn decode_child_modules(
 /// versions could add new counters and rejecting them would be brittle).
 ///
 /// Returns `Err(SupervisorError::MissingCountKey)` if any of the four
-/// required keys is absent.
+/// required keys is absent. Returns
+/// `Err(SupervisorError::MalformedCountValue)` if a known key is present
+/// but its value is not a non-negative integer. Returns
+/// `Err(SupervisorError::UnexpectedReply)` for non-tuple entries or
+/// entries whose key field is not an atom.
 ///
 /// Reference: `lib/stdlib/src/supervisor.erl::handle_call(count_children, ...)`
 /// lines 1213-1235.
@@ -221,23 +220,47 @@ pub fn parse_count_children_reply(
     let mut workers: Option<u64> = None;
 
     for item in elements {
-        let Term::Tuple(pair) = item else {
-            continue;
+        // Extract key and value term from the item, surfacing UnexpectedReply
+        // for any shape that is not a 2-tuple with an atom key.
+        let (key_str, value_term) = match &item {
+            Term::Tuple(pair) if pair.len() == 2 => match &pair[0] {
+                Term::Atom(a) => (a.as_str().to_owned(), pair[1].clone()),
+                _ => {
+                    return Err(SupervisorError::UnexpectedReply {
+                        call,
+                        term: Box::new(item),
+                    });
+                }
+            },
+            _ => {
+                return Err(SupervisorError::UnexpectedReply {
+                    call,
+                    term: Box::new(item),
+                });
+            }
         };
-        if pair.len() != 2 {
-            continue;
+        if let k @ ("specs" | "active" | "supervisors" | "workers") = key_str.as_str() {
+            let key_static: &'static str = match k {
+                "specs" => "specs",
+                "active" => "active",
+                "supervisors" => "supervisors",
+                _ => "workers",
+            };
+            let value = extract_nonneg_int(&value_term).ok_or_else(|| {
+                SupervisorError::MalformedCountValue {
+                    call,
+                    key: key_static,
+                    got: describe_term(&value_term),
+                }
+            })?;
+            match key_static {
+                "specs" => specs = Some(value),
+                "active" => active = Some(value),
+                "supervisors" => supervisors = Some(value),
+                _ => workers = Some(value),
+            }
         }
-        let Term::Atom(key) = &pair[0] else {
-            continue;
-        };
-        let value = extract_nonneg_int(&pair[1]);
-        match key.as_str() {
-            "specs" => specs = value,
-            "active" => active = value,
-            "supervisors" => supervisors = value,
-            "workers" => workers = value,
-            _ => {} // unknown future key; tolerated
-        }
+        // unknown future keys are tolerated (forward-compat)
     }
 
     Ok(ChildCounts {
