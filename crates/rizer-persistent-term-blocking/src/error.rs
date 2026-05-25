@@ -84,7 +84,7 @@ pub enum PersistentTermClientError {
     ZeroCreation(rizer_rpc::ZeroCreation),
 }
 
-impl rizer_rpc_live::LiveError for PersistentTermClientError {
+impl rizer_rpc_blocking::BlockingError for PersistentTermClientError {
     fn from_connect(err: DistBlockingError) -> Self {
         Self::Connect(err)
     }

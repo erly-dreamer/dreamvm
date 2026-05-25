@@ -87,7 +87,7 @@ pub enum AppRuntimeClientError {
     ZeroCreation(rizer_rpc::ZeroCreation),
 }
 
-impl rizer_rpc_live::LiveError for AppRuntimeClientError {
+impl rizer_rpc_blocking::BlockingError for AppRuntimeClientError {
     fn from_connect(err: DistBlockingError) -> Self {
         Self::Connect(err)
     }

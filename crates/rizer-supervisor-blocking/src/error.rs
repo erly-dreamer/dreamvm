@@ -119,7 +119,7 @@ pub enum SupervisorClientError {
     ZeroCreation(rizer_rpc::ZeroCreation),
 }
 
-impl rizer_rpc_live::LiveError for SupervisorClientError {
+impl rizer_rpc_blocking::BlockingError for SupervisorClientError {
     fn from_connect(err: DistBlockingError) -> Self {
         Self::Connect(err)
     }

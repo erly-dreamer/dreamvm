@@ -7,7 +7,7 @@ use rizer_erldist::PeerInfo;
 use rizer_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use rizer_etf::Term;
 use rizer_rpc::{Rpc, is_badrpc};
-use rizer_rpc_live::LiveClient;
+use rizer_rpc_blocking::BlockingClient;
 use rizer_symbols::{Atom, NodeName};
 
 use crate::error::FprofClientError;
@@ -35,7 +35,7 @@ pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 /// A live connection to a remote BEAM node for function-call profiling
 /// via `fprof:trace/1` (start/stop) and `fprof:profile/0,1`.
 ///
-/// A thin newtype over the shared [`LiveClient`] (which owns the adapter,
+/// A thin newtype over the shared [`BlockingClient`] (which owns the adapter,
 /// the RPC correlation state machine, and the per-call timeout); this type
 /// adds the typed fprof query surface. Generic over the control-plane adapter
 /// so tests can substitute a recording mock; production code uses the default
@@ -69,7 +69,7 @@ pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 /// [`trace_start`]: FprofClient::trace_start
 /// [`trace_stop`]: FprofClient::trace_stop
 /// [`profile`]: FprofClient::profile
-pub struct FprofClient<A: Adapter = DistConnection>(LiveClient<A, FprofClientError>);
+pub struct FprofClient<A: Adapter = DistConnection>(BlockingClient<A, FprofClientError>);
 
 impl FprofClient<DistConnection> {
     /// Connect to a remote BEAM node and prepare for function-call profiling.
@@ -111,8 +111,8 @@ impl FprofClient<DistConnection> {
         cookie: &str,
         options: &ConnectOptions,
     ) -> Result<Self, FprofClientError> {
-        let mut inner = LiveClient::connect(local, peer, cookie, options)?;
-        // LiveClient defaults to 5s; override to fprof's 30s budget before the
+        let mut inner = BlockingClient::connect(local, peer, cookie, options)?;
+        // BlockingClient defaults to 5s; override to fprof's 30s budget before the
         // gleader bootstrap (which issues an RPC under this deadline).
         inner.set_rpc_timeout(DEFAULT_RPC_TIMEOUT);
         // Bootstrap the default group leader: fprof's profile/analyse produce
@@ -131,7 +131,7 @@ impl<A: Adapter> FprofClient<A> {
     /// [`FprofClient::connect`].
     #[doc(hidden)]
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
-        let mut inner = LiveClient::with_adapter(adapter, rpc, peer_info);
+        let mut inner = BlockingClient::with_adapter(adapter, rpc, peer_info);
         inner.set_rpc_timeout(DEFAULT_RPC_TIMEOUT);
         Self(inner)
     }
@@ -409,7 +409,7 @@ fn expect_ok(reply: Term, call: &'static str) -> Result<(), FprofClientError> {
 // ---------------------------------------------------------------------------
 
 /// Run `erlang:whereis(user)` on the just-connected peer and, if it returns
-/// a pid, install that pid as the [`LiveClient`]'s default group leader.
+/// a pid, install that pid as the [`BlockingClient`]'s default group leader.
 ///
 /// Called once during `FprofClient::connect`: fprof's profile/analyse produce
 /// IO that must reach the peer-side `user` server, so the default group leader
@@ -418,7 +418,7 @@ fn expect_ok(reply: Term, call: &'static str) -> Result<(), FprofClientError> {
 /// Exposed as `pub` so that integration tests in `_internals` can exercise the
 /// `{badrpc, Reason}` path without going through the full `connect` handshake.
 pub fn bootstrap_default_gleader<A: Adapter>(
-    inner: &mut LiveClient<A, FprofClientError>,
+    inner: &mut BlockingClient<A, FprofClientError>,
 ) -> Result<(), FprofClientError> {
     const WHEREIS_LABEL: &str = "erlang:whereis(user)";
     let reply = inner.run_rpc(RpcEnvelope {

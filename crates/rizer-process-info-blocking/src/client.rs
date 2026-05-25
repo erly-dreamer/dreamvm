@@ -10,7 +10,7 @@ use rizer_process_info::{
     encode_processes_call, parse_process_info_reply, parse_processes_reply,
 };
 use rizer_rpc::Rpc;
-use rizer_rpc_live::LiveClient;
+use rizer_rpc_blocking::BlockingClient;
 use rizer_symbols::{NodeName, Pid};
 
 use crate::error::ProcessInfoClientError;
@@ -20,12 +20,14 @@ use crate::error::ProcessInfoClientError;
 /// Wraps `erlang:process_info/1,2` and `erlang:processes/0` via the
 /// BEAM distribution protocol.
 ///
-/// A thin newtype over the shared [`LiveClient`] (which owns the adapter,
+/// A thin newtype over the shared [`BlockingClient`] (which owns the adapter,
 /// the RPC correlation state machine, and the per-call timeout); this type
 /// adds the typed `process_info` query surface. Generic over the control-plane
 /// adapter so tests can substitute a recording mock; production code uses the
 /// default [`DistConnection`] adapter via [`ProcessInfoClient::connect`].
-pub struct ProcessInfoClient<A: Adapter = DistConnection>(LiveClient<A, ProcessInfoClientError>);
+pub struct ProcessInfoClient<A: Adapter = DistConnection>(
+    BlockingClient<A, ProcessInfoClientError>,
+);
 
 impl ProcessInfoClient<DistConnection> {
     /// Connect to a remote BEAM node and prepare for process-info queries.
@@ -39,7 +41,7 @@ impl ProcessInfoClient<DistConnection> {
         cookie: &str,
         options: &ConnectOptions,
     ) -> Result<Self, ProcessInfoClientError> {
-        LiveClient::connect(local, peer, cookie, options).map(Self)
+        BlockingClient::connect(local, peer, cookie, options).map(Self)
     }
 }
 
@@ -51,7 +53,7 @@ impl<A: Adapter> ProcessInfoClient<A> {
     /// [`ProcessInfoClient::connect`].
     #[doc(hidden)]
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
-        Self(LiveClient::with_adapter(adapter, rpc, peer_info))
+        Self(BlockingClient::with_adapter(adapter, rpc, peer_info))
     }
 
     /// The per-call RPC timeout (the round-trip deadline each query waits

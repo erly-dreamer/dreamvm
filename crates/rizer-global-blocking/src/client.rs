@@ -11,7 +11,7 @@ use rizer_global::{
     parse_whereis_name_reply,
 };
 use rizer_rpc::Rpc;
-use rizer_rpc_live::LiveClient;
+use rizer_rpc_blocking::BlockingClient;
 use rizer_symbols::{NodeName, Pid};
 
 use crate::error::GlobalClientError;
@@ -22,12 +22,12 @@ use crate::error::GlobalClientError;
 /// Wraps `global:registered_names/0` and `global:whereis_name/1` via the
 /// BEAM distribution protocol.
 ///
-/// A thin newtype over the shared [`LiveClient`] (which owns the adapter,
+/// A thin newtype over the shared [`BlockingClient`] (which owns the adapter,
 /// the RPC correlation state machine, and the per-call timeout); this type
 /// adds the typed `global` query surface. Generic over the control-plane
 /// adapter so tests can substitute a recording mock; production code uses the
 /// default [`DistConnection`] adapter via [`GlobalClient::connect`].
-pub struct GlobalClient<A: Adapter = DistConnection>(LiveClient<A, GlobalClientError>);
+pub struct GlobalClient<A: Adapter = DistConnection>(BlockingClient<A, GlobalClientError>);
 
 impl GlobalClient<DistConnection> {
     /// Connect to a remote BEAM node and prepare for `global` queries.
@@ -41,7 +41,7 @@ impl GlobalClient<DistConnection> {
         cookie: &str,
         options: &ConnectOptions,
     ) -> Result<Self, GlobalClientError> {
-        LiveClient::connect(local, peer, cookie, options).map(Self)
+        BlockingClient::connect(local, peer, cookie, options).map(Self)
     }
 }
 
@@ -53,7 +53,7 @@ impl<A: Adapter> GlobalClient<A> {
     /// [`GlobalClient::connect`].
     #[doc(hidden)]
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
-        Self(LiveClient::with_adapter(adapter, rpc, peer_info))
+        Self(BlockingClient::with_adapter(adapter, rpc, peer_info))
     }
 
     /// The per-call RPC timeout (the round-trip deadline each query waits

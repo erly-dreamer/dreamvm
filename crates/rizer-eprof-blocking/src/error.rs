@@ -125,7 +125,7 @@ pub enum EprofClientError {
     ZeroCreation(rizer_rpc::ZeroCreation),
 }
 
-impl rizer_rpc_live::LiveError for EprofClientError {
+impl rizer_rpc_blocking::BlockingError for EprofClientError {
     fn from_connect(err: DistBlockingError) -> Self {
         Self::Connect(err)
     }

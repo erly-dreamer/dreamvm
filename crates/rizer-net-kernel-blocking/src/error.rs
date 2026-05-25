@@ -94,7 +94,7 @@ pub enum NetKernelClientError {
     ZeroCreation(rizer_rpc::ZeroCreation),
 }
 
-impl rizer_rpc_live::LiveError for NetKernelClientError {
+impl rizer_rpc_blocking::BlockingError for NetKernelClientError {
     fn from_connect(err: DistBlockingError) -> Self {
         Self::Connect(err)
     }

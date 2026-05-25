@@ -13,7 +13,7 @@ use rizer_code::{
 use rizer_erldist::{HandshakeIdentity, PeerInfo};
 use rizer_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use rizer_rpc::Rpc;
-use rizer_rpc_live::LiveClient;
+use rizer_rpc_blocking::BlockingClient;
 use rizer_symbols::{Atom, NodeName};
 
 use crate::error::CodeClientError;
@@ -26,12 +26,12 @@ use crate::error::CodeClientError;
 /// `code:purge/1`, and `code:soft_purge/1` via the BEAM distribution
 /// protocol.
 ///
-/// A thin newtype over the shared [`LiveClient`] (which owns the adapter,
+/// A thin newtype over the shared [`BlockingClient`] (which owns the adapter,
 /// the RPC correlation state machine, and the per-call timeout); this type
 /// adds the typed code-server query surface. Generic over the control-plane
 /// adapter so tests can substitute a recording mock; production code uses the
 /// default [`DistConnection`] adapter via [`CodeClient::connect`].
-pub struct CodeClient<A: Adapter = DistConnection>(LiveClient<A, CodeClientError>);
+pub struct CodeClient<A: Adapter = DistConnection>(BlockingClient<A, CodeClientError>);
 
 impl CodeClient<DistConnection> {
     /// Connect to a remote BEAM node and prepare for code-server queries.
@@ -48,7 +48,7 @@ impl CodeClient<DistConnection> {
         cookie: &str,
         options: &ConnectOptions,
     ) -> Result<Self, CodeClientError> {
-        LiveClient::connect(local, peer, cookie, options).map(Self)
+        BlockingClient::connect(local, peer, cookie, options).map(Self)
     }
 }
 
@@ -63,7 +63,7 @@ impl<A: Adapter> CodeClient<A> {
     /// existing `rizer-node` adapter; `with_adapter` is the current
     /// low-level building block.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
-        Self(LiveClient::with_adapter(adapter, rpc, peer_info))
+        Self(BlockingClient::with_adapter(adapter, rpc, peer_info))
     }
 
     /// The per-call RPC timeout (the round-trip deadline each query waits

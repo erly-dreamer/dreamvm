@@ -1927,13 +1927,11 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-epmd-blocking", 5),
         ("rizer-erldist-blocking", 5),
         ("rizer-erldist-tls-blocking", 5),
-        // Blocking RPC drive loop over rizer-rpc (4) + rizer-erldist (4).
-        // Same-layer DAG with the -live client crates (also layer 5) per
-        // ADR 0009; depends only on layer-4 crates, so no cycle.
+        // Blocking RPC drive loop + shared BlockingClient<A, E> base over
+        // rizer-rpc (4) + rizer-erldist (4) + rizer-erldist-blocking (5).
+        // Same-layer DAG with the -blocking client crates (also layer 5) per
+        // ADR 0009; absorbed rizer-rpc-live per ADR 0032.
         ("rizer-rpc-blocking", 5),
-        // Shared live-RPC client base; same-layer DAG with rizer-rpc-blocking
-        // and the -live client crates (all layer 5) per ADR 0009.
-        ("rizer-rpc-live", 5),
         ("rizer-code-server-model", 5),
         ("rizer-callgraph", 5),
         ("rizer-childspec", 5),

@@ -18,7 +18,7 @@ rizer-etf = { path = "../rizer-etf" }
 rizer-eprof = { path = "../rizer-eprof" }
 rizer-file = { path = "../rizer-file" }
 rizer-rpc = { path = "../rizer-rpc" }
-rizer-rpc-live = { path = "../rizer-rpc-live" }
+rizer-rpc-blocking = { path = "../rizer-rpc-blocking" }
 rizer-erldist = { path = "../rizer-erldist" }
 rizer-erldist-blocking = { path = "../rizer-erldist-blocking" }
 thiserror = { workspace = true }

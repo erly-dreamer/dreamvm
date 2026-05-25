@@ -111,7 +111,7 @@ impl From<FprofError> for FprofClientError {
     }
 }
 
-impl rizer_rpc_live::LiveError for FprofClientError {
+impl rizer_rpc_blocking::BlockingError for FprofClientError {
     fn from_connect(err: DistBlockingError) -> Self {
         Self::Connect(err)
     }

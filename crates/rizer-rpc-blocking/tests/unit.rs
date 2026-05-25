@@ -1,4 +1,4 @@
-//! Unit tests for the shared `LiveClient` over a recording mock adapter.
+//! Unit tests for the shared `BlockingClient` over a recording mock adapter.
 
 use std::error::Error as StdError;
 
@@ -7,10 +7,10 @@ use rizer_erldist_blocking::DistBlockingError;
 use rizer_etf::Term;
 use rizer_otp_harness::mock::{MockAdapter, atom, mock_peer_info, mock_rpc};
 use rizer_rpc::{LocalCaller, RpcEnvelope, ZeroCreation};
-use rizer_rpc_live::{DEFAULT_RPC_TIMEOUT, LiveClient, LiveError};
+use rizer_rpc_blocking::{BlockingClient, BlockingError, DEFAULT_RPC_TIMEOUT};
 
 /// A minimal wrapper error implementing the trait, mirroring the five-variant
-/// shape every real `-live` error carries.
+/// shape every real `-blocking` error carries.
 #[derive(Debug)]
 enum TestError {
     Connect(#[allow(dead_code)] DistBlockingError),
@@ -20,7 +20,7 @@ enum TestError {
     ZeroCreation(rizer_rpc::ZeroCreation),
 }
 
-impl LiveError for TestError {
+impl BlockingError for TestError {
     fn from_connect(err: DistBlockingError) -> Self {
         Self::Connect(err)
     }
@@ -38,9 +38,9 @@ impl LiveError for TestError {
     }
 }
 
-fn build(replies: Vec<Term>) -> LiveClient<MockAdapter, TestError> {
+fn build(replies: Vec<Term>) -> BlockingClient<MockAdapter, TestError> {
     let (adapter, _sent) = MockAdapter::new(replies);
-    LiveClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
+    BlockingClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
 }
 
 fn call(label: &'static str) -> RpcEnvelope {
@@ -76,8 +76,8 @@ fn peer_is_exposed() {
 #[test]
 fn adapter_send_failure_maps_to_from_adapter() {
     let (adapter, _sent) = MockAdapter::failing();
-    let mut client: LiveClient<MockAdapter, TestError> =
-        LiveClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let mut client: BlockingClient<MockAdapter, TestError> =
+        BlockingClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     assert!(matches!(
         client.run_rpc(call("erlang:node")),
         Err(TestError::Adapter(_))
@@ -87,8 +87,8 @@ fn adapter_send_failure_maps_to_from_adapter() {
 #[test]
 fn channel_close_before_reply_maps_to_node_down() {
     let (adapter, _sent) = MockAdapter::closing();
-    let mut client: LiveClient<MockAdapter, TestError> =
-        LiveClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let mut client: BlockingClient<MockAdapter, TestError> =
+        BlockingClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     assert!(matches!(
         client.run_rpc(call("erlang:node")),
         Err(TestError::NodeDown("erlang:node"))
@@ -103,8 +103,8 @@ fn second_call_after_node_down_also_maps_to_node_down() {
     // reconnect logic relies on the shape being consistent across the call
     // that first observed the close and every call after it.
     let (adapter, _sent) = MockAdapter::dropping_after_send();
-    let mut client: LiveClient<MockAdapter, TestError> =
-        LiveClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let mut client: BlockingClient<MockAdapter, TestError> =
+        BlockingClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
 
     let first = client.run_rpc(call("erlang:node"));
     assert!(
@@ -124,8 +124,8 @@ fn run_rpc_with_timeout_overrides_the_client_default() {
     // The client default is 5s, but the per-call timeout wins: a ticking
     // (never-replying) adapter trips the short per-call deadline.
     let (adapter, _sent) = MockAdapter::ticking();
-    let mut client: LiveClient<MockAdapter, TestError> =
-        LiveClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let mut client: BlockingClient<MockAdapter, TestError> =
+        BlockingClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     assert_eq!(client.rpc_timeout(), DEFAULT_RPC_TIMEOUT);
     let r = client.run_rpc_with_timeout(call("erlang:node"), std::time::Duration::from_millis(50));
     assert!(matches!(r, Err(TestError::RpcTimeout("erlang:node"))));
@@ -145,8 +145,8 @@ fn no_reply_within_deadline_maps_to_rpc_timeout() {
     // `ticking()` keeps the channel alive but never replies; with a short
     // timeout the drive loop returns Timeout.
     let (adapter, _sent) = MockAdapter::ticking();
-    let mut client: LiveClient<MockAdapter, TestError> =
-        LiveClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let mut client: BlockingClient<MockAdapter, TestError> =
+        BlockingClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     client.set_rpc_timeout(std::time::Duration::from_millis(50));
     assert!(matches!(
         client.run_rpc(call("erlang:node")),
@@ -156,7 +156,7 @@ fn no_reply_within_deadline_maps_to_rpc_timeout() {
 
 // --- connect path: zero-creation HandshakeIdentity ---
 //
-// Pre-fix, `LocalCaller::try_from(local).expect(...)` in `LiveClient::connect`
+// Pre-fix, `LocalCaller::try_from(local).expect(...)` in `BlockingClient::connect`
 // panicked when `creation == 0`. The `HandshakeIdentity` type accepts zero
 // (creation=0 is a valid wire-format value per ADR 0012), so callers who
 // construct an identity for local use before EPMD assigns a real creation
@@ -164,7 +164,7 @@ fn no_reply_within_deadline_maps_to_rpc_timeout() {
 // directly via `E::from_zero_creation`, preserving the typed source -- no
 // stringification, no wrong-crate wrapping through `DistBlockingError`.
 //
-// `LiveClient::connect` performs real TCP before reaching the `try_from` call,
+// `BlockingClient::connect` performs real TCP before reaching the `try_from` call,
 // so we test the conversion step in isolation: verify that `LocalCaller::try_from`
 // returns `Err(ZeroCreation)` for zero creation and that the error maps through
 // `from_zero_creation` to a typed `TestError::ZeroCreation(ZeroCreation)`.

@@ -96,7 +96,7 @@ impl From<PortInfoError> for PortInfoClientError {
     }
 }
 
-impl rizer_rpc_live::LiveError for PortInfoClientError {
+impl rizer_rpc_blocking::BlockingError for PortInfoClientError {
     fn from_connect(err: DistBlockingError) -> Self {
         Self::Connect(err)
     }

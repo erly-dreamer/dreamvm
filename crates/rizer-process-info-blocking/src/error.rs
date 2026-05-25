@@ -102,7 +102,7 @@ impl From<ProcessInfoError> for ProcessInfoClientError {
     }
 }
 
-impl rizer_rpc_live::LiveError for ProcessInfoClientError {
+impl rizer_rpc_blocking::BlockingError for ProcessInfoClientError {
     fn from_connect(err: DistBlockingError) -> Self {
         Self::Connect(err)
     }

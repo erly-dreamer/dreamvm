@@ -104,7 +104,7 @@ pub enum SystemInfoClientError {
     ZeroCreation(rizer_rpc::ZeroCreation),
 }
 
-impl rizer_rpc_live::LiveError for SystemInfoClientError {
+impl rizer_rpc_blocking::BlockingError for SystemInfoClientError {
     fn from_connect(err: DistBlockingError) -> Self {
         Self::Connect(err)
     }

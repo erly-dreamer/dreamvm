@@ -75,5 +75,5 @@ pub mod _internals {
     pub use crate::wire::{
         RpcEnvelope, encode_available_call, encode_start_call, encode_stats_call,
     };
-    pub use rizer_rpc_live::DEFAULT_RPC_TIMEOUT;
+    pub use rizer_rpc_blocking::DEFAULT_RPC_TIMEOUT;
 }

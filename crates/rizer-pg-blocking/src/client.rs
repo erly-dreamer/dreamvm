@@ -11,7 +11,7 @@ use rizer_pg::{
     parse_get_local_members_reply, parse_get_members_reply, parse_which_groups_reply,
 };
 use rizer_rpc::Rpc;
-use rizer_rpc_live::LiveClient;
+use rizer_rpc_blocking::BlockingClient;
 use rizer_symbols::{Atom, NodeName, Pid};
 
 use crate::error::PgClientError;
@@ -21,12 +21,12 @@ use crate::error::PgClientError;
 /// Wraps `pg:which_groups/1`, `pg:get_members/2`, and
 /// `pg:get_local_members/2` via the BEAM distribution protocol.
 ///
-/// A thin newtype over the shared [`LiveClient`] (which owns the adapter,
+/// A thin newtype over the shared [`BlockingClient`] (which owns the adapter,
 /// the RPC correlation state machine, and the per-call timeout); this type
 /// adds the typed `pg` query surface. Generic over the control-plane adapter
 /// so tests can substitute a recording mock; production code uses the default
 /// [`DistConnection`] adapter via [`PgClient::connect`].
-pub struct PgClient<A: Adapter = DistConnection>(LiveClient<A, PgClientError>);
+pub struct PgClient<A: Adapter = DistConnection>(BlockingClient<A, PgClientError>);
 
 impl PgClient<DistConnection> {
     /// Connect to a remote BEAM node and prepare for `pg` queries.
@@ -40,7 +40,7 @@ impl PgClient<DistConnection> {
         cookie: &str,
         options: &ConnectOptions,
     ) -> Result<Self, PgClientError> {
-        LiveClient::connect(local, peer, cookie, options).map(Self)
+        BlockingClient::connect(local, peer, cookie, options).map(Self)
     }
 }
 
@@ -52,7 +52,7 @@ impl<A: Adapter> PgClient<A> {
     /// [`PgClient::connect`].
     #[doc(hidden)]
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
-        Self(LiveClient::with_adapter(adapter, rpc, peer_info))
+        Self(BlockingClient::with_adapter(adapter, rpc, peer_info))
     }
 
     /// The per-call RPC timeout (the round-trip deadline each query waits

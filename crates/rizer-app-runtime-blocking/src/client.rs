@@ -13,7 +13,7 @@ use rizer_erldist::{HandshakeIdentity, PeerInfo};
 use rizer_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use rizer_etf::Term;
 use rizer_rpc::Rpc;
-use rizer_rpc_live::LiveClient;
+use rizer_rpc_blocking::BlockingClient;
 use rizer_symbols::{Atom, NodeName};
 
 use crate::error::AppRuntimeClientError;
@@ -25,12 +25,12 @@ use crate::error::AppRuntimeClientError;
 /// `application:get_all_key/1`, `application:get_application/1`, and
 /// `application:get_key/2` via the BEAM distribution protocol.
 ///
-/// A thin newtype over the shared [`LiveClient`] (which owns the adapter, the
+/// A thin newtype over the shared [`BlockingClient`] (which owns the adapter, the
 /// RPC correlation state machine, and the per-call timeout); this type adds the
 /// typed application-query surface. Generic over the control-plane adapter so
 /// tests can substitute a recording mock; production code uses the default
 /// [`DistConnection`] adapter via [`AppRuntimeClient::connect`].
-pub struct AppRuntimeClient<A: Adapter = DistConnection>(LiveClient<A, AppRuntimeClientError>);
+pub struct AppRuntimeClient<A: Adapter = DistConnection>(BlockingClient<A, AppRuntimeClientError>);
 
 impl AppRuntimeClient<DistConnection> {
     /// Connect to a remote BEAM node and prepare for application queries.
@@ -44,7 +44,7 @@ impl AppRuntimeClient<DistConnection> {
         cookie: &str,
         options: &ConnectOptions,
     ) -> Result<Self, AppRuntimeClientError> {
-        LiveClient::connect(local, peer, cookie, options).map(Self)
+        BlockingClient::connect(local, peer, cookie, options).map(Self)
     }
 }
 
@@ -56,7 +56,7 @@ impl<A: Adapter> AppRuntimeClient<A> {
     /// [`AppRuntimeClient::connect`].
     #[doc(hidden)]
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
-        Self(LiveClient::with_adapter(adapter, rpc, peer_info))
+        Self(BlockingClient::with_adapter(adapter, rpc, peer_info))
     }
 
     /// Override the per-call RPC timeout.

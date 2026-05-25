@@ -9,7 +9,7 @@ use rizer_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use rizer_etf::Term;
 use rizer_file::encode_read_file_call;
 use rizer_rpc::{Rpc, is_badrpc};
-use rizer_rpc_live::LiveClient;
+use rizer_rpc_blocking::BlockingClient;
 use rizer_symbols::{Atom, NodeName, Pid};
 
 use crate::error::EprofClientError;
@@ -84,7 +84,7 @@ fn sanitize_for_path(s: &str) -> String {
 /// `eprof:start_profiling/1`, `eprof:stop_profiling/0`,
 /// `eprof:analyze/2`, and `eprof:log/1`.
 ///
-/// A thin newtype over the shared [`LiveClient`] (which owns the adapter,
+/// A thin newtype over the shared [`BlockingClient`] (which owns the adapter,
 /// the RPC correlation state machine, and the per-call timeout); this type
 /// adds the typed eprof query surface. Generic over the control-plane adapter
 /// so tests can substitute a recording mock; production code uses the default
@@ -108,7 +108,7 @@ fn sanitize_for_path(s: &str) -> String {
 /// [`stop_profiling`]: EprofClient::stop_profiling
 /// [`analyze`]: EprofClient::analyze
 /// [`stop`]: EprofClient::stop
-pub struct EprofClient<A: Adapter = DistConnection>(LiveClient<A, EprofClientError>);
+pub struct EprofClient<A: Adapter = DistConnection>(BlockingClient<A, EprofClientError>);
 
 impl EprofClient<DistConnection> {
     /// Connect to a remote BEAM node and prepare for call-time profiling.
@@ -150,8 +150,8 @@ impl EprofClient<DistConnection> {
         cookie: &str,
         options: &ConnectOptions,
     ) -> Result<Self, EprofClientError> {
-        let mut inner = LiveClient::connect(local, peer, cookie, options)?;
-        // LiveClient defaults to 5s; eprof's default is also 5s so no override
+        let mut inner = BlockingClient::connect(local, peer, cookie, options)?;
+        // BlockingClient defaults to 5s; eprof's default is also 5s so no override
         // is needed. Bootstrap the default group leader before any profiling RPC.
         bootstrap_default_gleader(&mut inner)?;
         Ok(Self(inner))
@@ -166,7 +166,7 @@ impl<A: Adapter> EprofClient<A> {
     /// [`EprofClient::connect`].
     #[doc(hidden)]
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
-        Self(LiveClient::with_adapter(adapter, rpc, peer_info))
+        Self(BlockingClient::with_adapter(adapter, rpc, peer_info))
     }
 
     /// The per-call RPC timeout (the round-trip deadline each query waits
@@ -569,7 +569,7 @@ impl<A: Adapter> EprofClient<A> {
 // ---------------------------------------------------------------------------
 
 /// Run `erlang:whereis(user)` on the just-connected peer and, if it returns
-/// a pid, install that pid as the [`LiveClient`]'s default group leader.
+/// a pid, install that pid as the [`BlockingClient`]'s default group leader.
 ///
 /// Called once during `EprofClient::connect`: eprof's gen_server inherits the
 /// rex worker's group leader, which is the `Gleader` slot of our `rpc:call`
@@ -577,7 +577,7 @@ impl<A: Adapter> EprofClient<A> {
 /// server behind it; subsequent `io:format` calls in the gen_server block
 /// forever. Setting the peer-side `user` pid here avoids that hang.
 fn bootstrap_default_gleader<A: Adapter>(
-    inner: &mut LiveClient<A, EprofClientError>,
+    inner: &mut BlockingClient<A, EprofClientError>,
 ) -> Result<(), EprofClientError> {
     const WHEREIS_LABEL: &str = "erlang:whereis(user)";
     let reply = inner.run_rpc(RpcEnvelope {

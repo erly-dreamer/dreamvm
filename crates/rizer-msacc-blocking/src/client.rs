@@ -8,7 +8,7 @@ use rizer_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use rizer_etf::Term;
 use rizer_msacc::{MsaccData, parse_term};
 use rizer_rpc::{Rpc, is_badrpc};
-use rizer_rpc_live::{DEFAULT_RPC_TIMEOUT, LiveClient};
+use rizer_rpc_blocking::{BlockingClient, DEFAULT_RPC_TIMEOUT};
 use rizer_symbols::NodeName;
 
 use crate::error::MsaccClientError;
@@ -18,12 +18,12 @@ use crate::wire::{encode_available_call, encode_start_call, encode_stats_call};
 /// accounting via `msacc:available/0`, `msacc:start/1`, and
 /// `msacc:stats/0`.
 ///
-/// A thin newtype over the shared [`LiveClient`] (which owns the adapter,
+/// A thin newtype over the shared [`BlockingClient`] (which owns the adapter,
 /// the RPC correlation state machine, and the per-call timeout); this type
 /// adds the typed msacc query surface. Generic over the control-plane
 /// adapter so tests can substitute a recording mock; production code uses
 /// the default [`DistConnection`] adapter via [`MsaccClient::connect`].
-pub struct MsaccClient<A: Adapter = DistConnection>(LiveClient<A, MsaccClientError>);
+pub struct MsaccClient<A: Adapter = DistConnection>(BlockingClient<A, MsaccClientError>);
 
 impl MsaccClient<DistConnection> {
     /// Connect to a remote BEAM node and prepare for snapshots.
@@ -37,7 +37,7 @@ impl MsaccClient<DistConnection> {
         cookie: &str,
         options: &ConnectOptions,
     ) -> Result<Self, MsaccClientError> {
-        LiveClient::connect(local, peer, cookie, options).map(Self)
+        BlockingClient::connect(local, peer, cookie, options).map(Self)
     }
 }
 
@@ -49,7 +49,7 @@ impl<A: Adapter> MsaccClient<A> {
     /// [`MsaccClient::connect`].
     #[doc(hidden)]
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
-        Self(LiveClient::with_adapter(adapter, rpc, peer_info))
+        Self(BlockingClient::with_adapter(adapter, rpc, peer_info))
     }
 
     /// The per-call RPC timeout (the round-trip deadline each query waits

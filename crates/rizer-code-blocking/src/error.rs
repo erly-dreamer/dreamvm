@@ -75,7 +75,7 @@ pub enum CodeClientError {
     ZeroCreation(rizer_rpc::ZeroCreation),
 }
 
-impl rizer_rpc_live::LiveError for CodeClientError {
+impl rizer_rpc_blocking::BlockingError for CodeClientError {
     fn from_connect(err: DistBlockingError) -> Self {
         Self::Connect(err)
     }

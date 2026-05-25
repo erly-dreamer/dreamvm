@@ -95,7 +95,7 @@ pub enum MsaccClientError {
     ZeroCreation(rizer_rpc::ZeroCreation),
 }
 
-impl rizer_rpc_live::LiveError for MsaccClientError {
+impl rizer_rpc_blocking::BlockingError for MsaccClientError {
     fn from_connect(err: DistBlockingError) -> Self {
         Self::Connect(err)
     }

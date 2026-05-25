@@ -101,7 +101,7 @@ pub enum SysClientError {
     ZeroCreation(rizer_rpc::ZeroCreation),
 }
 
-impl rizer_rpc_live::LiveError for SysClientError {
+impl rizer_rpc_blocking::BlockingError for SysClientError {
     fn from_connect(err: DistBlockingError) -> Self {
         Self::Connect(err)
     }

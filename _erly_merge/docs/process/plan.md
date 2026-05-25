@@ -49,7 +49,7 @@ Phase 1):
 
 1. **Pilot: rename `rizer-cluster-live` -> `rizer-cluster-blocking`.**
    Selected because it rolls its own `ClusterLive` client struct
-   instead of wrapping the shared `LiveClient<A, E>`, exercises the
+   instead of wrapping the shared `BlockingClient<A, E>`, exercises the
    most varied transitions, and has downstream consumers
    (`rizer-cover-blocking`, `rizer-cluster-fanout`). Document
    the pilot commit's edits in the message; subsequent renames
@@ -58,13 +58,10 @@ Phase 1):
    crates** (`rizer-dist-pool` -> `rizer-dist-pool-blocking`,
    `rizer-node` -> `rizer-node-blocking`). One commit per
    crate. Parallelisable across worktree-isolated subagents.
-3. **Special-case `rizer-rpc-live` as an absorption** into the
-   existing `rizer-rpc-blocking` (the synchronous RPC driver):
-   move `LiveClient<A, E>` / `LiveError` into rpc-blocking, rename
-   the symbol to `BlockingClient<A, E>`, update every workspace
-   import, delete `rizer-rpc-live`. One commit. See ADR 0032
-   caveat and buildout-plan Phase 1's "Specific sequencing
-   details".
+3. **`rizer-rpc-live` absorption -- done.** Absorbed into
+   `rizer-rpc-blocking` per ADR 0032: `LiveClient<A, E>` /
+   `LiveError` renamed to `BlockingClient<A, E>` / `BlockingError`;
+   `rizer-rpc-live` deleted; 17 consumer crates updated.
 
 Done criteria: `ls crates/ | grep -- '-live$'` empty;
 `rg 'rizer_.*_live::' crates/` empty;

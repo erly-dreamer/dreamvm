@@ -1,4 +1,4 @@
-//! The shared blocking live-RPC client.
+//! The shared blocking RPC client.
 
 use std::marker::PhantomData;
 use std::time::Duration;
@@ -7,28 +7,28 @@ use rizer_erldist::{HandshakeIdentity, PeerInfo};
 use rizer_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use rizer_etf::Term;
 use rizer_rpc::{LocalCaller, Rpc, RpcEnvelope};
-use rizer_rpc_blocking::DriveError;
 use rizer_symbols::{NodeName, Pid};
 
-use crate::LiveError;
+use crate::blocking_error::BlockingError;
+use crate::drive::{DriveError, drive};
 
 /// The default per-call RPC round-trip deadline (5s) a freshly-built
-/// [`LiveClient`] uses until [`LiveClient::set_rpc_timeout`] overrides it.
+/// [`BlockingClient`] uses until [`BlockingClient::set_rpc_timeout`] overrides it.
 pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The blocking live-RPC client shared by the `-live` wrapper crates.
+/// The blocking RPC client shared by the `-blocking` wrapper crates.
 ///
 /// Holds the dist-control-plane adapter, the [`Rpc`] correlation state machine,
 /// the validated peer identity, and the per-call timeout, and drives one
-/// request/reply round-trip per [`run_rpc`](LiveClient::run_rpc) call. A
-/// wrapper crate composes this as `XLive<A>(LiveClient<A, XLiveError>)`,
+/// request/reply round-trip per [`run_rpc`](BlockingClient::run_rpc) call. A
+/// wrapper crate composes this as `XClient<A>(BlockingClient<A, XClientError>)`,
 /// delegating the lifecycle methods and calling `run_rpc` from each typed
 /// query method.
 ///
 /// Generic over the adapter `A` (so tests substitute a recording mock) and the
-/// wrapper's error type `E` (which implements [`LiveError`] so this base can
+/// wrapper's error type `E` (which implements [`BlockingError`] so this base can
 /// build the `Connect` / `Adapter` / `RpcTimeout` / `NodeDown` variants).
-pub struct LiveClient<A: Adapter, E: LiveError> {
+pub struct BlockingClient<A: Adapter, E: BlockingError> {
     adapter: A,
     rpc: Rpc,
     peer_info: PeerInfo,
@@ -39,7 +39,7 @@ pub struct LiveClient<A: Adapter, E: LiveError> {
     _marker: PhantomData<fn() -> E>,
 }
 
-impl<E: LiveError> LiveClient<DistConnection, E> {
+impl<E: BlockingError> BlockingClient<DistConnection, E> {
     /// Connect to a remote BEAM node and prepare for RPC.
     ///
     /// Performs the full EPMD lookup + dist handshake via
@@ -59,8 +59,8 @@ impl<E: LiveError> LiveClient<DistConnection, E> {
     }
 }
 
-impl<A: Adapter, E: LiveError> LiveClient<A, E> {
-    /// Build a `LiveClient` from caller-supplied parts.
+impl<A: Adapter, E: BlockingError> BlockingClient<A, E> {
+    /// Build a `BlockingClient` from caller-supplied parts.
     ///
     /// The composition point for non-default adapters: a wrapper's
     /// `with_adapter` (recording mock) and any Node-bound constructor build the
@@ -88,8 +88,8 @@ impl<A: Adapter, E: LiveError> LiveClient<A, E> {
     }
 
     /// Set the per-call RPC timeout. Applies to every subsequent
-    /// [`run_rpc`](LiveClient::run_rpc) (but not calls that pass their own
-    /// timeout via [`run_rpc_with_timeout`](LiveClient::run_rpc_with_timeout)).
+    /// [`run_rpc`](BlockingClient::run_rpc) (but not calls that pass their own
+    /// timeout via [`run_rpc_with_timeout`](BlockingClient::run_rpc_with_timeout)).
     pub fn set_rpc_timeout(&mut self, timeout: Duration) {
         self.rpc_timeout = timeout;
     }
@@ -112,7 +112,7 @@ impl<A: Adapter, E: LiveError> LiveClient<A, E> {
     }
 
     /// Drive one RPC round-trip with the client's configured
-    /// [`rpc_timeout`](LiveClient::rpc_timeout). Returns the raw reply
+    /// [`rpc_timeout`](BlockingClient::rpc_timeout). Returns the raw reply
     /// [`Term`]; the wrapper's query method decodes it.
     pub fn run_rpc(&mut self, env: RpcEnvelope) -> Result<Term, E> {
         self.run_rpc_with_timeout(env, self.rpc_timeout)
@@ -141,12 +141,10 @@ impl<A: Adapter, E: LiveError> LiveClient<A, E> {
         self.adapter
             .send(msg)
             .map_err(|e| E::from_adapter(Box::new(e)))?;
-        rizer_rpc_blocking::drive(&mut self.adapter, &mut self.rpc, pending_id, timeout).map_err(
-            |e| match e {
-                DriveError::Timeout => E::from_rpc_timeout(label),
-                DriveError::NodeDown => E::from_node_down(label),
-                DriveError::Adapter(e) => E::from_adapter(Box::new(e)),
-            },
-        )
+        drive(&mut self.adapter, &mut self.rpc, pending_id, timeout).map_err(|e| match e {
+            DriveError::Timeout => E::from_rpc_timeout(label),
+            DriveError::NodeDown => E::from_node_down(label),
+            DriveError::Adapter(e) => E::from_adapter(Box::new(e)),
+        })
     }
 }

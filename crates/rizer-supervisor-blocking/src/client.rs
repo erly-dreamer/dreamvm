@@ -7,7 +7,7 @@ use rizer_erldist::PeerInfo;
 use rizer_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use rizer_etf::Term;
 use rizer_rpc::Rpc;
-use rizer_rpc_live::LiveClient;
+use rizer_rpc_blocking::BlockingClient;
 use rizer_supervisor::{
     ChildCounts, ChildInfo, RestartChildOk, StartChildResult, encode_count_children_call,
     encode_delete_child_call, encode_get_callback_module_call, encode_get_childspec_call,
@@ -27,13 +27,13 @@ use crate::error::SupervisorClientError;
 /// `supervisor:restart_child/2`, `supervisor:terminate_child/2`, and
 /// `supervisor:delete_child/2` via the BEAM distribution protocol.
 ///
-/// A thin newtype over the shared [`LiveClient`] (which owns the adapter,
+/// A thin newtype over the shared [`BlockingClient`] (which owns the adapter,
 /// the RPC correlation state machine, and the per-call timeout); this type
 /// adds the typed supervisor query and mutation surface. Generic over the
 /// control-plane adapter so tests can substitute a recording mock; production
 /// code uses the default [`DistConnection`] adapter via
 /// [`SupervisorClient::connect`].
-pub struct SupervisorClient<A: Adapter = DistConnection>(LiveClient<A, SupervisorClientError>);
+pub struct SupervisorClient<A: Adapter = DistConnection>(BlockingClient<A, SupervisorClientError>);
 
 impl SupervisorClient<DistConnection> {
     /// Connect to a remote BEAM node and prepare for `supervisor` queries.
@@ -47,7 +47,7 @@ impl SupervisorClient<DistConnection> {
         cookie: &str,
         options: &ConnectOptions,
     ) -> Result<Self, SupervisorClientError> {
-        LiveClient::connect(local, peer, cookie, options).map(Self)
+        BlockingClient::connect(local, peer, cookie, options).map(Self)
     }
 }
 
@@ -59,7 +59,7 @@ impl<A: Adapter> SupervisorClient<A> {
     /// [`SupervisorClient::connect`].
     #[doc(hidden)]
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
-        Self(LiveClient::with_adapter(adapter, rpc, peer_info))
+        Self(BlockingClient::with_adapter(adapter, rpc, peer_info))
     }
 
     /// The per-call RPC timeout (the round-trip deadline each query waits

@@ -74,7 +74,7 @@ pub enum GlobalClientError {
     ZeroCreation(rizer_rpc::ZeroCreation),
 }
 
-impl rizer_rpc_live::LiveError for GlobalClientError {
+impl rizer_rpc_blocking::BlockingError for GlobalClientError {
     fn from_connect(err: DistBlockingError) -> Self {
         Self::Connect(err)
     }

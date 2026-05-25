@@ -11,7 +11,7 @@ use rizer_file::{
     parse_read_file_info_reply, parse_read_file_reply,
 };
 use rizer_rpc::Rpc;
-use rizer_rpc_live::LiveClient;
+use rizer_rpc_blocking::BlockingClient;
 use rizer_symbols::NodeName;
 
 use crate::error::FileClientError;
@@ -28,12 +28,12 @@ pub const DEFAULT_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Wraps `file:read_file/1`, `file:list_dir/1`, and
 /// `file:read_file_info/1` via the BEAM distribution protocol.
 ///
-/// A thin newtype over the shared [`LiveClient`] (which owns the adapter,
+/// A thin newtype over the shared [`BlockingClient`] (which owns the adapter,
 /// the RPC correlation state machine, and the per-call timeout); this type
 /// adds the typed file-query surface. Generic over the control-plane adapter
 /// so tests can substitute a recording mock; production code uses the default
 /// [`DistConnection`] adapter via [`FileClient::connect`].
-pub struct FileClient<A: Adapter = DistConnection>(LiveClient<A, FileClientError>);
+pub struct FileClient<A: Adapter = DistConnection>(BlockingClient<A, FileClientError>);
 
 impl FileClient<DistConnection> {
     /// Connect to a remote BEAM node and prepare for file-system queries.
@@ -50,7 +50,7 @@ impl FileClient<DistConnection> {
         cookie: &str,
         options: &ConnectOptions,
     ) -> Result<Self, FileClientError> {
-        LiveClient::connect(local, peer, cookie, options).map(Self)
+        BlockingClient::connect(local, peer, cookie, options).map(Self)
     }
 }
 
@@ -65,7 +65,7 @@ impl<A: Adapter> FileClient<A> {
     /// existing `rizer-node` adapter; `with_adapter` is the current
     /// low-level building block.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
-        Self(LiveClient::with_adapter(adapter, rpc, peer_info))
+        Self(BlockingClient::with_adapter(adapter, rpc, peer_info))
     }
 
     /// The per-call RPC timeout (the round-trip deadline each query waits

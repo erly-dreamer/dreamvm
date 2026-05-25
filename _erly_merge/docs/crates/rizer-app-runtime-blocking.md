@@ -40,7 +40,7 @@ connection-driving wrapper:
   `From<AppRuntimeError>`: `BadRpc`, `UnexpectedReply`,
   `DecodeKey`) and blocking-only failures (`Connect`, `Adapter`,
   `RpcTimeout`, `NodeDown`, `ZeroCreation`). These come from
-  the `rizer-rpc-live::LiveError` trait surface shared with
+  the `rizer-rpc-blocking::BlockingError` trait surface shared with
   the other phase-9.5 `-blocking` wrappers.
 
 This crate is the blocking client half of the `rizer-app-runtime`
@@ -221,7 +221,7 @@ the rest of the phase-9.5 blocking family.
   (`UnexpectedReply`). Call sites use `?` naturally without
   explicit conversion. `Connect`, `Adapter`, `RpcTimeout`,
   `NodeDown`, and `ZeroCreation` come from the
-  `rizer-rpc-live::LiveError` trait surface shared with the
+  `rizer-rpc-blocking::BlockingError` trait surface shared with the
   other phase-9.5 `-blocking` wrappers.
 
 ## Cross-references

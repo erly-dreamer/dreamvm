@@ -99,7 +99,7 @@ pub enum InstrumentClientError {
     ZeroCreation(rizer_rpc::ZeroCreation),
 }
 
-impl rizer_rpc_live::LiveError for InstrumentClientError {
+impl rizer_rpc_blocking::BlockingError for InstrumentClientError {
     fn from_connect(err: DistBlockingError) -> Self {
         Self::Connect(err)
     }

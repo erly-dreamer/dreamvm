@@ -11,7 +11,7 @@ use rizer_persistent_term::{
     parse_get_all_reply, parse_get_default_reply, parse_get_reply, parse_info_reply,
 };
 use rizer_rpc::Rpc;
-use rizer_rpc_live::LiveClient;
+use rizer_rpc_blocking::BlockingClient;
 use rizer_symbols::NodeName;
 
 use crate::error::PersistentTermClientError;
@@ -24,14 +24,14 @@ pub(crate) use rizer_persistent_term::PersistentTermInfo;
 /// `persistent_term:get/2`, and `persistent_term:info/0` via the BEAM
 /// distribution protocol.
 ///
-/// A thin newtype over the shared [`LiveClient`] (which owns the adapter,
+/// A thin newtype over the shared [`BlockingClient`] (which owns the adapter,
 /// the RPC correlation state machine, and the per-call timeout); this type
 /// adds the typed `persistent_term` query surface. Generic over the
 /// control-plane adapter so tests can substitute a recording mock; production
 /// code uses the default [`DistConnection`] adapter via
 /// [`PersistentTermClient::connect`].
 pub struct PersistentTermClient<A: Adapter = DistConnection>(
-    LiveClient<A, PersistentTermClientError>,
+    BlockingClient<A, PersistentTermClientError>,
 );
 
 impl PersistentTermClient<DistConnection> {
@@ -46,7 +46,7 @@ impl PersistentTermClient<DistConnection> {
         cookie: &str,
         options: &ConnectOptions,
     ) -> Result<Self, PersistentTermClientError> {
-        LiveClient::connect(local, peer, cookie, options).map(Self)
+        BlockingClient::connect(local, peer, cookie, options).map(Self)
     }
 }
 
@@ -57,7 +57,7 @@ impl<A: Adapter> PersistentTermClient<A> {
     /// mock adapter; production code calls [`PersistentTermClient::connect`].
     #[doc(hidden)]
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
-        Self(LiveClient::with_adapter(adapter, rpc, peer_info))
+        Self(BlockingClient::with_adapter(adapter, rpc, peer_info))
     }
 
     /// The per-call RPC timeout (the round-trip deadline each query waits

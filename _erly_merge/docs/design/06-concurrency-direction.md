@@ -325,13 +325,10 @@ or the timeout elapses. Outbound messages get pulled via
 `Rpc::cancel(id)` to mark the pending entry as a tombstone so
 any late reply is absorbed silently.
 
-Adds a `BlockingClient<A: Adapter, E>` reusable base where
-`E` is a per-consumer concrete error enum (no `LiveError`
-trait -- each capability client provides its own concrete
-error type per the bound `E: std::error::Error + Send + Sync
-+ 'static` plus the relevant `From` impls)
-(renamed from the present `LiveClient`), used by
-`rizer-X-blocking` capability clients that want pre-built
+Adds a `BlockingClient<A: Adapter, E>` reusable base (absorbed
+from `rizer-rpc-live`; formerly `LiveClient<A, E>`), with
+`BlockingError` as the trait each wrapper error implements.
+Used by `rizer-X-blocking` capability clients that want pre-built
 lifecycle / `run_rpc` machinery instead of rolling their own.
 
 ### `rizer-rpc-tokio` (new)
@@ -599,7 +596,7 @@ rizer-X            sans-io codec
 
 rizer-X-blocking   blocking client
                    `XClient<A: Adapter>` wrapping
-                   `LiveClient<A, XError>`
+                   `BlockingClient<A, XError>`
                    methods drive via `rizer-rpc-blocking::drive`
 
 rizer-X-tokio      async client

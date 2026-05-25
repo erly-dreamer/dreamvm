@@ -49,8 +49,8 @@ the template against the most-varied transition.
 
 **Pilot: `rizer-cluster-live`.** Reasons:
 - It rolls its own client struct (`ClusterLive`) instead of
-  wrapping the shared `LiveClient<A, E>`. Most other
-  `-live` crates DO use `LiveClient`, so renaming
+  wrapping the shared `BlockingClient<A, E>`. Most other
+  `-live` crates DO use `BlockingClient`, so renaming
   cluster-live first exercises the path that doesn't
   inherit the rename-of-shared-base mechanically.
 - Its codec sibling (`rizer-cluster`) is the introspection
@@ -75,11 +75,10 @@ the `-blocking` suffix:
 - `rizer-dist-pool` -> `rizer-dist-pool-blocking`
 - `rizer-node` -> `rizer-node-blocking`
 
-Remaining `-live` crates after Wave 1 pilot + fan-out: `rizer-rpc-live`.
-(All others renamed to `-blocking` in the Wave 1 sweep: cluster,
-process-info, supervisor, sys, system-info, trace.) (Verify
-exhaustively at apply time -- new `-live` crates may have
-been added since this doc.)
+Remaining `-live` crates after Wave 1 pilot + fan-out: (none from the
+original list; `rizer-rpc-live` was absorbed into `rizer-rpc-blocking`
+per ADR 0032 in a separate commit.) (Verify exhaustively at apply time --
+new `-live` crates may have been added since this doc.)
 
 ### Rename steps per crate
 
@@ -101,15 +100,10 @@ j. Commit: `rename(rizer-X-live -> rizer-X-blocking): per ADR 0032`.
 
 ### Specific sequencing details
 
-**`rizer-rpc-live` is an absorption, not a rename**. A crate
-named `rizer-rpc-blocking` already exists in the workspace
-(the synchronous RPC driver). Do NOT `git mv crates/rizer-rpc-
-live crates/rizer-rpc-blocking`; that would clobber. Instead,
-in one commit: move `LiveClient<A, E>` / `LiveError` and the
-shared lifecycle plumbing out of `rizer-rpc-live` and into the
-existing `rizer-rpc-blocking`; rename the symbol to
-`BlockingClient<A, E>`; update every workspace import; delete
-`crates/rizer-rpc-live`. See ADR 0032 caveat.
+**`rizer-rpc-live` was an absorption, not a rename (done)**. The
+existing `rizer-rpc-blocking` now holds `BlockingClient<A, E>` and
+`BlockingError` (renamed from `LiveClient<A, E>` / `LiveError`).
+`crates/rizer-rpc-live` has been deleted. See ADR 0032 caveat.
 
 **`Cargo.toml` `-tokio` stubs in Wave 1**: do NOT create
 placeholder `Cargo.toml` entries for the future `-tokio`

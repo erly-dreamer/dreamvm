@@ -1,22 +1,22 @@
-//! The error contract every `-live` wrapper's error type implements.
+//! The error contract every `-blocking` wrapper's error type implements.
 
 use std::error::Error as StdError;
 
 use rizer_erldist_blocking::DistBlockingError;
 use rizer_rpc::ZeroCreation;
 
-/// The five live-drive-loop failure modes a [`LiveClient`](crate::LiveClient)
+/// The five blocking-drive-loop failure modes a [`BlockingClient`](crate::BlockingClient)
 /// can produce, expressed as constructors so each wrapper crate keeps its own
 /// typed error enum.
 ///
-/// Every `-live` wrapper error already carries `Connect` / `Adapter` /
+/// Every `-blocking` wrapper error already carries `Connect` / `Adapter` /
 /// `RpcTimeout` / `NodeDown` variants (alongside its domain-specific decode
-/// errors); implementing this trait lets the shared `LiveClient` build those
+/// errors); implementing this trait lets the shared `BlockingClient` build those
 /// variants without knowing the concrete type. The implementation is
 /// mechanical -- one constructor per variant:
 ///
 /// ```ignore
-/// impl LiveError for MyLiveError {
+/// impl BlockingError for MyClientError {
 ///     fn from_connect(e: DistBlockingError) -> Self { Self::Connect(e) }
 ///     fn from_adapter(e: Box<dyn Error + Send + Sync>) -> Self { Self::Adapter(e) }
 ///     fn from_rpc_timeout(call: &'static str) -> Self { Self::RpcTimeout { call } }
@@ -24,10 +24,10 @@ use rizer_rpc::ZeroCreation;
 ///     fn from_zero_creation(e: ZeroCreation) -> Self { Self::ZeroCreation(e) }
 /// }
 /// ```
-pub trait LiveError: Sized {
-    /// Connect / dist-handshake failure during [`LiveClient::connect`].
+pub trait BlockingError: Sized {
+    /// Connect / dist-handshake failure during [`BlockingClient::connect`].
     ///
-    /// [`LiveClient::connect`]: crate::LiveClient::connect
+    /// [`BlockingClient::connect`]: crate::BlockingClient::connect
     fn from_connect(err: DistBlockingError) -> Self;
 
     /// A mid-call control-plane error from the underlying adapter (its typed

@@ -100,7 +100,7 @@ pub enum PgClientError {
     ZeroCreation(rizer_rpc::ZeroCreation),
 }
 
-impl rizer_rpc_live::LiveError for PgClientError {
+impl rizer_rpc_blocking::BlockingError for PgClientError {
     fn from_connect(err: DistBlockingError) -> Self {
         Self::Connect(err)
     }

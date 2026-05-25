@@ -363,7 +363,7 @@ fn sample_step1_decode_failure_still_attempts_trace_stop() {
 /// The mock's `poll` returns `Ok(vec![])` immediately (no reply enqueued);
 /// with a zero-length budget the drive loop hits `remaining.is_zero()` on
 /// the first iteration and returns `DriveError::Timeout`, which the
-/// `LiveClient` maps to `FprofClientError::RpcTimeout`.
+/// `BlockingClient` maps to `FprofClientError::RpcTimeout`.
 #[test]
 fn rpc_timeout_surfaces_when_deadline_already_past() {
     use std::time::Duration;

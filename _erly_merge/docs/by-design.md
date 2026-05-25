@@ -603,67 +603,55 @@ fields lets that consumer's pattern stay direct; the `parse_*`
 and `iter_*` methods lazily fill them when the consumer
 chooses.
 
-## Why isn't the phase-9.5 `-live` struct plumbing extracted into a shared `LiveClient<F, A>` core?
+## Why isn't the phase-9.5 `-blocking` struct plumbing extracted into a shared `BlockingClient<A, E>` core?
 
-Eleven `-live` crates (eight BIF-query pairs plus three
+Eleven `-blocking` crates (eight BIF-query pairs plus three
 lifecycle wrappers) ship a near-identical pattern:
-`XLive<A: Adapter = DistConnection>` with `connect()`,
+`XClient<A: Adapter = DistConnection>` with `connect()`,
 `with_adapter()`, `run_rpc()`, `drive_pending()`, and the same
-four live-only error variants (`Connect`, `Adapter`,
-`RpcTimeout`, `NodeDown`). Per simplicity.md "third use earns
-consideration, not commitment," we are well past third use.
-Why not extract a shared core?
+four error variants (`Connect`, `Adapter`, `RpcTimeout`,
+`NodeDown`). Per simplicity.md "third use earns consideration,
+not commitment," we are well past third use. Why not extract a
+shared core?
 
-**Answer.** Considered post-`-prof-live`-trio and declined. The
-convergence is real (~280 lines of identical `drive_pending`
-plumbing across eight query pairs alone), but the cost of
-extracting outweighs the gain at the current size.
+**Answer.** Considered post-`-prof-blocking`-trio and declined
+at v0.1. The convergence is real (~280 lines of identical
+`drive_pending` plumbing across eight query pairs alone), but
+the cost of extracting outweighed the gain at the current size.
 
-Three concrete reasons:
+Three concrete reasons at v0.1:
 
 1. **Each crate has its own error type.** A shared
-   `LiveClient<F, A>` would either be generic over the error
-   (every call site still type-acrobats at the boundary) or
-   force a shared error enum (cross-crate coupling and a
-   leaky "live errors are all the same" abstraction that
-   covers up domain differences). Neither is better than
-   the local 35-40 line `drive_pending` per crate.
+   `BlockingClient<A, E>` would either be generic over the
+   error (every call site still type-acrobats at the boundary)
+   or force a shared error enum (cross-crate coupling and a
+   leaky abstraction that covers up domain differences).
+   Neither is better than the local 35-40 line `drive_pending`
+   per crate.
 2. **Local complexity is cheaper than global complexity here.**
-   Each `-live` crate today is self-contained and readable
+   Each `-blocking` crate today is self-contained and readable
    end-to-end. The plumbing is mature, well-tested by mock-
-   adapter sequencing tests in each crate, and lean. Pulling
-   the plumbing into a shared crate distributes cohesion
-   across boundaries for no reader gain.
-3. **Future variation cost grows.** Today they are all
-   identical. The moment one needs a custom retry policy,
-   a different timeout strategy, or a per-call wrapping
-   (post-trace cleanup, log-file retrieval, etc.) the shared
-   core becomes a constraint. Three of the eleven crates
-   (`-trace-live`, `-fprof-live`, `-eprof-live`) already
-   have visibly different lifecycle shapes that argue against
-   forcing them into a generic core.
+   adapter sequencing tests in each crate, and lean.
+3. **Future variation cost grows.** The moment one needs a
+   custom retry policy, a different timeout strategy, or a
+   per-call wrapping, the shared core becomes a constraint.
+   Three crates (`-trace-blocking`, `-fprof-blocking`,
+   `-eprof-blocking`) already have visibly different lifecycle
+   shapes.
 
-The decision is not "never extract" -- it is "the convergence
-does not earn extraction at v0.1." Triggers that would change
-the calculus: a fourteenth `-live` crate that needs a custom
-RPC strategy, a discovered bug fixed in eight places
-mechanically, or a consumer pattern that wants a generic
-`fn for_each_node<L: LiveClient>(...)` driver shape.
-
-**Updated 2026-XX-XX.** The runtime split (ADR 0028) makes
-this trade-off slightly different. The shared `LiveClient<A,
-E>` base in `rizer-rpc-blocking` (renamed `BlockingClient<A,
-E>`) handles the blocking common case; `rizer-rpc-tokio`
-ships a parallel `AsyncClient<A, E>` for tokio. Capability
-clients can opt into either base if their error type and
-lifecycle fit. Crates with distinct enough shapes
+**Updated.** The runtime split (ADR 0028) changed the
+trade-off. The `BlockingClient<A, E>` base now lives in
+`rizer-rpc-blocking` (absorbed from `rizer-rpc-live` per ADR
+0032; `LiveClient<A, E>` renamed to `BlockingClient<A, E>`);
+`rizer-rpc-tokio` ships a parallel async base. Capability
+clients opt into either base if their error type and lifecycle
+fit. Crates with distinct enough shapes
 (`rizer-cluster-blocking`'s `ClusterClient`, the lifecycle-
 shaped trace / fprof / eprof clients) keep rolling their own
-client struct against the codec directly. Generic over
-both runtime AND error type was the wrong abstraction at
-v0.1; rolling out two parallel client bases at v0.2 captures
-most of the reuse without paying the function-color barrier
-cost.
+client struct against the codec directly. Generic over both
+runtime AND error type was the wrong abstraction at v0.1;
+rolling out two parallel client bases captures most of the
+reuse without paying the function-color barrier cost.
 
 ## Why do `-live` `sample()` wrappers silently discard cleanup errors?
 

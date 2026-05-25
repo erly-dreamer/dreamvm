@@ -361,14 +361,14 @@ other mutating BIF families (see *Future foundation work*
 below); the pair lands first as the focused crate, the umbrella
 later as the cross-family orchestration.
 
-**`rizer-rpc-live` -- the shared `-live` client base. Built.**
-A survey of the 21 `-live` crates found 19 shared a byte-identical
+**`BlockingClient<A, E>` / `BlockingError` in `rizer-rpc-blocking` -- the shared `-blocking` client base. Built.** (Absorbed from `rizer-rpc-live` per ADR 0032.)
+A survey of the 21 `-blocking` crates found 19 shared a byte-identical
 client core: the struct (`adapter: A`, `rpc: Rpc`,
 `peer_info: PeerInfo`, `rpc_timeout`), the `connect` /
 `with_adapter` / `peer` / `close` constructors, and the send +
 `drive` round-trip plumbing -- differing only in the per-crate typed
-error. The base hosts a `LiveClient<A, E>` core generic over a
-`LiveError` trait (`from_connect` / `from_adapter` /
+error. The base hosts a `BlockingClient<A, E>` core generic over a
+`BlockingError` trait (`from_connect` / `from_adapter` /
 `from_rpc_timeout` / `from_node_down`), so each crate keeps its own
 typed error while the duplicated plumbing lives once. `rizer-cover-blocking`
 (borrow-based) and the `TraceSession` / `CoverSession` lifecycle
@@ -544,7 +544,7 @@ when the crate actually lands. Scope docs at
 | `rizer-beam-disasm`            | 3    | 9     | ready (v0.1) |
 | `rizer-msacc`                  | 3    | 9     | ready (v0.1) |
 | `rizer-instrument`             | 3    | 9     | ready (v0.1) |
-| `rizer-rpc-live`               | 5    | 9.5   | ready (v0.1) |
+| `rizer-rpc-blocking` (+ `BlockingClient`)| 5    | 9.5   | ready (v0.1) |
 | `rizer-cprof-blocking`             | 5    | 9.5   | ready (v0.1) |
 | `rizer-eprof-blocking`             | 5    | 9.5   | ready (v0.1) |
 | `rizer-fprof-blocking`         | 5    | 9.5   | ready (v0.1) |
@@ -746,7 +746,7 @@ and detailed wave descriptions: `roadmap/new-crates-and-tiers.md`
 | Wave | New crates | Renames | Notes |
 |---|---|---|---|
 | 0 | 0 | 0 | Docs only (this doc) |
-| 1 | 0 | ~23 | Pure rename sweep per ADR 0032 (21 `-live` crates + `rizer-dist-pool` + `rizer-node`; `rizer-rpc-live` is absorbed into existing `rizer-rpc-blocking` rather than renamed) |
+| 1 | 0 | ~22 | Pure rename sweep per ADR 0032 (21 `-live` crates + `rizer-dist-pool` + `rizer-node`; `rizer-rpc-live` absorbed into `rizer-rpc-blocking` -- done) |
 | 2 | 4 | 0 | Async adapter + EPMD + RPC |
 | 3 | 1-2 | 0 | Async pool |
 | 4 | ~17 | 0 | Async clients |
@@ -770,12 +770,13 @@ already has a sans-io codec sibling; the sweep is pure rename.
 Renames:
 - `rizer-dist-pool` -> `rizer-dist-pool-blocking`
 - `rizer-node` -> `rizer-node-blocking`
-- Every `rizer-*-live` -> `rizer-*-blocking`, with one
-  caveat: `rizer-rpc-live` is **absorbed into** the existing
-  `rizer-rpc-blocking` (the synchronous RPC driver). Move
-  `LiveClient<A, E>` into `rizer-rpc-blocking`, rename to
-  `BlockingClient<A, E>`, delete `rizer-rpc-live`. See
-  ADR 0032 caveat.
+- Every `rizer-*-live` -> `rizer-*-blocking`.
+
+Special case (done): `rizer-rpc-live` was **absorbed into**
+the existing `rizer-rpc-blocking` (the synchronous RPC driver).
+`LiveClient<A, E>` moved into `rizer-rpc-blocking` and renamed
+to `BlockingClient<A, E>`; `LiveError` renamed to
+`BlockingError`; `rizer-rpc-live` deleted. See ADR 0032 caveat.
 
 ### Wave 1.5 -- shared pool types
 

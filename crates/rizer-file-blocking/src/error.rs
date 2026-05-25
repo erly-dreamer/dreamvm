@@ -53,7 +53,7 @@ pub enum FileClientError {
     ZeroCreation(rizer_rpc::ZeroCreation),
 }
 
-impl rizer_rpc_live::LiveError for FileClientError {
+impl rizer_rpc_blocking::BlockingError for FileClientError {
     fn from_connect(err: DistBlockingError) -> Self {
         Self::Connect(err)
     }

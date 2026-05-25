@@ -11,7 +11,7 @@ use rizer_net_kernel::{
     parse_get_state_reply, parse_nodename_reply,
 };
 use rizer_rpc::Rpc;
-use rizer_rpc_live::LiveClient;
+use rizer_rpc_blocking::BlockingClient;
 use rizer_symbols::NodeName;
 
 use crate::error::NetKernelClientError;
@@ -23,12 +23,12 @@ pub(crate) use rizer_net_kernel::{DistState, NetTicktime};
 /// Wraps `net_kernel:nodename/0`, `net_kernel:get_state/0`, and
 /// `net_kernel:get_net_ticktime/0` via the BEAM distribution protocol.
 ///
-/// A thin newtype over the shared [`LiveClient`] (which owns the adapter,
+/// A thin newtype over the shared [`BlockingClient`] (which owns the adapter,
 /// the RPC correlation state machine, and the per-call timeout); this type
 /// adds the typed `net_kernel` query surface. Generic over the control-plane
 /// adapter so tests can substitute a recording mock; production code uses the
 /// default [`DistConnection`] adapter via [`NetKernelClient::connect`].
-pub struct NetKernelClient<A: Adapter = DistConnection>(LiveClient<A, NetKernelClientError>);
+pub struct NetKernelClient<A: Adapter = DistConnection>(BlockingClient<A, NetKernelClientError>);
 
 impl NetKernelClient<DistConnection> {
     /// Connect to a remote BEAM node and prepare for `net_kernel` queries.
@@ -42,7 +42,7 @@ impl NetKernelClient<DistConnection> {
         cookie: &str,
         options: &ConnectOptions,
     ) -> Result<Self, NetKernelClientError> {
-        LiveClient::connect(local, peer, cookie, options).map(Self)
+        BlockingClient::connect(local, peer, cookie, options).map(Self)
     }
 }
 
@@ -54,7 +54,7 @@ impl<A: Adapter> NetKernelClient<A> {
     /// [`NetKernelClient::connect`].
     #[doc(hidden)]
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
-        Self(LiveClient::with_adapter(adapter, rpc, peer_info))
+        Self(BlockingClient::with_adapter(adapter, rpc, peer_info))
     }
 
     /// The per-call RPC timeout (the round-trip deadline each query waits

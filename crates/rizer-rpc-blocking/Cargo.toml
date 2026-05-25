@@ -14,9 +14,11 @@ description = "Synchronously drive a sans-io rizer-rpc Rpc to completion over a 
 # See docs/crates/rizer-rpc-blocking.md for scope and open questions.
 
 [dependencies]
+rizer-symbols = { path = "../rizer-symbols" }
+rizer-etf = { path = "../rizer-etf" }
 rizer-rpc = { path = "../rizer-rpc" }
 rizer-erldist = { path = "../rizer-erldist" }
-rizer-etf = { path = "../rizer-etf" }
+rizer-erldist-blocking = { path = "../rizer-erldist-blocking" }
 thiserror = { workspace = true }
 
 [dev-dependencies]

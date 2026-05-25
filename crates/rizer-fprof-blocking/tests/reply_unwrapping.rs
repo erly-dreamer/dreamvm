@@ -28,7 +28,7 @@ use rizer_etf::Term;
 use rizer_fprof_blocking::_internals::bootstrap_default_gleader;
 use rizer_fprof_blocking::{FprofClient, FprofClientError, FprofProcs};
 use rizer_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
-use rizer_rpc_live::LiveClient;
+use rizer_rpc_blocking::BlockingClient;
 
 fn build_live(replies: Vec<Term>) -> (FprofClient<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
     let (adapter, sent) = MockAdapter::new(replies);
@@ -332,16 +332,16 @@ fn probe_atom_reply_succeeds_with_badrpc_guard_in_place() {
 // BadRpc detection -- bootstrap_default_gleader path
 // ---------------------------------------------------------------------------
 
-fn build_live_client(replies: Vec<Term>) -> LiveClient<MockAdapter, FprofClientError> {
+fn build_blocking_client(replies: Vec<Term>) -> BlockingClient<MockAdapter, FprofClientError> {
     let (adapter, _sent) = MockAdapter::new(replies);
-    LiveClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
+    BlockingClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
 }
 
 /// `{badrpc, nodedown}` from `erlang:whereis(user)` surfaces as `BadRpc`.
 #[test]
 fn bootstrap_gleader_badrpc_nodedown_surfaces_bad_rpc() {
     let badrpc = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
-    let mut client = build_live_client(vec![badrpc]);
+    let mut client = build_blocking_client(vec![badrpc]);
     let err = bootstrap_default_gleader(&mut client).unwrap_err();
     match err {
         FprofClientError::BadRpc { call, reason } => {
@@ -358,7 +358,7 @@ fn bootstrap_gleader_badrpc_nodedown_surfaces_bad_rpc() {
 fn bootstrap_gleader_badrpc_exit_system_limit_surfaces_bad_rpc() {
     let exit_tuple = Term::Tuple(vec![atom_term("EXIT"), atom_term("system_limit")]);
     let badrpc = Term::Tuple(vec![atom_term("badrpc"), exit_tuple.clone()]);
-    let mut client = build_live_client(vec![badrpc]);
+    let mut client = build_blocking_client(vec![badrpc]);
     let err = bootstrap_default_gleader(&mut client).unwrap_err();
     match err {
         FprofClientError::BadRpc { call, reason } => {
@@ -373,7 +373,7 @@ fn bootstrap_gleader_badrpc_exit_system_limit_surfaces_bad_rpc() {
 /// work (no group leader set; is_badrpc guard does not fire).
 #[test]
 fn bootstrap_gleader_undefined_succeeds_with_badrpc_guard_in_place() {
-    let mut client = build_live_client(vec![atom_term("undefined")]);
+    let mut client = build_blocking_client(vec![atom_term("undefined")]);
     let result = bootstrap_default_gleader(&mut client);
     assert!(result.is_ok(), "expected Ok(()), got {result:?}");
 }
