@@ -2468,31 +2468,39 @@ fn cmd_check_deferrals() -> Result<(), String> {
 // check-badrpc-discipline
 // ---------------------------------------------------------------------------
 //
-// Walks every workspace crate that depends on `rizer-rpc` and has a
-// `src/decoding.rs`. For each `pub fn parse_*_reply` / `pub fn decode_*`
-// declaration, verify the function body contains an `is_badrpc(` or
-// `check_badrpc(` call. The discipline is documented in
-// `CLAUDE.md`'s "Common pitfalls" and in `AGENTS.md`: every reply decoder
-// must run the badrpc check BEFORE pattern-matching on the success shape,
-// or a remote crash / `nodedown` / `undef` surfaces as `UnexpectedReply`
-// (silent fabrication) instead of typed `BadRpc { call, reason }`.
+// Three passes over every workspace crate that depends on `rizer-rpc`:
 //
-// Heuristic for what to check:
-// - Crate depends on `rizer-rpc` (path or version) per its `Cargo.toml`.
-// - Crate has `src/decoding.rs`.
-// - Within that file, every `^pub fn parse_*` or `^pub fn decode_*` body
-//   contains `is_badrpc(` or `check_badrpc(`.
+// Pass 1 (decoding.rs public decoders):
+//   Walks every `src/decoding.rs` and checks every `pub fn` whose name
+//   matches the decoder naming conventions: `parse_*`, `decode_*`,
+//   `check_*_reply`, `expect_*`, `unwrap_*`, `extract_*_reply`.  Each
+//   such function body must reach `is_badrpc(` / `check_badrpc(` directly
+//   or via a same-file helper (transitive).
 //
-// Private helpers (`fn` without `pub`) are skipped: by the time control
-// reaches them, an already-checked public entry point ran the badrpc
-// guard.
+// Pass 2 (client.rs / session.rs inline RPC matchers):
+//   -live crates have no `src/decoding.rs`; their reply handling lives in
+//   `src/client.rs` or `src/session.rs`, often inline.  For every function
+//   (pub or private) in those files that:
+//     a) issues an RPC (`run_rpc(` / `drive_pending(`), AND
+//     b) does its own term matching in the same body (`match ` keyword),
+//   the function must reach `is_badrpc(` / `check_badrpc(` (direct or via
+//   same-file helper).
 //
-// This is a grep-level check -- not AST-aware -- so the body extraction
-// uses balanced-brace counting starting at the first `{` after the
-// signature. False negatives (the check finds the call across a sloppy
-// brace count) are acceptable; the dominant failure mode the gate
-// prevents is "decoder added without any badrpc call," which the simplest
-// scan catches.
+// Pass 3 = Pass 1 with broadened name patterns (already captured above).
+//
+// Exemption annotation:
+//   A function immediately preceded by a `// rizer-no-badrpc-check: <reason>`
+//   comment line is excluded from both passes.  The reason text is free-form;
+//   the gate only requires its presence.  This lets genuine legitimate
+//   exemptions (e.g. a helper called only from an already-checked site) stay
+//   loud and visible rather than silently weakening the gate.
+//
+// Heuristic limits:
+//   The body extraction uses balanced-brace counting that respects line
+//   comments (`//`) but not block comments or string literals containing
+//   braces.  False negatives (the check finds a call across a sloppy brace
+//   count) are acceptable; the dominant failure mode -- a decoder added with
+//   NO badrpc call at all -- is caught by the simplest scan.
 
 fn cmd_check_badrpc_discipline() -> Result<(), String> {
     let metadata = MetadataCommand::new()
@@ -2502,8 +2510,10 @@ fn cmd_check_badrpc_discipline() -> Result<(), String> {
     let crates_dir = root.join("crates");
 
     let mut violations: Vec<String> = Vec::new();
-    let mut checked_files = 0usize;
+    let mut checked_decoding_files = 0usize;
     let mut checked_decoders = 0usize;
+    let mut checked_rpc_files = 0usize;
+    let mut checked_rpc_fns = 0usize;
 
     let mut entries: Vec<_> = std::fs::read_dir(&crates_dir)
         .map_err(|e| format!("cannot read {}: {e}", crates_dir.display()))?
@@ -2519,8 +2529,7 @@ fn cmd_check_badrpc_discipline() -> Result<(), String> {
             _ => continue,
         };
         let cargo_toml_path = crate_dir.join("Cargo.toml");
-        let decoding_path = crate_dir.join("src/decoding.rs");
-        if !cargo_toml_path.exists() || !decoding_path.exists() {
+        if !cargo_toml_path.exists() {
             continue;
         }
         let cargo_toml = match std::fs::read_to_string(&cargo_toml_path) {
@@ -2530,30 +2539,65 @@ fn cmd_check_badrpc_discipline() -> Result<(), String> {
         if !cargo_toml_declares_rizer_rpc(&cargo_toml) {
             continue;
         }
-        let decoding_src = std::fs::read_to_string(&decoding_path)
-            .map_err(|e| format!("cannot read {}: {e}", decoding_path.display()))?;
-        checked_files += 1;
-        // Build a map of ALL fn bodies in the file (pub and private) so a
-        // public decoder that delegates to a helper -- the rizer-sys
-        // `parse_suspend_reply -> parse_bare_ok_reply` shape -- counts as
-        // compliant when the helper carries the badrpc check.
-        let all_bodies = all_fn_bodies(&decoding_src);
-        for (fn_name, body) in public_decoder_bodies(&decoding_src) {
-            checked_decoders += 1;
-            if !body_invokes_badrpc_transitively(&body, &all_bodies, &mut Vec::new()) {
-                violations.push(format!(
-                    "  {crate_name}::decoding::{fn_name} -- no is_badrpc / check_badrpc call \
-                     reachable from body (direct or via local helper); remote crashes will \
-                     surface as UnexpectedReply instead of BadRpc"
-                ));
+
+        // ----- Pass 1: decoding.rs public decoders -----
+        let decoding_path = crate_dir.join("src/decoding.rs");
+        if decoding_path.exists() {
+            let decoding_src = std::fs::read_to_string(&decoding_path)
+                .map_err(|e| format!("cannot read {}: {e}", decoding_path.display()))?;
+            checked_decoding_files += 1;
+            // Build a map of ALL fn bodies in the file (pub and private) so a
+            // public decoder that delegates to a helper -- the rizer-sys
+            // `parse_suspend_reply -> parse_bare_ok_reply` shape -- counts as
+            // compliant when the helper carries the badrpc check.
+            let all_bodies = all_fn_bodies(&decoding_src);
+            for (fn_name, body) in public_decoder_bodies(&decoding_src) {
+                checked_decoders += 1;
+                if !body_invokes_badrpc_transitively(&body, &all_bodies, &mut Vec::new()) {
+                    violations.push(format!(
+                        "  {crate_name}::decoding::{fn_name} -- no is_badrpc / check_badrpc \
+                         call reachable from body (direct or via local helper); remote crashes \
+                         will surface as UnexpectedReply instead of BadRpc"
+                    ));
+                }
+            }
+        }
+
+        // ----- Pass 2: client.rs / session.rs inline RPC matchers -----
+        for file_stem in &["client", "session"] {
+            let rpc_path = crate_dir.join(format!("src/{file_stem}.rs"));
+            if !rpc_path.exists() {
+                continue;
+            }
+            let rpc_src = std::fs::read_to_string(&rpc_path)
+                .map_err(|e| format!("cannot read {}: {e}", rpc_path.display()))?;
+            checked_rpc_files += 1;
+            let all_bodies = all_fn_bodies(&rpc_src);
+            for (fn_name, body) in rpc_issuer_bodies(&rpc_src) {
+                checked_rpc_fns += 1;
+                // Only flag functions that do their own inline term matching
+                // (indicated by a `match ` in the body).  Functions that just
+                // call `run_rpc()` and pass the raw reply to a cross-crate
+                // decoder are covered by Pass 1 on the decoder's decoding.rs.
+                if !body.contains("match ") {
+                    continue;
+                }
+                if !body_invokes_badrpc_transitively(&body, &all_bodies, &mut Vec::new()) {
+                    violations.push(format!(
+                        "  {crate_name}::{file_stem}::{fn_name} -- issues RPC and does inline \
+                         match but no is_badrpc / check_badrpc reachable; remote crashes will \
+                         surface as UnexpectedReply instead of BadRpc"
+                    ));
+                }
             }
         }
     }
 
     if violations.is_empty() {
         eprintln!(
-            "check-badrpc-discipline: ok ({checked_files} decoding.rs files, \
-             {checked_decoders} public decoders verified)"
+            "check-badrpc-discipline: ok ({checked_decoding_files} decoding.rs files, \
+             {checked_decoders} public decoders; {checked_rpc_files} client/session files, \
+             {checked_rpc_fns} RPC-issuing functions verified)"
         );
         Ok(())
     } else {
@@ -2565,8 +2609,8 @@ fn cmd_check_badrpc_discipline() -> Result<(), String> {
             eprintln!("{v}");
         }
         Err(format!(
-            "{} badrpc-discipline violation(s) -- every pub reply decoder must call \
-             is_badrpc() / check_badrpc() before pattern-matching the success shape; see \
+            "{} badrpc-discipline violation(s) -- every reply decoder / inline RPC matcher must \
+             call is_badrpc() / check_badrpc() before pattern-matching the success shape; see \
              CLAUDE.md \"Skipping `is_badrpc` detection in a new phase-9.5 BIF codec crate\"",
             violations.len()
         ))
@@ -2593,8 +2637,25 @@ fn cargo_toml_declares_rizer_rpc(content: &str) -> bool {
     false
 }
 
-/// Return `(fn_name, body)` tuples for every `pub fn parse_*` and
-/// `pub fn decode_*` declaration in a `decoding.rs` source file.
+/// Return `true` if `fn_name` matches the decoder naming conventions checked
+/// by Pass 1:
+///   - `parse_*`
+///   - `decode_*`
+///   - `check_*_reply`
+///   - `expect_*`
+///   - `unwrap_*`
+///   - `extract_*_reply`
+fn is_decoder_name(fn_name: &str) -> bool {
+    fn_name.starts_with("parse_")
+        || fn_name.starts_with("decode_")
+        || (fn_name.starts_with("check_") && fn_name.ends_with("_reply"))
+        || fn_name.starts_with("expect_")
+        || fn_name.starts_with("unwrap_")
+        || (fn_name.starts_with("extract_") && fn_name.ends_with("_reply"))
+}
+
+/// Return `(fn_name, body)` tuples for every `pub fn` in a `decoding.rs`
+/// source file whose name matches [`is_decoder_name`].
 ///
 /// `body` is the substring between the first `{` after the signature and
 /// the matching `}`, found via balanced-brace counting that respects line
@@ -2603,6 +2664,9 @@ fn cargo_toml_declares_rizer_rpc(content: &str) -> bool {
 /// the dominant failure mode this checker prevents -- a decoder declared
 /// without any badrpc call at all -- does not depend on exact body
 /// extraction.
+///
+/// Functions annotated with `// rizer-no-badrpc-check:` on the immediately
+/// preceding non-blank line are excluded from the output.
 fn public_decoder_bodies(src: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     let mut i = 0usize;
@@ -2627,7 +2691,13 @@ fn public_decoder_bodies(src: &str) -> Vec<(String, String)> {
             .map(|p| name_start + p)
             .unwrap_or(src.len());
         let fn_name = src[name_start..name_end].to_string();
-        if !(fn_name.starts_with("parse_") || fn_name.starts_with("decode_")) {
+        if !is_decoder_name(&fn_name) {
+            i = name_end;
+            continue;
+        }
+        // Check for exemption annotation on the immediately preceding
+        // non-blank line.
+        if preceding_line_exempts(src, line_start) {
             i = name_end;
             continue;
         }
@@ -2640,46 +2710,175 @@ fn public_decoder_bodies(src: &str) -> Vec<(String, String)> {
         // Balanced-brace scan for the matching `}`. Strip `//` line
         // comments so they cannot mis-balance braces in commented-out
         // examples.
-        let mut depth = 0i32;
-        let mut j = body_open;
-        let mut body_close = body_open;
-        let mut in_line_comment = false;
-        while j < bytes.len() {
-            let b = bytes[j];
-            if in_line_comment {
-                if b == b'\n' {
-                    in_line_comment = false;
-                }
-                j += 1;
+        let body = match extract_fn_body(src, bytes, body_open) {
+            Some((body, body_close)) => {
+                i = body_close;
+                body
+            }
+            None => {
+                // Unbalanced or unterminated; skip this candidate to avoid
+                // false positives from a truncated file.
+                i = body_open + 1;
                 continue;
             }
-            if b == b'/' && j + 1 < bytes.len() && bytes[j + 1] == b'/' {
-                in_line_comment = true;
-                j += 2;
-                continue;
-            }
-            if b == b'{' {
-                depth += 1;
-            } else if b == b'}' {
-                depth -= 1;
-                if depth == 0 {
-                    body_close = j + 1;
-                    break;
-                }
-            }
-            j += 1;
-        }
-        if depth != 0 || body_close <= body_open {
-            // Unbalanced or unterminated; skip this candidate to avoid
-            // false positives from a truncated file.
-            i = body_open + 1;
-            continue;
-        }
-        let body = src[body_open..body_close].to_string();
+        };
         out.push((fn_name, body));
-        i = body_close;
     }
     out
+}
+
+/// Return `(fn_name, body)` tuples for every function (pub or private) in
+/// `src` that calls `run_rpc(` or `drive_pending(`.
+///
+/// Used by Pass 2 to scan `client.rs` / `session.rs` for inline RPC
+/// matchers that must carry a badrpc guard.
+///
+/// Functions annotated with `// rizer-no-badrpc-check:` on the immediately
+/// preceding non-blank line are excluded from the output.
+fn rpc_issuer_bodies(src: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let bytes = src.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        // Find next `fn ` token (any visibility).
+        let Some(rel) = src[i..].find("fn ") else {
+            break;
+        };
+        let start = i + rel;
+        // Confirm `fn ` is a real keyword: the byte before must be
+        // whitespace or start-of-file.
+        if start > 0 {
+            let prev = bytes[start - 1];
+            if !(prev == b' ' || prev == b'\t' || prev == b'\n') {
+                i = start + 3;
+                continue;
+            }
+        }
+        let name_start = start + 3;
+        let name_end = src[name_start..]
+            .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .map(|p| name_start + p)
+            .unwrap_or(src.len());
+        if name_end <= name_start {
+            i = start + 3;
+            continue;
+        }
+        let fn_name = src[name_start..name_end].to_string();
+        // Locate the opening brace; skip forward declarations (`fn foo();`).
+        let mut probe = name_end;
+        let mut body_open: Option<usize> = None;
+        while probe < bytes.len() {
+            let b = bytes[probe];
+            if b == b';' {
+                break;
+            }
+            if b == b'{' {
+                body_open = Some(probe);
+                break;
+            }
+            probe += 1;
+        }
+        let Some(body_open) = body_open else {
+            i = name_end;
+            continue;
+        };
+        let (body, body_close) = match extract_fn_body(src, bytes, body_open) {
+            Some(r) => r,
+            None => {
+                i = body_open + 1;
+                continue;
+            }
+        };
+        i = body_close;
+        // Only keep functions that issue RPCs.
+        if !body.contains("run_rpc(") && !body.contains("drive_pending(") {
+            continue;
+        }
+        // Check for exemption annotation.
+        let line_start = src[..start].rfind('\n').map(|p| p + 1).unwrap_or(0);
+        if preceding_line_exempts(src, line_start) {
+            continue;
+        }
+        out.push((fn_name, body));
+    }
+    out
+}
+
+/// Shared balanced-brace body extractor.
+///
+/// Given `body_open` (the byte offset of the opening `{`), scans forward
+/// using balanced-brace counting that respects `//` line comments.  Returns
+/// `Some((body_str, body_close_offset))` on success, `None` on unbalanced
+/// input.
+fn extract_fn_body(src: &str, bytes: &[u8], body_open: usize) -> Option<(String, usize)> {
+    let mut depth = 0i32;
+    let mut j = body_open;
+    let mut body_close = body_open;
+    let mut in_line_comment = false;
+    while j < bytes.len() {
+        let b = bytes[j];
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+            }
+            j += 1;
+            continue;
+        }
+        if b == b'/' && j + 1 < bytes.len() && bytes[j + 1] == b'/' {
+            in_line_comment = true;
+            j += 2;
+            continue;
+        }
+        if b == b'{' {
+            depth += 1;
+        } else if b == b'}' {
+            depth -= 1;
+            if depth == 0 {
+                body_close = j + 1;
+                break;
+            }
+        }
+        j += 1;
+    }
+    if depth == 0 && body_close > body_open {
+        Some((src[body_open..body_close].to_string(), body_close))
+    } else {
+        None
+    }
+}
+
+/// Return `true` when the contiguous comment block immediately preceding the
+/// line at `line_start` contains a `// rizer-no-badrpc-check:` annotation.
+///
+/// "Contiguous comment block" = the unbroken run of `//`-comment lines
+/// (with blank lines allowed between them) that precedes the function
+/// declaration.  The scan stops as soon as a non-blank, non-comment line is
+/// found -- that line belongs to the previous code or a different block of
+/// prose, not to this function.
+///
+/// This means a multi-line annotation comment is accepted regardless of
+/// which line in the block carries the `rizer-no-badrpc-check:` marker,
+/// as long as no non-comment, non-blank line intervenes between the marker
+/// and the `fn`.
+fn preceding_line_exempts(src: &str, line_start: usize) -> bool {
+    if line_start == 0 {
+        return false;
+    }
+    let before = &src[..line_start];
+    for line in before.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // If we reach a non-comment line the comment block is over; stop.
+        if !trimmed.starts_with("//") {
+            return false;
+        }
+        if trimmed.contains("rizer-no-badrpc-check:") {
+            return true;
+        }
+    }
+    false
 }
 
 /// Return `(fn_name, body)` tuples for EVERY `fn` declaration in `src`
@@ -2738,44 +2937,16 @@ fn all_fn_bodies(src: &str) -> std::collections::HashMap<String, String> {
             i = name_end;
             continue;
         };
-        // Balanced-brace scan for body close (same as
-        // public_decoder_bodies).
-        let mut depth = 0i32;
-        let mut j = body_open;
-        let mut body_close = body_open;
-        let mut in_line_comment = false;
-        while j < bytes.len() {
-            let b = bytes[j];
-            if in_line_comment {
-                if b == b'\n' {
-                    in_line_comment = false;
-                }
-                j += 1;
-                continue;
+        match extract_fn_body(src, bytes, body_open) {
+            Some((body, body_close)) => {
+                // Last-write-wins on collisions (rare; typically only happens
+                // for inner test mods which we don't care about here).
+                out.insert(fn_name, body);
+                i = body_close;
             }
-            if b == b'/' && j + 1 < bytes.len() && bytes[j + 1] == b'/' {
-                in_line_comment = true;
-                j += 2;
-                continue;
+            None => {
+                i = body_open + 1;
             }
-            if b == b'{' {
-                depth += 1;
-            } else if b == b'}' {
-                depth -= 1;
-                if depth == 0 {
-                    body_close = j + 1;
-                    break;
-                }
-            }
-            j += 1;
-        }
-        if depth == 0 && body_close > body_open {
-            // Last-write-wins on collisions (rare; typically only happens
-            // for inner test mods which we don't care about here).
-            out.insert(fn_name, src[body_open..body_close].to_string());
-            i = body_close;
-        } else {
-            i = body_open + 1;
         }
     }
     out
@@ -2823,7 +2994,7 @@ fn body_invokes_badrpc_transitively(
 mod badrpc_discipline_tests {
     use super::{
         all_fn_bodies, body_invokes_badrpc_transitively, cargo_toml_declares_rizer_rpc,
-        public_decoder_bodies,
+        is_decoder_name, preceding_line_exempts, public_decoder_bodies, rpc_issuer_bodies,
     };
 
     #[test]
@@ -2995,6 +3166,267 @@ fn helper(t: Term) -> Result<(), E> {
             &all,
             &mut Vec::new()
         ));
+    }
+
+    // ----- Pass 3: broadened decoder name patterns -----
+
+    #[test]
+    fn decoder_name_accepts_parse_and_decode() {
+        assert!(is_decoder_name("parse_foo_reply"));
+        assert!(is_decoder_name("decode_bar"));
+    }
+
+    #[test]
+    fn decoder_name_accepts_broadened_patterns() {
+        assert!(is_decoder_name("check_status_reply"));
+        assert!(is_decoder_name("expect_atom"));
+        assert!(is_decoder_name("unwrap_ok"));
+        assert!(is_decoder_name("extract_result_reply"));
+    }
+
+    #[test]
+    fn decoder_name_rejects_non_decoder_names() {
+        assert!(!is_decoder_name("build_request"));
+        assert!(!is_decoder_name("check_companion_beams")); // no _reply suffix
+        assert!(!is_decoder_name("extract_alias")); // no _reply suffix
+    }
+
+    #[test]
+    fn public_decoder_bodies_accepts_broadened_names() {
+        let src = r#"
+pub fn check_status_reply(t: Term) -> Result<(), E> {
+    is_badrpc(&t);
+    Ok(())
+}
+
+pub fn extract_ok_reply(t: Term) -> Result<(), E> {
+    is_badrpc(&t);
+    Ok(())
+}
+
+pub fn expect_atom(t: &Term) -> Result<Atom, TermDescription> {
+    // no badrpc needed -- shape helper, not a reply decoder
+    match t { _ => todo!() }
+}
+"#;
+        let bodies = public_decoder_bodies(src);
+        let names: Vec<_> = bodies.iter().map(|(n, _)| n.as_str()).collect();
+        assert!(names.contains(&"check_status_reply"));
+        assert!(names.contains(&"extract_ok_reply"));
+        assert!(names.contains(&"expect_atom"));
+    }
+
+    // ----- Exemption annotation -----
+
+    #[test]
+    fn annotation_skips_annotated_decoder() {
+        let src = r#"
+// rizer-no-badrpc-check: called only from already-checked entry points
+pub fn parse_inner(t: Term) -> Result<(), E> {
+    match t { _ => Ok(()) }
+}
+"#;
+        let bodies = public_decoder_bodies(src);
+        assert!(bodies.is_empty(), "annotated function should be excluded");
+    }
+
+    #[test]
+    fn annotation_does_not_skip_non_annotated() {
+        let src = r#"
+// some other comment
+pub fn parse_inner(t: Term) -> Result<(), E> {
+    match t { _ => Ok(()) }
+}
+"#;
+        let bodies = public_decoder_bodies(src);
+        assert_eq!(bodies.len(), 1);
+    }
+
+    #[test]
+    fn preceding_line_exempts_detects_annotation() {
+        let src = "// rizer-no-badrpc-check: reason text\npub fn foo() {}\n";
+        // line_start for `pub fn foo()` is at byte 39 (after the first line).
+        let line_start = src.find("pub fn").unwrap();
+        assert!(preceding_line_exempts(src, line_start));
+    }
+
+    #[test]
+    fn preceding_line_exempts_ignores_blank_lines() {
+        let src = "// rizer-no-badrpc-check: reason\n\npub fn foo() {}\n";
+        let line_start = src.find("pub fn").unwrap();
+        assert!(preceding_line_exempts(src, line_start));
+    }
+
+    #[test]
+    fn preceding_line_exempts_false_for_unrelated_comment() {
+        let src = "// just a doc comment\npub fn foo() {}\n";
+        let line_start = src.find("pub fn").unwrap();
+        assert!(!preceding_line_exempts(src, line_start));
+    }
+
+    #[test]
+    fn preceding_line_exempts_multiline_comment_block() {
+        // The annotation can appear on any line in the contiguous comment
+        // block immediately before the fn, not just the last one.
+        let src = concat!(
+            "// rizer-no-badrpc-check: match is on Result, not Term\n",
+            "// Additional explanation on the next line.\n",
+            "fn foo() {}\n"
+        );
+        let line_start = src.find("fn foo").unwrap();
+        assert!(preceding_line_exempts(src, line_start));
+    }
+
+    #[test]
+    fn preceding_line_exempts_stops_at_non_comment() {
+        // A non-comment line before the comment block breaks the scan.
+        let src = concat!(
+            "let x = 1;\n",
+            "// rizer-no-badrpc-check: reason\n",
+            "fn foo() {}\n"
+        );
+        let line_start = src.find("fn foo").unwrap();
+        // The annotation IS in the contiguous comment block.
+        assert!(preceding_line_exempts(src, line_start));
+
+        // But if there is a non-comment, non-blank line BETWEEN the
+        // annotation and the fn, the block is broken.
+        let src2 = concat!(
+            "// rizer-no-badrpc-check: reason\n",
+            "let x = 1;\n",
+            "// another comment\n",
+            "fn bar() {}\n"
+        );
+        let line_start2 = src2.find("fn bar").unwrap();
+        // Walk backward: "another comment" → not annotation; "let x = 1" →
+        // non-comment → stop. Should NOT be exempt.
+        assert!(!preceding_line_exempts(src2, line_start2));
+    }
+
+    // ----- Pass 2: rpc_issuer_bodies -----
+
+    #[test]
+    fn rpc_issuer_bodies_finds_run_rpc_fn() {
+        let src = r#"
+pub fn query(&mut self) -> Result<(), E> {
+    let reply = self.0.run_rpc(encode_call())?;
+    match reply {
+        Term::Atom(_) => Ok(()),
+        _ => Err(E::Bad),
+    }
+}
+"#;
+        let bodies = rpc_issuer_bodies(src);
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0].0, "query");
+        assert!(bodies[0].1.contains("run_rpc("));
+    }
+
+    #[test]
+    fn rpc_issuer_bodies_finds_drive_pending_fn() {
+        let src = r#"
+fn internal(rpc: &mut Rpc) -> Result<(), E> {
+    let reply = drive_pending(rpc, id, timeout, "label")?;
+    match reply {
+        Term::Atom(_) => Ok(()),
+        _ => Err(E::Bad),
+    }
+}
+"#;
+        let bodies = rpc_issuer_bodies(src);
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0].0, "internal");
+    }
+
+    #[test]
+    fn rpc_issuer_bodies_skips_non_rpc_fn() {
+        let src = r#"
+fn helper(t: Term) -> bool {
+    match t { Term::Atom(_) => true, _ => false }
+}
+"#;
+        let bodies = rpc_issuer_bodies(src);
+        assert!(bodies.is_empty());
+    }
+
+    #[test]
+    fn rpc_issuer_bodies_skips_annotated_fn() {
+        let src = r#"
+// rizer-no-badrpc-check: called from already-checked site
+fn setup(rpc: &mut Rpc) -> Result<(), E> {
+    let reply = self.run_rpc(encode())?;
+    match reply { _ => Ok(()) }
+}
+"#;
+        let bodies = rpc_issuer_bodies(src);
+        assert!(bodies.is_empty(), "annotated function must be excluded");
+    }
+
+    #[test]
+    fn pass2_flags_inline_match_without_badrpc() {
+        let src = r#"
+pub fn query(&mut self) -> Result<Atom, E> {
+    let reply = self.0.run_rpc(encode_call())?;
+    match reply {
+        Term::Atom(a) => Ok(a),
+        _ => Err(E::Bad),
+    }
+}
+"#;
+        let bodies = rpc_issuer_bodies(src);
+        assert_eq!(bodies.len(), 1);
+        let (_, body) = &bodies[0];
+        assert!(body.contains("match "));
+        let all = all_fn_bodies(src);
+        assert!(!body_invokes_badrpc_transitively(
+            body,
+            &all,
+            &mut Vec::new()
+        ));
+    }
+
+    #[test]
+    fn pass2_accepts_inline_match_with_badrpc() {
+        let src = r#"
+pub fn query(&mut self) -> Result<Atom, E> {
+    let reply = self.0.run_rpc(encode_call())?;
+    if let Some(reason) = is_badrpc(&reply) {
+        return Err(E::BadRpc { call: "foo", reason: Box::new(reason.clone()) });
+    }
+    match reply {
+        Term::Atom(a) => Ok(a),
+        _ => Err(E::Bad),
+    }
+}
+"#;
+        let bodies = rpc_issuer_bodies(src);
+        assert_eq!(bodies.len(), 1);
+        let (_, body) = &bodies[0];
+        assert!(body.contains("match "));
+        let all = all_fn_bodies(src);
+        assert!(body_invokes_badrpc_transitively(
+            body,
+            &all,
+            &mut Vec::new()
+        ));
+    }
+
+    #[test]
+    fn pass2_skips_run_rpc_without_inline_match() {
+        // Function calls run_rpc then delegates to a cross-crate decoder
+        // (no `match` in own body).  Pass 1 covers the decoder; Pass 2 should
+        // not double-flag the client wrapper.
+        let src = r#"
+pub fn which_applications(&mut self) -> Result<Vec<App>, E> {
+    let reply = self.0.run_rpc(encode_which_applications_call())?;
+    parse_which_applications_reply(reply, "application:which_applications").map_err(Into::into)
+}
+"#;
+        let bodies = rpc_issuer_bodies(src);
+        assert_eq!(bodies.len(), 1);
+        let (_, body) = &bodies[0];
+        // Body has run_rpc but no `match ` -- delegation-only, Pass 2 skips.
+        assert!(!body.contains("match "));
     }
 }
 

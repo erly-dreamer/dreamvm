@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use rizer_anchor::{Anchor, AnchorError, CleanupAction};
 use rizer_erldist::{Adapter, DistMessage};
 use rizer_etf::{Term, TermDescription};
-use rizer_rpc::{PendingId, Rpc};
+use rizer_rpc::{PendingId, Rpc, is_badrpc};
 use rizer_symbols::{Atom, NodeName, Pid};
 
 use crate::error::CoverLiveError;
@@ -203,6 +203,12 @@ pub(crate) fn probe_companion_present<A: Adapter>(
         timeout,
         "erlang:function_exported/3",
     )?;
+    if let Some(reason) = is_badrpc(&reply) {
+        return Err(CoverLiveError::UnexpectedReply {
+            context: "erlang:function_exported/3",
+            term: rizer_etf::describe_term(reason),
+        });
+    }
     match &reply {
         Term::Atom(a) if a.as_str() == "true" => Ok(()),
         _ => Err(CoverLiveError::CompanionRequired {
@@ -271,6 +277,10 @@ impl<'a, A: Adapter> CoverSession<'a, A> {
     /// This prevents leaking the remote anchor process when `Self` is never
     /// constructed and `Drop` therefore never runs. Form-patch partial
     /// instrumentation cleanup is handled inside `begin_after_anchor`.
+    // rizer-no-badrpc-check: the match arms here are on config.anchor_policy (an
+    // enum) and begin_after_anchor's Result, not on a raw RPC reply Term.  The
+    // reply from drive_pending is immediately passed to parse_coverage_support
+    // (same-crate native.rs) which handles the badrpc shape internally.
     pub fn begin(
         rpc: &'a mut Rpc,
         adapter: &'a mut A,
@@ -605,6 +615,9 @@ fn native_set_coverage_mode<A: Adapter>(
     parse_set_coverage_mode(reply)
 }
 
+// rizer-no-badrpc-check: `match` here is on the Result from parse_get_coverage
+// (same-crate native.rs), not on a raw RPC reply Term.  parse_get_coverage
+// discriminates the {badrpc, _} envelope internally.
 fn native_snapshot<A: Adapter>(
     rpc: &mut Rpc,
     adapter: &mut A,
@@ -680,6 +693,12 @@ fn update_anchor_actions<A: Adapter>(
         timeout,
         "rizer_companion:update_anchor/2",
     )?;
+    if let Some(reason) = is_badrpc(&reply) {
+        return Err(CoverLiveError::UnexpectedReply {
+            context: "rizer_companion:update_anchor/2",
+            term: rizer_etf::describe_term(reason),
+        });
+    }
     match &reply {
         Term::Atom(a) if a.as_str() == "ok" => Ok(()),
         _ => Err(CoverLiveError::UnexpectedReply {

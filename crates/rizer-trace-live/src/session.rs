@@ -152,6 +152,12 @@ impl<A: Adapter> TraceLive<A> {
             args: Term::Nil,
             label: "erlang:node",
         })?;
+        if let Some(reason) = is_badrpc(&term) {
+            return Err(TraceLiveError::BadRpc {
+                call: "erlang:node",
+                reason: Box::new(reason.clone()),
+            });
+        }
         match term {
             Term::Atom(a) => Ok(a),
             other => Err(TraceLiveError::UnexpectedReply {
