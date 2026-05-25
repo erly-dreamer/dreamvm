@@ -1654,10 +1654,20 @@ name = "rizer-dist-pool-blocking"
 version = "0.0.0"
 dependencies = [
  "rand",
+ "rizer-dist-pool-types",
  "rizer-epmd-blocking",
  "rizer-erldist",
  "rizer-erldist-blocking",
  "rizer-otp-harness",
+ "rizer-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "rizer-dist-pool-types"
+version = "0.0.0"
+dependencies = [
+ "rand",
  "rizer-symbols",
  "thiserror",
 ]

@@ -485,6 +485,7 @@ when the crate actually lands. Scope docs at
 | `rizer-epmd`                   | 3    | 3     | ready (v0.1) |
 | `rizer-erldist`                | 4    | 3     | ready (v0.1) |
 | `rizer-rpc`                    | 4    | 3     | ready (v0.1) |
+| `rizer-dist-pool-types`        | 4    | 1.5   | ready (v0.1) |
 | `rizer-epmd-blocking`          | 5    | 4     | ready (v0.1) |
 | `rizer-erldist-blocking`       | 5    | 4     | ready (v0.1) |
 | `rizer-erldist-tls-blocking`   | 5    | 4     | ready (v0.1) |

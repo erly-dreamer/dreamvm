@@ -28,6 +28,7 @@ members = [
     "crates/rizer-erldist-tls-blocking",
     "crates/rizer-anchor",
     "crates/rizer-dist-pool-blocking",
+    "crates/rizer-dist-pool-types",
     "crates/rizer-cluster",
     "crates/rizer-cluster-blocking",
     "crates/rizer-cluster-strategy",

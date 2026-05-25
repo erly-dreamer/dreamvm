@@ -25,6 +25,6 @@ pub use error::{ConnectError, PoolError};
 pub use pool::Pool;
 pub use rizer_erldist::Adapter;
 pub use types::{
-    FanOutResult, PeerDownReason, PeerSnapshot, PeerState, PoolConfig, PoolEvent, ReconnectPolicy,
-    SkipReason,
+    FanOutError, FanOutResult, PeerDownReason, PeerSnapshot, PeerState, PoolConfig, PoolEvent,
+    ReconnectPolicy, ShutdownResult, SkipReason,
 };

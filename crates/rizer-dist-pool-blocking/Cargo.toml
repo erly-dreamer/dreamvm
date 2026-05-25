@@ -12,6 +12,7 @@ description = "Blocking thread-per-peer connection pool with reconnect and fan-o
 # and fan-out design.
 
 [dependencies]
+rizer-dist-pool-types = { path = "../rizer-dist-pool-types" }
 rizer-symbols = { path = "../rizer-symbols" }
 rizer-erldist = { path = "../rizer-erldist" }
 rizer-erldist-blocking = { path = "../rizer-erldist-blocking" }

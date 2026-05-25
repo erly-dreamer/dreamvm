@@ -1913,6 +1913,9 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-crashdump-diff", 4),
         ("rizer-project-lock", 4),
         ("rizer-crashdump-resolver", 4),
+        // Shared sans-io types for the dist-pool tier; blocking and tokio pool
+        // crates are siblings of each other through this layer-4 dep.
+        ("rizer-dist-pool-types", 4),
         ("rizer-erldist", 4),
         ("rizer-project-probe", 4),
         ("rizer-rpc", 4),
