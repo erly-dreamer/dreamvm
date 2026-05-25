@@ -450,6 +450,19 @@ impl<'a, A: Adapter> Session<'a, A> {
         self.drive(id, msg, parser, timeout)
     }
 
+    /// Call `erlang:nodes(connected)` -- visible AND hidden peers.
+    ///
+    /// `nodes/0` returns visible (published) nodes only; hidden initiator-side
+    /// peers (no `DFLAG_PUBLISHED`) are invisible. Partition diagnostics and
+    /// consumers that need the full connection set call this instead.
+    pub fn nodes_connected(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Vec<rizer_symbols::NodeName>, SessionError<A::Error>> {
+        let (id, msg, parser) = system::nodes_connected(self.rpc).map_err(SessionError::Cluster)?;
+        self.drive(id, msg, parser, timeout)
+    }
+
     /// Call `erlang:node/0` -- zero-side-effect readiness probe.
     ///
     /// Returns the peer's own node name atom. Matches the `probe()`

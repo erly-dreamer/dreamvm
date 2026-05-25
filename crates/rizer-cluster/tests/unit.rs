@@ -1293,6 +1293,53 @@ fn nodes_parses_node_name_atoms() {
 }
 
 #[test]
+fn nodes_connected_emits_call_with_connected_arg() {
+    // The wire shape must carry `[connected]` (a single-element atom list)
+    // as the call args so OTP routes to `erlang:nodes/1` rather than
+    // `erlang:nodes/0`; otherwise the call would return visible-only nodes
+    // and hidden initiator peers would be missing from partition views.
+    let mut rpc = test_rpc();
+    let (_, msg, _) = rizer_cluster::system::nodes_connected(&mut rpc).expect("nodes_connected");
+    let rizer_erldist::DistMessage::RegSend { message, .. } = msg else {
+        panic!("nodes_connected must emit RegSend, got {msg:?}");
+    };
+    // The $gen_call envelope is {'$gen_call', {From, Ref}, {call, M, F, A, GL}}.
+    let Term::Tuple(envelope) = &message else {
+        panic!("envelope must be a tuple, got {message:?}");
+    };
+    assert_eq!(envelope.len(), 3);
+    let Term::Tuple(call_body) = &envelope[2] else {
+        panic!("call body must be a tuple, got {:?}", envelope[2]);
+    };
+    // call_body = {call, erlang, nodes, [connected], GL}
+    assert_eq!(call_body.len(), 5);
+    assert!(matches!(&call_body[0], Term::Atom(a) if a.as_str() == "call"));
+    assert!(matches!(&call_body[1], Term::Atom(a) if a.as_str() == "erlang"));
+    assert!(matches!(&call_body[2], Term::Atom(a) if a.as_str() == "nodes"));
+    let Term::List { elements, tail } = &call_body[3] else {
+        panic!(
+            "args must be a non-empty list with [connected], got {:?}",
+            call_body[3]
+        );
+    };
+    assert!(matches!(**tail, Term::Nil));
+    assert_eq!(elements.len(), 1);
+    assert!(matches!(&elements[0], Term::Atom(a) if a.as_str() == "connected"));
+}
+
+#[test]
+fn nodes_connected_reuses_nodes_parser() {
+    // Same reply shape as nodes/0 (proper list of node-name atoms), so the
+    // parser is shared. Pin the contract to keep them in lock-step.
+    let mut rpc = test_rpc();
+    let (_, _, parser) = rizer_cluster::system::nodes_connected(&mut rpc).expect("nodes_connected");
+    let reply = make_list(vec![Term::Atom(atom("hidden_client@127.0.0.1"))]);
+    let result = parser.parse(reply).expect("parse nodes_connected");
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0].as_str(), "hidden_client@127.0.0.1");
+}
+
+#[test]
 fn nodes_rejects_invalid_node_name() {
     let mut rpc = test_rpc();
     let (_, _, parser) = rizer_cluster::system::nodes(&mut rpc).expect("nodes");

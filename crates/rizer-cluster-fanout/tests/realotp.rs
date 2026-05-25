@@ -528,8 +528,12 @@ fn whereis_anywhere_finds_well_known_name() {
 ///
 /// The fixtures spin up three independent `OtpFixture` BEAMs and connect
 /// from a single client; the peers are NOT connected to each other (no
-/// `net_kernel:connect_node/1` between them). Each peer's `erlang:nodes()`
-/// therefore lists only the client. After `PartitionView::compute`
+/// `net_kernel:connect_node/1` between them). The client connects with
+/// the default rizer `DFlags` (hidden, no `DFLAG_PUBLISHED`), so each
+/// peer's `erlang:nodes/0` would return `[]` -- visible-only excludes
+/// hidden initiator peers. `partition_view` calls
+/// `erlang:nodes(connected)` instead, which includes hidden peers, so
+/// each peer's view lists the client. After `PartitionView::compute`
 /// self-normalises each observer into its own view, this resolves to:
 ///
 ///   - peer1's normalised view = {client, peer1}

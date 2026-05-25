@@ -151,6 +151,17 @@ where
         self.fan_out(|s| s.nodes(timeout))
     }
 
+    /// Call `erlang:nodes(connected)` on every peer -- visible AND hidden.
+    ///
+    /// Partition diagnostics need the full per-peer connection set, not just
+    /// the visible-published subset `erlang:nodes/0` returns. A peer connected
+    /// to a hidden node (e.g. a rizer-cluster-fanout client that didn't set
+    /// `DFlag::Published`) reports `[]` from plain `nodes()`; this variant
+    /// includes the hidden connection.
+    pub fn nodes_connected_view(&mut self, timeout: Duration) -> FleetResult<Vec<NodeName>> {
+        self.fan_out(|s| s.nodes_connected(timeout))
+    }
+
     /// Call `erlang:registered()` on every peer.
     pub fn registered_locally(
         &mut self,
@@ -323,7 +334,12 @@ where
     ///
     /// Returns `Err(FleetError::NoPeers)` when the pool has no `Up` peers.
     pub fn partition_view(&mut self, timeout: Duration) -> Result<PartitionView, FleetError> {
-        let result = self.cluster_topology(timeout);
+        // Use `nodes(connected)` rather than `nodes/0` so hidden peers
+        // (the typical rizer-cluster-fanout client, which connects without
+        // `DFlag::Published`) are included in each peer's reported view.
+        // A partition diagnostic that drops hidden connections silently
+        // mis-classifies a healthy hidden-client topology as a partition.
+        let result = self.nodes_connected_view(timeout);
 
         // NoPeers if no peer actually executed the closure -- same logic as
         // whereis_anywhere: all-skipped means no survey ran.

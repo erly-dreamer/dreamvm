@@ -179,6 +179,33 @@ pub fn nodes(
     Ok((id, msg, parser))
 }
 
+/// Build a request for `erlang:nodes(connected)` -- every connected peer,
+/// including hidden nodes.
+///
+/// `erlang:nodes/0` (no arg) returns visible (published) nodes only; a
+/// hidden peer connected via initiator-side dist without `DFLAG_PUBLISHED`
+/// is invisible to that call. Partition diagnostics and any consumer that
+/// asks "who is this peer connected to?" wants the full connection set;
+/// `nodes(connected)` is the OTP-faithful spelling.
+///
+/// See `~/github/erlang/otp/erts/preloaded/src/erlang.erl::nodes/1`
+/// and `lib/kernel/src/net_kernel.erl::request/1` for the
+/// `{nodes_info, [connected]}` net_kernel path.
+pub fn nodes_connected(
+    rpc: &mut Rpc,
+) -> Result<(PendingId, DistMessage, ReplyParser<Vec<NodeName>>), ClusterError> {
+    let erlang = known_atom("erlang");
+    let nodes = known_atom("nodes");
+    let connected = known_atom("connected");
+    let args = Term::List {
+        elements: vec![Term::Atom(connected)],
+        tail: Box::new(Term::Nil),
+    };
+    let (id, msg) = rpc.call(erlang, nodes, args);
+    let parser = ReplyParser::new(parse_nodes);
+    Ok((id, msg, parser))
+}
+
 fn parse_nodes(t: Term) -> Result<Vec<NodeName>, ReplyParseError> {
     let items = expect_list(&t, "nodes reply")?;
     let mut nodes = Vec::with_capacity(items.len());
