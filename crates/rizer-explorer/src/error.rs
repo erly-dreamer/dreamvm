@@ -81,17 +81,44 @@ pub fn session_error_to_cli(
         SessionError::Timeout => {
             CliError::io("timed out waiting for reply. Try a larger --rpc-timeout.".to_owned())
         }
-        SessionError::NodeDown { reason } => CliError::io(format!(
-            "remote node disconnected during the call ({reason:?}). \
-             The node may have crashed or net_kernel may have dropped the connection."
-        )),
-        SessionError::BadRpc(term) => CliError::io(format!(
-            "remote rex returned a badrpc error: {}",
-            format_term(&term)
-        )),
+        SessionError::NodeDown { reason } => {
+            use rizer_erldist::NodeDownReason;
+            let hypothesis = match reason {
+                Some(NodeDownReason::ConnectionClosed) | None => {
+                    "The local end of the TCP connection closed; the peer may have crashed \
+                     or net_kernel may have dropped the connection."
+                }
+                Some(NodeDownReason::NetTickTimeout) => {
+                    "The peer stopped responding within the net-tick timeout \
+                     (no ticks for ~60s by default). The peer may be unresponsive, \
+                     overloaded, or partitioned."
+                }
+                Some(NodeDownReason::SendNetTickFailed) => {
+                    "Sending a net-tick frame failed locally; likely a TCP write error \
+                     before the peer's state could be assessed."
+                }
+            };
+            CliError::io(format!(
+                "remote node disconnected during the call ({reason:?}). {hypothesis}"
+            ))
+        }
+        SessionError::BadRpc(term) => {
+            // {badrpc, nodedown} is a connectivity failure, not an application error.
+            // is_badrpc already strips the outer {badrpc, ...} envelope; the term
+            // carried here is the Reason. A nodedown reason is the atom 'nodedown'.
+            let msg = if matches!(&term, rizer_etf::Term::Atom(a) if a.as_str() == "nodedown") {
+                "remote node became unreachable during the call (badrpc nodedown); \
+                 check connectivity"
+                    .to_owned()
+            } else {
+                format!("remote rex returned a badrpc error: {}", format_term(&term))
+            };
+            CliError::io(msg)
+        }
         SessionError::BadReply { reason } => CliError::parse(format!(
             "could not parse the remote reply: {reason}. \
-             This usually indicates an OTP-version skew."
+             This may indicate an OTP-version skew, a callee bug returning an \
+             unexpected shape, or a transient state in the remote module."
         )),
         SessionError::Adapter(e) => CliError::io(format!("connection error: {e}")),
         SessionError::Cluster(e) => CliError::io(format!("cluster request error: {e}")),

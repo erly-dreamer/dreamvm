@@ -53,6 +53,25 @@ pub fn resolve_cookie(flag: Option<&str>) -> Result<String, CliError> {
              environment variable, or ~/.erlang.cookie."
                 .to_owned(),
         )),
+        // Permissions problems are environment errors, not CLI usage errors:
+        // the operator needs to fix the file, not the command line.
+        Err(rizer_cookie::CookieError::BadPermissions { mode }) => Err(CliError::io(format!(
+            "~/.erlang.cookie has mode {mode:#o} (group or other access bits set). \
+             OTP requires owner-only permissions. Fix with: chmod 0400 ~/.erlang.cookie"
+        ))),
+        Err(rizer_cookie::CookieError::NotRegularFile { kind }) => Err(CliError::io(format!(
+            "~/.erlang.cookie is not a regular file ({kind:?}). \
+             The cookie path must point to a regular file."
+        ))),
+        Err(rizer_cookie::CookieError::Io { source })
+            if source.kind() == std::io::ErrorKind::PermissionDenied =>
+        {
+            Err(CliError::io(
+                "permission denied reading ~/.erlang.cookie. \
+                 Check file ownership and permissions."
+                    .to_owned(),
+            ))
+        }
         Err(e) => Err(CliError::usage(format!(
             "could not read ~/.erlang.cookie: {e}"
         ))),
@@ -86,9 +105,31 @@ pub fn parse_epmd_addr(s: &str) -> Result<(String, u16), CliError> {
         return Ok((DEFAULT_HOST.to_owned(), port));
     }
 
+    // IPv6 bracket form: [::1]:4369 or [::1] (default port).
+    if let Some(rest) = s.strip_prefix('[') {
+        if let Some((host, after)) = rest.split_once(']') {
+            let port = if let Some(port_str) = after.strip_prefix(':') {
+                port_str.parse::<u16>().map_err(|_| {
+                    CliError::usage(format!(
+                        "invalid EPMD address {s:?}: port portion after ']' is not a valid u16"
+                    ))
+                })?
+            } else if after.is_empty() {
+                DEFAULT_PORT
+            } else {
+                return Err(CliError::usage(format!(
+                    "invalid EPMD address {s:?}: unexpected characters after ']'"
+                )));
+            };
+            return Ok((host.to_owned(), port));
+        }
+        return Err(CliError::usage(format!(
+            "invalid EPMD address {s:?}: '[' opened but ']' not found"
+        )));
+    }
+
     // Split on last ':' to separate host from port. This handles IPv4 and
-    // hostnames; IPv6 addresses are not supported in this simple parser
-    // (they'd need [::1]:4369 form).
+    // hostnames.
     if let Some(colon_pos) = s.rfind(':') {
         let host = &s[..colon_pos];
         let port_str = &s[colon_pos + 1..];
@@ -273,6 +314,27 @@ mod tests {
         let (h, p) = parse_epmd_addr("127.0.0.1:4369").expect("ip:port");
         assert_eq!(h, "127.0.0.1");
         assert_eq!(p, 4369);
+    }
+
+    #[test]
+    fn parse_epmd_ipv6_bracket_with_port() {
+        let (h, p) = parse_epmd_addr("[::1]:4369").expect("[::1]:4369");
+        assert_eq!(h, "::1");
+        assert_eq!(p, 4369);
+    }
+
+    #[test]
+    fn parse_epmd_ipv6_bracket_default_port() {
+        let (h, p) = parse_epmd_addr("[::1]").expect("[::1]");
+        assert_eq!(h, "::1");
+        assert_eq!(p, 4369);
+    }
+
+    #[test]
+    fn parse_epmd_ipv6_bracket_custom_port() {
+        let (h, p) = parse_epmd_addr("[fe80::1]:5555").expect("[fe80::1]:5555");
+        assert_eq!(h, "fe80::1");
+        assert_eq!(p, 5555);
     }
 
     #[test]

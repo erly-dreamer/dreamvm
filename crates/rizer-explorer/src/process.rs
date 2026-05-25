@@ -64,7 +64,7 @@ pub fn run_info(args: &ProcessInfoArgs, stdout: &mut dyn Write, stderr: &mut dyn
 
         let keys = resolve_process_info_keys(args.keys.as_deref())?;
         let info = session
-            .process_info(pid, keys, rpc_timeout)
+            .process_info(pid, keys.clone(), rpc_timeout)
             .map_err(session_error_to_cli)?;
 
         let Some(info) = info else {
@@ -74,7 +74,7 @@ pub fn run_info(args: &ProcessInfoArgs, stdout: &mut dyn Write, stderr: &mut dyn
             )));
         };
 
-        render_process_info(&info, stdout);
+        render_process_info(&info, &keys, stdout);
         Ok(EXIT_SUCCESS)
     })
 }
@@ -155,7 +155,7 @@ fn parse_process_info_key(s: &str) -> Result<Item, CliError> {
     }
 }
 
-fn render_process_info(info: &ProcessInfo, out: &mut dyn Write) {
+fn render_process_info(info: &ProcessInfo, keys: &ProcessInfoKeys, out: &mut dyn Write) {
     let mut t = KeyValueTable::new();
 
     if let Some(s) = &info.status {
@@ -176,9 +176,13 @@ fn render_process_info(info: &ProcessInfo, out: &mut dyn Write) {
     if let Some(r) = info.reductions {
         t.push("reductions", r.to_string());
     }
+    // Only emit the registered_name row when it was in the requested key set.
+    // Mirrors the ets.rs `heir` pattern: a process with no registered name
+    // and a process whose name was not requested look identical from the
+    // Option<Atom>; we need the key-gate to distinguish them.
     if let Some(name) = &info.registered_name {
         t.push("registered_name", name.as_str().to_owned());
-    } else {
+    } else if keys.0.contains(&Item::RegisteredName) {
         t.push("registered_name", "(none)".to_owned());
     }
     if let Some(gl) = &info.group_leader {

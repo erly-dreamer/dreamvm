@@ -70,6 +70,13 @@ pub fn run_tree(args: &AppTreeArgs, stdout: &mut dyn Write, stderr: &mut dyn Wri
             "modules".to_owned(),
         ]);
         for child in &tree.children {
+            // `child.pid` is `Option<Pid>`. The upstream `rizer-cluster`
+            // `ChildSpec` maps both OTP's `restarting` and `undefined` atoms to
+            // `None` (supervisor.erl which_children reply shape). Until the
+            // upstream type is widened to carry a `ChildPidState` enum, both
+            // states render as "-" here. Tracking issue: widen `ChildSpec.pid`
+            // to `ChildPidState::Running(Pid) | Restarting | Undefined` in
+            // rizer-cluster so this renderer can distinguish them.
             table.push_row(vec![
                 format_term(&child.id),
                 format_child_kind(child.kind),
