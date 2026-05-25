@@ -161,6 +161,74 @@ fn long_form_function_body_span_excludes_do_and_end() {
 }
 
 // ---------------------------------------------------------------------------
+// head_span for defguard with `when` covers the full guard clause
+// ---------------------------------------------------------------------------
+
+#[test]
+fn defguard_head_span_includes_when_clause() {
+    // head_span must cover `is_positive(x) when x > 0`, not just `is_positive(x)`.
+    let src = "defmodule M do\n  defguard is_positive(x) when x > 0\nend";
+    let result = extract(src);
+    let f = &result.modules[0].functions[0];
+    let head_slice = &src[f.head_span.start as usize..f.head_span.end as usize];
+    assert!(
+        head_slice.contains("is_positive(x)"),
+        "head_span must contain the function head; got {:?}",
+        head_slice
+    );
+    assert!(
+        head_slice.contains("when"),
+        "head_span must contain the `when` keyword; got {:?}",
+        head_slice
+    );
+    assert!(
+        head_slice.contains("x > 0"),
+        "head_span must contain the guard expression; got {:?}",
+        head_slice
+    );
+    // The head_slice should be exactly `is_positive(x) when x > 0`.
+    assert_eq!(
+        head_slice.trim(),
+        "is_positive(x) when x > 0",
+        "head_span should cover name+args+when+guard; got {:?}",
+        head_slice
+    );
+}
+
+#[test]
+fn defguardp_head_span_includes_when_clause() {
+    let src = "defmodule M do\n  defguardp is_neg(x) when x < 0\nend";
+    let result = extract(src);
+    let f = &result.modules[0].functions[0];
+    let head_slice = &src[f.head_span.start as usize..f.head_span.end as usize];
+    assert!(
+        head_slice.contains("when"),
+        "defguardp head_span must include the `when` clause; got {:?}",
+        head_slice
+    );
+    assert!(
+        head_slice.contains("x < 0"),
+        "defguardp head_span must include the guard expression; got {:?}",
+        head_slice
+    );
+}
+
+#[test]
+fn def_head_span_does_not_include_when_for_plain_def() {
+    // Plain `def` has no when clause; head_span is the call node only.
+    let src = "defmodule M do\n  def foo(a, b) do\n    a + b\n  end\nend";
+    let result = extract(src);
+    let f = &result.modules[0].functions[0];
+    let head_slice = &src[f.head_span.start as usize..f.head_span.end as usize];
+    assert!(
+        !head_slice.contains("when"),
+        "plain def head_span should not contain `when`; got {:?}",
+        head_slice
+    );
+    assert_eq!(head_slice.trim(), "foo(a, b)");
+}
+
+// ---------------------------------------------------------------------------
 // Module-relationship call positions
 // ---------------------------------------------------------------------------
 

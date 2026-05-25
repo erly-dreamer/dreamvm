@@ -273,8 +273,18 @@ fn try_extract_function(call: tree_sitter::Node<'_>, source: &str) -> Option<Fun
         .map(|args_node| count_arity(args_node))
         .unwrap_or(0);
 
-    // head_span: the function head call node span.
-    let head_span = byte_range(head_call);
+    // head_span: the full function head span.
+    //
+    // For plain def/defp/defmacro/defmacrop (and defguard with a do block),
+    // first_arg IS the call node, so head_span == the call node span.
+    //
+    // For defguard/defguardp with a `when` guard, first_arg is the
+    // binary_operator wrapper (call `when` guard_expr). The scope doc's
+    // open question 2 resolves to: head_span covers the full
+    // `name(args) when guard_expr`, i.e. the outer binary_operator span.
+    // head_call is still the inner call node and is used only for
+    // name/arity extraction above.
+    let head_span = byte_range(first_arg);
 
     // body_span and body_range: present only for do_block forms.
     let do_block_opt = call_do_block(call);
@@ -330,10 +340,11 @@ fn try_extract_import(call: tree_sitter::Node<'_>, source: &str) -> Option<Impor
 
 /// Extract alias calls from an `alias` call node.
 ///
-/// Handles three forms:
+/// Handles four forms:
 /// 1. `alias Foo.Bar` -- single entry, no expansion
 /// 2. `alias Foo.{Bar, Baz}` -- multi-entry, one AliasCall per path
 /// 3. `alias Foo, as: F` -- single entry with `as_alias`
+/// 4. `alias :math` -- Erlang-style single-segment atom name
 fn try_extract_alias(call: tree_sitter::Node<'_>, source: &str) -> Vec<AliasCall> {
     let Some(arguments) = call_arguments(call) else {
         return Vec::new();
@@ -366,6 +377,19 @@ fn try_extract_alias(call: tree_sitter::Node<'_>, source: &str) -> Vec<AliasCall
         "dot" => {
             // `alias Foo.{Bar, Baz}` -> dot(alias="Foo", ".", tuple(alias="Bar", alias="Baz"))
             expand_multi_alias(first_arg, source)
+        }
+        "atom" => {
+            // `alias :math` -- Erlang module referenced by atom; delegate to
+            // the shared extract_module_name helper for consistent atom parsing.
+            let Some(module) = extract_module_name(first_arg, source) else {
+                return Vec::new();
+            };
+            vec![AliasCall {
+                module,
+                as_alias: None,
+                span: call_span,
+                line: call_line,
+            }]
         }
         _ => {
             // Non-literal argument (e.g. `alias var.Mod`); silently skip.
@@ -516,17 +540,40 @@ fn do_block_body_span(do_block: tree_sitter::Node<'_>) -> ByteRange {
     }
 }
 
-/// Extract a `ModuleName` from an `alias` node.
+/// Extract a `ModuleName` from a module-name node.
 ///
-/// Returns `None` if the node is not an `alias` node (non-literal name).
+/// Accepts two node kinds:
+///
+/// - `"alias"` — an Elixir dotted path (`Foo.Bar`).  Split on '.' to get
+///   the parts.
+/// - `"atom"` — an Erlang-style module atom (`atom` nodes include the leading
+///   colon: `:lists`, `:"my-module"`).  Strip the colon (and quotes if
+///   present) and return a single-segment name.
+///
+/// Any other node kind returns `None` (non-literal name, silently skipped).
 fn extract_module_name(node: tree_sitter::Node<'_>, source: &str) -> Option<ModuleName> {
-    if node.kind() != "alias" {
-        return None;
+    match node.kind() {
+        "alias" => {
+            let text = &source[node.start_byte()..node.end_byte()];
+            Some(ModuleName {
+                parts: text.split('.').map(|s| s.to_owned()).collect(),
+            })
+        }
+        "atom" => {
+            // Atom nodes include the leading colon: `:lists`, `:"my-module"`.
+            let text = &source[node.start_byte()..node.end_byte()];
+            let inner = text.strip_prefix(':')?;
+            // Quoted atoms: `:"my-module"` — strip the surrounding double quotes.
+            let cleaned = inner
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(inner);
+            Some(ModuleName {
+                parts: vec![cleaned.to_owned()],
+            })
+        }
+        _ => None,
     }
-    let text = &source[node.start_byte()..node.end_byte()];
-    Some(ModuleName {
-        parts: text.split('.').map(|s| s.to_owned()).collect(),
-    })
 }
 
 /// Convert a tree-sitter node's byte range to a `ByteRange`.

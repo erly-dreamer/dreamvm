@@ -293,6 +293,86 @@ fn require_call_is_recognised() {
 }
 
 // ---------------------------------------------------------------------------
+// Atom-style Erlang module names in use/import/alias/require
+// ---------------------------------------------------------------------------
+
+#[test]
+fn use_erlang_atom_module_is_recognised() {
+    let src = "defmodule M do\n  use :gen_server\nend";
+    let result = extract(src);
+    let m = &result.modules[0];
+    assert_eq!(
+        m.use_calls.len(),
+        1,
+        "expected 1 use call; got {:?}",
+        m.use_calls
+    );
+    assert_eq!(
+        m.use_calls[0].module.parts,
+        ["gen_server"],
+        "use :gen_server -> parts=[\"gen_server\"]; got {:?}",
+        m.use_calls[0].module.parts
+    );
+}
+
+#[test]
+fn import_erlang_atom_module_is_recognised() {
+    let src = "defmodule M do\n  import :lists\nend";
+    let result = extract(src);
+    let m = &result.modules[0];
+    assert_eq!(
+        m.import_calls.len(),
+        1,
+        "expected 1 import call; got {:?}",
+        m.import_calls
+    );
+    assert_eq!(
+        m.import_calls[0].module.parts,
+        ["lists"],
+        "import :lists -> parts=[\"lists\"]; got {:?}",
+        m.import_calls[0].module.parts
+    );
+}
+
+#[test]
+fn alias_erlang_atom_module_is_recognised() {
+    let src = "defmodule M do\n  alias :math\nend";
+    let result = extract(src);
+    let m = &result.modules[0];
+    assert_eq!(
+        m.alias_calls.len(),
+        1,
+        "expected 1 alias call; got {:?}",
+        m.alias_calls
+    );
+    assert_eq!(
+        m.alias_calls[0].module.parts,
+        ["math"],
+        "alias :math -> parts=[\"math\"]; got {:?}",
+        m.alias_calls[0].module.parts
+    );
+}
+
+#[test]
+fn require_erlang_atom_module_is_recognised() {
+    let src = "defmodule M do\n  require :calendar\nend";
+    let result = extract(src);
+    let m = &result.modules[0];
+    assert_eq!(
+        m.require_calls.len(),
+        1,
+        "expected 1 require call; got {:?}",
+        m.require_calls
+    );
+    assert_eq!(
+        m.require_calls[0].module.parts,
+        ["calendar"],
+        "require :calendar -> parts=[\"calendar\"]; got {:?}",
+        m.require_calls[0].module.parts
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Non-literal-dotted-path arguments are silently skipped
 // ---------------------------------------------------------------------------
 
