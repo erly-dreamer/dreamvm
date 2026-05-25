@@ -2,15 +2,15 @@
 //!
 //! Per the scope doc DoD:
 //! - A sequence of `which_children -> count_children -> get_childspec` on
-//!   one `SupervisorLive` records three RPC envelopes in order with the
+//!   one `SupervisorClient` records three RPC envelopes in order with the
 //!   correct (module, function) pair each time (reentrant in sequence).
-//! - Dropping `SupervisorLive` does not send any extra envelopes.
+//! - Dropping `SupervisorClient` does not send any extra envelopes.
 //! - After an `UnexpectedReply` decode error, the next call still sends a
 //!   fresh envelope (connection remains usable).
 //! - A `MockAdapter::failing()` adapter surfaces as
-//!   `SupervisorLiveError::Adapter`.
+//!   `SupervisorClientError::Adapter`.
 //! - `MockAdapter::dropping_after_send` surfaces as
-//!   `SupervisorLiveError::NodeDown` (`Status::Unknown -> NodeDown` path).
+//!   `SupervisorClientError::NodeDown` (`Status::Unknown -> NodeDown` path).
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -19,19 +19,19 @@ use rizer_erldist::DistMessage;
 use rizer_etf::Term;
 use rizer_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc, proper_list};
 
-use rizer_supervisor_live::{SupervisorLive, SupervisorLiveError};
+use rizer_supervisor_blocking::{SupervisorClient, SupervisorClientError};
 
 fn build_live_with_replies(
     replies: Vec<Term>,
-) -> (SupervisorLive<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
+) -> (SupervisorClient<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
     let (adapter, sent) = MockAdapter::new(replies);
-    let live = SupervisorLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let live = SupervisorClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     (live, sent)
 }
 
-fn build_failing_live() -> (SupervisorLive<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
+fn build_failing_live() -> (SupervisorClient<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
     let (adapter, sent) = MockAdapter::failing();
-    let live = SupervisorLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let live = SupervisorClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     (live, sent)
 }
 
@@ -155,7 +155,7 @@ fn decode_error_connection_remains_usable() {
 
     let first = live.which_children(atom_term("my_sup"));
     assert!(
-        matches!(first, Err(SupervisorLiveError::UnexpectedReply { .. })),
+        matches!(first, Err(SupervisorClientError::UnexpectedReply { .. })),
         "first call should fail with UnexpectedReply, got {first:?}"
     );
 
@@ -171,13 +171,13 @@ fn decode_error_connection_remains_usable() {
     );
 }
 
-/// `MockAdapter::failing()` surfaces as `SupervisorLiveError::Adapter`.
+/// `MockAdapter::failing()` surfaces as `SupervisorClientError::Adapter`.
 #[test]
 fn send_failure_surfaces_as_adapter_variant() {
     let (mut live, _) = build_failing_live();
     let err = live.which_children(atom_term("s")).unwrap_err();
     assert!(
-        matches!(err, SupervisorLiveError::Adapter(_)),
+        matches!(err, SupervisorClientError::Adapter(_)),
         "expected Adapter error, got {err:?}"
     );
 }
@@ -190,18 +190,18 @@ fn peer_returns_constructed_peer_info() {
     assert_eq!(peer.name.as_str(), "target@127.0.0.1");
 }
 
-/// `count_children` send failure also surfaces as `SupervisorLiveError::Adapter`.
+/// `count_children` send failure also surfaces as `SupervisorClientError::Adapter`.
 #[test]
 fn count_children_send_failure_surfaces_as_adapter_variant() {
     let (mut live, _) = build_failing_live();
     let err = live.count_children(atom_term("s")).unwrap_err();
     assert!(
-        matches!(err, SupervisorLiveError::Adapter(_)),
+        matches!(err, SupervisorClientError::Adapter(_)),
         "expected Adapter error, got {err:?}"
     );
 }
 
-/// `get_childspec` send failure also surfaces as `SupervisorLiveError::Adapter`.
+/// `get_childspec` send failure also surfaces as `SupervisorClientError::Adapter`.
 #[test]
 fn get_childspec_send_failure_surfaces_as_adapter_variant() {
     let (mut live, _) = build_failing_live();
@@ -209,12 +209,12 @@ fn get_childspec_send_failure_surfaces_as_adapter_variant() {
         .get_childspec(atom_term("s"), atom_term("c"))
         .unwrap_err();
     assert!(
-        matches!(err, SupervisorLiveError::Adapter(_)),
+        matches!(err, SupervisorClientError::Adapter(_)),
         "expected Adapter error, got {err:?}"
     );
 }
 
-/// `Status::Unknown -> SupervisorLiveError::NodeDown` routing path.
+/// `Status::Unknown -> SupervisorClientError::NodeDown` routing path.
 /// `MockAdapter::dropping_after_send` records the outgoing call
 /// envelope, then on the next `poll` emits `DistEvent::Closed`.
 /// `Rpc::on_event` handles `Closed` by calling `on_disconnect()`
@@ -224,10 +224,10 @@ fn get_childspec_send_failure_surfaces_as_adapter_variant() {
 #[test]
 fn channel_close_after_send_surfaces_as_nodedown() {
     let (adapter, _sent) = MockAdapter::dropping_after_send();
-    let mut live = SupervisorLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let mut live = SupervisorClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     let result = live.which_children(atom_term("my_sup"));
     assert!(
-        matches!(result, Err(SupervisorLiveError::NodeDown { .. })),
+        matches!(result, Err(SupervisorClientError::NodeDown { .. })),
         "expected NodeDown after channel closure, got {result:?}"
     );
 }

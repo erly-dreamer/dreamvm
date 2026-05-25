@@ -57,8 +57,8 @@ That text was forward-leaning placeholder, not a load-bearing
 architectural commitment.
 
 **Daniel's call this session: collapse the split.** Mutations
-land in the existing `rizer-sys`, `rizer-sys-live`,
-`rizer-supervisor`, `rizer-supervisor-live` crates. Same for the
+land in the existing `rizer-sys`, `rizer-sys-blocking`,
+`rizer-supervisor`, `rizer-supervisor-blocking` crates. Same for the
 new `rizer-code` / `rizer-code-blocking` pair (reads + `purge` /
 `soft_purge` in one pair). Future work: tier-based crate feature
 flags ("compile as read-only") if a consumer surfaces who wants
@@ -123,8 +123,8 @@ that doesn't exist yet.
 | code-live | **New pair**: `rizer-code` + `rizer-code-blocking` | all_loaded, which, module_status, purge, soft_purge. |
 | logger-live | Out of scope | Not in v1; revisit when a log-shipping tool surfaces. |
 | Port type | Already done | `rizer-symbols::Port` exists. |
-| sys:suspend/resume | **Extension** to `rizer-sys` + `rizer-sys-live` | No new crate. |
-| supervisor child mutations | **Extension** to `rizer-supervisor` + `rizer-supervisor-live` | No new crate. |
+| sys:suspend/resume | **Extension** to `rizer-sys` + `rizer-sys-blocking` | No new crate. |
+| supervisor child mutations | **Extension** to `rizer-supervisor` + `rizer-supervisor-blocking` | No new crate. |
 | compile_and_load | **New method** on `OtpFixture` | Mirrors rizer-companion-beams's offline pattern. |
 | TLS-capable connect | **Doc pass** | Promote `with_adapter` to first-class. Don't embed TLS inside live crates. |
 | shared adapter | **ADR-0024 only** | Implementation rides Wave 4. |

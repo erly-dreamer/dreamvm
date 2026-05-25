@@ -1,4 +1,4 @@
-# rizer-supervisor-live
+# rizer-supervisor-blocking
 
 Status: ready (v0.1, ADR 0017 pair, widened with destructive verbs)
 Release: v0.1
@@ -8,25 +8,25 @@ Peer-OTP: 26.0+ (inherits from `rizer-supervisor`)
 
 ## What this crate is
 
-The live client half of ADR 0017's sans-io / -live pair for the OTP
+The blocking client half of ADR 0017's sans-io / -blocking pair for the OTP
 `supervisor` module. Pairs with `rizer-supervisor` (the sans-io codec,
 layer 4); this crate owns the connection-driving wrapper:
 
-- `SupervisorLive<A: Adapter>` -- a connection-owning client generic
+- `SupervisorClient<A: Adapter>` -- a connection-owning client generic
   over the `rizer-erldist::Adapter` trait (re-exported via
   `rizer-erldist-blocking`).
-- `SupervisorLive::connect(local, peer, cookie, options)` -- performs
+- `SupervisorClient::connect(local, peer, cookie, options)` -- performs
   the EPMD lookup + dist handshake + local-caller synthesis, returning
   a ready-to-use client. The **standalone** constructor per ADR 0022;
   fabricates a `self_pid`.
 - **Node-bound construction** lives on the host crate as
-  [`Node::start_supervisor_live`](rizer-node.md), per ADR 0025.
-  The Node-bound entry point cannot live on `SupervisorLive`
+  [`Node::start_supervisor_blocking`](rizer-node.md), per ADR 0025.
+  The Node-bound entry point cannot live on `SupervisorClient`
   itself without violating the layer rule (`rizer-node` is layer 7,
-  this crate is layer 5); `Node::start_supervisor_live` borrows a
+  this crate is layer 5); `Node::start_supervisor_blocking` borrows a
   real local pid from the Node's `ProcessRegistry`, wires this
   client to the Node-owned adapter, and returns
-  `(SupervisorLive, Pid)` so the consumer can `recv` on the
+  `(SupervisorClient, Pid)` so the consumer can `recv` on the
   mailbox. See *Identity sources* below.
 - One typed method per BIF -- the read-only queries `which_children`,
   `count_children`, `get_childspec`, and `get_callback_module` (the last
@@ -34,11 +34,14 @@ layer 4); this crate owns the connection-driving wrapper:
   `restart_child`, `terminate_child`, `delete_child`, and `start_child`.
   Each encodes its arguments via the sans-io sibling's encoder, drives the
   RPC round trip, and decodes the reply via the sibling's decoder.
-- `SupervisorLiveError` -- the live error type, with eleven variants
+- `SupervisorClientError` -- the blocking error type, with eleven variants
   covering both codec-side failures (re-surfaced via
-  `From<SupervisorError>`) and live-only failures (`Connect`, `Adapter`,
+  `From<SupervisorError>`) and blocking-only failures (`Connect`, `Adapter`,
   `BadRpc`, `RpcTimeout`, `NodeDown`, `ChildMutationFailed`,
   `ZeroCreation`).
+- **Async sibling.** Out of scope here; a `rizer-supervisor-tokio` crate
+  will provide the async surface when a long-running server consumer needs
+  non-blocking I/O (per ADR 0028).
 
 Per ADR 0017, the sans-io codec is `rizer-supervisor`. Tool builders
 that want only the encoders / decoders without the I/O stack compose
@@ -54,7 +57,7 @@ shape (no `rizer-node` present; identity is fabricated) and one
 for the **Node-bound** shape (a hosting `rizer-node`'s
 `ProcessRegistry` is the source of truth for the local pid).
 
-- **Standalone** (`SupervisorLive::connect`). The constructor
+- **Standalone** (`SupervisorClient::connect`). The constructor
   above synthesises a fabricated `self_pid` against the
   supplied `LocalCaller`. The pid is never registered with any
   peer, serves only as the originator-slot value the wire
@@ -63,7 +66,7 @@ for the **Node-bound** shape (a hosting `rizer-node`'s
   consumers with no `rizer-node` use this path. This is the
   only constructor shipping today.
 
-- **Node-bound** (`Node::start_supervisor_live`, anticipated;
+- **Node-bound** (`Node::start_supervisor_blocking`, anticipated;
   hosted on `rizer-node` per ADR 0025).
   When a consumer is running a `rizer_node::Node`, the
   Node-bound constructor borrows a real local pid from the
@@ -92,15 +95,15 @@ not duplicated here: the codec doc is the authority.
 
 What this crate adds on top of the codec:
 
-- The `SupervisorLive` type and its `connect` constructor.
-- The three live methods that drive each BIF round trip through an
+- The `SupervisorClient` type and its `connect` constructor.
+- The blocking methods that drive each BIF round trip through an
   `Adapter`.
-- The four live-only `SupervisorLiveError` variants (`Connect`,
+- The four blocking-only `SupervisorClientError` variants (`Connect`,
   `Adapter`, `RpcTimeout`, `NodeDown`).
 - `From<SupervisorError>` so codec errors flatten naturally into the
-  live error during `?` propagation.
+  blocking error during `?` propagation.
 
-The live methods take their `sup_ref` and `id` arguments through the
+The blocking methods take their `sup_ref` and `id` arguments through the
 codec's wire shape: both are arbitrary `Term` per the OTP type
 definition.
 
@@ -115,13 +118,13 @@ definition.
   crate trusts its peer is cookie-authenticated. Adversarial-input
   handling is not a goal.
 
+### Out of domain
+
+- **Async surface.** Lives in the future `rizer-supervisor-tokio`
+  crate (ADR 0028); out of domain for this blocking crate.
+
 ### Deferred (with engineering reason)
 
-- **Async drive loop.** The `Adapter` trait is generic over
-  blocking-vs-async; a future async backend would land as a sibling
-  adapter. *Engineering reason:* a consumer profile that needs
-  non-blocking I/O has not surfaced. The blocking shape is sufficient
-  for the cluster-toolkit consumers.
 - **`which_children` streaming / batching.** A helper that issues
   `which_children` across multiple supervisors concurrently through a
   single adapter would amortise RPC round-trip cost for supervision-tree
@@ -146,7 +149,7 @@ definition.
 - Reply-unwrapping tests cover the happy and malformed paths for each
   BIF (including `{error, not_found}` -> `None` for `get_childspec`).
 - `From<SupervisorError>` flattens each codec variant into the matching
-  live variant.
+  blocking variant.
 - All five workspace gates green.
 - Scope-doc Status = `ready`, table row + ADR 0017 reference in
   `02-roadmap.md`.
@@ -155,7 +158,7 @@ definition.
 
 Inherits from `rizer-erldist-blocking`'s peer model: the peer has
 presented a valid cookie at handshake time. Same posture as the rest
-of the phase-9.5 live family.
+of the phase-9.5 blocking family.
 
 ## Performance budget
 
@@ -168,12 +171,12 @@ Benchmarks not earned (deferred-with-trigger per ADR 0015).
 ## Test strategy
 
 - **Mock-adapter unit / lifecycle tests** (`tests/lifecycle.rs`,
-  `tests/reply_unwrapping.rs`): drive each live method through
+  `tests/reply_unwrapping.rs`): drive each blocking method through
   `rizer_otp_harness::mock::MockAdapter` with canned replies; assert
   lifecycle invariants and reply-shape envelopes. Pure decoder
   edge-cases live next to the codec in
   `rizer-supervisor::tests::decoding`; this crate covers the
-  live-driven surface.
+  blocking-driven surface.
 - **Real-OTP integration test** (`tests/realotp.rs`, self-skips when
   `epmd`/`erl` are absent): runs the BIFs end-to-end against an
   ephemeral `erl` node from `rizer-otp-harness::OtpFixture`. The query
@@ -191,15 +194,15 @@ Benchmarks not earned (deferred-with-trigger per ADR 0015).
 
 `Send + Sync` (all fields are `Send + Sync`; no interior
 mutability). All BIF methods take `&mut self`, so shared access
-across threads requires wrapping in `Arc<Mutex<SupervisorLive>>` --
-but moving a `SupervisorLive` to another thread is safe. Matches
-the rest of the phase-9.5 live family.
+across threads requires wrapping in `Arc<Mutex<SupervisorClient>>` --
+but moving a `SupervisorClient` to another thread is safe. Matches
+the rest of the phase-9.5 blocking family.
 
 ## Open questions
 
-1. **Connection re-use across multiple `XLive` families.** A tool
+1. **Connection re-use across multiple `-blocking` families.** A tool
    builder driving cluster-style queries across multiple BIF families
-   currently builds one `XLive` per family. A shared-connection
+   currently builds one client per family. A shared-connection
    abstraction earns its place when a consumer surfaces multi-wrapper
    composition; not earned at v0.1.
 2. **Supervision tree walk at the live tier.** Recursive traversal
@@ -212,9 +215,9 @@ the rest of the phase-9.5 live family.
 ## Notes on design choices
 
 - **Connection-owning, not borrowing.** Same call as the rest of the
-  phase-9.5 live family. v0.1 keeps the connection-owning shape for
+  phase-9.5 blocking family. v0.1 keeps the connection-owning shape for
   symmetry.
-- **Error wrapping over flattening.** `SupervisorLiveError` has its own
+- **Error wrapping over flattening.** `SupervisorClientError` has its own
   variants (`UnexpectedReply`, `DecodeChild`, `MissingCountKey`,
   `RpcEncode`) that mirror the codec's `SupervisorError` rather than
   carrying a `Codec(SupervisorError)` wrapper. `From<SupervisorError>`
@@ -234,11 +237,11 @@ Foundation primitives this live crate composes with:
   `DistMessage` / `DistEvent`); concrete impls in
   `rizer-erldist-blocking::DistConnection` (plaintext) and
   `rizer-erldist-tls-blocking::TlsDistConnection` (TLS).
-  `SupervisorLive` is generic over the trait, so either transport works
+  `SupervisorClient` is generic over the trait, so either transport works
   without code change at the call site.
-- **Multi-peer.** Drive multiple `SupervisorLive` instances from a
+- **Multi-peer.** Drive multiple `SupervisorClient` instances from a
   `rizer-dist-pool::Pool` for cluster-wide supervision-tree walks. Each
-  peer gets its own live wrapper sharing the pool's connection
+  peer gets its own blocking wrapper sharing the pool's connection
   lifecycle.
 - **Discovery + fan-out.** `rizer-cluster-strategy` for peer discovery;
   `rizer-cluster-fanout` for "snapshot every cluster member's

@@ -12,8 +12,8 @@
 //!   the reply is a badrpc envelope.
 //!
 //! Per ADR 0017's test-allocation discipline, these tests are pure-function
-//! sans-io; no `Adapter`, no `SupervisorLive`. Lifecycle, reply-envelope
-//! unwrapping, and real-OTP integration tests live in `rizer-supervisor-live`.
+//! sans-io; no `Adapter`, no `SupervisorClient`. Lifecycle, reply-envelope
+//! unwrapping, and real-OTP integration tests live in `rizer-supervisor-blocking`.
 
 use rizer_etf::Term;
 use rizer_otp_harness::mock::{atom, atom_term, proper_list};

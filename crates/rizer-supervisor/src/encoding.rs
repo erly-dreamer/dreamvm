@@ -1,6 +1,6 @@
 //! ETF encoding for `supervisor` BIF RPC envelopes.
 //!
-//! One entry point per public `SupervisorLive` method:
+//! One entry point per public `SupervisorClient` method:
 //!
 //! - [`encode_which_children_call`] -- `supervisor:which_children(SupRef)`
 //! - [`encode_count_children_call`] -- `supervisor:count_children(SupRef)`

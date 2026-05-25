@@ -1100,7 +1100,7 @@ return the allocated `Mailbox` alongside the `Pid`:
 - `Node::start_port_info_blocking(&self) -> (PortInfoClient, Pid)`
 - `Node::start_process_info_blocking` -- **shipped** (see above);
   `(&mut self, peer: &NodeName) -> Result<(ProcessInfoClient<NodePeerHandle>, Pid, Mailbox), NodeError>`
-- `Node::start_supervisor_live(&self) -> (SupervisorLive, Pid)`
+- `Node::start_supervisor_blocking(&self) -> (SupervisorClient, Pid)`
 - `Node::start_sys_live(&self) -> (SysLive, Pid)`
 - `Node::start_system_info_live(&self) -> (SystemInfoLive, Pid)`
 - `Node::start_trace_live(&self) -> (TraceLive, Pid)`
@@ -2788,7 +2788,7 @@ connections?":
   pools, `rizer-anchor` for cleanup-on-disconnect coordination,
   `rizer-rpc` for typed RPC envelopes, `rizer-cluster` and
   the phase-9.5 BIF wrappers (`rizer-process-info-blocking`,
-  `rizer-supervisor-live`, etc.) for blocking queries against the
+  `rizer-supervisor-blocking`, etc.) for blocking queries against the
   cluster. None of these reach for `rizer-node`.
 - **Mode B / Mode C.** A Rust service that needs to *receive*
   unsolicited messages from peers (because a peer-side

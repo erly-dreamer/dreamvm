@@ -4,7 +4,7 @@ version = "0.0.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Sans-io codec over the supervisor query surface (which_children, count_children, get_childspec). Pairs with rizer-supervisor-live per ADR 0017."
+description = "Sans-io codec over the supervisor query surface (which_children, count_children, get_childspec). Pairs with rizer-supervisor-blocking per ADR 0017."
 
 # Layer 4 per crates/xtask/src/main.rs::layer_map. Same-layer DAG over
 # rizer-rpc per ADR 0009. Sans-io per ADR 0002 (this crate is

@@ -213,14 +213,14 @@ matched as a child list).
 
 ### Deferred (with engineering reason)
 
-- **Live supervisor cross-check.** `supervisor:which_children/1` returns
+- **Blocking supervisor cross-check.** `supervisor:which_children/1` returns
   the live child list for a running supervisor; comparing it against the
   statically-extracted specs would expose runtime-added children. This
-  requires `rizer-supervisor-live` and a cluster connection -- both are
+  requires `rizer-supervisor-blocking` and a cluster connection -- both are
   layer-4/5+ dependencies that would violate the layer rule if taken here.
   The natural shape is a separate consumer that combines
-  `rizer-childspec` output with `rizer-supervisor-live` output.
-  *Engineering reason:* the harness dep would pull a live-client stack
+  `rizer-childspec` output with `rizer-supervisor-blocking` output.
+  *Engineering reason:* the harness dep would pull a blocking-client stack
   into a sans-io analysis crate.
 - **Benchmarks.** Extraction is structural selection over a typed tree;
   the dominant cost is `rizer-core-erlang`'s decode, not the extractor
@@ -340,8 +340,8 @@ total.
 2. **Live supervisor cross-check.** Comparing static child specs against
    `supervisor:which_children/1` output would surface runtime-added
    children. The natural home is a consumer that combines
-   `rizer-childspec` with `rizer-supervisor-live`. Not in scope here
-   (would require a live-client dep at a sans-io layer).
+   `rizer-childspec` with `rizer-supervisor-blocking`. Not in scope here
+   (would require a blocking-client dep at a sans-io layer).
 3. **Multi-variable let tracking.** The extractor handles single-var
    `c_let` nodes (the common form in supervisor `init/1`). Multi-var lets
    are left unresolved. If a real supervisor pattern surfaces this, the

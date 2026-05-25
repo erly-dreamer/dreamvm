@@ -17,18 +17,18 @@ use rizer_otp_harness::mock::{
 };
 use rizer_symbols::Pid;
 
-use rizer_supervisor_live::{
-    ChildCounts, ChildState, ChildType, SupervisorLive, SupervisorLiveError,
+use rizer_supervisor_blocking::{
+    ChildCounts, ChildState, ChildType, SupervisorClient, SupervisorClientError,
 };
 
-fn build_live(replies: Vec<Term>) -> SupervisorLive<MockAdapter> {
+fn build_live(replies: Vec<Term>) -> SupervisorClient<MockAdapter> {
     let (adapter, _sent) = MockAdapter::new(replies);
-    SupervisorLive::with_adapter(adapter, mock_rpc(), mock_peer_info())
+    SupervisorClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
 }
 
-fn build_failing_live() -> SupervisorLive<MockAdapter> {
+fn build_failing_live() -> SupervisorClient<MockAdapter> {
     let (adapter, _sent) = MockAdapter::failing();
-    SupervisorLive::with_adapter(adapter, mock_rpc(), mock_peer_info())
+    SupervisorClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
 }
 
 fn make_pid() -> Pid {
@@ -145,7 +145,7 @@ fn which_children_non_list_reply_is_unexpected_reply() {
     let mut live = build_live(vec![reply]);
     let err = live.which_children(atom_term("sup")).unwrap_err();
     assert!(
-        matches!(err, SupervisorLiveError::UnexpectedReply { .. }),
+        matches!(err, SupervisorClientError::UnexpectedReply { .. }),
         "expected UnexpectedReply, got {err:?}"
     );
 }
@@ -157,7 +157,7 @@ fn count_children_bad_reply_is_unexpected_reply() {
     let mut live = build_live(vec![reply]);
     let err = live.count_children(atom_term("sup")).unwrap_err();
     assert!(
-        matches!(err, SupervisorLiveError::UnexpectedReply { .. }),
+        matches!(err, SupervisorClientError::UnexpectedReply { .. }),
         "expected UnexpectedReply, got {err:?}"
     );
 }
@@ -171,7 +171,7 @@ fn get_childspec_bad_reply_is_unexpected_reply() {
         .get_childspec(atom_term("sup"), atom_term("c"))
         .unwrap_err();
     assert!(
-        matches!(err, SupervisorLiveError::UnexpectedReply { .. }),
+        matches!(err, SupervisorClientError::UnexpectedReply { .. }),
         "expected UnexpectedReply, got {err:?}"
     );
 }
@@ -186,7 +186,7 @@ fn adapter_send_error_surfaces_as_adapter_variant() {
     let mut live = build_failing_live();
     let err = live.which_children(atom_term("sup")).unwrap_err();
     assert!(
-        matches!(err, SupervisorLiveError::Adapter(_)),
+        matches!(err, SupervisorClientError::Adapter(_)),
         "expected Adapter error, got {err:?}"
     );
 }
@@ -200,7 +200,7 @@ fn rpc_timeout_surfaces_on_no_reply() {
     live.set_rpc_timeout(std::time::Duration::from_millis(50));
     let err = live.which_children(atom_term("sup")).unwrap_err();
     assert!(
-        matches!(err, SupervisorLiveError::RpcTimeout { .. }),
+        matches!(err, SupervisorClientError::RpcTimeout { .. }),
         "expected RpcTimeout, got {err:?}"
     );
 }
@@ -208,7 +208,7 @@ fn rpc_timeout_surfaces_on_no_reply() {
 /// `NodeDown` variant displays the call name.
 #[test]
 fn node_down_error_displays_call_name() {
-    let err = SupervisorLiveError::NodeDown {
+    let err = SupervisorClientError::NodeDown {
         call: "supervisor:which_children",
     };
     let msg = err.to_string();
@@ -251,7 +251,7 @@ fn restart_child_not_found_surfaces_child_mutation_failed() {
         .restart_child(atom_term("sup"), atom_term("no_such_child"))
         .unwrap_err();
     match err {
-        SupervisorLiveError::ChildMutationFailed { reason, .. } => {
+        SupervisorClientError::ChildMutationFailed { reason, .. } => {
             assert_eq!(reason, ChildMutationReason::NotFound);
         }
         other => panic!("expected ChildMutationFailed, got {other:?}"),
@@ -267,7 +267,7 @@ fn restart_child_malformed_reply_is_unexpected_reply() {
         .restart_child(atom_term("sup"), atom_term("child"))
         .unwrap_err();
     assert!(
-        matches!(err, SupervisorLiveError::UnexpectedReply { .. }),
+        matches!(err, SupervisorClientError::UnexpectedReply { .. }),
         "expected UnexpectedReply, got {err:?}"
     );
 }
@@ -281,7 +281,7 @@ fn restart_child_badrpc_surfaces_bad_rpc() {
         .restart_child(atom_term("sup"), atom_term("child"))
         .unwrap_err();
     assert!(
-        matches!(err, SupervisorLiveError::BadRpc { .. }),
+        matches!(err, SupervisorClientError::BadRpc { .. }),
         "expected BadRpc, got {err:?}"
     );
 }
@@ -309,7 +309,7 @@ fn terminate_child_not_found_surfaces_child_mutation_failed() {
         .terminate_child(atom_term("sup"), atom_term("no_such_child"))
         .unwrap_err();
     match err {
-        SupervisorLiveError::ChildMutationFailed { reason, .. } => {
+        SupervisorClientError::ChildMutationFailed { reason, .. } => {
             assert_eq!(reason, ChildMutationReason::NotFound);
         }
         other => panic!("expected ChildMutationFailed, got {other:?}"),
@@ -325,7 +325,7 @@ fn terminate_child_malformed_reply_is_unexpected_reply() {
         .terminate_child(atom_term("sup"), atom_term("child"))
         .unwrap_err();
     assert!(
-        matches!(err, SupervisorLiveError::UnexpectedReply { .. }),
+        matches!(err, SupervisorClientError::UnexpectedReply { .. }),
         "expected UnexpectedReply, got {err:?}"
     );
 }
@@ -353,7 +353,7 @@ fn delete_child_running_surfaces_child_mutation_failed() {
         .delete_child(atom_term("sup"), atom_term("active_child"))
         .unwrap_err();
     match err {
-        SupervisorLiveError::ChildMutationFailed { reason, .. } => {
+        SupervisorClientError::ChildMutationFailed { reason, .. } => {
             assert_eq!(reason, ChildMutationReason::Running);
         }
         other => panic!("expected ChildMutationFailed, got {other:?}"),
@@ -369,7 +369,7 @@ fn delete_child_malformed_reply_is_unexpected_reply() {
         .delete_child(atom_term("sup"), atom_term("child"))
         .unwrap_err();
     assert!(
-        matches!(err, SupervisorLiveError::UnexpectedReply { .. }),
+        matches!(err, SupervisorClientError::UnexpectedReply { .. }),
         "expected UnexpectedReply, got {err:?}"
     );
 }
@@ -412,7 +412,7 @@ fn start_child_badrpc_surfaces_bad_rpc() {
         .start_child(atom_term("sup"), atom_term("child_spec"))
         .unwrap_err();
     assert!(
-        matches!(err, SupervisorLiveError::BadRpc { .. }),
+        matches!(err, SupervisorClientError::BadRpc { .. }),
         "expected BadRpc, got {err:?}"
     );
 }
@@ -440,7 +440,7 @@ fn get_callback_module_non_atom_reply_is_unexpected_reply() {
     let mut live = build_live(vec![reply]);
     let err = live.get_callback_module(make_pid()).unwrap_err();
     assert!(
-        matches!(err, SupervisorLiveError::UnexpectedReply { .. }),
+        matches!(err, SupervisorClientError::UnexpectedReply { .. }),
         "expected UnexpectedReply, got {err:?}"
     );
 }
@@ -452,7 +452,7 @@ fn get_callback_module_badrpc_surfaces_bad_rpc() {
     let mut live = build_live(vec![reply]);
     let err = live.get_callback_module(make_pid()).unwrap_err();
     assert!(
-        matches!(err, SupervisorLiveError::BadRpc { .. }),
+        matches!(err, SupervisorClientError::BadRpc { .. }),
         "expected BadRpc, got {err:?}"
     );
 }

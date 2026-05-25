@@ -14,14 +14,14 @@ use rizer_etf::Term;
 use rizer_supervisor::{SupervisorError, TermDescription};
 
 // ---------------------------------------------------------------------------
-// SupervisorLiveError
+// SupervisorClientError
 // ---------------------------------------------------------------------------
 
-/// Errors returned by [`SupervisorLive`](crate::SupervisorLive).
+/// Errors returned by [`SupervisorClient`](crate::SupervisorClient).
 #[derive(Debug, thiserror::Error)]
-pub enum SupervisorLiveError {
+pub enum SupervisorClientError {
     /// Connect / dist-handshake failure during
-    /// [`SupervisorLive::connect`](crate::SupervisorLive::connect).
+    /// [`SupervisorClient::connect`](crate::SupervisorClient::connect).
     #[error("dist connect failed: {0}")]
     Connect(#[source] DistBlockingError),
 
@@ -119,7 +119,7 @@ pub enum SupervisorLiveError {
     ZeroCreation(rizer_rpc::ZeroCreation),
 }
 
-impl rizer_rpc_live::LiveError for SupervisorLiveError {
+impl rizer_rpc_live::LiveError for SupervisorClientError {
     fn from_connect(err: DistBlockingError) -> Self {
         Self::Connect(err)
     }
@@ -137,7 +137,7 @@ impl rizer_rpc_live::LiveError for SupervisorLiveError {
     }
 }
 
-impl From<SupervisorError> for SupervisorLiveError {
+impl From<SupervisorError> for SupervisorClientError {
     fn from(e: SupervisorError) -> Self {
         match e {
             SupervisorError::BadRpc { call, reason } => Self::BadRpc { call, reason },
@@ -166,7 +166,7 @@ mod tests {
 
     #[test]
     fn rpc_timeout_displays_call_name() {
-        let err = SupervisorLiveError::RpcTimeout {
+        let err = SupervisorClientError::RpcTimeout {
             call: "supervisor:which_children",
         };
         assert!(err.to_string().contains("supervisor:which_children"));
@@ -174,7 +174,7 @@ mod tests {
 
     #[test]
     fn node_down_displays_call_name() {
-        let err = SupervisorLiveError::NodeDown {
+        let err = SupervisorClientError::NodeDown {
             call: "supervisor:count_children",
         };
         assert!(err.to_string().contains("supervisor:count_children"));
@@ -191,7 +191,7 @@ mod tests {
         }
         impl std::error::Error for MockErr {}
 
-        let err = SupervisorLiveError::Adapter(Box::new(MockErr));
+        let err = SupervisorClientError::Adapter(Box::new(MockErr));
         assert!(err.to_string().contains("mock adapter failure"));
     }
 
@@ -201,9 +201,9 @@ mod tests {
             call: "supervisor:which_children",
             reason: Box::new(atom_term("nodedown")),
         };
-        let live_err: SupervisorLiveError = codec_err.into();
+        let live_err: SupervisorClientError = codec_err.into();
         match live_err {
-            SupervisorLiveError::BadRpc { call, .. } => {
+            SupervisorClientError::BadRpc { call, .. } => {
                 assert_eq!(call, "supervisor:which_children");
             }
             other => panic!("expected BadRpc, got {other:?}"),
@@ -216,9 +216,9 @@ mod tests {
             call: "supervisor:which_children",
             term: Box::new(atom_term("badrpc")),
         };
-        let live_err: SupervisorLiveError = codec_err.into();
+        let live_err: SupervisorClientError = codec_err.into();
         match live_err {
-            SupervisorLiveError::UnexpectedReply { call, .. } => {
+            SupervisorClientError::UnexpectedReply { call, .. } => {
                 assert_eq!(call, "supervisor:which_children");
             }
             other => panic!("expected UnexpectedReply, got {other:?}"),
@@ -231,11 +231,11 @@ mod tests {
             call: "supervisor:count_children",
             key: "specs",
         };
-        let live_err: SupervisorLiveError = codec_err.into();
+        let live_err: SupervisorClientError = codec_err.into();
         assert!(
             matches!(
                 live_err,
-                SupervisorLiveError::MissingCountKey { key: "specs", .. }
+                SupervisorClientError::MissingCountKey { key: "specs", .. }
             ),
             "expected MissingCountKey(specs), got {live_err:?}"
         );
@@ -247,13 +247,16 @@ mod tests {
             call: "supervisor:which_children",
             got: rizer_etf::describe_term(&Term::SmallInteger(1)),
         };
-        let live_err: SupervisorLiveError = codec_err.into();
-        assert!(matches!(live_err, SupervisorLiveError::DecodeChild { .. }));
+        let live_err: SupervisorClientError = codec_err.into();
+        assert!(matches!(
+            live_err,
+            SupervisorClientError::DecodeChild { .. }
+        ));
     }
 
     #[test]
     fn connect_error_displays_source_message() {
-        let err = SupervisorLiveError::Connect(DistBlockingError::Closed);
+        let err = SupervisorClientError::Connect(DistBlockingError::Closed);
         let msg = err.to_string();
         assert!(msg.contains("dist connect failed"), "{msg}");
     }

@@ -26,7 +26,7 @@ no I/O, no connection management, no `Adapter`.
 
 Two consumer profiles compose against this surface:
 
-- **Live**: `rizer-supervisor-live::SupervisorLive` owns a
+- **Blocking**: `rizer-supervisor-blocking::SupervisorClient` owns a
   `rizer-erldist-blocking` adapter, calls these encoders, drives the
   RPC round trip, and feeds the reply through these decoders. Tool
   builders that want a synchronous client use that crate.
@@ -34,8 +34,8 @@ Two consumer profiles compose against this surface:
   its session earns supervisor verbs. Not wired at v0.1 -- the codec
   ships ready for that delegation when cluster's surface widens.
 
-ADR 0017 is the sans-io / -live split this crate follows: each
-phase-9.5 BIF-query wrapper ships as a codec at layer 4 + a live
+ADR 0017 is the sans-io / -blocking split this crate follows: each
+phase-9.5 BIF-query wrapper ships as a codec at layer 4 + a blocking
 client at layer 5.
 
 References:
@@ -239,9 +239,9 @@ pub enum SupervisorError {
 }
 ```
 
-The live wrapping (`rizer-supervisor-live::SupervisorLiveError`) re-surfaces
-all three variants verbatim and adds four live-only variants (`Connect`,
-`Adapter`, `RpcTimeout`, `NodeDown`). `From<SupervisorError>` lets live
+The blocking wrapping (`rizer-supervisor-blocking::SupervisorClientError`) re-surfaces
+all three variants verbatim and adds four blocking-only variants (`Connect`,
+`Adapter`, `RpcTimeout`, `NodeDown`). `From<SupervisorError>` lets blocking
 methods `?`-propagate.
 
 `TermDescription` is defined in `rizer-etf` and re-exported from this
@@ -271,9 +271,9 @@ cannot fail.
 
 ### Out of domain
 
-- **Live drive loop.** `SupervisorLive`, `connect`, `peer`, `close`,
-  and the four live-only error variants live in
-  `rizer-supervisor-live`. ADR 0017 split that surface out so the
+- **Blocking drive loop.** `SupervisorClient`, `connect`, `peer`, `close`,
+  and the four blocking-only error variants live in
+  `rizer-supervisor-blocking`. ADR 0017 split that surface out so the
   sans-io property is preserved by construction.
   (`restart_child/2`, `terminate_child/2`, `delete_child/2`, and
   `start_child/2` ship in this crate under *Destructive verbs* above.)
@@ -293,7 +293,7 @@ cannot fail.
 
 (None outstanding.) `supervisor:get_callback_module/1` shipped:
 `encode_get_callback_module_call(pid)` + `parse_get_callback_module_reply`
-(`SupervisorLive::get_callback_module(pid)` on the live side).
+(`SupervisorClient::get_callback_module(pid)` on the blocking side).
 **Correction to the original framing:** OTP's spec is
 `get_callback_module(Pid) -> Module when Module :: atom()`
 (`supervisor.erl:917-929`) -- it returns a *bare atom*, not
@@ -344,8 +344,8 @@ pid-not-sup_ref calling convention was correct, so the argument is typed
   extra key tolerated, each required key missing, nil reply);
   `get_childspec` (ok found, not_found, non-tuple reply, wrong tag,
   map-spec passthrough).
-- Real-fixture / differential oracle: live-side integration tests in
-  `rizer-supervisor-live::tests::realotp` validate the end-to-end
+- Real-fixture / differential oracle: blocking-side integration tests in
+  `rizer-supervisor-blocking::tests::realotp` validate the end-to-end
   shape against an OTP node; per ADR 0016 the codec itself does not
   need a separate committed-oracle file at v0.1.
 - Layer 4 entry in `crates/xtask/src/main.rs::layer_map`; same-layer
@@ -382,11 +382,11 @@ hardening, no adversarial-input expectations.
 - **Unit tests of decoders** (`tests/decoding.rs`): construct reply
   `Term` values directly and call `parse_*_reply` functions; assert typed
   results and per-error-variant shape. Sans-io; no `Adapter`, no
-  `SupervisorLive`.
-- **Live-driven invariants** (in `rizer-supervisor-live::tests::
+  `SupervisorClient`.
+- **Blocking-driven invariants** (in `rizer-supervisor-blocking::tests::
   lifecycle` / `reply_unwrapping`): mock-adapter tests cover lifecycle
   invariants and reply-shape envelopes for each BIF.
-- **Real-OTP integration** (in `rizer-supervisor-live::tests::realotp`):
+- **Real-OTP integration** (in `rizer-supervisor-blocking::tests::realotp`):
   end-to-end against an `OtpFixture` ephemeral node querying `kernel_sup`.
   Per ADR 0016, no separate codec oracle.
 - **Round-trip property tests** (`tests/proptest_round_trip.rs`): 3

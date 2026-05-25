@@ -2,8 +2,9 @@
 //!
 //! Per ADR 0017, the sans-io error captures the codec-side failure modes
 //! (decoder shape mismatches, missing required keys, encode-side RPC
-//! failures). The live drive loop's failure modes (Connect, Adapter,
-//! RpcTimeout, NodeDown) live in `rizer_supervisor_live::SupervisorLiveError`,
+//! failures). The blocking drive loop's failure modes (Connect, Adapter,
+//! RpcTimeout, NodeDown) live in
+//! `rizer_supervisor_blocking::SupervisorClientError`,
 //! which wraps this type via `From<SupervisorError>`.
 
 use rizer_etf::Term;
@@ -19,9 +20,9 @@ pub use rizer_etf::TermDescription;
 /// Covers the failure modes that surface without I/O: the `{badrpc, Reason}`
 /// remote-crash envelope (`BadRpc`), decoder-shape mismatches
 /// (`UnexpectedReply`), malformed child-list entries (`DecodeChild`), and
-/// missing required counter keys (`MissingCountKey`). The live-drive-loop
+/// missing required counter keys (`MissingCountKey`). The blocking-drive-loop
 /// failures (Connect, Adapter, RpcTimeout, NodeDown) live in
-/// `rizer_supervisor_live::SupervisorLiveError`, which wraps this type.
+/// `rizer_supervisor_blocking::SupervisorClientError`, which wraps this type.
 #[derive(Debug, thiserror::Error)]
 pub enum SupervisorError {
     /// The remote node wrapped the reply in a `{badrpc, Reason}` envelope.

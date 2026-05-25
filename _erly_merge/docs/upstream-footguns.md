@@ -794,8 +794,8 @@ lives in our code (or "N/A: documented only").
   the parent alive after `start_link` returns. The
   `start_and_block` pattern -- parent blocks in `receive after
   infinity -> ok end` after `start_link` returns -- is the right
-  shape. See `crates/rizer-supervisor-live/tests/realotp.rs`
-  (`supervisor_live_destructive_verbs_against_real_otp`) for the
+  shape. See `crates/rizer-supervisor-blocking/tests/realotp.rs`
+  (`supervisor_blocking_destructive_verbs_against_real_otp`) for the
   canonical example. Production rizer code that builds supervisors
   on the peer side (none yet, but the future
   `rizer-cluster-mutate::application:start/1` family will) needs
@@ -820,7 +820,7 @@ lives in our code (or "N/A: documented only").
 - **Mitigation:** test fixtures use `proc_lib:spawn_link` + an
   explicit blocking receive as the worker, returning `{ok, Pid}`
   via the start function. See
-  `crates/rizer-supervisor-live/tests/realotp.rs`'s child-spec
+  `crates/rizer-supervisor-blocking/tests/realotp.rs`'s child-spec
   construction. Future workspace code that builds child specs
   programmatically (the `rizer-supervisor::start_child/2` work
   blocked on typed `ChildSpec`) should validate the MFA's return

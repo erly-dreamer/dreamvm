@@ -75,15 +75,9 @@ the `-blocking` suffix:
 - `rizer-dist-pool` -> `rizer-dist-pool-blocking`
 - `rizer-node` -> `rizer-node-blocking`
 
-21 `-live` crates verified at sweep start: `rizer-app-runtime-blocking`,
-`rizer-cluster-live`, `rizer-code-blocking`, `rizer-cover-blocking`,
-`rizer-cprof-blocking`, `rizer-eprof-blocking`, `rizer-file-blocking`,
-`rizer-fprof-blocking`, `rizer-global-blocking`, `rizer-instrument-blocking`,
-`rizer-msacc-blocking`, `rizer-net-kernel-blocking`,
-`rizer-persistent-term-blocking`, `rizer-pg-blocking`,
-`rizer-port-info-blocking`, `rizer-process-info-blocking`,
-`rizer-rpc-live`, `rizer-supervisor-live`, `rizer-sys-live`,
-`rizer-system-info-live`, `rizer-trace-live`. (Verify
+Remaining `-live` crates after Wave 1 pilot + fan-out: `rizer-rpc-live`,
+`rizer-system-info-live`, `rizer-trace-live`. (All others renamed to
+`-blocking` in the Wave 1 sweep: cluster, process-info, supervisor, sys.) (Verify
 exhaustively at apply time -- new `-live` crates may have
 been added since this doc.)
 

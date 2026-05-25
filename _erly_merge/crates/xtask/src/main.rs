@@ -1261,7 +1261,7 @@ fn check_variant_counts(
     findings: &mut Vec<String>,
 ) {
     // Pattern examples we want to catch:
-    //   "SupervisorLiveError -- the live error type, with eight variants"
+    //   "SupervisorClientError -- the blocking error type, with eight variants"
     //   "- `BootScriptError` with all six variants reachable"
     //   "closed `Item` enum (41 variants mirroring `pi_args[]`)"
     //   "`StatisticsKey` -- 19 variants covering"
@@ -1955,7 +1955,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-global", 4),
         ("rizer-global-blocking", 5),
         ("rizer-supervisor", 4),
-        ("rizer-supervisor-live", 5),
+        ("rizer-supervisor-blocking", 5),
         ("rizer-sys", 4),
         ("rizer-sys-live", 5),
         ("rizer-net-kernel", 4),

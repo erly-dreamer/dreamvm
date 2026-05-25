@@ -1,4 +1,4 @@
-//! `SupervisorLive` connection type and BIF wrappers.
+//! `SupervisorClient` connection type and BIF wrappers.
 
 use std::time::Duration;
 
@@ -18,7 +18,7 @@ use rizer_supervisor::{
 };
 use rizer_symbols::{Atom, NodeName, Pid};
 
-use crate::error::SupervisorLiveError;
+use crate::error::SupervisorClientError;
 
 /// A live connection to a remote BEAM node for querying `supervisor` state.
 ///
@@ -32,10 +32,10 @@ use crate::error::SupervisorLiveError;
 /// adds the typed supervisor query and mutation surface. Generic over the
 /// control-plane adapter so tests can substitute a recording mock; production
 /// code uses the default [`DistConnection`] adapter via
-/// [`SupervisorLive::connect`].
-pub struct SupervisorLive<A: Adapter = DistConnection>(LiveClient<A, SupervisorLiveError>);
+/// [`SupervisorClient::connect`].
+pub struct SupervisorClient<A: Adapter = DistConnection>(LiveClient<A, SupervisorClientError>);
 
-impl SupervisorLive<DistConnection> {
+impl SupervisorClient<DistConnection> {
     /// Connect to a remote BEAM node and prepare for `supervisor` queries.
     ///
     /// Performs the full EPMD lookup + dist handshake via
@@ -46,24 +46,24 @@ impl SupervisorLive<DistConnection> {
         peer: &NodeName,
         cookie: &str,
         options: &ConnectOptions,
-    ) -> Result<Self, SupervisorLiveError> {
+    ) -> Result<Self, SupervisorClientError> {
         LiveClient::connect(local, peer, cookie, options).map(Self)
     }
 }
 
-impl<A: Adapter> SupervisorLive<A> {
-    /// Build a `SupervisorLive` from caller-supplied parts.
+impl<A: Adapter> SupervisorClient<A> {
+    /// Build a `SupervisorClient` from caller-supplied parts.
     ///
     /// Test-only entry point used to drive the lifecycle through a
     /// recording mock adapter; production code calls
-    /// [`SupervisorLive::connect`].
+    /// [`SupervisorClient::connect`].
     #[doc(hidden)]
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         Self(LiveClient::with_adapter(adapter, rpc, peer_info))
     }
 
     /// The per-call RPC timeout (the round-trip deadline each query waits
-    /// for a reply before returning [`SupervisorLiveError::RpcTimeout`]).
+    /// for a reply before returning [`SupervisorClientError::RpcTimeout`]).
     /// Defaults to 5s.
     pub fn rpc_timeout(&self) -> Duration {
         self.0.rpc_timeout()
@@ -81,7 +81,7 @@ impl<A: Adapter> SupervisorLive<A> {
         self.0.peer()
     }
 
-    /// Explicit close. Equivalent to letting `SupervisorLive` drop;
+    /// Explicit close. Equivalent to letting `SupervisorClient` drop;
     /// surfaced for symmetry with `rizer-erldist-blocking::DistConnection`.
     pub fn close(self) {
         self.0.close();
@@ -101,7 +101,10 @@ impl<A: Adapter> SupervisorLive<A> {
     ///
     /// Reference: `lib/stdlib/src/supervisor.erl::which_children/1` spec,
     /// lines 777-784.
-    pub fn which_children(&mut self, sup_ref: Term) -> Result<Vec<ChildInfo>, SupervisorLiveError> {
+    pub fn which_children(
+        &mut self,
+        sup_ref: Term,
+    ) -> Result<Vec<ChildInfo>, SupervisorClientError> {
         let reply = self.0.run_rpc(encode_which_children_call(sup_ref))?;
         parse_which_children_reply(reply, "supervisor:which_children").map_err(Into::into)
     }
@@ -114,7 +117,7 @@ impl<A: Adapter> SupervisorLive<A> {
     ///
     /// Reference: `lib/stdlib/src/supervisor.erl::count_children/1` spec,
     /// lines 822-830.
-    pub fn count_children(&mut self, sup_ref: Term) -> Result<ChildCounts, SupervisorLiveError> {
+    pub fn count_children(&mut self, sup_ref: Term) -> Result<ChildCounts, SupervisorClientError> {
         let reply = self.0.run_rpc(encode_count_children_call(sup_ref))?;
         parse_count_children_reply(reply, "supervisor:count_children").map_err(Into::into)
     }
@@ -134,7 +137,7 @@ impl<A: Adapter> SupervisorLive<A> {
         &mut self,
         sup_ref: Term,
         id: Term,
-    ) -> Result<Option<Term>, SupervisorLiveError> {
+    ) -> Result<Option<Term>, SupervisorClientError> {
         let reply = self.0.run_rpc(encode_get_childspec_call(sup_ref, id))?;
         parse_get_childspec_reply(reply, "supervisor:get_childspec").map_err(Into::into)
     }
@@ -152,7 +155,7 @@ impl<A: Adapter> SupervisorLive<A> {
     ///
     /// Reference: `lib/stdlib/src/supervisor.erl::get_callback_module/1`
     /// spec, lines 917-929.
-    pub fn get_callback_module(&mut self, pid: Pid) -> Result<Atom, SupervisorLiveError> {
+    pub fn get_callback_module(&mut self, pid: Pid) -> Result<Atom, SupervisorClientError> {
         let reply = self.0.run_rpc(encode_get_callback_module_call(pid))?;
         parse_get_callback_module_reply(reply, "supervisor:get_callback_module").map_err(Into::into)
     }
@@ -170,14 +173,14 @@ impl<A: Adapter> SupervisorLive<A> {
     /// `{ok, Child}` 2-tuple form. OTP's typed error reasons
     /// (`running`, `restarting`, `not_found`) and any term-shaped
     /// start-link failures surface via
-    /// `SupervisorLiveError::ChildMutationFailed { reason }`.
+    /// `SupervisorClientError::ChildMutationFailed { reason }`.
     ///
     /// Reference: `lib/stdlib/src/supervisor.erl::restart_child/2`.
     pub fn restart_child(
         &mut self,
         sup_ref: Term,
         id: Term,
-    ) -> Result<RestartChildOk, SupervisorLiveError> {
+    ) -> Result<RestartChildOk, SupervisorClientError> {
         let reply = self.0.run_rpc(encode_restart_child_call(sup_ref, id))?;
         parse_restart_child_reply(reply, "supervisor:restart_child").map_err(Into::into)
     }
@@ -189,10 +192,14 @@ impl<A: Adapter> SupervisorLive<A> {
     /// Terminates a running child by id. Returns `Ok(())` on the
     /// documented `ok` reply. Typed error reasons (`not_found`,
     /// `simple_one_for_one`) surface via
-    /// `SupervisorLiveError::ChildMutationFailed { reason }`.
+    /// `SupervisorClientError::ChildMutationFailed { reason }`.
     ///
     /// Reference: `lib/stdlib/src/supervisor.erl::terminate_child/2`.
-    pub fn terminate_child(&mut self, sup_ref: Term, id: Term) -> Result<(), SupervisorLiveError> {
+    pub fn terminate_child(
+        &mut self,
+        sup_ref: Term,
+        id: Term,
+    ) -> Result<(), SupervisorClientError> {
         let reply = self.0.run_rpc(encode_terminate_child_call(sup_ref, id))?;
         parse_terminate_child_reply(reply, "supervisor:terminate_child").map_err(Into::into)
     }
@@ -205,10 +212,10 @@ impl<A: Adapter> SupervisorLive<A> {
     /// (call `terminate_child` first). Returns `Ok(())` on the
     /// documented `ok` reply. Typed error reasons (`running`,
     /// `restarting`, `not_found`, `simple_one_for_one`) surface via
-    /// `SupervisorLiveError::ChildMutationFailed { reason }`.
+    /// `SupervisorClientError::ChildMutationFailed { reason }`.
     ///
     /// Reference: `lib/stdlib/src/supervisor.erl::delete_child/2`.
-    pub fn delete_child(&mut self, sup_ref: Term, id: Term) -> Result<(), SupervisorLiveError> {
+    pub fn delete_child(&mut self, sup_ref: Term, id: Term) -> Result<(), SupervisorClientError> {
         let reply = self.0.run_rpc(encode_delete_child_call(sup_ref, id))?;
         parse_delete_child_reply(reply, "supervisor:delete_child").map_err(Into::into)
     }
@@ -234,7 +241,7 @@ impl<A: Adapter> SupervisorLive<A> {
     /// - `StartError { reason }` -- `{error, term()}` (start function failed).
     ///
     /// Wire-shape mismatches surface as
-    /// `SupervisorLiveError::UnexpectedReply`.
+    /// `SupervisorClientError::UnexpectedReply`.
     ///
     /// Reference: `lib/stdlib/src/supervisor.erl::start_child/2`,
     /// lines 644-651; `startchild_ret/0` type, lines 607-608.
@@ -242,7 +249,7 @@ impl<A: Adapter> SupervisorLive<A> {
         &mut self,
         sup_ref: Term,
         child_spec_or_args: Term,
-    ) -> Result<StartChildResult, SupervisorLiveError> {
+    ) -> Result<StartChildResult, SupervisorClientError> {
         let reply = self
             .0
             .run_rpc(encode_start_child_call(sup_ref, child_spec_or_args))?;

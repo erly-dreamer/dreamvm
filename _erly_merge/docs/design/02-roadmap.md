@@ -239,7 +239,7 @@ design contract.
   `CleanupAction::Apply { module, function, args }` lets a
   consumer register an arbitrary peer-side cleanup MFA that
   runs on dist-channel disconnect (per its scope doc lines
-  146-150). A consumer that calls `SysLive::suspend(name)` today
+  146-150). A consumer that calls `SysClient::suspend(name)` today
   can pair it with an `Anchor::install` carrying
   `Apply { sys, resume, [name] }` and the suspend auto-reverts
   if the consumer dies. Same shape works for
@@ -260,17 +260,17 @@ design contract.
                     // on consumer crash.
   ```
 
-  Lives in `rizer-sys-live` (and analogues in
-  `rizer-supervisor-live`) per the capability-family-shape doc, not as
+  Lives in `rizer-sys-blocking` (and analogues in
+  `rizer-supervisor-blocking`) per the capability-family-shape doc, not as
   a new crate. **Trigger:** an incident-response or rollout tool
   pays the boilerplate cost across enough call sites that the
   wrapper earns its place. Until then, the primitive composition
-  (manual `SysLive::suspend` + manual `Anchor::install` +
+  (manual `SysClient::suspend` + manual `Anchor::install` +
   manual `Apply` action) is the documented path; the
   doc-comments on the destructive methods point at this. Cross-
   references: `rizer-anchor`'s scope doc *Public surface* for
   the `CleanupAction::Apply` variant, and the destructive-verb
-  doc-comments in `rizer-sys-live`, `rizer-supervisor-live`,
+  doc-comments in `rizer-sys-blocking`, `rizer-supervisor-blocking`,
   `rizer-code-blocking`.
 
 ### Application-tier candidates
@@ -345,13 +345,13 @@ reads + purge mutations), `rizer-port-info` + `rizer-port-info-blocking`
 (port enumeration and per-port info), and `rizer-file` +
 `rizer-file-blocking` (file:read_file / list_dir / read_file_info).
 Two existing pairs widen to absorb destructive verbs in the same
-sweep: `rizer-sys` + `rizer-sys-live` gains `sys:suspend/1` and
-`sys:resume/1`; `rizer-supervisor` + `rizer-supervisor-live` gains
+sweep: `rizer-sys` + `rizer-sys-blocking` gains `sys:suspend/1` and
+`sys:resume/1`; `rizer-supervisor` + `rizer-supervisor-blocking` gains
 `supervisor:restart_child/2`, `terminate_child/2`, and
 `delete_child/2`. The pre-existing scope-doc framing that
 reserved `rizer-sys-control` / `rizer-supervisor-control`
 siblings for the mutating verbs is collapsed: mutations land in
-the existing read-only -live crates. Future tier-based crate
+the existing read-only -blocking crates. Future tier-based crate
 feature flags can carve a read-only-by-construction subset if a
 consumer profile surfaces; not earned at v0.1.
 

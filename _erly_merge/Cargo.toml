@@ -46,7 +46,7 @@ members = [
     "crates/rizer-global",
     "crates/rizer-global-blocking",
     "crates/rizer-supervisor",
-    "crates/rizer-supervisor-live",
+    "crates/rizer-supervisor-blocking",
     "crates/rizer-sys",
     "crates/rizer-sys-live",
     "crates/rizer-net-kernel",

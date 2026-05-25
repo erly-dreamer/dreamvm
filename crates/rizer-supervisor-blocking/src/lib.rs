@@ -3,10 +3,10 @@
 //! Pairs with the sans-io codec in `rizer-supervisor` per ADR 0017: the
 //! codec owns the wire shapes and decoders; this crate owns the
 //! connection-driving client. A tool builder calls
-//! [`SupervisorLive::connect`] and gets typed values back without
+//! [`SupervisorClient::connect`] and gets typed values back without
 //! hand-assembling RPC envelopes or per-reply term decoding.
 //!
-//! See `docs/crates/rizer-supervisor-live.md` for full scope, behavioural
+//! See `docs/crates/rizer-supervisor-blocking.md` for full scope, behavioural
 //! guarantees, performance budget, test strategy, and design notes.
 //!
 //! Layer 5 per `crates/xtask/src/main.rs::layer_map`. Same-layer DAG
@@ -15,7 +15,7 @@
 //! ## Quick start
 //!
 //! ```no_run
-//! use rizer_supervisor_live::{SupervisorLive, ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole};
+//! use rizer_supervisor_blocking::{SupervisorClient, ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole};
 //! use rizer_supervisor::sup_local;
 //! use rizer_symbols::{Atom, NodeName};
 //!
@@ -26,7 +26,7 @@
 //!     DFlags::default(),
 //! );
 //! let peer = NodeName::parse("target@127.0.0.1").unwrap();
-//! let mut live = SupervisorLive::connect(&local, &peer, "cookie", &ConnectOptions::default()).unwrap();
+//! let mut live = SupervisorClient::connect(&local, &peer, "cookie", &ConnectOptions::default()).unwrap();
 //!
 //! let sup_ref = sup_local(Atom::from_utf8(b"my_sup").unwrap());
 //! let children = live.which_children(sup_ref.clone()).unwrap();
@@ -46,8 +46,8 @@
 mod client;
 mod error;
 
-pub use client::SupervisorLive;
-pub use error::SupervisorLiveError;
+pub use client::SupervisorClient;
+pub use error::SupervisorClientError;
 pub use rizer_erldist_blocking::Adapter;
 
 // Re-export the sans-io sibling's public surface so live-client consumers

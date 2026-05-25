@@ -1,7 +1,7 @@
 //! Shared blocking live-RPC client base for the `-blocking` wrapper crates.
 //!
 //! The phase-9.5 `-blocking` wrappers (`rizer-process-info-blocking`,
-//! `rizer-supervisor-live`, ...) were each a near-identical
+//! `rizer-supervisor-blocking`, ...) were each a near-identical
 //! `struct XClient<A> { adapter, rpc, peer_info, rpc_timeout }` with the same
 //! `connect` / `with_adapter` / `peer` / `close` / `run_rpc` plumbing,
 //! differing only in their typed error. This crate hosts that plumbing once as

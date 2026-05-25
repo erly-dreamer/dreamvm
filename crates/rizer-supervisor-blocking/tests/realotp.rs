@@ -1,8 +1,8 @@
-//! Real-OTP integration tests for `rizer-supervisor-live`.
+//! Real-OTP integration tests for `rizer-supervisor-blocking`.
 //!
 //! Tests self-skip via `OtpFixture::start` returning `None` when
 //! `epmd`/`erl` are absent. Run directly:
-//!   cargo test -p rizer-supervisor-live --test realotp
+//!   cargo test -p rizer-supervisor-blocking --test realotp
 //!
 //! Requires `epmd` and `erl` on PATH (from the `mise.toml`-pinned OTP
 //! toolchain). If either binary is absent the harness skips the test
@@ -34,28 +34,30 @@ use rizer_etf::Term;
 use rizer_otp_harness::{OtpFixture, OtpNodeSpec, PollStep, SentinelStep, poll_until};
 use rizer_rpc::{LocalCaller, Rpc, Status};
 use rizer_supervisor::{ChildMutationReason, sup_local};
-use rizer_supervisor_live::{ChildState, StartChildResult, SupervisorLive, SupervisorLiveError};
+use rizer_supervisor_blocking::{
+    ChildState, StartChildResult, SupervisorClient, SupervisorClientError,
+};
 use rizer_symbols::{Atom, Pid};
 
 fn kernel_sup_ref() -> Term {
     Term::Atom(Atom::from_utf8(b"kernel_sup").unwrap())
 }
 
-fn connect_to_fixture(fixture: &OtpFixture) -> SupervisorLive {
+fn connect_to_fixture(fixture: &OtpFixture) -> SupervisorClient {
     fixture
         .connect_live_with_retry(
             "supclient",
             std::time::Duration::from_secs(10),
-            |local, peer, cookie, opts| SupervisorLive::connect(local, peer, cookie, opts).ok(),
+            |local, peer, cookie, opts| SupervisorClient::connect(local, peer, cookie, opts).ok(),
             |live| match live.which_children(kernel_sup_ref()) {
                 Ok(_) => SentinelStep::Ready,
-                Err(SupervisorLiveError::NodeDown { .. })
-                | Err(SupervisorLiveError::RpcTimeout { .. })
-                | Err(SupervisorLiveError::UnexpectedReply { .. }) => SentinelStep::Transient,
+                Err(SupervisorClientError::NodeDown { .. })
+                | Err(SupervisorClientError::RpcTimeout { .. })
+                | Err(SupervisorClientError::UnexpectedReply { .. }) => SentinelStep::Transient,
                 Err(e) => SentinelStep::Fatal(format!("which_children sentinel: {e:?}")),
             },
         )
-        .expect("warmed SupervisorLive within 10s")
+        .expect("warmed SupervisorClient within 10s")
 }
 
 fn unknown_child_id() -> Term {
@@ -86,7 +88,7 @@ fn supervisor_live_against_real_otp() {
         || match live.which_children(sup.clone()) {
             Ok(c) if !c.is_empty() => PollStep::Found(c),
             Ok(_) => PollStep::NotYet,
-            Err(SupervisorLiveError::UnexpectedReply { .. }) => PollStep::NotYet,
+            Err(SupervisorClientError::UnexpectedReply { .. }) => PollStep::NotYet,
             Err(e) => PollStep::Fatal(format!("which_children error: {e:?}")),
         },
         Duration::from_secs(5),
@@ -399,29 +401,29 @@ fn supervisor_live_destructive_verbs_against_real_otp() {
     let worker1_id = Term::Atom(Atom::from_utf8(b"worker1").unwrap());
     let nonexistent_id = Term::Atom(Atom::from_utf8(b"no_such_child_rizer_xyz").unwrap());
 
-    // Connect SupervisorLive; the sentinel confirms which_children resolves
+    // Connect SupervisorClient; the sentinel confirms which_children resolves
     // (supervisor is fully initialised with its child spec).
     let mut live = fixture
         .connect_live_with_retry(
             "supclientdestr",
             Duration::from_secs(10),
-            |local, peer, cookie, opts| SupervisorLive::connect(local, peer, cookie, opts).ok(),
+            |local, peer, cookie, opts| SupervisorClient::connect(local, peer, cookie, opts).ok(),
             |live| match live.which_children(sup_local(sup_name_atom.clone())) {
                 Ok(_) => SentinelStep::Ready,
-                Err(SupervisorLiveError::NodeDown { .. })
-                | Err(SupervisorLiveError::RpcTimeout { .. })
-                | Err(SupervisorLiveError::UnexpectedReply { .. }) => SentinelStep::Transient,
+                Err(SupervisorClientError::NodeDown { .. })
+                | Err(SupervisorClientError::RpcTimeout { .. })
+                | Err(SupervisorClientError::UnexpectedReply { .. }) => SentinelStep::Transient,
                 Err(e) => SentinelStep::Fatal(format!("which_children sentinel: {e:?}")),
             },
         )
-        .expect("warmed SupervisorLive within 10s");
+        .expect("warmed SupervisorClient within 10s");
 
     // -- which_children: one running worker1 entry --
     let children_before = poll_until(
         || match live.which_children(sup_ref.clone()) {
             Ok(c) if !c.is_empty() => PollStep::Found(c),
             Ok(_) => PollStep::NotYet,
-            Err(SupervisorLiveError::UnexpectedReply { .. }) => PollStep::NotYet,
+            Err(SupervisorClientError::UnexpectedReply { .. }) => PollStep::NotYet,
             Err(e) => PollStep::Fatal(format!("which_children before terminate: {e:?}")),
         },
         Duration::from_secs(5),
@@ -467,7 +469,7 @@ fn supervisor_live_destructive_verbs_against_real_otp() {
             }
             Ok(c) if c.is_empty() => PollStep::Found(c),
             Ok(_) => PollStep::NotYet,
-            Err(SupervisorLiveError::UnexpectedReply { .. }) => PollStep::NotYet,
+            Err(SupervisorClientError::UnexpectedReply { .. }) => PollStep::NotYet,
             Err(e) => PollStep::Fatal(format!("which_children after terminate error: {e:?}")),
         },
         Duration::from_secs(5),
@@ -528,7 +530,7 @@ fn supervisor_live_destructive_verbs_against_real_otp() {
         || match live.which_children(sup_ref.clone()) {
             Ok(c) if c.is_empty() => PollStep::Found(c),
             Ok(_) => PollStep::NotYet,
-            Err(SupervisorLiveError::UnexpectedReply { .. }) => PollStep::NotYet,
+            Err(SupervisorClientError::UnexpectedReply { .. }) => PollStep::NotYet,
             Err(e) => PollStep::Fatal(format!("which_children final: {e:?}")),
         },
         Duration::from_secs(5),
@@ -551,7 +553,7 @@ fn supervisor_live_destructive_verbs_against_real_otp() {
         .unwrap_err();
     eprintln!("delete_child(nonexistent): {delete_not_found:?}");
     match &delete_not_found {
-        SupervisorLiveError::ChildMutationFailed {
+        SupervisorClientError::ChildMutationFailed {
             reason: ChildMutationReason::NotFound,
             ..
         } => {
@@ -689,16 +691,16 @@ fn supervisor_live_start_child_against_real_otp() {
         .connect_live_with_retry(
             "supclientstart",
             Duration::from_secs(10),
-            |local, peer, cookie, opts| SupervisorLive::connect(local, peer, cookie, opts).ok(),
+            |local, peer, cookie, opts| SupervisorClient::connect(local, peer, cookie, opts).ok(),
             |live| match live.which_children(sup_local(module_atom.clone())) {
                 Ok(_) => SentinelStep::Ready,
-                Err(SupervisorLiveError::NodeDown { .. })
-                | Err(SupervisorLiveError::RpcTimeout { .. })
-                | Err(SupervisorLiveError::UnexpectedReply { .. }) => SentinelStep::Transient,
+                Err(SupervisorClientError::NodeDown { .. })
+                | Err(SupervisorClientError::RpcTimeout { .. })
+                | Err(SupervisorClientError::UnexpectedReply { .. }) => SentinelStep::Transient,
                 Err(e) => SentinelStep::Fatal(format!("which_children sentinel: {e:?}")),
             },
         )
-        .expect("warmed SupervisorLive within 10s");
+        .expect("warmed SupervisorClient within 10s");
 
     // -- which_children: empty (supervisor started with no children) --
     let children_before = live
@@ -734,7 +736,7 @@ fn supervisor_live_start_child_against_real_otp() {
         || match live.which_children(sup_ref.clone()) {
             Ok(c) if !c.is_empty() => PollStep::Found(c),
             Ok(_) => PollStep::NotYet,
-            Err(SupervisorLiveError::UnexpectedReply { .. }) => PollStep::NotYet,
+            Err(SupervisorClientError::UnexpectedReply { .. }) => PollStep::NotYet,
             Err(e) => PollStep::Fatal(format!("which_children after start_child: {e:?}")),
         },
         Duration::from_secs(5),
@@ -883,23 +885,23 @@ fn supervisor_live_restart_child_ignore_returns_child_none() {
         .connect_live_with_retry(
             "supclientignore",
             Duration::from_secs(10),
-            |local, peer, cookie, opts| SupervisorLive::connect(local, peer, cookie, opts).ok(),
+            |local, peer, cookie, opts| SupervisorClient::connect(local, peer, cookie, opts).ok(),
             |live| match live.which_children(sup_local(module_atom.clone())) {
                 Ok(_) => SentinelStep::Ready,
-                Err(SupervisorLiveError::NodeDown { .. })
-                | Err(SupervisorLiveError::RpcTimeout { .. })
-                | Err(SupervisorLiveError::UnexpectedReply { .. }) => SentinelStep::Transient,
+                Err(SupervisorClientError::NodeDown { .. })
+                | Err(SupervisorClientError::RpcTimeout { .. })
+                | Err(SupervisorClientError::UnexpectedReply { .. }) => SentinelStep::Transient,
                 Err(e) => SentinelStep::Fatal(format!("which_children sentinel: {e:?}")),
             },
         )
-        .expect("warmed SupervisorLive within 10s");
+        .expect("warmed SupervisorClient within 10s");
 
     // -- Confirm initial spec exists (start function returned {ok, Pid}). --
     let initial = poll_until(
         || match live.which_children(sup_ref.clone()) {
             Ok(c) if !c.is_empty() => PollStep::Found(c),
             Ok(_) => PollStep::NotYet,
-            Err(SupervisorLiveError::UnexpectedReply { .. }) => PollStep::NotYet,
+            Err(SupervisorClientError::UnexpectedReply { .. }) => PollStep::NotYet,
             Err(e) => PollStep::Fatal(format!("which_children initial: {e:?}")),
         },
         Duration::from_secs(5),
