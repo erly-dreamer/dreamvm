@@ -122,6 +122,7 @@ version = "0.0.0"
 edition = "2024"
 publish = false
 license = "Apache-2.0"
+rust-version = "1.75"
 
 [workspace.dependencies]
 # Build-time deps. Workspace deps for runtime crates land here as

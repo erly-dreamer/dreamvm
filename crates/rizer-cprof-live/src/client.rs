@@ -256,6 +256,8 @@ impl<A: Adapter> CprofLive<A> {
     /// Extracted so `sample` can call `cprof:stop` unconditionally after
     /// this helper returns, regardless of outcome, without a nested closure
     /// borrowing `self` mutably twice.
+    // rizer-no-badrpc-check: matches on Result<Term,_> first; is_badrpc is called
+    // inside the Ok(reply) arm before any term-level match -- ordering is correct.
     fn sample_after_start(&mut self, duration: Duration) -> Result<CprofAnalysis, CprofLiveError> {
         // Step 2: sleep remotely for the measurement window.
         // The sleep step needs a larger timeout (base + window) so the deadline

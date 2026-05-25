@@ -465,6 +465,8 @@ impl<A: Adapter> EprofLive<A> {
     /// Extracted so `sample` can call `eprof:stop` unconditionally after
     /// this helper returns, regardless of outcome, without a nested closure
     /// borrowing `self` mutably twice.
+    // rizer-no-badrpc-check: the first match is on Result<Term,_>; is_badrpc is
+    // called inside the Ok(reply) arm before any term-level match -- ordering correct.
     fn sample_after_eprof_start(
         &mut self,
         scope: &EprofScope,
