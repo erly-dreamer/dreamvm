@@ -3165,6 +3165,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-supervisor-host-blocking"
+version = "0.0.0"
+dependencies = [
+ "rizer-epmd-blocking",
+ "rizer-etf",
+ "rizer-node-blocking",
+ "rizer-otp-harness",
+ "rizer-symbols",
+ "thiserror",
+]
+
+[[package]]
 name = "rizer-supervisor-tokio"
 version = "0.0.0"
 dependencies = [

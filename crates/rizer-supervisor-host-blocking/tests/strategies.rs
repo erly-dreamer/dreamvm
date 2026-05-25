@@ -1,0 +1,672 @@
+//! Unit tests for `SupervisorHost` restart strategies and invariants.
+//!
+//! Tests verify callback dispatch and state-machine correctness without a live
+//! Node: child `start_fn` closures operate on a stubbed Node started with
+//! `Node::start_no_epmd` so we can call `Node::local_pid()` /
+//! `Node::spawn_local_named()` without binding a real port.
+//!
+//! Strategy coverage:
+//! - `one_for_one`: only the failed child restarts.
+//! - `one_for_all`: all children restart on any failure.
+//! - `rest_for_one`: children after the failed one restart.
+//! - `simple_one_for_one`: dynamic children restart independently.
+//!
+//! Child-type coverage:
+//! - `permanent`: always restarted.
+//! - `transient`: restarted only on abnormal exit.
+//! - `temporary`: never restarted, spec removed.
+//!
+//! Intensity threshold: exceeded when restart count > max_restarts within
+//! the window.
+
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use rizer_etf::Term;
+use rizer_node_blocking::{
+    GlobalStrategy, MailboxEvent, MailboxOverflowPolicy, NetKernelStrategy, Node, NodeConfig,
+    NodeMode,
+};
+use rizer_supervisor_host_blocking::{
+    ChildSpec, ChildType, RestartStrategy, RestartType, StartFn, SupervisorHost,
+    SupervisorHostError,
+};
+use rizer_symbols::{Atom, Pid, Ref};
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn atom(s: &str) -> Atom {
+    Atom::from_utf8(s.as_bytes()).expect("valid atom")
+}
+
+/// Build a minimal `NodeConfig` that does not bind EPMD.
+fn test_node_config() -> NodeConfig {
+    NodeConfig {
+        name: rizer_symbols::NodeName::parse("testhost@127.0.0.1").expect("valid node name"),
+        cookie: "test_cookie".to_string(),
+        mode: NodeMode::Hidden,
+        bind: "127.0.0.1:0".parse::<SocketAddr>().expect("valid addr"),
+        creation: 1,
+        epmd: rizer_epmd_blocking::ConnectOptions::default(),
+        spawn_handler: None,
+        global_strategy: GlobalStrategy::HonestStub,
+        net_kernel_strategy: NetKernelStrategy::Minimal,
+        system_message_handler: None,
+        mailbox_overflow_default: MailboxOverflowPolicy::Unbounded,
+        net_ticktime: Duration::from_secs(60),
+        tls: None,
+        tls_connect: None,
+    }
+}
+
+/// Start a Node without EPMD registration (test-only).
+fn test_node() -> Node {
+    Node::start_no_epmd(test_node_config()).expect("node starts")
+}
+
+/// A `start_fn` that allocates a local pid and returns it.
+fn simple_start_fn(node: &mut Node) -> Result<Pid, SupervisorHostError> {
+    let pid = node.local_pid();
+    Ok(pid)
+}
+
+/// A `start_fn` that increments a shared counter, then allocates a local pid.
+fn counting_start_fn(counter: Arc<Mutex<u32>>) -> StartFn {
+    Arc::new(move |node: &mut Node| {
+        *counter.lock().unwrap() += 1;
+        Ok(node.local_pid())
+    })
+}
+
+/// Construct a basic `ChildSpec` with `Permanent` restart and a simple start_fn.
+fn permanent_spec(id: &str) -> ChildSpec {
+    ChildSpec {
+        id: atom(id),
+        start_fn: Arc::new(simple_start_fn),
+        restart_type: RestartType::Permanent,
+        shutdown_timeout_ms: 5_000,
+        child_type: ChildType::Worker,
+    }
+}
+
+/// Construct a `ChildSpec` with `Temporary` restart.
+fn temporary_spec(id: &str) -> ChildSpec {
+    ChildSpec {
+        id: atom(id),
+        start_fn: Arc::new(simple_start_fn),
+        restart_type: RestartType::Temporary,
+        shutdown_timeout_ms: 5_000,
+        child_type: ChildType::Worker,
+    }
+}
+
+/// Synthetic monitor-down event delivered to the supervisor mailbox.
+fn monitor_down_event(ref_: Ref, reason: Term) -> MailboxEvent {
+    MailboxEvent::MonitorDown {
+        ref_,
+        target: Term::Nil,
+        reason,
+    }
+}
+
+fn abnormal_reason() -> Term {
+    Term::Atom(atom("crash"))
+}
+
+fn normal_reason() -> Term {
+    Term::Atom(atom("normal"))
+}
+
+fn shutdown_reason() -> Term {
+    Term::Atom(atom("shutdown"))
+}
+
+// ---------------------------------------------------------------------------
+// one_for_one: basic start + count
+// ---------------------------------------------------------------------------
+
+/// start_child registers a child and count_children reflects it.
+#[test]
+fn one_for_one_start_child_count() {
+    let mut node = test_node();
+    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 5, 5);
+    sup.start_child(&mut node, permanent_spec("worker_a"))
+        .unwrap();
+    sup.start_child(&mut node, permanent_spec("worker_b"))
+        .unwrap();
+
+    let counts = sup.count_children();
+    assert_eq!(counts.specs, 2);
+    assert_eq!(counts.active, 2);
+    assert_eq!(counts.workers, 2);
+    assert_eq!(counts.supervisors, 0);
+}
+
+/// Duplicate id is rejected.
+#[test]
+fn one_for_one_duplicate_id_rejected() {
+    let mut node = test_node();
+    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 5, 5);
+    sup.start_child(&mut node, permanent_spec("worker_a"))
+        .unwrap();
+    let err = sup
+        .start_child(&mut node, permanent_spec("worker_a"))
+        .unwrap_err();
+    assert!(
+        matches!(err, SupervisorHostError::ChildAlreadyRegistered { .. }),
+        "expected ChildAlreadyRegistered, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// one_for_one: permanent child restarts on abnormal exit
+// ---------------------------------------------------------------------------
+
+/// Permanent child restarts on abnormal exit; start_fn is called twice (once
+/// for initial start, once for restart).
+#[test]
+fn one_for_one_permanent_restarts_on_abnormal() {
+    let counter = Arc::new(Mutex::new(0u32));
+    let mut node = test_node();
+    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
+
+    let spec = ChildSpec {
+        id: atom("worker"),
+        start_fn: counting_start_fn(Arc::clone(&counter)),
+        restart_type: RestartType::Permanent,
+        shutdown_timeout_ms: 0,
+        child_type: ChildType::Worker,
+    };
+    sup.start_child(&mut node, spec).unwrap();
+    assert_eq!(*counter.lock().unwrap(), 1); // initial start
+
+    // Synthetic monitor-down with abnormal reason -- simulate via on_child_down.
+    // We extract the monitor ref via which_children + knowledge that monitor_map
+    // holds the ref for child index 0.
+    // Simplest: directly call handle_mailbox_event with a fabricated ref that
+    // won't match (stale) to confirm the path is harmless, then call the internal
+    // handler via the public handle_mailbox_event path.
+    //
+    // To get the actual ref we'd need to expose it or go through the mailbox.
+    // Instead: call handle_mailbox_event with an Exit signal for the child's pid.
+    let which = sup.which_children();
+    let child_pid = which[0].pid.clone().expect("child is running");
+
+    let exit_event = MailboxEvent::Exit {
+        from: child_pid,
+        reason: abnormal_reason(),
+    };
+    sup.handle_mailbox_event(exit_event, &mut node).unwrap();
+    assert_eq!(*counter.lock().unwrap(), 2); // restarted once
+
+    let counts = sup.count_children();
+    assert_eq!(counts.active, 1);
+}
+
+/// Permanent child restarts even on normal exit.
+#[test]
+fn one_for_one_permanent_restarts_on_normal() {
+    let counter = Arc::new(Mutex::new(0u32));
+    let mut node = test_node();
+    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
+
+    let spec = ChildSpec {
+        id: atom("worker"),
+        start_fn: counting_start_fn(Arc::clone(&counter)),
+        restart_type: RestartType::Permanent,
+        shutdown_timeout_ms: 0,
+        child_type: ChildType::Worker,
+    };
+    sup.start_child(&mut node, spec).unwrap();
+    let which = sup.which_children();
+    let child_pid = which[0].pid.clone().unwrap();
+
+    let exit_event = MailboxEvent::Exit {
+        from: child_pid,
+        reason: normal_reason(),
+    };
+    sup.handle_mailbox_event(exit_event, &mut node).unwrap();
+    assert_eq!(*counter.lock().unwrap(), 2); // permanent: restarts even on normal
+}
+
+// ---------------------------------------------------------------------------
+// Transient: restarts on abnormal, not on normal/shutdown
+// ---------------------------------------------------------------------------
+
+/// Transient child restarts on abnormal exit.
+#[test]
+fn transient_restarts_on_abnormal() {
+    let counter = Arc::new(Mutex::new(0u32));
+    let mut node = test_node();
+    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
+
+    let spec = ChildSpec {
+        id: atom("transient_worker"),
+        start_fn: counting_start_fn(Arc::clone(&counter)),
+        restart_type: RestartType::Transient,
+        shutdown_timeout_ms: 0,
+        child_type: ChildType::Worker,
+    };
+    sup.start_child(&mut node, spec).unwrap();
+    let which = sup.which_children();
+    let child_pid = which[0].pid.clone().unwrap();
+
+    let exit_event = MailboxEvent::Exit {
+        from: child_pid,
+        reason: abnormal_reason(),
+    };
+    sup.handle_mailbox_event(exit_event, &mut node).unwrap();
+    assert_eq!(*counter.lock().unwrap(), 2);
+    assert_eq!(sup.count_children().active, 1);
+}
+
+/// Transient child is NOT restarted on normal exit.
+#[test]
+fn transient_not_restarted_on_normal() {
+    let counter = Arc::new(Mutex::new(0u32));
+    let mut node = test_node();
+    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
+
+    let spec = ChildSpec {
+        id: atom("transient_worker"),
+        start_fn: counting_start_fn(Arc::clone(&counter)),
+        restart_type: RestartType::Transient,
+        shutdown_timeout_ms: 0,
+        child_type: ChildType::Worker,
+    };
+    sup.start_child(&mut node, spec).unwrap();
+    let which = sup.which_children();
+    let child_pid = which[0].pid.clone().unwrap();
+
+    let exit_event = MailboxEvent::Exit {
+        from: child_pid,
+        reason: normal_reason(),
+    };
+    sup.handle_mailbox_event(exit_event, &mut node).unwrap();
+    // start_fn called only once: no restart.
+    assert_eq!(*counter.lock().unwrap(), 1);
+    // spec remains (transient: spec kept, child inactive).
+    assert_eq!(sup.count_children().specs, 1);
+    assert_eq!(sup.count_children().active, 0);
+}
+
+/// Transient child is NOT restarted on `shutdown` exit reason.
+#[test]
+fn transient_not_restarted_on_shutdown() {
+    let counter = Arc::new(Mutex::new(0u32));
+    let mut node = test_node();
+    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
+
+    let spec = ChildSpec {
+        id: atom("transient_worker"),
+        start_fn: counting_start_fn(Arc::clone(&counter)),
+        restart_type: RestartType::Transient,
+        shutdown_timeout_ms: 0,
+        child_type: ChildType::Worker,
+    };
+    sup.start_child(&mut node, spec).unwrap();
+    let which = sup.which_children();
+    let child_pid = which[0].pid.clone().unwrap();
+
+    let exit_event = MailboxEvent::Exit {
+        from: child_pid,
+        reason: shutdown_reason(),
+    };
+    sup.handle_mailbox_event(exit_event, &mut node).unwrap();
+    assert_eq!(*counter.lock().unwrap(), 1); // no restart
+    assert_eq!(sup.count_children().active, 0);
+}
+
+// ---------------------------------------------------------------------------
+// Temporary: never restarted, spec removed
+// ---------------------------------------------------------------------------
+
+/// Temporary child is never restarted; spec is removed after exit.
+#[test]
+fn temporary_never_restarted_spec_removed() {
+    let counter = Arc::new(Mutex::new(0u32));
+    let mut node = test_node();
+    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 5, 60);
+
+    let spec = ChildSpec {
+        id: atom("temp_worker"),
+        start_fn: counting_start_fn(Arc::clone(&counter)),
+        restart_type: RestartType::Temporary,
+        shutdown_timeout_ms: 0,
+        child_type: ChildType::Worker,
+    };
+    sup.start_child(&mut node, spec).unwrap();
+    let which = sup.which_children();
+    let child_pid = which[0].pid.clone().unwrap();
+
+    let exit_event = MailboxEvent::Exit {
+        from: child_pid,
+        reason: abnormal_reason(),
+    };
+    sup.handle_mailbox_event(exit_event, &mut node).unwrap();
+    // start_fn called only once.
+    assert_eq!(*counter.lock().unwrap(), 1);
+    // Spec is removed.
+    assert_eq!(sup.count_children().specs, 0);
+}
+
+// ---------------------------------------------------------------------------
+// one_for_all: all children restart when one fails
+// ---------------------------------------------------------------------------
+
+/// `one_for_all`: when child A fails, both A and B are restarted.
+#[test]
+fn one_for_all_restarts_all_on_failure() {
+    let counter_a = Arc::new(Mutex::new(0u32));
+    let counter_b = Arc::new(Mutex::new(0u32));
+    let mut node = test_node();
+    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForAll, 5, 60);
+
+    let spec_a = ChildSpec {
+        id: atom("worker_a"),
+        start_fn: counting_start_fn(Arc::clone(&counter_a)),
+        restart_type: RestartType::Permanent,
+        shutdown_timeout_ms: 0,
+        child_type: ChildType::Worker,
+    };
+    let spec_b = ChildSpec {
+        id: atom("worker_b"),
+        start_fn: counting_start_fn(Arc::clone(&counter_b)),
+        restart_type: RestartType::Permanent,
+        shutdown_timeout_ms: 0,
+        child_type: ChildType::Worker,
+    };
+    sup.start_child(&mut node, spec_a).unwrap();
+    sup.start_child(&mut node, spec_b).unwrap();
+    assert_eq!(*counter_a.lock().unwrap(), 1);
+    assert_eq!(*counter_b.lock().unwrap(), 1);
+
+    let which = sup.which_children();
+    let pid_a = which
+        .iter()
+        .find(|c| c.id == atom("worker_a"))
+        .unwrap()
+        .pid
+        .clone()
+        .unwrap();
+
+    let exit_event = MailboxEvent::Exit {
+        from: pid_a,
+        reason: abnormal_reason(),
+    };
+    sup.handle_mailbox_event(exit_event, &mut node).unwrap();
+
+    // Both children restarted: each counter incremented by 1 more.
+    assert_eq!(*counter_a.lock().unwrap(), 2);
+    assert_eq!(*counter_b.lock().unwrap(), 2);
+    assert_eq!(sup.count_children().active, 2);
+}
+
+// ---------------------------------------------------------------------------
+// rest_for_one: children after failed child restart
+// ---------------------------------------------------------------------------
+
+/// `rest_for_one`: child B (after A) restarts when A fails; child C is not
+/// affected because it was defined before B (we test with B failing, C after).
+#[test]
+fn rest_for_one_restarts_rest() {
+    let counter_a = Arc::new(Mutex::new(0u32));
+    let counter_b = Arc::new(Mutex::new(0u32));
+    let counter_c = Arc::new(Mutex::new(0u32));
+    let mut node = test_node();
+    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::RestForOne, 5, 60);
+
+    let make_spec = |id: &str, counter: Arc<Mutex<u32>>| ChildSpec {
+        id: atom(id),
+        start_fn: counting_start_fn(counter),
+        restart_type: RestartType::Permanent,
+        shutdown_timeout_ms: 0,
+        child_type: ChildType::Worker,
+    };
+
+    // children: [A(0), B(1), C(2)]
+    sup.start_child(&mut node, make_spec("a", Arc::clone(&counter_a)))
+        .unwrap();
+    sup.start_child(&mut node, make_spec("b", Arc::clone(&counter_b)))
+        .unwrap();
+    sup.start_child(&mut node, make_spec("c", Arc::clone(&counter_c)))
+        .unwrap();
+
+    assert_eq!(*counter_a.lock().unwrap(), 1);
+    assert_eq!(*counter_b.lock().unwrap(), 1);
+    assert_eq!(*counter_c.lock().unwrap(), 1);
+
+    // B fails: rest_for_one restarts B and C but leaves A running.
+    let which = sup.which_children();
+    let pid_b = which
+        .iter()
+        .find(|c| c.id == atom("b"))
+        .unwrap()
+        .pid
+        .clone()
+        .unwrap();
+
+    let exit_event = MailboxEvent::Exit {
+        from: pid_b,
+        reason: abnormal_reason(),
+    };
+    sup.handle_mailbox_event(exit_event, &mut node).unwrap();
+
+    assert_eq!(*counter_a.lock().unwrap(), 1, "A should NOT restart");
+    assert_eq!(*counter_b.lock().unwrap(), 2, "B should restart");
+    assert_eq!(
+        *counter_c.lock().unwrap(),
+        2,
+        "C should restart (defined after B)"
+    );
+    assert_eq!(sup.count_children().active, 3);
+}
+
+// ---------------------------------------------------------------------------
+// simple_one_for_one: dynamic children
+// ---------------------------------------------------------------------------
+
+/// `simple_one_for_one`: `start_child` is rejected; `start_dynamic_child` works.
+#[test]
+fn simple_one_for_one_rejects_start_child() {
+    let mut node = test_node();
+    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::SimpleOneForOne, 5, 60);
+
+    let err = sup
+        .start_child(&mut node, permanent_spec("worker"))
+        .unwrap_err();
+    assert!(
+        matches!(err, SupervisorHostError::SimpleOneForOneRequiresDynamic),
+        "expected SimpleOneForOneRequiresDynamic, got {err:?}"
+    );
+}
+
+/// `simple_one_for_one`: dynamic child restarts independently.
+#[test]
+fn simple_one_for_one_dynamic_child_restarts() {
+    let counter = Arc::new(Mutex::new(0u32));
+    let mut node = test_node();
+    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::SimpleOneForOne, 5, 60);
+
+    let spec = ChildSpec {
+        id: atom("dyn_worker"),
+        start_fn: counting_start_fn(Arc::clone(&counter)),
+        restart_type: RestartType::Permanent,
+        shutdown_timeout_ms: 0,
+        child_type: ChildType::Worker,
+    };
+    sup.start_dynamic_child(&mut node, spec).unwrap();
+    assert_eq!(*counter.lock().unwrap(), 1);
+
+    let which = sup.which_children();
+    let child_pid = which[0].pid.clone().unwrap();
+
+    let exit_event = MailboxEvent::Exit {
+        from: child_pid,
+        reason: abnormal_reason(),
+    };
+    sup.handle_mailbox_event(exit_event, &mut node).unwrap();
+    assert_eq!(*counter.lock().unwrap(), 2);
+    assert_eq!(sup.count_children().active, 1);
+}
+
+// ---------------------------------------------------------------------------
+// Restart intensity threshold
+// ---------------------------------------------------------------------------
+
+/// Intensity exceeded when restart count > max_restarts within the window.
+#[test]
+fn intensity_exceeded_stops_supervisor() {
+    let mut node = test_node();
+    // max_restarts=2, so 3rd restart exceeds.
+    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 2, 60);
+
+    let spec = ChildSpec {
+        id: atom("crashy"),
+        start_fn: Arc::new(simple_start_fn),
+        restart_type: RestartType::Permanent,
+        shutdown_timeout_ms: 0,
+        child_type: ChildType::Worker,
+    };
+    sup.start_child(&mut node, spec).unwrap();
+
+    // Trigger restarts until intensity is exceeded.
+    let mut exceeded = false;
+    for _ in 0..5 {
+        let which = sup.which_children();
+        let Some(Some(pid)) = which.first().map(|c| c.pid.clone()) else {
+            break;
+        };
+        let event = MailboxEvent::Exit {
+            from: pid,
+            reason: abnormal_reason(),
+        };
+        match sup.handle_mailbox_event(event, &mut node) {
+            Ok(()) => {}
+            Err(SupervisorHostError::MaxRestartIntensityExceeded { .. }) => {
+                exceeded = true;
+                break;
+            }
+            Err(e) => panic!("unexpected error: {e:?}"),
+        }
+    }
+    assert!(
+        exceeded,
+        "should have exceeded intensity within 5 restarts with max=2"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// terminate_child
+// ---------------------------------------------------------------------------
+
+/// `terminate_child` removes the child from the supervisor.
+#[test]
+fn terminate_child_removes_entry() {
+    let mut node = test_node();
+    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 5, 5);
+    sup.start_child(&mut node, permanent_spec("worker_a"))
+        .unwrap();
+    sup.start_child(&mut node, permanent_spec("worker_b"))
+        .unwrap();
+
+    sup.terminate_child(&mut node, &atom("worker_a")).unwrap();
+
+    let counts = sup.count_children();
+    assert_eq!(counts.specs, 1);
+    let which = sup.which_children();
+    assert_eq!(which[0].id, atom("worker_b"));
+}
+
+/// `terminate_child` for unknown id returns `ChildNotFound`.
+#[test]
+fn terminate_child_not_found() {
+    let mut node = test_node();
+    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 5, 5);
+    let err = sup.terminate_child(&mut node, &atom("ghost")).unwrap_err();
+    assert!(
+        matches!(err, SupervisorHostError::ChildNotFound { .. }),
+        "expected ChildNotFound, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// which_children / count_children
+// ---------------------------------------------------------------------------
+
+/// `which_children` includes child_type and restart_type correctly.
+#[test]
+fn which_children_returns_full_snapshot() {
+    let mut node = test_node();
+    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 5, 5);
+
+    let sup_spec = ChildSpec {
+        id: atom("nested_sup"),
+        start_fn: Arc::new(simple_start_fn),
+        restart_type: RestartType::Transient,
+        shutdown_timeout_ms: 10_000,
+        child_type: ChildType::Supervisor,
+    };
+    sup.start_child(&mut node, sup_spec).unwrap();
+    sup.start_child(&mut node, temporary_spec("temp_worker"))
+        .unwrap();
+
+    let which = sup.which_children();
+    assert_eq!(which.len(), 2);
+
+    let nested = which.iter().find(|c| c.id == atom("nested_sup")).unwrap();
+    assert_eq!(nested.child_type, ChildType::Supervisor);
+    assert_eq!(nested.restart_type, RestartType::Transient);
+    assert!(nested.pid.is_some());
+
+    let tmp = which.iter().find(|c| c.id == atom("temp_worker")).unwrap();
+    assert_eq!(tmp.child_type, ChildType::Worker);
+    assert_eq!(tmp.restart_type, RestartType::Temporary);
+}
+
+/// `count_children` distinguishes workers from supervisors.
+#[test]
+fn count_children_distinguishes_types() {
+    let mut node = test_node();
+    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 5, 5);
+
+    let sup_spec = ChildSpec {
+        id: atom("nested_sup"),
+        start_fn: Arc::new(simple_start_fn),
+        restart_type: RestartType::Permanent,
+        shutdown_timeout_ms: 0,
+        child_type: ChildType::Supervisor,
+    };
+    sup.start_child(&mut node, sup_spec).unwrap();
+    sup.start_child(&mut node, permanent_spec("worker_a"))
+        .unwrap();
+
+    let counts = sup.count_children();
+    assert_eq!(counts.specs, 2);
+    assert_eq!(counts.supervisors, 1);
+    assert_eq!(counts.workers, 1);
+    assert_eq!(counts.active, 2);
+}
+
+// ---------------------------------------------------------------------------
+// Stale monitor events are silently ignored
+// ---------------------------------------------------------------------------
+
+/// A `MonitorDown` event for an unknown ref is silently discarded.
+#[test]
+fn stale_monitor_down_ignored() {
+    let mut node = test_node();
+    let mut sup = SupervisorHost::with_node(&mut node, RestartStrategy::OneForOne, 5, 5);
+    sup.start_child(&mut node, permanent_spec("worker"))
+        .unwrap();
+
+    let stale_ref = node.local_ref();
+    let event = monitor_down_event(stale_ref, abnormal_reason());
+    // Should not error or panic.
+    sup.handle_mailbox_event(event, &mut node).unwrap();
+    // Child still alive.
+    assert_eq!(sup.count_children().active, 1);
+}
