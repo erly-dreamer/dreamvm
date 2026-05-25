@@ -121,7 +121,7 @@ rizer-persistent-term-live  -> rizer-persistent-term-blocking
 rizer-pg-live               -> rizer-pg-blocking
 rizer-port-info-live        -> rizer-port-info-blocking
 rizer-process-info-live     -> rizer-process-info-blocking
-rizer-rpc-live              -> rizer-rpc-blocking
+rizer-rpc-live              -> absorbed into rizer-rpc-blocking (see caveat)
 rizer-supervisor-live       -> rizer-supervisor-blocking
 rizer-sys-live              -> rizer-sys-blocking
 rizer-system-info-live      -> rizer-system-info-blocking
@@ -132,11 +132,17 @@ rizer-trace-live            -> rizer-trace-blocking
 sweep time. The list above is the snapshot at the time this
 ADR was drafted.)
 
-`rizer-rpc-live` is a shared base used by `-live` clients
-that want pre-built lifecycle / `run_rpc` machinery. It
-becomes `rizer-rpc-blocking`. The `LiveClient<A, E>` symbol
-inside it is renamed to `BlockingClient<A, E>`. Consumers
-that adopted it inherit the rename; consumers that roll their
+**Caveat -- `rizer-rpc-live` is an absorption, not a rename.**
+A crate named `rizer-rpc-blocking` already exists in the
+workspace (the synchronous RPC driver). Wave 1 cannot do a
+naive `git mv crates/rizer-rpc-live crates/rizer-rpc-blocking`
+without clobbering. The execution sequence is: move
+`LiveClient<A, E>` / `LiveError` and the shared lifecycle
+plumbing OUT of `rizer-rpc-live` and INTO the existing
+`rizer-rpc-blocking`; rename the symbol to `BlockingClient<A,
+E>`; update every workspace import; delete `rizer-rpc-live`.
+This is one logical commit. Consumers that adopted the shared
+base inherit the rename; consumers that roll their
 own client struct (e.g. `rizer-cluster-live`'s `ClusterLive`)
 are unaffected beyond the crate name change.
 

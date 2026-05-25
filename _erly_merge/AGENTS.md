@@ -72,8 +72,9 @@ toolchain is pinned in `mise.toml`.
 
 Layered architecture enforced by `cargo xtask check-layers`
 (same-layer DAGs allowed per ADR 0009; upward deps rejected);
-sans-io for foundation and protocol crates (ADR 0002, no tokio /
-async-std at those tiers); salsa is opt-in via `<base>-salsa`
+sans-io for foundation, protocol, and capability codec crates
+(ADR 0002, re-narrowed by ADR 0028 -- no tokio / async-std at
+those tiers); salsa is opt-in via `<base>-salsa`
 adapter crates (ADR 0003); identity types live once in
 `rizer-symbols` (ADR 0004); per-crate scope doc required before
 dependents (ADR 0005); all crates use the `rizer-` prefix (ADR

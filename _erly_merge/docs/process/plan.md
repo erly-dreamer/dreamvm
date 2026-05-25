@@ -41,7 +41,7 @@ ADRs 0028 -- 0032, and `docs/process/concurrency-buildout-plan.md`.
 The merge sequence:
 1. Apply edits to existing repo docs (CLAUDE.md, bootstrap.md,
    stewardship docs, ADR 0002 / 0017 status footers,
-   live-family-shape rewrite, by-design entries, decisions/
+   capability-family-shape rewrite, by-design entries, decisions/
    README, design docs 01/02/03/05). Edit drafts are staged
    in the rizer-concurrency directory (see README for paths).
 2. Place new ADRs 0028 -- 0032 in `docs/decisions/`.

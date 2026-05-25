@@ -362,7 +362,7 @@ below); the pair lands first as the focused crate, the umbrella
 later as the cross-family orchestration.
 
 **`rizer-rpc-live` -- the shared `-live` client base. Built.**
-A survey of the 19 `-live` crates found 17 shared a byte-identical
+A survey of the 21 `-live` crates found 19 shared a byte-identical
 client core: the struct (`adapter: A`, `rpc: Rpc`,
 `peer_info: PeerInfo`, `rpc_timeout`), the `connect` /
 `with_adapter` / `peer` / `close` constructors, and the send +
@@ -746,7 +746,7 @@ and detailed wave descriptions: `roadmap/new-crates-and-tiers.md`
 | Wave | New crates | Renames | Notes |
 |---|---|---|---|
 | 0 | 0 | 0 | Docs only (this doc) |
-| 1 | 0 | ~17 | Pure rename sweep per ADR 0032 |
+| 1 | 0 | ~23 | Pure rename sweep per ADR 0032 (21 `-live` crates + `rizer-dist-pool` + `rizer-node`; `rizer-rpc-live` is absorbed into existing `rizer-rpc-blocking` rather than renamed) |
 | 2 | 4 | 0 | Async adapter + EPMD + RPC |
 | 3 | 1-2 | 0 | Async pool |
 | 4 | ~17 | 0 | Async clients |
@@ -770,7 +770,12 @@ already has a sans-io codec sibling; the sweep is pure rename.
 Renames:
 - `rizer-dist-pool` -> `rizer-dist-pool-blocking`
 - `rizer-node` -> `rizer-node-blocking`
-- Every `rizer-*-live` -> `rizer-*-blocking`
+- Every `rizer-*-live` -> `rizer-*-blocking`, with one
+  caveat: `rizer-rpc-live` is **absorbed into** the existing
+  `rizer-rpc-blocking` (the synchronous RPC driver). Move
+  `LiveClient<A, E>` into `rizer-rpc-blocking`, rename to
+  `BlockingClient<A, E>`, delete `rizer-rpc-live`. See
+  ADR 0032 caveat.
 
 ### Wave 1.5 -- shared pool types
 
