@@ -2,7 +2,7 @@
 //!
 //! Per ADR 0017, the sans-io error captures codec-side failure modes only.
 //! Live-drive-loop failures (`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`)
-//! live in `rizer_file_live::FileLiveError`.
+//! live in `rizer_file_blocking::FileClientError`.
 //!
 //! `PosixError` carries the typed posix atom set from
 //! `kernel/src/file.erl:315-333`. Unknown atoms surface as
@@ -248,7 +248,7 @@ impl PosixError {
 /// Covers the failure modes that surface without I/O: the `{badrpc, Reason}`
 /// remote-crash envelope (`BadRpc`), `{error, Reason}` replies from OTP,
 /// decoder shape mismatches, and the correctness-bound `FileTooLarge` cap.
-/// Live-drive-loop failures live in `rizer_file_live::FileLiveError`.
+/// Live-drive-loop failures live in `rizer_file_blocking::FileClientError`.
 #[derive(Debug, thiserror::Error)]
 pub enum FileError {
     /// The remote node wrapped the reply in a `{badrpc, Reason}` envelope.

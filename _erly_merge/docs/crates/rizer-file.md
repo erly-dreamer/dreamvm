@@ -17,7 +17,7 @@ inspection BIFs. Covers three BIFs from the `file` module:
 
 No static-analysis counterpart. The wire shapes are straightforward
 enough that this crate is at once the codec and the offline
-representation. The live consumer `rizer-file-live` wraps this crate
+representation. The live consumer `rizer-file-blocking` wraps this crate
 to drive the RPC round trips.
 
 Consumer profile: tool builders writing deployment agents, observability
@@ -43,7 +43,7 @@ for `read_file_info`), supporting types (`FileType`, `Access`,
 (`FileError`). All functions are pure: `Term` in, `Result<T, FileError>`
 out. No I/O, no `Adapter`, no connection management.
 
-The live consumer `rizer-file-live` calls these encoders, drives the
+The live consumer `rizer-file-blocking` calls these encoders, drives the
 round trip through an `Adapter`, and feeds replies to these decoders.
 
 ### Encoders
@@ -180,7 +180,7 @@ set is not expected to grow.
   Carries the original `unicode:latin1_binary()` bytes verbatim.
 
 All variants carry `TermDescription` (from `rizer-etf`) for diagnostics.
-The live error type `FileLiveError` wraps `FileError` via `#[from]`.
+The live error type `FileClientError` wraps `FileError` via `#[from]`.
 
 **`PosixError` enum**
 
@@ -206,7 +206,7 @@ silently mapped to a known variant.
 
 **Why both a default-cap and an explicit-cap shape for `read_file`?**
 
-The live client `rizer-file-live` applies a 16 MiB default cap via
+The live client `rizer-file-blocking` applies a 16 MiB default cap via
 `read_file(path)` to protect callers who do not know the file size in
 advance. This is the common case for deployment agents checking config
 files, hostname files, version files, etc. The `read_file_with_max`
@@ -302,7 +302,7 @@ when they asked for epoch seconds.
   testing for format / protocol crates. `rizer-file` is a BIF wrapper:
   the reply shapes are documented in the OTP source, tests drive
   hand-built `Term` values that match the spec, and the `realotp`
-  integration test in `rizer-file-live` verifies the round trip against
+  integration test in `rizer-file-blocking` verifies the round trip against
   a real BEAM. A committed oracle file would add confidence at the ETF
   decode boundary. Deferred until the xtask oracle generator is extended
   to cover this BIF family; the integration test covers the gap in the
@@ -376,7 +376,7 @@ error paths for all three parse functions. Covers:
   type, unknown file type (forward-compat), unknown access (error),
   time fields, posix errors, shape mismatches, wrong tag.
 
-Real-OTP integration test lives in `rizer-file-live`.
+Real-OTP integration test lives in `rizer-file-blocking`.
 
 ## Runtime stance
 

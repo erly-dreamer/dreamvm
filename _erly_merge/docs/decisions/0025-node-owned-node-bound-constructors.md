@@ -119,7 +119,7 @@ cover:
   `Node::start_X_live` method per crate.
 - New `-live` crates landing in subsequent waves
   (`rizer-port-info-live`, `rizer-code-blocking`,
-  `rizer-file-live`, `rizer-cover-blocking`) -- same pattern from
+  `rizer-file-blocking`, `rizer-cover-blocking`) -- same pattern from
   day one, declared in their scope docs.
 
 `rizer-cluster::Session` is borrow-based today

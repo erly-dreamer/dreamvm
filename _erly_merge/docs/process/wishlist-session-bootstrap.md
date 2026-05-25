@@ -115,7 +115,7 @@ that doesn't exist yet.
 | code loading status (read) | Superseded | Folded into the code-live pair below. |
 | port_info | **New pair**: `rizer-port-info` + `rizer-port-info-live` | erlang:ports/0, port_info/1,2. |
 | ETS key sampling | Already partial | `ets_first_keys` exists + companion module path documented. |
-| file-read via RPC | **New pair**: `rizer-file` + `rizer-file-live` | file:read_file/1, list_dir/1, read_file_info/1. **Verify rizer-eprof-blocking first** -- the eprof-retrieval wish notes it already has internal file-read; extract rather than rewrite. |
+| file-read via RPC | **New pair**: `rizer-file` + `rizer-file-blocking` | file:read_file/1, list_dir/1, read_file_info/1. **Verify rizer-eprof-blocking first** -- the eprof-retrieval wish notes it already has internal file-read; extract rather than rewrite. |
 | eprof retrieval | Already done | No-op; pattern documented. |
 | cookie resolution | Tool-level concern | Declined upstream; future `rizer-cli-common` if a second tool surfaces. |
 | hidden node connection | Already available | Via `HandshakeIdentity` dflags. |
@@ -224,7 +224,7 @@ existing read-only sibling fresh).
   notes the mutation impact on peer.
 - Oracle: covers all five wire shapes.
 
-### rizer-file / rizer-file-live
+### rizer-file / rizer-file-blocking
 
 - `file:read_file/1` -> `Result<Vec<u8>, FileError>` with
   `FileError::Posix(PosixError)` carrying typed atom enum (enoent,

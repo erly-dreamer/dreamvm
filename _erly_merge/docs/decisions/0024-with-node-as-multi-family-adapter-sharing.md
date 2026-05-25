@@ -154,7 +154,7 @@ applies uniformly to:
   `rizer-trace-live`.
 - New `-live` crates landing in the tool-builder wishlist
   sweep: `rizer-port-info-live`, `rizer-code-blocking`,
-  `rizer-file-live`.
+  `rizer-file-blocking`.
 - `rizer-cluster`'s `Session<'a, A>` already follows a
   borrow-based shape (`Session::new(&mut Rpc, &mut Adapter)`);
   it is not a `-live` wrapper and falls outside this ADR's

@@ -1883,7 +1883,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "rizer-file-live"
+name = "rizer-file-blocking"
 version = "0.0.0"
 dependencies = [
  "rizer-epmd-blocking",

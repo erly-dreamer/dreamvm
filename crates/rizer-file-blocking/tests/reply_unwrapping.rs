@@ -9,8 +9,8 @@
 //! - Happy-path "reply through drive loop" sanity tests for each BIF.
 //! - Live-only error variants the codec cannot exercise (`Adapter`,
 //!   `NodeDown`).
-//! - The `{error, enoent}` path routing through `FileLiveError::Codec`.
-//! - The `FileTooLarge` path routing through `FileLiveError::Codec`.
+//! - The `{error, enoent}` path routing through `FileClientError::Codec`.
+//! - The `FileTooLarge` path routing through `FileClientError::Codec`.
 
 use rizer_etf::Term;
 use rizer_otp_harness::mock::{
@@ -18,16 +18,16 @@ use rizer_otp_harness::mock::{
 };
 
 use rizer_file::{FileError, FileTime, FileType, PosixError};
-use rizer_file_live::{FileLive, FileLiveError, FileTimeFormat};
+use rizer_file_blocking::{FileClient, FileClientError, FileTimeFormat};
 
-fn build_live(replies: Vec<Term>) -> FileLive<MockAdapter> {
+fn build_live(replies: Vec<Term>) -> FileClient<MockAdapter> {
     let (adapter, _sent) = MockAdapter::new(replies);
-    FileLive::with_adapter(adapter, mock_rpc(), mock_peer_info())
+    FileClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
 }
 
-fn build_failing_live() -> FileLive<MockAdapter> {
+fn build_failing_live() -> FileClient<MockAdapter> {
     let (adapter, _sent) = MockAdapter::failing();
-    FileLive::with_adapter(adapter, mock_rpc(), mock_peer_info())
+    FileClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
 }
 
 fn make_file_info_reply(size: i32, file_type: &str) -> Term {
@@ -186,7 +186,7 @@ fn read_file_enoent_surfaces_as_codec_posix() {
     let mut live = build_live(vec![reply]);
     let err = live.read_file("/nonexistent/xyzzy").unwrap_err();
     match err {
-        FileLiveError::Codec(FileError::Posix { reason, .. }) => {
+        FileClientError::Codec(FileError::Posix { reason, .. }) => {
             assert_eq!(reason, PosixError::Enoent);
         }
         other => panic!("expected Codec(Posix(Enoent)), got {other:?}"),
@@ -200,7 +200,7 @@ fn list_dir_enoent_surfaces_as_codec_posix() {
     let mut live = build_live(vec![reply]);
     let err = live.list_dir("/nonexistent").unwrap_err();
     match err {
-        FileLiveError::Codec(FileError::Posix { reason, .. }) => {
+        FileClientError::Codec(FileError::Posix { reason, .. }) => {
             assert_eq!(reason, PosixError::Enoent);
         }
         other => panic!("expected Codec(Posix(Enoent)), got {other:?}"),
@@ -214,7 +214,7 @@ fn read_file_info_enoent_surfaces_as_codec_posix() {
     let mut live = build_live(vec![reply]);
     let err = live.read_file_info("/nonexistent").unwrap_err();
     match err {
-        FileLiveError::Codec(FileError::Posix { reason, .. }) => {
+        FileClientError::Codec(FileError::Posix { reason, .. }) => {
             assert_eq!(reason, PosixError::Enoent);
         }
         other => panic!("expected Codec(Posix(Enoent)), got {other:?}"),
@@ -235,7 +235,7 @@ fn read_file_too_large_surfaces_as_codec_variant() {
     let mut live = build_live(vec![reply]);
     let err = live.read_file("/tmp/bigfile").unwrap_err();
     match err {
-        FileLiveError::Codec(FileError::FileTooLarge { size, cap, .. }) => {
+        FileClientError::Codec(FileError::FileTooLarge { size, cap, .. }) => {
             assert_eq!(size, big_data.len());
             assert_eq!(cap, 16 * 1024 * 1024);
         }
@@ -254,7 +254,7 @@ fn non_tuple_reply_is_codec_error() {
     let mut live = build_live(vec![reply]);
     let err = live.read_file("/etc/hostname").unwrap_err();
     assert!(
-        matches!(err, FileLiveError::Codec(_)),
+        matches!(err, FileClientError::Codec(_)),
         "expected Codec error, got {err:?}"
     );
 }
@@ -266,7 +266,7 @@ fn non_tuple_reply_is_codec_error() {
 // (rpc.erl::execute_call/3 lines 306-323). A regression in is_badrpc or
 // in run_rpc reply routing would silently swallow the typed reason.
 // These tests construct the actual 2-tuple and route it through each
-// FileLive method to confirm FileError::BadRpc surfaces end-to-end.
+// FileClient method to confirm FileError::BadRpc surfaces end-to-end.
 // ---------------------------------------------------------------------------
 
 fn badrpc_reply(reason: Term) -> Term {
@@ -280,7 +280,7 @@ fn read_file_badrpc_surfaces_typed_error() {
     let reply = badrpc_reply(atom_term("nodedown"));
     let mut live = build_live(vec![reply]);
     let err = live.read_file("/etc/hostname").unwrap_err();
-    let FileLiveError::Codec(FileError::BadRpc { call, reason }) = err else {
+    let FileClientError::Codec(FileError::BadRpc { call, reason }) = err else {
         panic!("expected Codec(BadRpc), got {err:?}");
     };
     assert_eq!(call, "file:read_file/1");
@@ -296,7 +296,7 @@ fn list_dir_badrpc_surfaces_typed_error() {
     let reply = badrpc_reply(atom_term("nodedown"));
     let mut live = build_live(vec![reply]);
     let err = live.list_dir("/").unwrap_err();
-    let FileLiveError::Codec(FileError::BadRpc { call, reason }) = err else {
+    let FileClientError::Codec(FileError::BadRpc { call, reason }) = err else {
         panic!("expected Codec(BadRpc), got {err:?}");
     };
     assert_eq!(call, "file:list_dir/1");
@@ -312,7 +312,7 @@ fn read_file_info_badrpc_surfaces_typed_error() {
     let reply = badrpc_reply(atom_term("nodedown"));
     let mut live = build_live(vec![reply]);
     let err = live.read_file_info("/etc/hostname").unwrap_err();
-    let FileLiveError::Codec(FileError::BadRpc { call, reason }) = err else {
+    let FileClientError::Codec(FileError::BadRpc { call, reason }) = err else {
         panic!("expected Codec(BadRpc), got {err:?}");
     };
     assert_eq!(call, "file:read_file_info/1");
@@ -330,7 +330,7 @@ fn read_file_info_badrpc_surfaces_typed_error() {
 // (kernel/src/file.erl:1034-1042, +fnue mode). The raw latin-1 filename bytes
 // must be preserved in FileError::NoTranslation -- not stringified, not
 // dropped. This test routes the full {error, {no_translation, Binary}} shape
-// through FileLive::list_dir to confirm end-to-end surfacing.
+// through FileClient::list_dir to confirm end-to-end surfacing.
 // ---------------------------------------------------------------------------
 
 /// `{error, {no_translation, Binary}}` through `list_dir` surfaces as
@@ -347,7 +347,7 @@ fn list_dir_no_translation_surfaces_typed_error() {
     ]);
     let mut live = build_live(vec![reply]);
     let err = live.list_dir("/mnt/nasty").unwrap_err();
-    let FileLiveError::Codec(FileError::NoTranslation { call, filename }) = err else {
+    let FileClientError::Codec(FileError::NoTranslation { call, filename }) = err else {
         panic!("expected Codec(NoTranslation), got {err:?}");
     };
     assert_eq!(call, "file:list_dir/1");
@@ -367,7 +367,7 @@ fn adapter_send_error_surfaces_as_adapter_variant() {
     let mut live = build_failing_live();
     let err = live.read_file("/etc/hostname").unwrap_err();
     assert!(
-        matches!(err, FileLiveError::Adapter(_)),
+        matches!(err, FileClientError::Adapter(_)),
         "expected Adapter error, got {err:?}"
     );
 }
@@ -381,7 +381,7 @@ fn rpc_timeout_surfaces_on_no_reply() {
     live.set_rpc_timeout(std::time::Duration::from_millis(50));
     let err = live.read_file("/etc/hostname").unwrap_err();
     assert!(
-        matches!(err, FileLiveError::RpcTimeout { .. }),
+        matches!(err, FileClientError::RpcTimeout { .. }),
         "expected RpcTimeout, got {err:?}"
     );
 }
@@ -389,7 +389,7 @@ fn rpc_timeout_surfaces_on_no_reply() {
 /// `NodeDown` variant displays the call name.
 #[test]
 fn node_down_error_displays_call_name() {
-    let err = FileLiveError::NodeDown {
+    let err = FileClientError::NodeDown {
         call: "file:read_file/1",
     };
     let msg = err.to_string();

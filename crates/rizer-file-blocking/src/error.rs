@@ -10,14 +10,14 @@ use rizer_erldist_blocking::DistBlockingError;
 use rizer_file::FileError;
 
 // ---------------------------------------------------------------------------
-// FileLiveError
+// FileClientError
 // ---------------------------------------------------------------------------
 
-/// Errors returned by [`FileLive`](crate::FileLive).
+/// Errors returned by [`FileClient`](crate::FileClient).
 #[derive(Debug, thiserror::Error)]
-pub enum FileLiveError {
+pub enum FileClientError {
     /// Connect / dist-handshake failure during
-    /// [`FileLive::connect`](crate::FileLive::connect).
+    /// [`FileClient::connect`](crate::FileClient::connect).
     #[error("dist connect failed: {0}")]
     Connect(#[source] DistBlockingError),
 
@@ -53,7 +53,7 @@ pub enum FileLiveError {
     ZeroCreation(rizer_rpc::ZeroCreation),
 }
 
-impl rizer_rpc_live::LiveError for FileLiveError {
+impl rizer_rpc_live::LiveError for FileClientError {
     fn from_connect(err: DistBlockingError) -> Self {
         Self::Connect(err)
     }
@@ -83,7 +83,7 @@ mod tests {
 
     #[test]
     fn rpc_timeout_displays_call_name() {
-        let err = FileLiveError::RpcTimeout {
+        let err = FileClientError::RpcTimeout {
             call: "file:read_file/1",
         };
         assert!(err.to_string().contains("file:read_file/1"));
@@ -91,7 +91,7 @@ mod tests {
 
     #[test]
     fn node_down_displays_call_name() {
-        let err = FileLiveError::NodeDown {
+        let err = FileClientError::NodeDown {
             call: "file:list_dir/1",
         };
         assert!(err.to_string().contains("file:list_dir/1"));
@@ -108,13 +108,13 @@ mod tests {
         }
         impl std::error::Error for MockErr {}
 
-        let err = FileLiveError::Adapter(Box::new(MockErr));
+        let err = FileClientError::Adapter(Box::new(MockErr));
         assert!(err.to_string().contains("mock adapter failure"));
     }
 
     #[test]
     fn connect_error_displays_source_message() {
-        let err = FileLiveError::Connect(DistBlockingError::Closed);
+        let err = FileClientError::Connect(DistBlockingError::Closed);
         let msg = err.to_string();
         assert!(msg.contains("dist connect failed"), "{msg}");
     }
@@ -125,7 +125,7 @@ mod tests {
             call: "file:read_file/1",
             reason: PosixError::Enoent,
         };
-        let live_err: FileLiveError = codec_err.into();
+        let live_err: FileClientError = codec_err.into();
         let msg = live_err.to_string();
         assert!(msg.contains("enoent"), "{msg}");
     }
@@ -136,7 +136,7 @@ mod tests {
             call: "file:list_dir/1",
             got: TermDescription::Atom("badrpc".to_owned()),
         };
-        let live_err: FileLiveError = codec_err.into();
+        let live_err: FileClientError = codec_err.into();
         let msg = live_err.to_string();
         assert!(msg.contains("file:list_dir/1"), "{msg}");
     }

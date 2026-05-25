@@ -1,13 +1,13 @@
 //! Mock-adapter lifecycle tests.
 //!
 //! Per the scope doc DoD:
-//! - A sequence of `read_file -> list_dir -> read_file_info` on one `FileLive`
+//! - A sequence of `read_file -> list_dir -> read_file_info` on one `FileClient`
 //!   records three RPC envelopes in order with the correct
 //!   (module, function) pair each time (reentrant in sequence).
-//! - Dropping `FileLive` does not send any extra envelopes.
+//! - Dropping `FileClient` does not send any extra envelopes.
 //! - After a codec error, the next call still sends a fresh envelope
 //!   (connection remains usable).
-//! - A `MockAdapter::failing()` adapter surfaces as `FileLiveError::Adapter`.
+//! - A `MockAdapter::failing()` adapter surfaces as `FileClientError::Adapter`.
 //! - A channel close after send surfaces as `NodeDown`.
 
 use std::cell::RefCell;
@@ -15,7 +15,7 @@ use std::rc::Rc;
 
 use rizer_erldist::DistMessage;
 use rizer_etf::Term;
-use rizer_file_live::{FileLive, FileLiveError};
+use rizer_file_blocking::{FileClient, FileClientError};
 use rizer_otp_harness::mock::{
     MockAdapter, atom_term, mock_peer_info, mock_rpc, ok_reply, proper_list,
 };
@@ -60,9 +60,9 @@ fn read_file_info_reply() -> Term {
 
 fn build_live_with_replies(
     replies: Vec<Term>,
-) -> (FileLive<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
+) -> (FileClient<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
     let (adapter, sent) = MockAdapter::new(replies);
-    let live = FileLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let live = FileClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     (live, sent)
 }
 
@@ -152,7 +152,7 @@ fn codec_error_connection_remains_usable() {
 
     let first = live.list_dir("/tmp");
     assert!(
-        matches!(first, Err(FileLiveError::Codec(_))),
+        matches!(first, Err(FileClientError::Codec(_))),
         "first call should fail with Codec error, got {first:?}"
     );
 
@@ -168,14 +168,14 @@ fn codec_error_connection_remains_usable() {
     );
 }
 
-/// `MockAdapter::failing()` surfaces as `FileLiveError::Adapter`.
+/// `MockAdapter::failing()` surfaces as `FileClientError::Adapter`.
 #[test]
 fn send_failure_surfaces_as_adapter_variant() {
     let (adapter, _) = MockAdapter::failing();
-    let mut live = FileLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let mut live = FileClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     let err = live.read_file("/etc/hostname").unwrap_err();
     assert!(
-        matches!(err, FileLiveError::Adapter(_)),
+        matches!(err, FileClientError::Adapter(_)),
         "expected Adapter error, got {err:?}"
     );
 }
@@ -188,14 +188,14 @@ fn peer_returns_constructed_peer_info() {
     assert_eq!(peer.name.as_str(), "target@127.0.0.1");
 }
 
-/// `Status::Unknown` -> `FileLiveError::NodeDown` routing path.
+/// `Status::Unknown` -> `FileClientError::NodeDown` routing path.
 #[test]
 fn channel_close_after_send_surfaces_as_nodedown() {
     let (adapter, _sent) = MockAdapter::dropping_after_send();
-    let mut live = FileLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let mut live = FileClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     let result = live.read_file("/etc/hostname");
     assert!(
-        matches!(result, Err(FileLiveError::NodeDown { .. })),
+        matches!(result, Err(FileClientError::NodeDown { .. })),
         "expected NodeDown after channel closure, got {result:?}"
     );
 }
@@ -211,7 +211,7 @@ fn read_file_with_max_zero_returns_too_large_for_nonempty() {
     assert!(
         matches!(
             err,
-            FileLiveError::Codec(rizer_file::FileError::FileTooLarge { .. })
+            FileClientError::Codec(rizer_file::FileError::FileTooLarge { .. })
         ),
         "expected FileTooLarge, got {err:?}"
     );

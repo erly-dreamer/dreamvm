@@ -343,7 +343,7 @@ wishlist sweep (consumer profile: the rizer-node operator tool in
 `rizer-tools`): `rizer-code` + `rizer-code-blocking` (code-server
 reads + purge mutations), `rizer-port-info` + `rizer-port-info-live`
 (port enumeration and per-port info), and `rizer-file` +
-`rizer-file-live` (file:read_file / list_dir / read_file_info).
+`rizer-file-blocking` (file:read_file / list_dir / read_file_info).
 Two existing pairs widen to absorb destructive verbs in the same
 sweep: `rizer-sys` + `rizer-sys-live` gains `sys:suspend/1` and
 `sys:resume/1`; `rizer-supervisor` + `rizer-supervisor-live` gains

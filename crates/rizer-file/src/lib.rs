@@ -8,7 +8,7 @@
 //!
 //! Consumers compose the codec with their own I/O strategy:
 //!
-//! - The live consumer: `rizer-file-live` calls the encoders, drives the
+//! - The live consumer: `rizer-file-blocking` calls the encoders, drives the
 //!   round trips through a `rizer-erldist-blocking` adapter, and feeds replies
 //!   back through the decoders.
 //! - Any sans-io consumer that wants to inspect remote file-system entries

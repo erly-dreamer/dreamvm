@@ -1,8 +1,8 @@
-//! Real-OTP integration tests for `rizer-file-live`.
+//! Real-OTP integration tests for `rizer-file-blocking`.
 //!
 //! Tests self-skip via `OtpFixture::start` returning `None` when
 //! `epmd`/`erl` are absent. Run directly:
-//!   cargo test -p rizer-file-live --test realotp
+//!   cargo test -p rizer-file-blocking --test realotp
 //!
 //! Requires `epmd` and `erl` on PATH (from the `mise.toml`-pinned OTP
 //! toolchain). If either binary is absent the harness skips gracefully.
@@ -16,21 +16,21 @@
 use std::time::Duration;
 
 use rizer_file::{Access, FileError, FileType, PosixError};
-use rizer_file_live::{FileLive, FileLiveError};
+use rizer_file_blocking::{FileClient, FileClientError};
 use rizer_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep};
 
-fn connect_to_fixture(fixture: &OtpFixture) -> FileLive {
+fn connect_to_fixture(fixture: &OtpFixture) -> FileClient {
     fixture
         .connect_live_with_retry(
             "fileclient",
             Duration::from_secs(10),
-            |local, peer, cookie, opts| FileLive::connect(local, peer, cookie, opts).ok(),
+            |local, peer, cookie, opts| FileClient::connect(local, peer, cookie, opts).ok(),
             |live| match live.read_file("/etc/hostname") {
                 Ok(_) => SentinelStep::Ready,
-                Err(FileLiveError::NodeDown { .. }) | Err(FileLiveError::RpcTimeout { .. }) => {
+                Err(FileClientError::NodeDown { .. }) | Err(FileClientError::RpcTimeout { .. }) => {
                     SentinelStep::Transient
                 }
-                Err(FileLiveError::Codec(FileError::Posix { .. })) => {
+                Err(FileClientError::Codec(FileError::Posix { .. })) => {
                     // enoent or eacces means the node is up and the BIF works;
                     // just the file doesn't exist on this platform.
                     SentinelStep::Ready
@@ -38,7 +38,7 @@ fn connect_to_fixture(fixture: &OtpFixture) -> FileLive {
                 Err(e) => SentinelStep::Fatal(format!("read_file sentinel: {e:?}")),
             },
         )
-        .expect("warmed FileLive within 10s")
+        .expect("warmed FileClient within 10s")
 }
 
 /// End-to-end test: read_file / list_dir / read_file_info against a real OTP node.
@@ -70,7 +70,7 @@ fn file_live_against_real_otp() {
         .expect_err("expected Enoent for nonexistent file");
     eprintln!("read_file /nonexistent/xyzzy error: {err:?}");
     match err {
-        FileLiveError::Codec(FileError::Posix { reason, .. }) => {
+        FileClientError::Codec(FileError::Posix { reason, .. }) => {
             assert_eq!(reason, PosixError::Enoent, "error should be Enoent");
         }
         other => panic!("expected Codec(Posix(Enoent)), got {other:?}"),

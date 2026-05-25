@@ -111,7 +111,7 @@ rizer-code-live             -> rizer-code-blocking
 rizer-cover-live            -> rizer-cover-blocking
 rizer-cprof-blocking            -> rizer-cprof-blocking
 rizer-eprof-blocking            -> rizer-eprof-blocking
-rizer-file-live             -> rizer-file-blocking
+rizer-file-blocking             -> rizer-file-blocking
 rizer-fprof-live            -> rizer-fprof-blocking
 rizer-global-live           -> rizer-global-blocking
 rizer-instrument-live       -> rizer-instrument-blocking

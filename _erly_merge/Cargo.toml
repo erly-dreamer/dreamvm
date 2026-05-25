@@ -101,7 +101,7 @@ members = [
     "crates/rizer-port-info",
     "crates/rizer-port-info-live",
     "crates/rizer-file",
-    "crates/rizer-file-live",
+    "crates/rizer-file-blocking",
     "crates/rizer-process-info",
     "crates/rizer-process-info-live",
     "crates/rizer-system-info",
