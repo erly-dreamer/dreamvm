@@ -352,14 +352,17 @@ fn function_any_arity_is_not_subtype_of_concrete_function() {
 
 #[test]
 fn function_any_arity_intersection_with_concrete_narrows_range() {
-    // FunctionAnyArity(R1) ∩ Function([D], R2) = Function([D], R1 ∩ R2).
+    // FunctionAnyArity(R1) ∩ Function([D], R2) is semantically equivalent
+    // to Function([D], R1 ∩ R2) -- the value must satisfy both, which
+    // collapses to a |D|-arity arrow whose range is the intersection.
+    // The lattice doesn't necessarily reduce to the same canonical
+    // handle, but the two types must be mutual subtypes.
     let ctx = TypeCtx::new();
     let int = ctx.integer();
     let any = ctx.any();
     let any_arity_int = ctx.function_any_arity(int);
     let one_arg_any = ctx.function(vec![any], any);
     let intersected = ops::inf(&ctx, any_arity_int, one_arg_any);
-    // The intersection is a concrete arrow `(any -> int)` (range narrowed).
     let expected = ctx.function(vec![any], int);
     assert!(ops::is_subtype(&ctx, intersected, expected));
     assert!(ops::is_subtype(&ctx, expected, intersected));

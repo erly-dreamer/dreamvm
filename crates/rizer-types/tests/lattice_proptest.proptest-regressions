@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc fdd3fc3c1a71a1bba491c3c25ed0fbe7c017ed15bff6292c4b367b9c4455ebd8 # shrinks to a_shape = Atom(Function([Atom(ProperList(Atom(IntRange(-1, 2))))], Atom(Reference))), b_shape = Atom(FunctionAnyArity(Atom(Tuple([Atom(None)]))))
+cc 946c11b1c47bf20ec385041eaabaccf8bfd57e2818657681d9a7d3b80f2bea6c # shrinks to a_shape = Union([Atom(Function([Atom(Any)], Atom(AtomLit("ok"))))]), b_shape = Atom(FunctionAnyArity(Atom(AtomLit("error")))), c_shape = Negation(Atom(FunctionAnyArity(Atom(ProperList(Atom(IntRange(0, 4)))))))

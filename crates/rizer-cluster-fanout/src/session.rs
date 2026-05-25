@@ -247,12 +247,24 @@ where
         Ok(None)
     }
 
-    /// Snapshot every peer's `erlang:nodes()` view.
+    /// Snapshot every peer's view of the cluster -- visible AND hidden
+    /// connections, via `erlang:nodes(connected)`.
     ///
-    /// Useful as a building block for partition diagnostics; most consumers
-    /// go straight to [`partition_view`](Self::partition_view).
+    /// Topology surveys want the full connection set, not the
+    /// visible-published subset `erlang:nodes/0` returns. A hidden
+    /// initiator peer (the typical rizer-cluster-fanout client, which
+    /// connects with `DFlags::default()` and no `DFLAG_PUBLISHED`) is
+    /// invisible to `nodes/0` on its peers, so visible-only topology
+    /// would silently miss the client itself. Calling `nodes(connected)`
+    /// surfaces hidden peers and matches the OTP-faithful "what does this
+    /// peer know about the cluster?" question.
+    ///
+    /// Useful as a building block for partition diagnostics; most
+    /// consumers go straight to [`partition_view`](Self::partition_view).
+    /// For the visible-only subset (e.g. compatibility with OTP tooling
+    /// that mirrors `nodes/0` semantics) use [`nodes_view`](Self::nodes_view).
     pub fn cluster_topology(&mut self, timeout: Duration) -> FleetResult<Vec<NodeName>> {
-        self.nodes_view(timeout)
+        self.nodes_connected_view(timeout)
     }
 
     /// Gather a lightweight health fingerprint from every peer in one pass.

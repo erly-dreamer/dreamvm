@@ -60,6 +60,7 @@ enum ShapeAtom {
     },
     FunctionAny,
     Function(Vec<Shape>, Box<Shape>),
+    FunctionAnyArity(Box<Shape>),
     Pid,
     Port,
     Reference,
@@ -144,6 +145,9 @@ fn arb_shape() -> impl Strategy<Value = Shape> {
                 .prop_map(|(domain, range)| {
                     Shape::Atom(Box::new(ShapeAtom::Function(domain, Box::new(range))))
                 }),
+            inner.clone().prop_map(|range| {
+                Shape::Atom(Box::new(ShapeAtom::FunctionAnyArity(Box::new(range))))
+            }),
             prop::collection::vec(inner.clone(), 1..=MAX_CHILDREN).prop_map(Shape::Union),
             prop::collection::vec(inner.clone(), 1..=MAX_CHILDREN).prop_map(Shape::Intersection),
             inner.prop_map(|s| Shape::Negation(Box::new(s))),
@@ -215,6 +219,10 @@ fn build_atom(ctx: &TypeCtx, atom: &ShapeAtom) -> rizer_types::Type {
             let dom = domain.iter().map(|s| build_type(ctx, s)).collect();
             let rng = build_type(ctx, range);
             ctx.function(dom, rng)
+        }
+        ShapeAtom::FunctionAnyArity(range) => {
+            let rng = build_type(ctx, range);
+            ctx.function_any_arity(rng)
         }
         ShapeAtom::Pid => ctx.pid(),
         ShapeAtom::Port => ctx.port(),

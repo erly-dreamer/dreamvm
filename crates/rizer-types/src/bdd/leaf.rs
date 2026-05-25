@@ -572,19 +572,23 @@ fn check_function_kind(
         return false;
     }
 
-    // Per-arity buckets are all empty (or absent). If pos has FunctionAny
-    // or FunctionAnyArity, the value can live at arities outside the
-    // pos_by_arity buckets too -- check that separately. If pos has only
-    // concrete arrows that emptied, the line is empty.
-    if pos_by_arity.is_empty() && !has_function_any_pos && pos_any_arity_ranges.is_empty() {
-        // No positive function constraints at all; the function-kind
-        // contribution is unconstrained -- defer to the outer cross-kind
-        // shape (caller's check).
-        return false;
-    }
-    if !pos_by_arity.is_empty() && !has_function_any_pos && pos_any_arity_ranges.is_empty() {
-        // Pos had concrete arrows only, all buckets emptied. Line empty.
+    // Per-arity buckets are all empty (or absent). If pos has concrete
+    // arrows -- even alongside FunctionAny / FunctionAnyArity -- the
+    // value is constrained to those concrete arities, and the
+    // narrowed-by-ceiling per-arity Frisch check is authoritative.
+    // FunctionAny / FunctionAnyArity in pos only contribute additional
+    // arities to the witness search when there are NO concrete pos
+    // arrows.
+    if !pos_by_arity.is_empty() {
         return true;
+    }
+
+    // No concrete pos arrows. Check the FunctionAny / FunctionAnyArity
+    // residue at "all-arities" with neg also covering at those arities.
+    if !has_function_any_pos && pos_any_arity_ranges.is_empty() {
+        // No positive function constraint at all -- defer to the outer
+        // cross-kind shape (caller's check).
+        return false;
     }
 
     if has_function_any_pos {

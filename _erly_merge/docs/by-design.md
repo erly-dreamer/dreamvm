@@ -1291,6 +1291,64 @@ Reference: OTP `net_kernel.erl` `nodedown_reason` definition;
 audit decline in `~/audits/rizer/false-positives.md` "rizer-erldist:
 NodeDownReason missing ConnectionSetupFailed variant" (2026-05-24).
 
+## Why does `(int -> int)` NOT count as a subtype of `fun((...) -> int)`?
+
+`rizer-types`'s function lattice (`AtomKind::Function`, `FunctionAny`,
+`FunctionAnyArity`) follows Castagna's set-theoretic semantic
+subtyping, matching dialyzer's encoding
+`erl_types.erl::t_fun(Range) -> ?function(?any, Range)`. The Erlang
+type `fun((...) -> R)` is modelled as the arrow `(any -> R)` at each
+arity. Castagna subtyping is contravariant on the input and covariant
+on the output (`A1 -> B1 <: A2 -> B2` iff `A2 <: A1` AND `B1 <: B2`),
+so:
+
+- `(int -> int) <: fun((...) -> int)` is **false**: the contravariant
+  input check `any <: int` fails. A function declared `(int -> int)`
+  is not in the all-accepting `(any -> int)` set.
+- `fun((...) -> integer()) <: fun((...) -> any())` is **true**: range
+  widens covariantly, both sides have `any` domain so the contravariant
+  check is trivial.
+- `Function(_, _) <: FunctionAny` is **true** (top of the function
+  lattice).
+- `FunctionAnyArity(_) <: FunctionAny` is **true**.
+- `FunctionAnyArity(R1) <: FunctionAnyArity(R2)` iff `R1 <: R2`.
+
+The audit that triggered the lattice variant
+(`false-positives.md`: rizer-spec-lower F-0002) implicitly wanted a
+looser "OTP-spec-author intent" semantic: any concrete-arity function
+whose return type matches `R` should fit `fun((...) -> R)`. That is
+NOT the rule the lattice implements, because Castagna semantics are
+the principled foundation that composes with intersection / negation /
+emptiness checks consistently. Adopting "loose" semantics in the
+lattice would break the algebraic laws the proptest campaign verifies
+(reflexivity, distributivity, etc.).
+
+Consumers that need OTP-spec-author intent (e.g. a future
+`rizer-spec-diff` deciding whether one spec is "compatible with" /
+"weaker than" another) should implement that comparison ON TOP of the
+lattice primitives:
+
+```rust
+fn fits_any_arity_spec(ctx: &TypeCtx, concrete: Type, spec: Type) -> bool {
+    // Loose OTP-faithful: any concrete function with return-type ⊆ R
+    // fits fun((...) -> R), regardless of contravariant-input.
+    match ctx.kind(spec) {
+        TypeKind::Atom(AtomKind::FunctionAnyArity(spec_range)) => match ctx.kind(concrete) {
+            TypeKind::Atom(AtomKind::Function(_d, concrete_range)) =>
+                ops::is_subtype(ctx, concrete_range, spec_range),
+            _ => ops::is_subtype(ctx, concrete, spec),
+        },
+        _ => ops::is_subtype(ctx, concrete, spec),
+    }
+}
+```
+
+The seven `function_any_arity_*` tests in
+`crates/rizer-types/tests/algebra.rs` pin the Castagna semantics with
+doc comments explaining the rule. The audit decline stanza in
+`~/audits/rizer/false-positives.md` is preserved per append-only;
+the unlock condition (lattice variant exists) is met.
+
 ## Why is `#[serde(deny_unknown_fields)]` applied to xtask oracle inputs but not workspace-wide?
 
 xtask oracle `inputs.toml` deserialization (`crates/xtask/src/oracle/`)
