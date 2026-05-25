@@ -1986,6 +1986,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-process-info-tokio", 5),
         ("rizer-system-info", 4),
         ("rizer-system-info-blocking", 5),
+        ("rizer-system-info-tokio", 5),
         // Layer 6: cluster introspection toolkit + anchor primitive.
         ("rizer-anchor", 6),
         ("rizer-dist-pool-blocking", 6),

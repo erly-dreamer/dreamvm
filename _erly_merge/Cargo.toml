@@ -118,6 +118,7 @@ members = [
     "crates/rizer-process-info-tokio",
     "crates/rizer-system-info",
     "crates/rizer-system-info-blocking",
+    "crates/rizer-system-info-tokio",
     "crates/rizer-otp-harness",
     "crates/rizer-companion-beams",
     "crates/rizer-dialect",
