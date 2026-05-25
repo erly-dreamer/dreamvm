@@ -10,9 +10,9 @@
 //!   unknown extra key tolerated, wrong shape (non-map).
 //!
 //! Per ADR 0017's test-allocation discipline, these tests are pure-function
-//! sans-io; no `Adapter`, no `PersistentTermLive`. Lifecycle, reply-envelope
+//! sans-io; no `Adapter`, no `PersistentTermClient`. Lifecycle, reply-envelope
 //! unwrapping, and real-OTP integration tests live in
-//! `rizer-persistent-term-live`.
+//! `rizer-persistent-term-blocking`.
 
 use rizer_etf::Term;
 use rizer_otp_harness::mock::{atom_term, proper_list};

@@ -2,10 +2,10 @@
 //!
 //! Per ADR 0017, the sans-io error captures the codec-side failure modes
 //! (decoder shape mismatches, missing required keys, encode-side RPC
-//! failures). The live drive loop's failure modes (Connect, Adapter,
+//! failures). The blocking-client failure modes (Connect, Adapter,
 //! RpcTimeout, NodeDown) live in
-//! `rizer_persistent_term_live::PersistentTermLiveError`, which wraps this
-//! type via `From<PersistentTermError>`.
+//! `rizer_persistent_term_blocking::PersistentTermClientError`, which wraps
+//! this type via `From<PersistentTermError>`.
 
 use rizer_etf::Term;
 
@@ -20,9 +20,9 @@ pub use rizer_etf::TermDescription;
 /// Covers the failure modes that surface without I/O: the `{badrpc, Reason}`
 /// remote-crash envelope (`BadRpc`), decoder-shape mismatches
 /// (`UnexpectedReply`), and missing required info keys (`MissingInfoKey`). The
-/// live-drive-loop failures (Connect, Adapter, RpcTimeout, NodeDown) live in
-/// `rizer_persistent_term_live::PersistentTermLiveError`, which wraps this
-/// type.
+/// blocking-client failures (Connect, Adapter, RpcTimeout, NodeDown) live in
+/// `rizer_persistent_term_blocking::PersistentTermClientError`, which wraps
+/// this type.
 #[derive(Debug, thiserror::Error)]
 pub enum PersistentTermError {
     /// The remote node wrapped the reply in a `{badrpc, Reason}` envelope.

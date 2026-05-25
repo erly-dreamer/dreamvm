@@ -2,15 +2,15 @@
 //!
 //! Per the scope doc DoD:
 //! - A sequence of `get_all -> info -> get -> get_with_default` on one
-//!   `PersistentTermLive` records the correct (module, function) pair each
+//!   `PersistentTermClient` records the correct (module, function) pair each
 //!   time (reentrant in sequence).
-//! - Dropping `PersistentTermLive` does not send any extra envelopes.
+//! - Dropping `PersistentTermClient` does not send any extra envelopes.
 //! - After an `UnexpectedReply` decode error, the next call still sends a
 //!   fresh envelope (connection remains usable).
 //! - A `MockAdapter::failing()` adapter surfaces as
-//!   `PersistentTermLiveError::Adapter`.
+//!   `PersistentTermClientError::Adapter`.
 //! - `MockAdapter::dropping_after_send` surfaces as
-//!   `PersistentTermLiveError::NodeDown` (`Status::Unknown -> NodeDown` path).
+//!   `PersistentTermClientError::NodeDown` (`Status::Unknown -> NodeDown` path).
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -19,25 +19,25 @@ use rizer_erldist::DistMessage;
 use rizer_etf::Term;
 use rizer_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc, proper_list};
 
-use rizer_persistent_term_live::{PersistentTermLive, PersistentTermLiveError};
+use rizer_persistent_term_blocking::{PersistentTermClient, PersistentTermClientError};
 
 fn build_live_with_replies(
     replies: Vec<Term>,
 ) -> (
-    PersistentTermLive<MockAdapter>,
+    PersistentTermClient<MockAdapter>,
     Rc<RefCell<Vec<DistMessage>>>,
 ) {
     let (adapter, sent) = MockAdapter::new(replies);
-    let live = PersistentTermLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let live = PersistentTermClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     (live, sent)
 }
 
 fn build_failing_live() -> (
-    PersistentTermLive<MockAdapter>,
+    PersistentTermClient<MockAdapter>,
     Rc<RefCell<Vec<DistMessage>>>,
 ) {
     let (adapter, sent) = MockAdapter::failing();
-    let live = PersistentTermLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let live = PersistentTermClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     (live, sent)
 }
 
@@ -161,7 +161,10 @@ fn decode_error_connection_remains_usable() {
 
     let first = live.get_all();
     assert!(
-        matches!(first, Err(PersistentTermLiveError::UnexpectedReply { .. })),
+        matches!(
+            first,
+            Err(PersistentTermClientError::UnexpectedReply { .. })
+        ),
         "first call should fail with UnexpectedReply, got {first:?}"
     );
 
@@ -177,13 +180,13 @@ fn decode_error_connection_remains_usable() {
     );
 }
 
-/// `MockAdapter::failing()` surfaces as `PersistentTermLiveError::Adapter`.
+/// `MockAdapter::failing()` surfaces as `PersistentTermClientError::Adapter`.
 #[test]
 fn send_failure_surfaces_as_adapter_variant() {
     let (mut live, _) = build_failing_live();
     let err = live.get_all().unwrap_err();
     assert!(
-        matches!(err, PersistentTermLiveError::Adapter(_)),
+        matches!(err, PersistentTermClientError::Adapter(_)),
         "expected Adapter error, got {err:?}"
     );
 }
@@ -196,29 +199,29 @@ fn peer_returns_constructed_peer_info() {
     assert_eq!(peer.name.as_str(), "target@127.0.0.1");
 }
 
-/// `info` send failure also surfaces as `PersistentTermLiveError::Adapter`.
+/// `info` send failure also surfaces as `PersistentTermClientError::Adapter`.
 #[test]
 fn info_send_failure_surfaces_as_adapter_variant() {
     let (mut live, _) = build_failing_live();
     let err = live.info().unwrap_err();
     assert!(
-        matches!(err, PersistentTermLiveError::Adapter(_)),
+        matches!(err, PersistentTermClientError::Adapter(_)),
         "expected Adapter error, got {err:?}"
     );
 }
 
-/// `get` send failure also surfaces as `PersistentTermLiveError::Adapter`.
+/// `get` send failure also surfaces as `PersistentTermClientError::Adapter`.
 #[test]
 fn get_send_failure_surfaces_as_adapter_variant() {
     let (mut live, _) = build_failing_live();
     let err = live.get(atom_term("k")).unwrap_err();
     assert!(
-        matches!(err, PersistentTermLiveError::Adapter(_)),
+        matches!(err, PersistentTermClientError::Adapter(_)),
         "expected Adapter error, got {err:?}"
     );
 }
 
-/// `get_with_default` send failure also surfaces as `PersistentTermLiveError::Adapter`.
+/// `get_with_default` send failure also surfaces as `PersistentTermClientError::Adapter`.
 #[test]
 fn get_with_default_send_failure_surfaces_as_adapter_variant() {
     let (mut live, _) = build_failing_live();
@@ -226,12 +229,12 @@ fn get_with_default_send_failure_surfaces_as_adapter_variant() {
         .get_with_default(atom_term("k"), atom_term("d"))
         .unwrap_err();
     assert!(
-        matches!(err, PersistentTermLiveError::Adapter(_)),
+        matches!(err, PersistentTermClientError::Adapter(_)),
         "expected Adapter error, got {err:?}"
     );
 }
 
-/// `Status::Unknown -> PersistentTermLiveError::NodeDown` routing path.
+/// `Status::Unknown -> PersistentTermClientError::NodeDown` routing path.
 /// `MockAdapter::dropping_after_send` records the outgoing call envelope,
 /// then on the next `poll` emits `DistEvent::Closed`. `Rpc::on_event` handles
 /// `Closed` by calling `on_disconnect()` internally, draining pending state;
@@ -240,10 +243,10 @@ fn get_with_default_send_failure_surfaces_as_adapter_variant() {
 #[test]
 fn channel_close_after_send_surfaces_as_nodedown() {
     let (adapter, _sent) = MockAdapter::dropping_after_send();
-    let mut live = PersistentTermLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let mut live = PersistentTermClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     let result = live.get_all();
     assert!(
-        matches!(result, Err(PersistentTermLiveError::NodeDown { .. })),
+        matches!(result, Err(PersistentTermClientError::NodeDown { .. })),
         "expected NodeDown after channel closure, got {result:?}"
     );
 }

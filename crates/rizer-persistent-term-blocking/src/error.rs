@@ -1,7 +1,7 @@
-//! Error type for the live `persistent_term` wrapper.
+//! Error type for the blocking `persistent_term` wrapper.
 //!
 //! Wraps `rizer_persistent_term::PersistentTermError` (the sans-io codec error)
-//! and adds the four live-drive-loop failure modes: `Connect`, `Adapter`,
+//! and adds the four blocking-drive-loop failure modes: `Connect`, `Adapter`,
 //! `RpcTimeout`, `NodeDown`. Per ADR 0017's API-stability commitment, the
 //! variant set mirrors the pre-split shape; `From<PersistentTermError>`
 //! flattens decoder errors into the matching variants so call sites can
@@ -14,14 +14,14 @@ use rizer_etf::Term;
 use rizer_persistent_term::PersistentTermError;
 
 // ---------------------------------------------------------------------------
-// PersistentTermLiveError
+// PersistentTermClientError
 // ---------------------------------------------------------------------------
 
-/// Errors returned by [`PersistentTermLive`](crate::PersistentTermLive).
+/// Errors returned by [`PersistentTermClient`](crate::PersistentTermClient).
 #[derive(Debug, thiserror::Error)]
-pub enum PersistentTermLiveError {
+pub enum PersistentTermClientError {
     /// Connect / dist-handshake failure during
-    /// [`PersistentTermLive::connect`](crate::PersistentTermLive::connect).
+    /// [`PersistentTermClient::connect`](crate::PersistentTermClient::connect).
     #[error("dist connect failed: {0}")]
     Connect(#[source] DistBlockingError),
 
@@ -84,7 +84,7 @@ pub enum PersistentTermLiveError {
     ZeroCreation(rizer_rpc::ZeroCreation),
 }
 
-impl rizer_rpc_live::LiveError for PersistentTermLiveError {
+impl rizer_rpc_live::LiveError for PersistentTermClientError {
     fn from_connect(err: DistBlockingError) -> Self {
         Self::Connect(err)
     }
@@ -102,7 +102,7 @@ impl rizer_rpc_live::LiveError for PersistentTermLiveError {
     }
 }
 
-impl From<PersistentTermError> for PersistentTermLiveError {
+impl From<PersistentTermError> for PersistentTermClientError {
     fn from(e: PersistentTermError) -> Self {
         match e {
             PersistentTermError::BadRpc { call, reason } => Self::BadRpc { call, reason },
@@ -125,7 +125,7 @@ mod tests {
 
     #[test]
     fn rpc_timeout_displays_call_name() {
-        let err = PersistentTermLiveError::RpcTimeout {
+        let err = PersistentTermClientError::RpcTimeout {
             call: "persistent_term:get/0",
         };
         assert!(err.to_string().contains("persistent_term:get/0"));
@@ -133,7 +133,7 @@ mod tests {
 
     #[test]
     fn node_down_displays_call_name() {
-        let err = PersistentTermLiveError::NodeDown {
+        let err = PersistentTermClientError::NodeDown {
             call: "persistent_term:info",
         };
         assert!(err.to_string().contains("persistent_term:info"));
@@ -150,7 +150,7 @@ mod tests {
         }
         impl std::error::Error for MockErr {}
 
-        let err = PersistentTermLiveError::Adapter(Box::new(MockErr));
+        let err = PersistentTermClientError::Adapter(Box::new(MockErr));
         assert!(err.to_string().contains("mock adapter failure"));
     }
 
@@ -160,9 +160,9 @@ mod tests {
             call: "persistent_term:get/0",
             term: Box::new(atom_term("badrpc")),
         };
-        let live_err: PersistentTermLiveError = codec_err.into();
+        let live_err: PersistentTermClientError = codec_err.into();
         match live_err {
-            PersistentTermLiveError::UnexpectedReply { call, .. } => {
+            PersistentTermClientError::UnexpectedReply { call, .. } => {
                 assert_eq!(call, "persistent_term:get/0");
             }
             other => panic!("expected UnexpectedReply, got {other:?}"),
@@ -175,11 +175,11 @@ mod tests {
             call: "persistent_term:info",
             key: "count",
         };
-        let live_err: PersistentTermLiveError = codec_err.into();
+        let live_err: PersistentTermClientError = codec_err.into();
         assert!(
             matches!(
                 live_err,
-                PersistentTermLiveError::MissingInfoKey { key: "count", .. }
+                PersistentTermClientError::MissingInfoKey { key: "count", .. }
             ),
             "expected MissingInfoKey(count), got {live_err:?}"
         );
@@ -187,7 +187,7 @@ mod tests {
 
     #[test]
     fn connect_error_displays_source_message() {
-        let err = PersistentTermLiveError::Connect(DistBlockingError::Closed);
+        let err = PersistentTermClientError::Connect(DistBlockingError::Closed);
         let msg = err.to_string();
         assert!(msg.contains("dist connect failed"), "{msg}");
     }

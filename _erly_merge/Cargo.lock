@@ -2127,7 +2127,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "rizer-persistent-term-live"
+name = "rizer-persistent-term-blocking"
 version = "0.0.0"
 dependencies = [
  "rizer-epmd-blocking",

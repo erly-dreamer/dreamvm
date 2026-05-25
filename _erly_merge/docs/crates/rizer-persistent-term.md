@@ -25,10 +25,10 @@ This crate owns the wire encoders, the reply decoders, the typed reply
 shapes, and the codec error type. Pure functions over `rizer_etf::Term`;
 no I/O, no connection management, no `Adapter`.
 
-The live consumer (`rizer-persistent-term-live::PersistentTermLive`) owns a
-`rizer-erldist-blocking` adapter, calls these encoders, drives the RPC round
-trip, and feeds the reply through these decoders. Tool builders that want a
-synchronous client use that crate.
+The blocking client (`rizer-persistent-term-blocking::PersistentTermClient`)
+owns a `rizer-erldist-blocking` adapter, calls these encoders, drives the RPC
+round trip, and feeds the reply through these decoders. Tool builders that
+want a synchronous client use that crate.
 
 All four BIFs are implemented as NIFs in the BEAM runtime
 (`erts/preloaded/src/persistent_term.erl`); they are called via `rpc:call/4`
@@ -134,10 +134,11 @@ pub enum PersistentTermError {
 }
 ```
 
-The live wrapping (`rizer-persistent-term-live::PersistentTermLiveError`)
-re-surfaces both variants verbatim and adds four live-only variants
-(`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`).
-`From<PersistentTermError>` lets live methods `?`-propagate.
+The blocking-client wrapping
+(`rizer-persistent-term-blocking::PersistentTermClientError`) re-surfaces both
+variants verbatim and adds four blocking-only variants (`Connect`, `Adapter`,
+`RpcTimeout`, `NodeDown`). `From<PersistentTermError>` lets the client
+methods `?`-propagate.
 
 The former `RpcEncode` variant is gone: `Rpc::new` is infallible
 (`LocalCaller::creation` is `NonZeroU32`; ADR 0012), so the encode path
@@ -160,10 +161,10 @@ cannot fail.
 
 ### Out of domain
 
-- **Live drive loop.** `PersistentTermLive`, `connect`, `peer`, `close`, and
-  the four live-only error variants live in `rizer-persistent-term-live`.
-  ADR 0017 split that surface out so the sans-io property is preserved by
-  construction.
+- **Blocking drive loop.** `PersistentTermClient`, `connect`, `peer`, `close`,
+  and the four blocking-only error variants live in
+  `rizer-persistent-term-blocking`. ADR 0017 (broadened by ADR 0029) split
+  that surface out so the sans-io property is preserved by construction.
 - **Mutating operations.** `put/2` and `erase/1` are mutating operations.
   This is a read-only query crate; mutations belong to a future
   `rizer-persistent-term-control` earned by a consumer profile that does not
@@ -199,8 +200,8 @@ cannot fail.
   nodedown passes through as Some, badrpc EXIT undef passes through as
   Some); `get/2` (unconditional return); `info/0` (happy path, missing
   count, missing memory, unknown key tolerated, non-map reply, nil reply).
-- Real-fixture / differential oracle: live-side integration tests in
-  `rizer-persistent-term-live::tests::realotp` validate the end-to-end
+- Real-fixture / differential oracle: blocking-client integration tests in
+  `rizer-persistent-term-blocking::tests::realotp` validate the end-to-end
   shape against an OTP node; per ADR 0016 the codec itself does not need a
   separate committed-oracle file at v0.1.
 - Layer 4 entry in `crates/xtask/src/main.rs::layer_map`; same-layer DAG
@@ -236,13 +237,13 @@ expectations.
 - **Unit tests of decoders** (`tests/decoding.rs`): construct reply `Term`
   values directly and call `parse_*_reply` functions; assert typed results
   and per-error-variant shape. Sans-io; no `Adapter`, no
-  `PersistentTermLive`.
-- **Live-driven invariants** (in `rizer-persistent-term-live::tests::
+  `PersistentTermClient`.
+- **Client-driven invariants** (in `rizer-persistent-term-blocking::tests::
   lifecycle` / `reply_unwrapping`): mock-adapter tests cover lifecycle
   invariants and reply-shape envelopes for each BIF.
-- **Real-OTP integration** (in `rizer-persistent-term-live::tests::realotp`):
-  end-to-end against an `OtpFixture` ephemeral node. Per ADR 0016, no
-  separate codec oracle.
+- **Real-OTP integration** (in
+  `rizer-persistent-term-blocking::tests::realotp`): end-to-end against an
+  `OtpFixture` ephemeral node. Per ADR 0016, no separate codec oracle.
 - **Round-trip property tests** (`tests/proptest_round_trip.rs`): 4 proptest
   cases covering `get_all`, `get` (present path), `get_default`, and `info`.
   The `info` case exercises `SmallInteger`/`Integer`/`BigInt` encoding of

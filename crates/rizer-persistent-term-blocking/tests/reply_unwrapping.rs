@@ -14,16 +14,18 @@
 use rizer_etf::Term;
 use rizer_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc, proper_list};
 
-use rizer_persistent_term_live::{PersistentTermInfo, PersistentTermLive, PersistentTermLiveError};
+use rizer_persistent_term_blocking::{
+    PersistentTermClient, PersistentTermClientError, PersistentTermInfo,
+};
 
-fn build_live(replies: Vec<Term>) -> PersistentTermLive<MockAdapter> {
+fn build_live(replies: Vec<Term>) -> PersistentTermClient<MockAdapter> {
     let (adapter, _sent) = MockAdapter::new(replies);
-    PersistentTermLive::with_adapter(adapter, mock_rpc(), mock_peer_info())
+    PersistentTermClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
 }
 
-fn build_failing_live() -> PersistentTermLive<MockAdapter> {
+fn build_failing_live() -> PersistentTermClient<MockAdapter> {
     let (adapter, _sent) = MockAdapter::failing();
-    PersistentTermLive::with_adapter(adapter, mock_rpc(), mock_peer_info())
+    PersistentTermClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
 }
 
 /// Build the `{badrpc, {'EXIT', {badarg, []}}}` shape.
@@ -120,7 +122,7 @@ fn get_all_non_list_reply_is_unexpected_reply() {
     let mut live = build_live(vec![reply]);
     let err = live.get_all().unwrap_err();
     assert!(
-        matches!(err, PersistentTermLiveError::UnexpectedReply { .. }),
+        matches!(err, PersistentTermClientError::UnexpectedReply { .. }),
         "expected UnexpectedReply, got {err:?}"
     );
 }
@@ -132,7 +134,7 @@ fn get_all_badrpc_nodedown_surfaces_bad_rpc() {
     let mut live = build_live(vec![reply]);
     let err = live.get_all().unwrap_err();
     assert!(
-        matches!(err, PersistentTermLiveError::BadRpc { .. }),
+        matches!(err, PersistentTermClientError::BadRpc { .. }),
         "expected BadRpc, got {err:?}"
     );
 }
@@ -144,7 +146,7 @@ fn info_non_map_reply_is_unexpected_reply() {
     let mut live = build_live(vec![reply]);
     let err = live.info().unwrap_err();
     assert!(
-        matches!(err, PersistentTermLiveError::UnexpectedReply { .. }),
+        matches!(err, PersistentTermClientError::UnexpectedReply { .. }),
         "expected UnexpectedReply, got {err:?}"
     );
 }
@@ -158,7 +160,7 @@ fn info_missing_count_key_is_missing_info_key() {
     assert!(
         matches!(
             err,
-            PersistentTermLiveError::MissingInfoKey { key: "count", .. }
+            PersistentTermClientError::MissingInfoKey { key: "count", .. }
         ),
         "expected MissingInfoKey(count), got {err:?}"
     );
@@ -175,7 +177,7 @@ fn get_badrpc_nodedown_surfaces_bad_rpc() {
     let mut live = build_live(vec![reply]);
     let err = live.get(atom_term("k")).unwrap_err();
     assert!(
-        matches!(err, PersistentTermLiveError::BadRpc { .. }),
+        matches!(err, PersistentTermClientError::BadRpc { .. }),
         "expected BadRpc, got {err:?}"
     );
 }
@@ -190,7 +192,7 @@ fn adapter_send_error_surfaces_as_adapter_variant() {
     let mut live = build_failing_live();
     let err = live.get_all().unwrap_err();
     assert!(
-        matches!(err, PersistentTermLiveError::Adapter(_)),
+        matches!(err, PersistentTermClientError::Adapter(_)),
         "expected Adapter error, got {err:?}"
     );
 }
@@ -204,7 +206,7 @@ fn rpc_timeout_surfaces_on_no_reply() {
     live.set_rpc_timeout(std::time::Duration::from_millis(50));
     let err = live.get_all().unwrap_err();
     assert!(
-        matches!(err, PersistentTermLiveError::RpcTimeout { .. }),
+        matches!(err, PersistentTermClientError::RpcTimeout { .. }),
         "expected RpcTimeout, got {err:?}"
     );
 }
@@ -212,7 +214,7 @@ fn rpc_timeout_surfaces_on_no_reply() {
 /// `NodeDown` variant displays the call name.
 #[test]
 fn node_down_error_displays_call_name() {
-    let err = PersistentTermLiveError::NodeDown {
+    let err = PersistentTermClientError::NodeDown {
         call: "persistent_term:get/0",
     };
     let msg = err.to_string();

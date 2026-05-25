@@ -1,4 +1,4 @@
-//! `PersistentTermLive` connection type and BIF wrappers.
+//! `PersistentTermClient` connection type and BIF wrappers.
 
 use std::time::Duration;
 
@@ -14,7 +14,7 @@ use rizer_rpc::Rpc;
 use rizer_rpc_live::LiveClient;
 use rizer_symbols::NodeName;
 
-use crate::error::PersistentTermLiveError;
+use crate::error::PersistentTermClientError;
 
 pub(crate) use rizer_persistent_term::PersistentTermInfo;
 
@@ -29,10 +29,12 @@ pub(crate) use rizer_persistent_term::PersistentTermInfo;
 /// adds the typed `persistent_term` query surface. Generic over the
 /// control-plane adapter so tests can substitute a recording mock; production
 /// code uses the default [`DistConnection`] adapter via
-/// [`PersistentTermLive::connect`].
-pub struct PersistentTermLive<A: Adapter = DistConnection>(LiveClient<A, PersistentTermLiveError>);
+/// [`PersistentTermClient::connect`].
+pub struct PersistentTermClient<A: Adapter = DistConnection>(
+    LiveClient<A, PersistentTermClientError>,
+);
 
-impl PersistentTermLive<DistConnection> {
+impl PersistentTermClient<DistConnection> {
     /// Connect to a remote BEAM node and prepare for `persistent_term` queries.
     ///
     /// Performs the full EPMD lookup + dist handshake via
@@ -43,23 +45,23 @@ impl PersistentTermLive<DistConnection> {
         peer: &NodeName,
         cookie: &str,
         options: &ConnectOptions,
-    ) -> Result<Self, PersistentTermLiveError> {
+    ) -> Result<Self, PersistentTermClientError> {
         LiveClient::connect(local, peer, cookie, options).map(Self)
     }
 }
 
-impl<A: Adapter> PersistentTermLive<A> {
-    /// Build a `PersistentTermLive` from caller-supplied parts.
+impl<A: Adapter> PersistentTermClient<A> {
+    /// Build a `PersistentTermClient` from caller-supplied parts.
     ///
     /// Test-only entry point used to drive the lifecycle through a recording
-    /// mock adapter; production code calls [`PersistentTermLive::connect`].
+    /// mock adapter; production code calls [`PersistentTermClient::connect`].
     #[doc(hidden)]
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         Self(LiveClient::with_adapter(adapter, rpc, peer_info))
     }
 
     /// The per-call RPC timeout (the round-trip deadline each query waits
-    /// for a reply before returning [`PersistentTermLiveError::RpcTimeout`]).
+    /// for a reply before returning [`PersistentTermClientError::RpcTimeout`]).
     /// Defaults to 5s.
     pub fn rpc_timeout(&self) -> Duration {
         self.0.rpc_timeout()
@@ -77,7 +79,7 @@ impl<A: Adapter> PersistentTermLive<A> {
         self.0.peer()
     }
 
-    /// Explicit close. Equivalent to letting `PersistentTermLive` drop;
+    /// Explicit close. Equivalent to letting `PersistentTermClient` drop;
     /// surfaced for symmetry with `rizer-erldist-blocking::DistConnection`.
     pub fn close(self) {
         self.0.close();
@@ -93,7 +95,7 @@ impl<A: Adapter> PersistentTermLive<A> {
     ///
     /// Reference: `erts/preloaded/src/persistent_term.erl::get/0` spec,
     /// lines 173-176.
-    pub fn get_all(&mut self) -> Result<Vec<(Term, Term)>, PersistentTermLiveError> {
+    pub fn get_all(&mut self) -> Result<Vec<(Term, Term)>, PersistentTermClientError> {
         let reply = self.0.run_rpc(encode_get_all_call())?;
         parse_get_all_reply(reply, "persistent_term:get/0").map_err(Into::into)
     }
@@ -111,7 +113,7 @@ impl<A: Adapter> PersistentTermLive<A> {
     ///
     /// Reference: `erts/preloaded/src/persistent_term.erl::get/1` spec,
     /// lines 192-196.
-    pub fn get(&mut self, key: Term) -> Result<Option<Term>, PersistentTermLiveError> {
+    pub fn get(&mut self, key: Term) -> Result<Option<Term>, PersistentTermClientError> {
         let reply = self.0.run_rpc(encode_get_call(key))?;
         Ok(parse_get_reply(reply, "persistent_term:get/1")?)
     }
@@ -131,7 +133,7 @@ impl<A: Adapter> PersistentTermLive<A> {
         &mut self,
         key: Term,
         default: Term,
-    ) -> Result<Term, PersistentTermLiveError> {
+    ) -> Result<Term, PersistentTermClientError> {
         let reply = self.0.run_rpc(encode_get_default_call(key, default))?;
         Ok(parse_get_default_reply(reply, "persistent_term:get/2")?)
     }
@@ -145,7 +147,7 @@ impl<A: Adapter> PersistentTermLive<A> {
     ///
     /// Reference: `erts/preloaded/src/persistent_term.erl::info/0` spec,
     /// lines 229-234.
-    pub fn info(&mut self) -> Result<PersistentTermInfo, PersistentTermLiveError> {
+    pub fn info(&mut self) -> Result<PersistentTermInfo, PersistentTermClientError> {
         let reply = self.0.run_rpc(encode_info_call())?;
         parse_info_reply(reply, "persistent_term:info").map_err(Into::into)
     }

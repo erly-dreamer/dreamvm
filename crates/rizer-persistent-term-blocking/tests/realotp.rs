@@ -1,8 +1,8 @@
-//! Real-OTP integration tests for `rizer-persistent-term-live`.
+//! Real-OTP integration tests for `rizer-persistent-term-blocking`.
 //!
 //! Tests self-skip via `OtpFixture::start` returning `None` when
 //! `epmd`/`erl` are absent. Run directly:
-//!   cargo test -p rizer-persistent-term-live --test realotp
+//!   cargo test -p rizer-persistent-term-blocking --test realotp
 //!
 //! Requires `epmd` and `erl` on PATH (from the `mise.toml`-pinned OTP
 //! toolchain). If either binary is absent the harness skips the test
@@ -21,24 +21,26 @@ use std::time::Duration;
 
 use rizer_etf::Term;
 use rizer_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep};
-use rizer_persistent_term_live::{PersistentTermLive, PersistentTermLiveError};
+use rizer_persistent_term_blocking::{PersistentTermClient, PersistentTermClientError};
 use rizer_symbols::Atom;
 
-fn connect_to_fixture(fixture: &OtpFixture) -> PersistentTermLive {
+fn connect_to_fixture(fixture: &OtpFixture) -> PersistentTermClient {
     fixture
         .connect_live_with_retry(
             "ptclient",
             Duration::from_secs(10),
-            |local, peer, cookie, opts| PersistentTermLive::connect(local, peer, cookie, opts).ok(),
+            |local, peer, cookie, opts| {
+                PersistentTermClient::connect(local, peer, cookie, opts).ok()
+            },
             |live| match live.info() {
                 Ok(_) => SentinelStep::Ready,
-                Err(PersistentTermLiveError::NodeDown { .. })
-                | Err(PersistentTermLiveError::RpcTimeout { .. })
-                | Err(PersistentTermLiveError::UnexpectedReply { .. }) => SentinelStep::Transient,
+                Err(PersistentTermClientError::NodeDown { .. })
+                | Err(PersistentTermClientError::RpcTimeout { .. })
+                | Err(PersistentTermClientError::UnexpectedReply { .. }) => SentinelStep::Transient,
                 Err(e) => SentinelStep::Fatal(format!("info sentinel: {e:?}")),
             },
         )
-        .expect("warmed PersistentTermLive within 10s")
+        .expect("warmed PersistentTermClient within 10s")
 }
 
 /// A key that is guaranteed not to exist on a freshly-started OTP node.

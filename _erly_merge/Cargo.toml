@@ -53,7 +53,7 @@ members = [
     "crates/rizer-net-kernel-blocking",
     "crates/rizer-node",
     "crates/rizer-persistent-term",
-    "crates/rizer-persistent-term-live",
+    "crates/rizer-persistent-term-blocking",
     "crates/rizer-crashdump",
     "crates/rizer-crashdump-resolver",
     "crates/rizer-crashdump-diff",
