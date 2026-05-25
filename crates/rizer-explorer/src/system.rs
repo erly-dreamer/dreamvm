@@ -14,7 +14,7 @@ use crate::args::{
 };
 use crate::connect::with_session;
 use crate::error::{CliError, EXIT_SUCCESS, session_error_to_cli};
-use crate::render::{KeyValueTable, format_bytes};
+use crate::render::{KeyValueTable, format_bytes, format_term};
 
 // ---------------------------------------------------------------------------
 // system info
@@ -126,7 +126,7 @@ fn format_system_info_value(v: &SystemInfoValue) -> String {
             Some(n) => n.to_string(),
             None => "infinity".to_owned(),
         },
-        SystemInfoValue::OpaqueTerm(t) => format!("{t:?}"),
+        SystemInfoValue::OpaqueTerm(t) => format_term(t),
     }
 }
 

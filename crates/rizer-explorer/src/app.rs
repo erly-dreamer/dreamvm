@@ -6,13 +6,12 @@
 use std::io::Write;
 
 use rizer_cluster::app::{ApplicationEntry, ChildKind, ChildModules, ChildSpec, SupervisorRef};
-use rizer_symbols::Pid;
 
 use crate::args::{AppListArgs, AppMasterArgs, AppTreeArgs};
 use crate::connect::with_session;
 use crate::error::{CliError, EXIT_SUCCESS, session_error_to_cli};
 use crate::parse::{parse_pid, str_to_atom};
-use crate::render::{Tabular, format_term};
+use crate::render::{Tabular, format_pid, format_term};
 
 // ---------------------------------------------------------------------------
 // app list
@@ -108,15 +107,6 @@ fn format_child_kind(kind: ChildKind) -> String {
         ChildKind::Worker => "worker".to_owned(),
         ChildKind::Supervisor => "supervisor".to_owned(),
     }
-}
-
-fn format_pid(pid: &Pid) -> String {
-    // OTP pid_to_list/1 frame: <NodeIdTag.Id.Serial>; remote pids show as
-    // local (NodeIdTag = 0) from the remote node's perspective. Creation
-    // lives on the connection.
-    let id = pid.id();
-    let serial = pid.serial();
-    format!("<0.{id}.{serial}>")
 }
 
 fn format_modules(child: &ChildSpec) -> String {

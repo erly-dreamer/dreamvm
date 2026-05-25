@@ -106,13 +106,20 @@ pub fn parse_ref(s: &str, node_atom: Atom, creation: u32) -> Result<Ref, CliErro
     // creation (negotiated at handshake time) to reconstruct the Ref identity.
     // parts[1..] are the ref word(s).
     // parts[0] (channel number) is intentionally skipped; parts[1..] are the
-    // reference word(s).
-    let words: Result<Vec<u32>, _> = parts[1..].iter().map(|p| p.parse::<u32>()).collect();
-    let words = words.map_err(|_| {
-        CliError::usage(format!(
-            "invalid Ref format {s:?}: word fields are not valid integers"
-        ))
-    })?;
+    // reference word(s) in OTP's printed order (reversed relative to internal
+    // storage). Reverse them after parsing to restore internal forward order,
+    // matching what OTP's list_to_ref/1 does:
+    //   bif.c lines 4746-4747: `for (n = 0; i > 0; i--) refn[n++] = ints[i]`
+    let mut words: Vec<u32> = parts[1..]
+        .iter()
+        .map(|p| p.parse::<u32>())
+        .collect::<Result<Vec<u32>, _>>()
+        .map_err(|_| {
+            CliError::usage(format!(
+                "invalid Ref format {s:?}: word fields are not valid integers"
+            ))
+        })?;
+    words.reverse();
 
     Ref::new(node_atom, creation, &words)
         .map_err(|e| CliError::usage(format!("could not construct ref from {s:?}: {e}")))
@@ -190,6 +197,29 @@ mod tests {
         let atom = node_atom();
         assert!(parse_ref("Ref<0.1.2.3>", atom.clone(), 1).is_err());
         assert!(parse_ref("#Ref<0.1.2>", atom.clone(), 1).is_err());
+    }
+
+    /// Round-trip: a ref string from OTP `ref_to_list/1` output must parse
+    /// and then print back to the identical string.
+    ///
+    /// Example: `#Ref<0.100.200.300>` (creation=0, printed words 100.200.300
+    /// which are the reversed internal ids [300, 200, 100]).
+    /// parse_ref reverses the printed words -> internal storage [300, 200, 100].
+    /// format_ref_words reverses them again -> "100.200.300".
+    /// Combined: `#Ref<0.100.200.300>`.
+    #[test]
+    fn parse_ref_round_trips_otp_format() {
+        let atom = node_atom();
+        let input = "#Ref<0.100.200.300>";
+        let r = parse_ref(input, atom, 0).expect("parse ref");
+
+        // Reproduce format_ref_words (same logic as ets.rs, tested here
+        // to exercise the full print/parse boundary without importing a
+        // non-pub helper).
+        let words: Vec<String> = r.ids().iter().rev().map(|n| n.to_string()).collect();
+        let printed = format!("#Ref<{}.{}>", r.creation(), words.join("."));
+
+        assert_eq!(printed, input, "ref round-trip failed: got {printed}");
     }
 
     #[test]

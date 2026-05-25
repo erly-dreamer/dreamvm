@@ -9,6 +9,8 @@
 
 use std::fmt;
 
+use crate::render::format_term;
+
 /// Exit codes as constants.
 pub const EXIT_SUCCESS: u8 = 0;
 pub const EXIT_IO: u8 = 1;
@@ -83,9 +85,10 @@ pub fn session_error_to_cli(
             "remote node disconnected during the call ({reason:?}). \
              The node may have crashed or net_kernel may have dropped the connection."
         )),
-        SessionError::BadRpc(term) => {
-            CliError::io(format!("remote rex returned a badrpc error: {term:?}"))
-        }
+        SessionError::BadRpc(term) => CliError::io(format!(
+            "remote rex returned a badrpc error: {}",
+            format_term(&term)
+        )),
         SessionError::BadReply { reason } => CliError::parse(format!(
             "could not parse the remote reply: {reason}. \
              This usually indicates an OTP-version skew."

@@ -10,7 +10,6 @@ use rizer_cluster::process::{
     ProcessInfoKeys, ProcessPriority, ProcessStatus, RegisteredEntry, StackFrame, StackFrameArity,
     WhereisTarget,
 };
-use rizer_symbols::{Pid, Port};
 
 use crate::args::{
     ProcessInfoArgs, ProcessIsAlive, ProcessListArgs, ProcessRegisteredArgs, ProcessWhereis,
@@ -18,7 +17,7 @@ use crate::args::{
 use crate::connect::with_session;
 use crate::error::{CliError, EXIT_SUCCESS, session_error_to_cli};
 use crate::parse::{parse_pid, str_to_atom};
-use crate::render::{KeyValueTable, format_term};
+use crate::render::{KeyValueTable, format_pid, format_port, format_term};
 
 // ---------------------------------------------------------------------------
 // process list
@@ -196,7 +195,7 @@ fn render_process_info(info: &ProcessInfo, out: &mut dyn Write) {
                 .iter()
                 .map(|l| match l {
                     LinkTarget::Pid(p) => format_pid(p),
-                    LinkTarget::Port(p) => format!("port:{:?}", p),
+                    LinkTarget::Port(p) => format_port(p),
                 })
                 .collect();
             t.push("links", formatted.join(", "));
@@ -216,7 +215,7 @@ fn render_process_info(info: &ProcessInfo, out: &mut dyn Write) {
                 .iter()
                 .map(|m| match m {
                     MonitorBy::Pid(p) => format_pid(p),
-                    MonitorBy::Port(p) => format!("port:{:?}", p),
+                    MonitorBy::Port(p) => format_port(p),
                     MonitorBy::Other(t) => format!("nif:{t:?}"),
                 })
                 .collect();
@@ -234,7 +233,7 @@ fn render_process_info(info: &ProcessInfo, out: &mut dyn Write) {
                     MonitorTarget::ProcessName { name, node } => {
                         format!("{}/{}", name.as_str(), node.as_str())
                     }
-                    MonitorTarget::Port(p) => format!("port:{:?}", p),
+                    MonitorTarget::Port(p) => format_port(p),
                     MonitorTarget::PortName { name, node } => {
                         format!("port:{}/{}", name.as_str(), node.as_str())
                     }
@@ -363,25 +362,6 @@ fn format_stack_frame(f: &StackFrame) -> String {
         (None, Some(line)) => format!("{mfa} (line {line})"),
         (None, None) => mfa,
     }
-}
-
-fn format_pid(pid: &Pid) -> String {
-    // OTP's pid_to_list/1 emits <NodeIdTag.Id.Serial>. From the remote
-    // node's frame, all the pids it owns are local (NodeIdTag = 0); we
-    // preserve that frame so the user can copy a pid string back into
-    // --pid and the parser plus the connection's negotiated creation
-    // reconstruct an equivalent wire pid. Creation is intentionally not
-    // in the textual form -- it lives on the connection, not the pid.
-    let id = pid.id();
-    let serial = pid.serial();
-    format!("<0.{id}.{serial}>")
-}
-
-fn format_port(port: &Port) -> String {
-    // OTP's port_to_list/1 emits `#Port<NodeIdTag.Id>`. From the remote
-    // node's frame, the port is local (NodeIdTag = 0); creation lives on
-    // the connection, not in the textual form.
-    format!("#Port<0.{}>", port.id())
 }
 
 fn format_process_status(s: ProcessStatus) -> &'static str {

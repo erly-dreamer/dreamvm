@@ -12,7 +12,7 @@ use crate::args::{EtsInfoArgs, EtsListArgs};
 use crate::connect::with_session;
 use crate::error::{CliError, EXIT_SUCCESS, session_error_to_cli};
 use crate::parse::str_to_atom;
-use crate::render::KeyValueTable;
+use crate::render::{KeyValueTable, format_pid};
 
 // ---------------------------------------------------------------------------
 // ets list
@@ -40,8 +40,14 @@ pub fn run_list(args: &EtsListArgs, stdout: &mut dyn Write, stderr: &mut dyn Wri
 }
 
 fn format_ref_words(r: &rizer_symbols::Ref) -> String {
+    // OTP's ref_to_list/1 prints id words in reverse order relative to
+    // internal storage (erl_printf_term.c lines 500-504:
+    // `for (i = ref_no_numbers-1; i >= 0; i--)`). Reverse here so the
+    // textual output matches what OTP emits and can be pasted back into
+    // parse_ref.
     r.ids()
         .iter()
+        .rev()
         .map(|n| n.to_string())
         .collect::<Vec<_>>()
         .join(".")
@@ -142,9 +148,7 @@ fn render_ets_info(info: &EtsInfo, keys: &EtsInfoKeys, out: &mut dyn Write) {
         t.push("memory", format!("{m} words"));
     }
     if let Some(owner) = &info.owner {
-        let id = owner.id();
-        let serial = owner.serial();
-        t.push("owner", format!("<0.{id}.{serial}>"));
+        t.push("owner", format_pid(owner));
     }
     if let Some(prot) = info.protection {
         t.push("protection", format_ets_protection(prot));
@@ -158,9 +162,7 @@ fn render_ets_info(info: &EtsInfo, keys: &EtsInfoKeys, out: &mut dyn Write) {
     // `--keys all` and `--keys heir` produce visible output when no heir is
     // configured, matching the `registered_name` "(none)" convention.
     if let Some(heir) = &info.heir {
-        let id = heir.id();
-        let serial = heir.serial();
-        t.push("heir", format!("<0.{id}.{serial}>"));
+        t.push("heir", format_pid(heir));
     } else if keys.0.contains(&EtsInfoKey::Heir) {
         t.push("heir", "(none)".to_owned());
     }
