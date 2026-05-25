@@ -389,10 +389,11 @@ impl<A: Adapter> EprofLive<A> {
     /// [`EprofLiveError::InvalidWindow`] without sending any RPC.
     ///
     /// `stop_profiling` is attempted if `start_profiling` succeeded.
-    /// `eprof:stop/0` is attempted only if the sleep step also succeeded.
-    /// On sleep failure, the gen_server is left running (idempotent for
-    /// subsequent sessions: `already_started` is treated as Ok). The first
-    /// failure is returned; cleanup errors are dropped.
+    /// `eprof:stop/0` is attempted after any post-step-1 failure so the
+    /// gen_server does not leak if `eprof:log`, `start_profiling`, or the
+    /// sleep step fails. `already_started` is treated as Ok, so subsequent
+    /// sessions are idempotent even if a previous one left the gen_server
+    /// running. The first failure is returned; cleanup errors are dropped.
     pub fn sample(
         &mut self,
         scope: &EprofScope,
@@ -410,6 +411,29 @@ impl<A: Adapter> EprofLive<A> {
             .run_rpc(encode_eprof_start_call())?
             .pipe(extract_start_reply)?;
 
+        // From here on, the gen_server is running and any error must attempt
+        // eprof:stop to avoid leaking it. Steps 2-8 run inside a helper so
+        // `sample` can issue eprof:stop unconditionally after it returns.
+        let analysis_result = self.sample_after_eprof_start(scope, pattern, duration);
+
+        // Step 9: stop gen_server -- always attempted.
+        let _stop_reply = self.0.run_rpc(encode_eprof_stop_call());
+        // Ignore stop errors; the analysis result is more informative.
+
+        analysis_result
+    }
+
+    /// Steps 2-8 of `sample`, executed after the eprof gen_server is running.
+    ///
+    /// Extracted so `sample` can call `eprof:stop` unconditionally after
+    /// this helper returns, regardless of outcome, without a nested closure
+    /// borrowing `self` mutably twice.
+    fn sample_after_eprof_start(
+        &mut self,
+        scope: &EprofScope,
+        pattern: &EprofPattern,
+        duration: Duration,
+    ) -> Result<EprofAnalysis, EprofLiveError> {
         // Step 2: redirect output to temp file.
         self.0
             .run_rpc(encode_log_call(EPROF_LOG_PATH.as_bytes()))?
@@ -449,16 +473,10 @@ impl<A: Adapter> EprofLive<A> {
         };
 
         // Step 6+7+8: analyze, read file, parse -- only if sleep succeeded.
-        let analysis_result = match sleep_ok {
+        match sleep_ok {
             Ok(()) => self.analyze_and_collect(),
             Err(e) => Err(e),
-        };
-
-        // Step 9: stop gen_server -- always attempted.
-        let _stop_reply = self.0.run_rpc(encode_eprof_stop_call());
-        // Ignore stop errors; the analysis result is more informative.
-
-        analysis_result
+        }
     }
 
     // -------------------------------------------------------------------------

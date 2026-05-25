@@ -397,6 +397,75 @@ fn analyze_failure_attempts_eprof_stop() {
     assert_eq!(f6, "stop", "7th envelope must be eprof:stop");
 }
 
+/// When `eprof:log` fails (step 2), `eprof:stop` is still attempted.
+///
+/// This guards the leak path where the gen_server is running after step 1
+/// but the log-redirect fails before profiling begins. The cleanup
+/// `eprof:stop` is best-effort; the original step-2 error surfaces.
+#[test]
+fn log_failure_still_attempts_eprof_stop() {
+    // start ok, log -> bad reply (UnexpectedReply), eprof:stop cleanup.
+    let replies = vec![
+        Term::Tuple(vec![atom_term("ok"), atom_term("ok")]), // eprof:start
+        atom_term("bad_log_reply"),                          // eprof:log -> UnexpectedReply
+        atom_term("stopped"),                                // eprof:stop cleanup
+    ];
+    let (mut live, sent) = build_live(replies);
+    let result = live.sample(
+        &EprofScope::Empty,
+        &EprofPattern::ANY,
+        Duration::from_millis(1),
+    );
+    assert!(result.is_err(), "expected error on log failure, got Ok");
+    let messages = sent.borrow();
+    assert_eq!(
+        messages.len(),
+        3,
+        "expected 3 envelopes: start + log + cleanup stop, got {}",
+        messages.len()
+    );
+    let (m2, f2) = extract_call_target(&messages[2]);
+    assert_eq!(m2, "eprof");
+    assert_eq!(f2, "stop", "third envelope must be eprof:stop cleanup");
+}
+
+/// When `eprof:start_profiling` fails (step 3), `eprof:stop` is still
+/// attempted.
+///
+/// Guards the leak path where the gen_server is running after step 1 and
+/// the log is redirected, but start_profiling fails before the measurement
+/// window opens.
+#[test]
+fn start_profiling_failure_still_attempts_eprof_stop() {
+    // start ok, log ok, start_profiling -> bad reply, eprof:stop cleanup.
+    let replies = vec![
+        Term::Tuple(vec![atom_term("ok"), atom_term("ok")]), // eprof:start
+        atom_term("ok"),                                     // eprof:log
+        atom_term("bad_start_profiling"),                    // start_profiling -> UnexpectedReply
+        atom_term("stopped"),                                // eprof:stop cleanup
+    ];
+    let (mut live, sent) = build_live(replies);
+    let result = live.sample(
+        &EprofScope::Empty,
+        &EprofPattern::ANY,
+        Duration::from_millis(1),
+    );
+    assert!(
+        result.is_err(),
+        "expected error on start_profiling failure, got Ok"
+    );
+    let messages = sent.borrow();
+    assert_eq!(
+        messages.len(),
+        4,
+        "expected 4 envelopes: start + log + start_profiling + cleanup stop, got {}",
+        messages.len()
+    );
+    let (m3, f3) = extract_call_target(&messages[3]);
+    assert_eq!(m3, "eprof");
+    assert_eq!(f3, "stop", "fourth envelope must be eprof:stop cleanup");
+}
+
 /// `stop_profiling` with `profiling_already_stopped` reply is treated as Ok.
 #[test]
 fn stop_profiling_already_stopped_is_ok() {

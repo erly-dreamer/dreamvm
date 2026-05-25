@@ -209,10 +209,10 @@ impl<A: Adapter> CprofLive<A> {
     /// `duration` must be non-zero; `Duration::ZERO` is rejected with
     /// [`CprofLiveError::InvalidWindow`] without sending any RPC.
     ///
-    /// If an error occurs after `start` has been sent (during sleep,
-    /// analyse, or stop), stop is still attempted before the error is
-    /// returned. If the stop call itself also fails, the first error is
-    /// returned.
+    /// If an error occurs after `start` has been sent (during the
+    /// reply decode, sleep, or analyse), `cprof:stop` is still attempted
+    /// before the error is returned. If the stop call itself also fails,
+    /// the first error is returned.
     pub fn sample(
         &mut self,
         scope: &CprofScope,
@@ -224,14 +224,39 @@ impl<A: Adapter> CprofLive<A> {
             ));
         }
 
-        // Step 1: start
+        // Step 1: start. The RPC round-trip completes before extract_count
+        // inspects the reply, so breakpoints may be installed even when
+        // extract_count rejects a malformed reply. Any post-step-1 failure
+        // must attempt cprof:stop to avoid leaving breakpoints installed.
         let start_env = encode_start_call(scope)?;
         let start_label = start_env.label;
         let start_reply = self.0.run_rpc(start_env)?;
         // start/* returns the count of instrumented functions as a non-neg int.
         // Any non-integer reply is unexpected.
-        extract_count(start_reply, start_label)?;
+        if let Err(e) = extract_count(start_reply, start_label) {
+            // Best-effort cleanup; preserve the original error.
+            let _ = self.0.run_rpc(encode_stop_call());
+            return Err(e);
+        }
 
+        // Steps 2-3: run inside a helper so the borrow on `self` does not
+        // conflict with the cleanup call below.
+        let analyse_result = self.sample_after_start(duration);
+
+        // Step 4: stop -- always attempted so breakpoints are removed.
+        let _stop_reply = self.0.run_rpc(encode_stop_call());
+        // Ignore stop errors; the original failure is more informative.
+
+        analyse_result
+    }
+
+    /// Steps 2-3 of `sample`, executed after `cprof:start` has confirmed
+    /// breakpoints are installed.
+    ///
+    /// Extracted so `sample` can call `cprof:stop` unconditionally after
+    /// this helper returns, regardless of outcome, without a nested closure
+    /// borrowing `self` mutably twice.
+    fn sample_after_start(&mut self, duration: Duration) -> Result<CprofAnalysis, CprofLiveError> {
         // Step 2: sleep remotely for the measurement window.
         // The sleep step needs a larger timeout (base + window) so the deadline
         // is not exhausted by the window itself; pass it per-call.
@@ -241,9 +266,8 @@ impl<A: Adapter> CprofLive<A> {
             .0
             .run_rpc_with_timeout(sleep_env, sample_sleep_timeout(duration));
 
-        // Step 3: analyse only if sleep succeeded; stop is still attempted
-        // regardless of analyse outcome.
-        let analyse_result = match sleep_result {
+        // Step 3: analyse only if sleep succeeded.
+        match sleep_result {
             Ok(sleep_reply) => {
                 if let Some(reason) = is_badrpc(&sleep_reply) {
                     Err(CprofLiveError::BadRpc {
@@ -256,13 +280,7 @@ impl<A: Adapter> CprofLive<A> {
                 }
             }
             Err(e) => Err(e),
-        };
-
-        // Step 4: stop -- always attempted so breakpoints are removed.
-        let _stop_reply = self.0.run_rpc(encode_stop_call());
-        // Ignore stop errors; the original failure is more informative.
-
-        analyse_result
+        }
     }
 }
 

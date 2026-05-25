@@ -321,6 +321,42 @@ fn sample_stop_failure_returns_error_without_sending_profile() {
     );
 }
 
+/// When `trace_start` returns a malformed reply (step 1 reply decode fails),
+/// `trace_stop` is still attempted before the error is returned.
+///
+/// This guards the leak path where the tracer may be running on the remote
+/// node even when the reply shape is unexpected. The cleanup attempt is
+/// best-effort; the original step-1 error is what the caller sees.
+#[test]
+fn sample_step1_decode_failure_still_attempts_trace_stop() {
+    // trace_start returns a non-ok atom -> expect_ok rejects it.
+    // trace_stop is the cleanup attempt and returns ok.
+    let replies = vec![
+        atom_term("bad_start"), // trace_start reply -> UnexpectedReply
+        atom_term("ok"),        // trace_stop cleanup attempt -> ok
+    ];
+    let (mut live, sent) = build_live(replies);
+    let result = live.sample(
+        "test.trace",
+        &FprofProcs::CallerSpawned,
+        Duration::from_millis(1),
+    );
+    // The step-1 UnexpectedReply is what surfaces.
+    assert!(
+        matches!(result, Err(FprofLiveError::UnexpectedReply { call, .. }) if call == "fprof:trace/1 start"),
+        "expected UnexpectedReply for trace_start, got {result:?}"
+    );
+    // Two envelopes: trace_start + cleanup trace_stop. No sleep, no profile.
+    assert_eq!(
+        sent.borrow().len(),
+        2,
+        "expected 2 envelopes: trace_start + cleanup trace_stop"
+    );
+    let (m1, f1) = extract_call_target(&sent.borrow()[1]);
+    assert_eq!(m1, "fprof");
+    assert_eq!(f1, "trace", "second envelope must be trace_stop cleanup");
+}
+
 /// A MockAdapter that never delivers a reply combined with a past deadline
 /// (rpc_timeout = Duration::ZERO) surfaces as `FprofLiveError::RpcTimeout`.
 ///

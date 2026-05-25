@@ -307,6 +307,38 @@ fn duration_to_ms_rounds_up_sub_millisecond_remainder() {
     assert_eq!(duration_to_ms(Duration::from_millis(5)), 5);
 }
 
+/// When `cprof:start` returns a malformed reply (step 1 reply decode fails),
+/// `cprof:stop` is still attempted before the error is returned.
+///
+/// This guards the leak path where breakpoints may be installed on the remote
+/// node even when the reply shape is unexpected. The cleanup attempt is
+/// best-effort; the original step-1 error is what the caller sees.
+#[test]
+fn sample_step1_decode_failure_still_attempts_cprof_stop() {
+    // cprof:start returns an atom instead of an integer -> extract_count rejects it.
+    // cprof:stop is the cleanup attempt and returns a count (0).
+    let replies = vec![
+        atom_term("bad_start"), // start reply -> UnexpectedReply
+        Term::SmallInteger(0),  // cprof:stop cleanup attempt -> ok
+    ];
+    let (mut live, sent) = build_live(replies);
+    let result = live.sample(&CprofScope::All, Duration::from_millis(1));
+    // The step-1 UnexpectedReply is what surfaces.
+    assert!(
+        matches!(result, Err(CprofLiveError::UnexpectedReply { .. })),
+        "expected UnexpectedReply for cprof:start, got {result:?}"
+    );
+    // Two envelopes: start + cleanup stop. No sleep, no analyse.
+    assert_eq!(
+        sent.borrow().len(),
+        2,
+        "expected 2 envelopes: cprof:start + cleanup cprof:stop"
+    );
+    let (m1, f1) = extract_call_target(&sent.borrow()[1]);
+    assert_eq!(m1, "cprof");
+    assert_eq!(f1, "stop", "second envelope must be cprof:stop cleanup");
+}
+
 /// restart records a cprof:restart envelope.
 #[test]
 fn restart_sends_restart_envelope() {

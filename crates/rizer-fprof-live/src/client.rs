@@ -312,9 +312,11 @@ impl<A: Adapter> FprofLive<A> {
     /// `filename` must not be empty; an empty string is rejected with
     /// [`FprofLiveError::InvalidFilename`] without sending any RPC.
     ///
-    /// If `trace_start` succeeds and an error occurs during the sleep or
-    /// stop step, `trace_stop` is attempted before the error is returned.
-    /// If both calls fail, the first error is returned.
+    /// If `trace_start`'s reply is accepted and an error occurs during the
+    /// sleep, stop, or profile step, `trace_stop` is attempted before the
+    /// error is returned. If `trace_start`'s reply is unexpected (malformed
+    /// shape), `trace_stop` is attempted defensively before returning the
+    /// step-1 error. If both calls fail, the first error is returned.
     ///
     /// [`trace_start`]: FprofLive::trace_start
     pub fn sample(
@@ -334,9 +336,19 @@ impl<A: Adapter> FprofLive<A> {
             ));
         }
 
-        // Step 1: trace start.
+        // Step 1: trace start. The RPC round-trip completes before expect_ok
+        // inspects the reply, so the tracer may be running even when
+        // expect_ok rejects a malformed reply. A transport error (run_rpc
+        // returning Err) means the RPC never reached the remote node, so no
+        // tracer was started; propagate immediately. A reply that expect_ok
+        // rejects means the remote did respond but the shape was unexpected;
+        // attempt trace_stop defensively before returning.
         let start_reply = self.0.run_rpc(encode_trace_start_call(filename, procs))?;
-        expect_ok(start_reply, "fprof:trace/1 start")?;
+        if let Err(e) = expect_ok(start_reply, "fprof:trace/1 start") {
+            // Best-effort cleanup; preserve the original error.
+            let _ = self.0.run_rpc(encode_trace_stop_call());
+            return Err(e);
+        }
 
         // Step 2: sleep remotely for the measurement window. The sleep leg
         // needs a deadline that covers the window itself; pass it per-call.
