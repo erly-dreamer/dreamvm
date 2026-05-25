@@ -1,0 +1,24 @@
+[package]
+name = "rizer-pg-host-tokio"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Local pg scope participant hosted by rizer-node-tokio: async join/leave/members with local-node state. Peer-broadcast path deferred."
+
+# Layer 8: depends on rizer-node-tokio (layer 7). Provides PgHost with
+# local-node join/leave/members/which_groups surface per OTP pg semantics.
+# Mode A only (rizer-node-tokio is Mode A at v0.1; Mode B/C deferred per ADR 0028).
+# Peer-broadcast (CRDT-style sync with remote pg scope processes) is deferred;
+# see docs/crates/rizer-pg-host-tokio.md Out-of-scope section.
+# Surface declared in `docs/crates/rizer-pg-host-tokio.md`.
+
+[dependencies]
+rizer-node-tokio = { path = "../rizer-node-tokio" }
+rizer-symbols = { path = "../rizer-symbols" }
+rizer-etf = { path = "../rizer-etf" }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync", "rt", "macros"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
