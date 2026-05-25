@@ -1327,7 +1327,10 @@ mod tests {
     fn partial_read_advances_last_read_at() {
         let t0 = Instant::now();
         let (clock, shared) = FakeClock::new(t0);
-        let flags = DFlags::default(); // visible peer, Published included
+        // Test does not depend on visibility; the default flag set (hidden,
+        // no `DFlag::Published`) is fine. The partial-read accounting path
+        // is independent of the peer-visibility policy.
+        let flags = DFlags::default();
         let mut state = make_state(flags, clock, t0);
 
         // The last_read_at is initialised to `now` at construction; record it.
