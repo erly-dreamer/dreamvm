@@ -271,14 +271,15 @@ fn lower_clauses(ctx: &TypeCtx, clauses: &[FunctionType], local: &LocalScope) ->
 ///    a fixpoint so constraint chains (`A :: [B], B :: integer()`) fully
 ///    resolve.
 ///
-/// This preserves declared parametric polymorphism. Both a free variable
-/// inside a bound (`T` in `A :: [T], B :: [T]`) and a top-bound constraint
-/// variable (`A`/`B` in `lists:map`'s `A :: term(), B :: term()`) stay
-/// `Param`s, so `lists:map/2` lowers to `(fun((A) -> B), [A]) -> [B]` and
-/// `reverse/1` to `([T]) -> [T]` (linked), not the lossy all-`any()` form.
-/// (A bare variable in the args / return with no `when` constraint at all
-/// is still unbound and lowers to `any()` -- preserving polymorphism for
-/// the constraint-free spec style is a separate, not-yet-done step.)
+/// This preserves declared parametric polymorphism. A free variable
+/// inside a bound (`T` in `A :: [T], B :: [T]`), a top-bound constraint
+/// variable (`A`/`B` in `lists:map`'s `A :: term(), B :: term()`), and a
+/// bare variable in the args / return with no `when` constraint at all
+/// (`T`/`X` in `lists:zf`'s `(fun((T) -> ... | {'true', X}), [T]) ->
+/// [(T | X)]`) all stay `Param`s. So `lists:map/2` lowers to
+/// `(fun((A) -> B), [A]) -> [B]`, `reverse/1` to `([T]) -> [T]`, and
+/// constraint-free polymorphic specs like `zf` keep their declared
+/// linkage rather than collapsing to the lossy all-`any()` form.
 fn lower_clause(ctx: &TypeCtx, clause: &FunctionType, local: &LocalScope) -> LoweredClause {
     // Pass 1a: bind each constrained variable name to a ParamId.
     let mut scope = TypeParamScope::new();
@@ -295,6 +296,17 @@ fn lower_clause(ctx: &TypeCtx, clause: &FunctionType, local: &LocalScope) -> Low
             bind_free_vars(bound, &mut scope);
         }
     }
+    // Pass 1c: bind free vars that appear in the args / return without a
+    // `when` constraint. OTP allows constraint-free polymorphic specs like
+    // `-spec zf(fun((T) -> boolean() | {'true', X}), [T]) -> [(T | X)].`;
+    // `T` and `X` are universally-quantified type variables linking the
+    // function parameter / list element / result positions. Without this
+    // pass they would lower to `any()` and the parametric linkage would
+    // be lost. Already-bound names from passes 1a/1b are left alone.
+    for arg in &clause.args {
+        bind_free_vars(arg, &mut scope);
+    }
+    bind_free_vars(&clause.result, &mut scope);
 
     // Pass 2: lower each bound and record the param -> bound mapping.
     let mut map: HashMap<ParamId, Type> = HashMap::new();
@@ -764,6 +776,22 @@ mod tests {
             "free element var stays a Param"
         );
         assert_eq!(clause.ret, ctx.param(1), "ret stays the same Param");
+    }
+
+    #[test]
+    fn constraint_free_polymorphic_spec_keeps_parametric_linkage() {
+        // -spec id(X) -> X.   No `when` clause; X is a free type variable
+        // that links arg and return. Pre-fix it dropped to `any()` because
+        // the args / return walk only consulted `when`-bound names.
+        let ctx = TypeCtx::new();
+        let db = build(vec![spec_form("id", vec![var("X")], var("X"))]);
+        let lowered = lower_spec_db(&ctx, &db);
+        let clause = &only_spec(&lowered, "id", 1).clauses[0];
+
+        // X is the first (and only) free variable in scope -> Param(0).
+        assert_eq!(clause.args[0], ctx.param(0), "X stays a Param");
+        assert_eq!(clause.ret, ctx.param(0), "ret shares X's Param");
+        assert_eq!(clause.args[0], clause.ret, "arg and ret are linked");
     }
 
     // ---- Body resolution -------------------------------------------

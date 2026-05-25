@@ -225,17 +225,26 @@ fn lower_fun(
     }
 }
 
-/// A map type. Required entries (`:=`) populate `required`; assoc entries
-/// (`=>`) whose key is `any()` after lowering fold into the `rest` slot,
-/// otherwise populate `optional`. An empty entry list is a closed empty
-/// map (no rest), matching `#{}`.
+/// A map type. Required entries (`:=`) populate `required`; assoc
+/// entries (`=>`) are split by key shape:
+///
+/// - A "broad" key (`any()`, a type variable bound in a `when` clause,
+///   or any open-type expression like `atom()` / `integer()`) folds into
+///   the `rest` slot, matching OTP's `#{K => V}` semantics where the
+///   entry pattern is universal over the key's type. Multiple broad
+///   entries union into a single rest pair (`rest_k | rest_k`, `rest_v
+///   | rest_v`); only one rest slot is available.
+/// - A "singleton" key (an atom literal or a single-integer range)
+///   populates `optional`, matching the at-most-one-entry-of-this-exact-
+///   key semantics.
+///
+/// An empty entry list is a closed empty map (no rest), matching `#{}`.
 fn lower_map(
     ctx: &TypeCtx,
     entries: &[MapTypeEntry],
     scope: &TypeParamScope,
     local: Option<&LocalScope>,
 ) -> Type {
-    let any = ctx.any();
     let mut required: Vec<(Type, Type)> = Vec::new();
     let mut optional: Vec<(Type, Type)> = Vec::new();
     let mut rest: Option<(Type, Type)> = None;
@@ -246,10 +255,13 @@ fn lower_map(
         match entry.kind {
             MapEntryKind::Exact => required.push((key, value)),
             MapEntryKind::Assoc => {
-                if key == any {
-                    rest = Some((key, value));
-                } else {
+                if is_singleton_key(ctx, key) {
                     optional.push((key, value));
+                } else {
+                    rest = Some(match rest {
+                        None => (key, value),
+                        Some((k, v)) => (ctx.union(vec![k, key]), ctx.union(vec![v, value])),
+                    });
                 }
             }
         }
@@ -260,6 +272,21 @@ fn lower_map(
         optional,
         rest,
     })
+}
+
+/// True when `key` is a closed singleton -- a specific atom literal or a
+/// single-value integer range. Broad keys (type variables, `atom()`,
+/// `integer()`, unions, etc.) are not singletons and route through
+/// `rest` per the `lower_map` doc.
+fn is_singleton_key(ctx: &TypeCtx, key: Type) -> bool {
+    use rizer_types::{AtomKind, IntBound, TypeKind};
+    match ctx.kind(key) {
+        TypeKind::Atom(AtomKind::AtomLit(_)) => true,
+        TypeKind::Atom(AtomKind::IntRange(r)) => {
+            matches!((r.low, r.high), (IntBound::Value(a), IntBound::Value(b)) if a == b)
+        }
+        _ => false,
+    }
 }
 
 /// A record type `#R{...}`.
@@ -970,6 +997,69 @@ mod tests {
         };
         let got = lower_type_expr(&ctx, &m, &empty_scope());
         assert!(same(&ctx, got, ctx.map_any()));
+    }
+
+    #[test]
+    fn map_assoc_atom_keyed_broad_value_folds_into_rest() {
+        // `#{atom() => binary()}` -- the key is a broad type, not a
+        // singleton, so the entry pattern is universal over atom keys.
+        // Should land in the `rest` slot, not `optional`.
+        let ctx = TypeCtx::new();
+        let m = TypeExpr::Map {
+            entries: vec![MapTypeEntry {
+                kind: MapEntryKind::Assoc,
+                key: builtin("atom"),
+                value: builtin("binary"),
+                anno: Anno::default(),
+            }],
+            anno: Anno::default(),
+        };
+        let got = lower_type_expr(&ctx, &m, &empty_scope());
+        let expected = ctx.map_with_shape(MapShape {
+            required: vec![],
+            optional: vec![],
+            rest: Some((ctx.atom_any(), ctx.binary())),
+        });
+        assert!(same(&ctx, got, expected));
+    }
+
+    #[test]
+    fn map_assoc_type_var_key_folds_into_rest() {
+        // `-spec foo(MapOrIter) -> any() when MapOrIter :: #{Key => Value}.`
+        // `Key` and `Value` are universally-quantified type variables; the
+        // map's entry pattern is universal over (Key, Value) pairs and
+        // belongs in `rest`. The pre-fix bug was misrouting this into
+        // `optional`, which means "at most one entry of that type" and
+        // contradicts OTP's `#{K => V}` semantics.
+        let ctx = TypeCtx::new();
+        let mut scope = TypeParamScope::new();
+        let key_id = scope.bind("Key");
+        let val_id = scope.bind("Value");
+        let m = TypeExpr::Map {
+            entries: vec![MapTypeEntry {
+                kind: MapEntryKind::Assoc,
+                key: TypeExpr::Var {
+                    name: atom("Key"),
+                    anno: Anno::default(),
+                },
+                value: TypeExpr::Var {
+                    name: atom("Value"),
+                    anno: Anno::default(),
+                },
+                anno: Anno::default(),
+            }],
+            anno: Anno::default(),
+        };
+        let got = lower_type_expr(&ctx, &m, &scope);
+        let expected = ctx.map_with_shape(MapShape {
+            required: vec![],
+            optional: vec![],
+            rest: Some((ctx.param(key_id.0), ctx.param(val_id.0))),
+        });
+        assert!(
+            same(&ctx, got, expected),
+            "got {got:?}, expected {expected:?}"
+        );
     }
 
     // ---- Funs -------------------------------------------------------
