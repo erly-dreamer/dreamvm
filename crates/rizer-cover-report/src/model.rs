@@ -27,8 +27,10 @@ pub struct CoverageReport {
 /// Coverage data for one source file (or module name used as the file name).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileCoverage {
-    /// Source path from `CoverData`'s `FileDecl`, or the module name for
-    /// snapshots where no path map was supplied. Used as the lcov `SF:` /
+    /// Source path from `CoverData`'s `FileDecl`, or the module name with an
+    /// `.erl` suffix synthesised from OTP's `<module>.erl` convention when no
+    /// `FileDecl` was present for the module, or the module name for snapshots
+    /// where no path map was supplied. Used as the lcov `SF:` /
     /// Cobertura `filename` / Coveralls `name`.
     pub name: String,
     /// The module this coverage belongs to.
@@ -140,9 +142,20 @@ impl CoverageReport {
             fn_entry.1 = fn_entry.1.saturating_add(bump.count);
         }
 
-        // Build FileCoverage in module_paths iteration order (alphabetical).
+        // Build the union of all module keys: FileDecl entries plus any modules
+        // that have bumps but no matching FileDecl. The latter get a synthesised
+        // path of `<module_name>.erl` per OTP convention (documented on
+        // `FileCoverage::name`). Use a BTreeMap so output order is deterministic.
+        let mut all_modules: BTreeMap<String, String> = module_paths.clone();
+        for mod_name in module_lines.keys().chain(module_fns.keys()) {
+            all_modules
+                .entry(mod_name.clone())
+                .or_insert_with(|| format!("{mod_name}.erl"));
+        }
+
+        // Build FileCoverage in alphabetical module order.
         let mut files = Vec::new();
-        for (mod_name, source_path) in &module_paths {
+        for (mod_name, source_path) in &all_modules {
             let module = Atom::from_str(mod_name).unwrap_or_else(|_| {
                 // from_str rejects only strings that exceed OTP atom limits;
                 // a module name that round-tripped through CoverData is valid.

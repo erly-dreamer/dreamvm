@@ -904,6 +904,45 @@ fn snapshot_branch_hit_without_call_count_maps_to_1_or_0() {
 }
 
 // ---------------------------------------------------------------------------
+// F-0001: orphan bumps (no FileDecl) synthesise <module>.erl path
+// ---------------------------------------------------------------------------
+
+#[test]
+fn orphan_bumps_without_file_decl_appear_in_report() {
+    use rizer_cover::{Bump, CoverData, CoverItem};
+    // Construct CoverData with a Bump for module `m` but NO FileDecl for it.
+    let module = atom("m");
+    let items = vec![CoverItem::Bump(Bump {
+        module: module.clone(),
+        function: atom("f"),
+        arity: 1,
+        clause: 1,
+        line: 5,
+        count: 7,
+    })];
+    let data = CoverData::from_items(items);
+    let report = CoverageReport::from_cover_data(&data);
+
+    // The report must include a FileCoverage for module `m`.
+    assert_eq!(report.files.len(), 1, "orphan module must produce one file");
+    let file = &report.files[0];
+
+    // Path is synthesised as `m.erl` per OTP convention.
+    assert_eq!(file.name, "m.erl", "synthesised path must be <module>.erl");
+    assert_eq!(file.module.as_str(), "m");
+
+    // The bump's counts must be present.
+    assert_eq!(file.lines.len(), 1);
+    assert_eq!(file.lines[0].line, 5);
+    assert_eq!(file.lines[0].count, 7);
+
+    assert_eq!(file.functions.len(), 1);
+    assert_eq!(file.functions[0].name.as_str(), "f");
+    assert_eq!(file.functions[0].arity, 1);
+    assert_eq!(file.functions[0].count, 7);
+}
+
+// ---------------------------------------------------------------------------
 // Multi-module independent-fact assertion
 // ---------------------------------------------------------------------------
 
