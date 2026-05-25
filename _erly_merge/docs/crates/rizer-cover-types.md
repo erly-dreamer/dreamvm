@@ -36,8 +36,12 @@ unchanged by the relocation and existing consumers that name
 ### Public surface
 
 `CoverageSnapshot { modules, mode, path_used, at }`; `ModuleCoverage
-{ module, functions }`; `FunctionCoverage { function, arity, clauses,
-line_coverage, branch_coverage }`; `ClauseCoverage`; `LineCoverage`;
+{ module, file, functions }` -- `file: Option<String>` carries the OTP source
+path when the producer resolves it via `cover:is_compiled/1`; `FunctionCoverage
+{ function, arity, hit, call_count, clauses, line_coverage, branch_coverage }`
+-- `hit: Option<bool>` and `call_count: Option<u64>` are populated under native
+`Function` / `FunctionCounters` mode and `None` on the form-patch path where
+per-clause data is used instead; `ClauseCoverage`; `LineCoverage`;
 `BranchCoverage { node_line, label, branch_kind, generated, hit, call_count }`;
 the `CoverageMode` and `CoverPath` enums; and a re-export of `BranchKind` /
 `BranchLabel` from `rizer-erl-rewrite` (the canonical home for branch-site
@@ -76,10 +80,10 @@ concerns.
 
 ## Test strategy
 
-No dedicated tests: the types are exercised by `rizer-cover-live` (which
-fills them) and `rizer-cover-report` (which reads them). A data-only crate
-with no invariants to enforce has nothing to test in isolation; adding tests
-that merely construct the structs would be ceremony.
+Smoke tests in `src/lib.rs` verify that new fields compile and are accessible
+via `Debug` formatting. The types are exercised substantively by
+`rizer-cover-live` (which fills them) and `rizer-cover-report` (which reads
+them).
 
 ## Notes on design choices
 

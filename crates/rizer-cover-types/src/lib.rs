@@ -66,6 +66,14 @@ pub struct CoverageSnapshot {
 pub struct ModuleCoverage {
     /// Module atom.
     pub module: Atom,
+    /// Source file path for the compiled module, as recorded by OTP's
+    /// `cover.erl` state (`#main_state{compiled = [{Module, File}, ...]}`).
+    /// `None` when the live wrapper did not surface a file path (e.g. the
+    /// snapshot was synthesised in tests or the producer chose not to
+    /// resolve it). Tool builders that drive report generation or
+    /// source-line attribution should populate this from
+    /// `cover:is_compiled/1` (returns `{file, File}`) when available.
+    pub file: Option<String>,
     /// Per-function coverage, one entry per exported / local function.
     pub functions: Vec<FunctionCoverage>,
 }
@@ -80,6 +88,18 @@ pub struct FunctionCoverage {
     pub function: Atom,
     /// Function arity.
     pub arity: u32,
+    /// Function-level hit indicator. `Some(true/false)` when the snapshot
+    /// was taken under native `Function` or `FunctionCounters` mode (per
+    /// OTP's `get_function_coverage()` BIF in
+    /// `erts/emulator/beam/erl_bif_coverage.c`, which returns per-function
+    /// data with no clause granularity). `None` for form-patch modes,
+    /// where the per-clause `clauses` slot carries the data.
+    pub hit: Option<bool>,
+    /// Function-level execution count. `Some(n)` under native
+    /// `FunctionCounters` mode; `None` otherwise. Mirrors the per-function
+    /// `Uint` counter returned by the OTP BIF under
+    /// `ERTS_COV_FUNCTION_COUNTERS`.
+    pub call_count: Option<u64>,
     /// Per-clause coverage; one entry per function clause.
     pub clauses: Vec<ClauseCoverage>,
     /// Line-level coverage. Populated when mode is `Line`, `LineCounters`,
@@ -131,4 +151,52 @@ pub struct BranchCoverage {
     pub hit: bool,
     /// Execution count; `Some` when the form-patch counter mode is active.
     pub call_count: Option<u64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn atom(s: &str) -> Atom {
+        Atom::from_utf8(s.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn function_coverage_with_hit_and_call_count_fields() {
+        let fc = FunctionCoverage {
+            function: atom("go"),
+            arity: 0,
+            hit: Some(true),
+            call_count: Some(42),
+            clauses: vec![],
+            line_coverage: vec![],
+            branch_coverage: vec![],
+        };
+        assert_eq!(fc.hit, Some(true));
+        assert_eq!(fc.call_count, Some(42));
+        // Verify the Debug impl doesn't panic (field is wired in).
+        let s = format!("{fc:?}");
+        assert!(s.contains("hit: Some(true)"));
+        assert!(s.contains("call_count: Some(42)"));
+    }
+
+    #[test]
+    fn module_coverage_with_file_field() {
+        let mc = ModuleCoverage {
+            module: atom("foo"),
+            file: Some("src/foo.erl".to_string()),
+            functions: vec![],
+        };
+        assert_eq!(mc.file.as_deref(), Some("src/foo.erl"));
+    }
+
+    #[test]
+    fn module_coverage_file_none_by_default() {
+        let mc = ModuleCoverage {
+            module: atom("bar"),
+            file: None,
+            functions: vec![],
+        };
+        assert!(mc.file.is_none());
+    }
 }
