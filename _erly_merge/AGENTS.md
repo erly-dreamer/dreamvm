@@ -229,8 +229,12 @@ docs and bumped deliberately with regenerated fixtures. See
 
 ### Common shapes -> outcomes
 
-- "Add tokio / async-std to a foundation or protocol crate"
-  -> decline; sans-io. ADR 0002.
+- "Add tokio / async-std to a foundation, protocol, or
+  capability codec crate" -> decline; sans-io stays at those
+  tiers. ADR 0002 (re-narrowed by ADR 0028).
+- "Add tokio at the I/O adapter, pool, client, or node tier"
+  -> permitted. ADR 0028 makes tokio first-class above the
+  protocol tier.
 - "Add salsa to a foundation crate" -> decline; adapter crate.
   ADR 0003.
 - "Define another atom / module / term type" -> decline; update
@@ -239,6 +243,20 @@ docs and bumped deliberately with regenerated fixtures. See
 - "Drop the `rizer-` prefix" -> decline. ADR 0006.
 - "Skip the differential oracle, property tests cover it"
   -> decline for format / protocol crates. ADR 0008.
+- "Capability crate decision" -> ship the triplet (codec +
+  `-blocking` + `-tokio`) per ADR 0029. Codec is sans-io;
+  clients are runtime-specific.
+- "Local protocol participation (we host the protocol; peers
+  call us)" -> goes in a `-host` crate per ADR 0031, not in
+  `rizer-node`. Host crates are layer 8.
+- "Naming a new crate" -> `rizer-<capability>` for sans-io,
+  `rizer-<capability>-blocking` for sync runtime,
+  `rizer-<capability>-tokio` for async runtime,
+  `rizer-<capability>-host-{blocking,tokio}` for hosts.
+  Per ADR 0032.
+- "Build a `rizer-X-tokio` against an unstable Node API"
+  -> wait; host-tier-1-blocking lands first and stabilises
+  the Node API surface before `rizer-node-tokio` rewrite.
 - "Add the live `XLive::connect` client to a sans-io BIF
   codec crate" -> decline; the codec and the live client live
   in separate crates per ADR 0017. (Applies to phase-9.5
@@ -338,6 +356,11 @@ For deeper orientation (when designing or evaluating proposals):
    functions; identity from `rizer-symbols`; stdlib signatures
    split into `rizer-types-stdlib`; lattice-law proptests, not an
    ADR-0008 oracle).
+   ADRs 0028 through 0032 cover the concurrency direction:
+   0028 tokio adoption strategy; 0029 capability crate triplet
+   (codec + sync + async clients); 0030 blocking pool design
+   (adapter waker + thread-per-peer); 0031 host crates for
+   local protocol participation; 0032 naming convention.
 8. `docs/design/00-overview.md` -> ecosystem vision, planned
    tiers; includes the future `erly-` / `rizer-` split
    direction (generic BEAM building blocks vs analysis-
@@ -349,7 +372,17 @@ For deeper orientation (when designing or evaluating proposals):
 10. `docs/design/02-roadmap.md` -> per-crate sequence and scope.
 11. `docs/design/03-axes-of-growth.md` -> framework for evaluating
     proposed crates.
-12. `git log --oneline -50` -> recent activity.
+12. `docs/design/06-concurrency-direction.md` -- the master
+    concurrency strategy. Read after 01-architecture.md to
+    understand the runtime-axis tiering (sans-io / blocking /
+    tokio) that crosses the existing layer-axis tiering.
+    `docs/design/07-concurrency-patterns.md` -- patterns for
+    consumers (8 patterns; decision tree from "what do you need").
+    `docs/design/08-cluster-member-walkthrough.md` -- end-to-end
+    example of building a Rust-side BEAM cluster member.
+    `docs/design/glossary.md` -- concurrency-specific term
+    definitions.
+13. `git log --oneline -50` -> recent activity.
 
 ## Re-grounding
 
@@ -379,18 +412,15 @@ expensive mistakes.
   (TLS). New phase-9.5 wrappers should
   `pub use rizer_erldist::Adapter;` rather than redefining the
   same shape locally.
-- **Putting a live-client surface into a sans-io BIF-codec
-  crate.** Phase-9.5 BIF-query wrappers ship as a pair per
-  ADR 0017: `rizer-<family>` (sans-io codec + types) and
-  `rizer-<family>-live` (live client). The sans-io sibling has
-  no `rizer-erldist-blocking` dep; that lives in `-live`. Adding
-  `XLive::connect` (or the blocking dep that comes with it) to
-  the sans-io crate collapses the two surfaces that the split
-  is designed to keep separate. The phase-9.5 crates whose
-  value-add is *lifecycle* (`rizer-trace-live`,
-  `rizer-msacc-live`, etc.) are out of ADR 0017's scope and stay
-  single-crate -- the rule is "split when the seam is load-
-  bearing," not "split everything."
+- **Putting a runtime-specific surface (blocking or tokio) into
+  a sans-io codec crate.** Per ADR 0029 (broadening ADR 0017),
+  every capability ships as three crates: sans-io codec,
+  `-blocking` client, `-tokio` client. The codec stays
+  runtime-neutral; runtime-specific code lives in the client
+  crates. Same discipline applies to the host crates:
+  `rizer-X-host-{blocking,tokio}` crates exist; the sans-io
+  hosting machinery (if any) lives in `rizer-X` or
+  `rizer-X-host` (without runtime suffix), used by both.
 - **Duplicating the `RecordingAdapter` test-mock pattern.** The
   shared mock lives at `rizer_otp_harness::mock::MockAdapter`
   behind `features = ["mock"]`. New phase-9.5 wrappers depend
@@ -520,6 +550,26 @@ expensive mistakes.
   chunk 1," "the ADR-0017 sans-io / -live split"), not by its
   current SHA. Commit message bodies are exempt -- those rebase
   with the work.
+- **Treating `rizer-node-tokio` as a port of `rizer-node-blocking`.**
+  It is a rewrite. The blocking node holds state in
+  `Rc<RefCell<NodeCore>>` (it is `!Send` by design). The tokio
+  sibling requires a different ownership model -- either
+  `Arc<Mutex<NodeCore>>` or the actor pattern. The choice
+  surfaces during the host-tier-1 buildout (which stabilises
+  the API surface on blocking first). Sequencing per ADR 0028.
+- **Mistaking state-safe for promptly-cancellable in async APIs.**
+  Every async public API in the workspace is cancellation-state-
+  safe: dropping the future leaves the pool / RPC / adapter
+  state consistent. But promptly cancellable is NOT always
+  guaranteed: a closure running on the worker task does not
+  observe the caller's drop until an inter-operation checkpoint.
+  See `06-concurrency-direction.md` cancellation section for the
+  mechanism.
+- **Referencing `-live` crates by their pre-rename names.**
+  The naming convention (ADR 0032) renames every `-live` crate
+  to `-blocking`. When writing new code or docs, use the
+  post-rename names. Memory entries about pre-rename names
+  rot; check `crates/` directly.
 - **`Ok(()) | Err(_) if condition` in a match arm silently swallows
   real errors.** In Rust, a guard (`if condition`) applies to the
   *entire* `|`-joined pattern, so `Ok(()) | Err(_) if timeout` means
