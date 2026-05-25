@@ -1,10 +1,14 @@
 //! mix.lock parser.
 //!
 //! mix.lock is an Elixir map literal that the Mix build tool writes and reads
-//! back with `Code.eval_file/1`. The syntax uses Elixir's keyword-list notation
-//! inside a map: `%{ "name": value, ... }` (note `:` separator, not `=>`).
+//! back with `Code.eval_file/1`. Mix accepts two syntactic forms for map keys:
+//! `%{ "name": value, ... }` (keyword-list / `:` form) and
+//! `%{ "name" => value, ... }` (fat-arrow / `=>` form). `Code.eval_quoted`
+//! treats both identically at runtime. Both forms must be parsed.
 //!
 //! ## Concrete tree structure (tree-sitter-elixir 0.3.5)
+//!
+//! ### Keyword-list (`:`) form
 //!
 //! ```text
 //! source
@@ -17,6 +21,18 @@
 //!           tuple                -- {:hex, :pkg, "version", ...}
 //!             atom               -- :hex
 //!             ...
+//! ```
+//!
+//! ### Fat-arrow (`=>`) form
+//!
+//! ```text
+//! source
+//!   map
+//!     map_content
+//!       binary_operator          -- one "name" => {tuple} entry (no keywords wrapper)
+//!         string                 -- "name"
+//!           quoted_content       -- name
+//!         tuple                  -- {:hex, :pkg, "version", ...}
 //! ```
 //!
 //! ## Parsing strategy
@@ -72,7 +88,7 @@ pub fn parse_mix_lock(bytes: &[u8]) -> Result<Lockfile, LockfileError> {
 // ---------------------------------------------------------------------------
 
 fn extract_lockfile(root: tree_sitter::Node<'_>, source: &str) -> Result<Lockfile, LockfileError> {
-    // Structure: source -> map -> map_content -> keywords -> pair*
+    // Structure: source -> map -> map_content -> (keywords -> pair* | binary_operator*)
     let map_node =
         find_named_child_by_kind(root, "map").ok_or_else(|| LockfileError::NotMixMap {
             detail: "top-level expression is not a map literal (%{ ... })".to_string(),
@@ -82,8 +98,7 @@ fn extract_lockfile(root: tree_sitter::Node<'_>, source: &str) -> Result<Lockfil
 
     // An empty map has no map_content; that is fine and yields no packages.
     if let Some(content) = find_named_child_by_kind(map_node, "map_content") {
-        // map_content -> keywords -> pair*
-        // tree-sitter-elixir wraps keyword-style pairs in a `keywords` node.
+        // Keyword-list (`:`) form: map_content -> keywords -> pair*
         if let Some(kws) = find_named_child_by_kind(content, "keywords") {
             let mut cursor = kws.walk();
             for child in kws.named_children(&mut cursor) {
@@ -96,6 +111,21 @@ fn extract_lockfile(root: tree_sitter::Node<'_>, source: &str) -> Result<Lockfil
                 }
             }
         }
+
+        // Fat-arrow (`=>`) form: map_content -> binary_operator*
+        // The two forms are mutually exclusive in a well-formed map, but we
+        // handle both in a single pass so a file that mixes both syntaxes
+        // (legal in Elixir) is parsed correctly.
+        let mut cursor = content.walk();
+        for child in content.named_children(&mut cursor) {
+            let child: tree_sitter::Node<'_> = child;
+            if child.kind() != "binary_operator" {
+                continue;
+            }
+            if let Some(pkg) = parse_arrow_pair(child, source)? {
+                packages.push(pkg);
+            }
+        }
     }
 
     Ok(Lockfile {
@@ -104,7 +134,7 @@ fn extract_lockfile(root: tree_sitter::Node<'_>, source: &str) -> Result<Lockfil
     })
 }
 
-/// Parse a `"name": value` keyword pair.
+/// Parse a `"name": value` keyword-list pair (`:` form).
 ///
 /// Returns `None` for pairs whose key is not a `quoted_keyword` (structural
 /// noise in the tree). Returns an error if the value is present but not a
@@ -132,6 +162,58 @@ fn parse_pair(
     }
 
     let name = extract_quoted_keyword_text(key_node, source);
+
+    // Value must be a tuple.
+    if value_node.kind() != "tuple" {
+        return Err(LockfileError::BadMixEntry {
+            name: name.clone(),
+            detail: format!(
+                "expected a tuple as entry value; got {:?}",
+                value_node.kind()
+            ),
+        });
+    }
+
+    let entry = parse_source_tuple(value_node, source, &name)?;
+
+    Ok(Some(LockedPackage {
+        name,
+        source: entry.source,
+        level: None,
+        checksum_outer: entry.checksum_outer,
+        checksum_inner: entry.checksum_inner,
+    }))
+}
+
+/// Parse a `"name" => value` fat-arrow pair (`=>` form).
+///
+/// tree-sitter-elixir represents `"name" => value` as a `binary_operator`
+/// node with two named children: a `string` key and the value node. Returns
+/// `None` if the key is not a `string` (structural noise). Returns an error
+/// if the value is present but not a tuple.
+fn parse_arrow_pair(
+    op: tree_sitter::Node<'_>,
+    source: &str,
+) -> Result<Option<LockedPackage>, LockfileError> {
+    // binary_operator has two named children: the key (string) and the value.
+    let named: Vec<tree_sitter::Node<'_>> = {
+        let mut cursor = op.walk();
+        op.named_children(&mut cursor).collect()
+    };
+
+    if named.len() < 2 {
+        return Ok(None);
+    }
+
+    let key_node = named[0];
+    let value_node = named[1];
+
+    // Key must be a string node: `"name"`.
+    if key_node.kind() != "string" {
+        return Ok(None);
+    }
+
+    let name = extract_string_text(key_node, source);
 
     // Value must be a tuple.
     if value_node.kind() != "tuple" {
@@ -299,8 +381,29 @@ fn parse_git_entry(
         });
     }
 
-    let url = extract_string_text(elements[1], source);
-    let reference = extract_string_text(elements[2], source);
+    let url = if elements[1].kind() == "string" {
+        extract_string_text(elements[1], source)
+    } else {
+        return Err(LockfileError::BadMixEntry {
+            name: dep_name.to_owned(),
+            detail: format!(
+                "git tuple[1] (url) is not a string; got {:?}",
+                elements[1].kind()
+            ),
+        });
+    };
+
+    let reference = if elements[2].kind() == "string" {
+        extract_string_text(elements[2], source)
+    } else {
+        return Err(LockfileError::BadMixEntry {
+            name: dep_name.to_owned(),
+            detail: format!(
+                "git tuple[2] (ref) is not a string; got {:?}",
+                elements[2].kind()
+            ),
+        });
+    };
 
     Ok(MixEntry {
         source: PackageSource::Git {
