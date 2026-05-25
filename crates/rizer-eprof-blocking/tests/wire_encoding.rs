@@ -5,14 +5,14 @@
 //! corresponding BIFs expect.
 //!
 //! These tests verify the call-to-RPC mapping (the actual value-add of
-//! rizer-eprof-live). Wire-format oracle lives in rizer-eprof / rizer-etf.
+//! rizer-eprof-blocking). Wire-format oracle lives in rizer-eprof / rizer-etf.
 
-use rizer_eprof_live::_internals::{
+use rizer_eprof_blocking::_internals::{
     encode_analyze_call, encode_analyze_procs_call, encode_delete_file_call,
     encode_eprof_start_call, encode_eprof_stop_call, encode_log_call, encode_read_file_call,
     encode_sleep_call, encode_start_profiling_call, encode_stop_profiling_call,
 };
-use rizer_eprof_live::{EprofPattern, EprofScope};
+use rizer_eprof_blocking::{EprofPattern, EprofScope};
 use rizer_etf::Term;
 use rizer_symbols::Atom;
 
@@ -56,7 +56,7 @@ fn eprof_stop_encodes_eprof_stop_no_args() {
 
 #[test]
 fn log_encodes_eprof_log_with_binary_path() {
-    let path = b"/tmp/rizer_eprof_live.log";
+    let path = b"/tmp/rizer_eprof_blocking.log";
     let env = encode_log_call(path);
     assert_eq!(env.module.as_str(), "eprof");
     assert_eq!(env.function.as_str(), "log");
@@ -262,7 +262,7 @@ fn read_file_encodes_file_read_file_with_charlist_path() {
     // which is the canonical dist-safe form accepted by OTP's file_name/1
     // coercion. The encoder takes &str; the path is ASCII so each
     // element is Term::Integer(byte as i32).
-    let path = "/tmp/rizer_eprof_live.log";
+    let path = "/tmp/rizer_eprof_blocking.log";
     let env = encode_read_file_call(path);
     assert_eq!(env.module.as_str(), "file");
     assert_eq!(env.function.as_str(), "read_file");
@@ -291,7 +291,7 @@ fn read_file_encodes_file_read_file_with_charlist_path() {
 
 #[test]
 fn delete_file_encodes_file_delete_with_binary_path() {
-    let path = b"/tmp/rizer_eprof_live.log";
+    let path = b"/tmp/rizer_eprof_blocking.log";
     let env = encode_delete_file_call(path);
     assert_eq!(env.module.as_str(), "file");
     assert_eq!(env.function.as_str(), "delete");

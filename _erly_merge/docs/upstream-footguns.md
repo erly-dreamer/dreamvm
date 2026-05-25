@@ -78,7 +78,7 @@ lives in our code (or "N/A: documented only").
   `group_leader()` is a real local io server.
 - **Mitigation (shipped):** `rizer-rpc` now supports an optional
   default `Gleader` via `Rpc::set_default_gleader(Some(Pid))`. The
-  live wrappers (`rizer-eprof-live`, `rizer-fprof-live`) call
+  live wrappers (`rizer-eprof-blocking`, `rizer-fprof-live`) call
   `erlang:whereis(user)` once at `connect` time and feed the
   resulting pid into `set_default_gleader`, so every subsequent
   `Rpc::call` / `Rpc::block_call` carries the peer's real `user` pid
@@ -89,7 +89,7 @@ lives in our code (or "N/A: documented only").
 - **Footgun for new live-wrapper authors:** if you write a phase-9.5
   live wrapper whose RPC target captures or inherits `group_leader()`,
   you need the same `bootstrap_default_gleader` step in your
-  `connect`. See `EprofLive::bootstrap_default_gleader` for the
+  `connect`. See `EprofClient::bootstrap_default_gleader` for the
   canonical idiom.
 - **Filed upstream?** No -- this is by-design OTP behaviour
   (`set_group_leader` is the documented contract of `rpc:call`'s

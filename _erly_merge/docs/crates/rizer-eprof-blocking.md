@@ -1,4 +1,4 @@
-# rizer-eprof-live
+# rizer-eprof-blocking
 
 Status: ready
 Release: v0.1
@@ -11,8 +11,8 @@ on `start_profiling/3` is OTP R16B01)
 
 ## What this crate is
 
-A typed live wrapper over OTP's call-time profiling API. A tool
-builder calls `EprofLive::sample(scope, duration)` to run a
+A typed blocking wrapper over OTP's call-time profiling API. A tool
+builder calls `EprofClient::sample(scope, duration)` to run a
 controlled measurement window -- start the eprof gen_server, log to
 a temp file, start_profiling, sleep remotely, stop_profiling, analyze,
 retrieve the file, parse -- and get back an `EprofAnalysis` value.
@@ -55,6 +55,14 @@ orchestration), not a protocol codec split. The crate stays single-crate;
 there is no separate sans-io sibling because `rizer-eprof` already owns
 the codec.
 
+This crate is the blocking client half of the `rizer-eprof` capability
+triplet (ADR 0029). The sans-io codec is `rizer-eprof`; the tokio sibling
+is `rizer-eprof-tokio` (Wave 4 work). All three share the same wire shape
+and method names.
+
+See `docs/stewardship/capability-family-shape.md` for the cross-crate shape
+conventions (entry points, BadRpc lifting, group-leader handling, test strategy).
+
 References:
 
 - `~/github/erlang/otp/lib/tools/src/eprof.erl`:
@@ -80,7 +88,7 @@ Tool builders reach for this crate when they need:
   against a production-like node without shelling out to `erl` or
   writing custom RPC glue.
 - A building block for multi-node profiling tools that compose
-  one `EprofLive` per node (via `rizer-cluster` for membership).
+  one `EprofClient` per node (via `rizer-cluster` for membership).
 
 ## Scope
 
@@ -116,27 +124,27 @@ impl EprofPattern {
     pub fn mfa(module: Atom, function: Atom, arity: u32) -> Self;
 }
 
-pub struct EprofLive<A: Adapter = DistConnection> { /* private */ }
+pub struct EprofClient<A: Adapter = DistConnection> { /* private */ }
 
-impl EprofLive<DistConnection> {
+impl EprofClient<DistConnection> {
     // Standalone constructor per ADR 0022 (fabricated self_pid).
     pub fn connect(
         local: &HandshakeIdentity,
         peer: &NodeName,
         cookie: &str,
         options: &ConnectOptions,
-    ) -> Result<Self, EprofLiveError>;
+    ) -> Result<Self, EprofClientError>;
 
     // Node-bound construction lives on the host crate per ADR 0025:
     // see `Node::start_eprof_live` in `rizer-node`. It borrows a
     // real local pid from the Node's ProcessRegistry, wires this
     // client to the Node-owned adapter, and returns
-    // `(EprofLive, Pid)`. The entry point cannot live on
-    // `EprofLive` itself without violating the layer rule
+    // `(EprofClient, Pid)`. The entry point cannot live on
+    // `EprofClient` itself without violating the layer rule
     // (rizer-node is layer 7, this crate is layer 5).
 }
 
-impl<A: Adapter> EprofLive<A> {
+impl<A: Adapter> EprofClient<A> {
     // Sugar: start gen_server, log, start_profiling, sleep,
     // stop_profiling, analyze, read_file, parse, stop gen_server.
     pub fn sample(
@@ -144,20 +152,20 @@ impl<A: Adapter> EprofLive<A> {
         scope: &EprofScope,
         pattern: &EprofPattern,
         duration: Duration,
-    ) -> Result<EprofAnalysis, EprofLiveError>;
+    ) -> Result<EprofAnalysis, EprofClientError>;
 
     // Fine-grained controls.
-    pub fn start(&mut self) -> Result<(), EprofLiveError>;
-    pub fn log(&mut self) -> Result<(), EprofLiveError>;
+    pub fn start(&mut self) -> Result<(), EprofClientError>;
+    pub fn log(&mut self) -> Result<(), EprofClientError>;
     pub fn start_profiling(
         &mut self,
         scope: &EprofScope,
         pattern: &EprofPattern,
-    ) -> Result<(), EprofLiveError>;
-    pub fn stop_profiling(&mut self) -> Result<(), EprofLiveError>;
-    pub fn analyze(&mut self) -> Result<EprofAnalysis, EprofLiveError>;
-    pub fn analyze_procs(&mut self) -> Result<EprofAnalysis, EprofLiveError>;
-    pub fn stop(&mut self) -> Result<(), EprofLiveError>;
+    ) -> Result<(), EprofClientError>;
+    pub fn stop_profiling(&mut self) -> Result<(), EprofClientError>;
+    pub fn analyze(&mut self) -> Result<EprofAnalysis, EprofClientError>;
+    pub fn analyze_procs(&mut self) -> Result<EprofAnalysis, EprofClientError>;
+    pub fn stop(&mut self) -> Result<(), EprofClientError>;
 
     pub fn peer(&self) -> &PeerInfo;
     pub fn close(self);
@@ -172,7 +180,7 @@ shape (no `rizer-node` present; identity is fabricated) and one
 for the **Node-bound** shape (a hosting `rizer-node`'s
 `ProcessRegistry` is the source of truth for the local pid).
 
-- **Standalone** (`EprofLive::connect`). Synthesises a
+- **Standalone** (`EprofClient::connect`). Synthesises a
   fabricated `self_pid` against the supplied `HandshakeIdentity`.
   The pid is never registered with any peer, serves only as the
   originator-slot value the wire format demands, and inherits
@@ -202,7 +210,7 @@ which constructor was used.
 
 ```text
 #[derive(Debug, thiserror::Error)]
-pub enum EprofLiveError {
+pub enum EprofClientError {
     Connect(DistBlockingError),
     Adapter(Box<dyn StdError + Send + Sync>),
     BadRpc { call: &'static str, reason: Box<Term> },
@@ -252,7 +260,7 @@ pub enum EprofLiveError {
 6. **Sleep timeout is window-aware.** The `timer:sleep/1` RPC
    deadline is `DEFAULT_RPC_TIMEOUT + duration`.
 7. **Decode errors do not invalidate the connection.** A `Decode`
-   or `UnexpectedReply` error ends the call but leaves `EprofLive`
+   or `UnexpectedReply` error ends the call but leaves `EprofClient`
    usable for subsequent calls. Errors at the dist layer (`Adapter`,
    `NodeDown`) do invalidate the connection.
 8. **No Drop cleanup RPC.** `eprof:stop/0` is only called explicitly
@@ -280,7 +288,7 @@ pub enum EprofLiveError {
 - **File-based analysis with custom paths.** The temp file path is
   fixed. Custom paths are out-of-domain for the single-session model.
 - **Multi-node fan-out.** Composes `rizer-cluster` for membership
-  with one `EprofLive` per node. This crate stays single-node.
+  with one `EprofClient` per node. This crate stays single-node.
 - **Salsa, async.** ADR 0002 / 0003. Layer 5 (I/O-allowed, sync).
 - **Logging.** Foundation rule: return data, don't log.
 
@@ -291,21 +299,21 @@ pub enum EprofLiveError {
   and the remote node. Lands if a consumer needs concurrent sessions.
 - **Criterion benchmarks.** Per ADR 0015. Trigger: a consumer with
   a sustained high-frequency profiling workload.
-- **`rizer-eprof-live-async`.** Async sibling adapter. ADR 0002
-  deferral; lands when an async consumer demands.
+- **Tokio runtime -- handled by the sibling crate `rizer-eprof-tokio` per
+  ADR 0028. This crate is blocking-only.**
 
 ## Definition of done for v0.1
 
-- `EprofLive::connect`, `EprofLive::start`, `EprofLive::log`,
-  `EprofLive::start_profiling`, `EprofLive::stop_profiling`,
-  `EprofLive::analyze` (total mode), `EprofLive::analyze_procs`
+- `EprofClient::connect`, `EprofClient::start`, `EprofClient::log`,
+  `EprofClient::start_profiling`, `EprofClient::stop_profiling`,
+  `EprofClient::analyze` (total mode), `EprofClient::analyze_procs`
   (procs mode -- per-process attribution via `EprofMode::Procs`),
-  `EprofLive::stop`, `EprofLive::sample`, `EprofLive::peer`,
-  `EprofLive::close` implemented as documented.
+  `EprofClient::stop`, `EprofClient::sample`, `EprofClient::peer`,
+  `EprofClient::close` implemented as documented.
 - `EprofScope` enum with `Empty`, `Named`, and `AllProcesses` variants.
 - `EprofPattern` struct with `PatternPart` and `PatternArity` enums;
   `ANY`, `module`, `module_function`, and `mfa` constructors.
-- `EprofLiveError` defined with all listed variants.
+- `EprofClientError` defined with all listed variants.
 - `From<EprofError>` and `From<SpawnNotNegotiated>` implemented.
 - Layer 5 entry in `crates/xtask/src/main.rs::layer_map`.
 - Workspace `Cargo.toml` member entry.
@@ -486,7 +494,7 @@ Foundation primitives this live crate composes with:
   `DistMessage` / `DistEvent`); concrete impls in
   `rizer-erldist-blocking::DistConnection` (plaintext) and
   `rizer-erldist-tls-blocking::TlsDistConnection` (TLS). The `A: Adapter`
-  generic on `EprofLive` accepts either transport without code change
+  generic on `EprofClient` accepts either transport without code change
   at the call site.
 - **Cleanup on disconnect (high relevance).** `eprof:start_profiling/*`
   installs `call` / `return_to` trace flags on target processes; those
@@ -495,7 +503,7 @@ Foundation primitives this live crate composes with:
   remote anchor process trapping EXIT runs `eprof:stop_profiling()`
   when the dist channel drops. `sample()` already wraps `stop` in its
   drop path for graceful exits; anchor closes the kill-9 gap.
-- **Multi-peer.** Drive multiple `EprofLive` instances from a
+- **Multi-peer.** Drive multiple `EprofClient` instances from a
   `rizer-dist-pool::Pool` for cluster-wide call-time profiling.
 - **Discovery + fan-out.** `rizer-cluster-strategy` for peer discovery;
   `rizer-cluster-fanout` for "sample every cluster member's call-time

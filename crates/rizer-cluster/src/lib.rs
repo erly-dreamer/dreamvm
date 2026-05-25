@@ -468,7 +468,7 @@ impl<'a, A: Adapter> Session<'a, A> {
     /// Returns the peer's own node name atom. Matches the `probe()`
     /// convention adopted across the `-live` family
     /// ([`rizer_trace_live::TraceLive::probe`],
-    /// [`rizer_eprof_live::EprofLive::probe`],
+    /// [`rizer_eprof_blocking::EprofClient::probe`],
     /// [`rizer_fprof_live::FprofLive::probe`]).
     ///
     /// Useful for absorbing the fresh-connection `NodeDown` race: under

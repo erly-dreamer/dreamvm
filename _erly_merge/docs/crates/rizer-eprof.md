@@ -310,7 +310,7 @@ for integer columns (`calls`, `time_us`).
 
 - **Profile control.** `eprof:start/0`, `eprof:profile/1..6`,
   `eprof:start_profiling/1..3`, `eprof:stop/0`. This crate is
-  read-only; control belongs to a sibling `rizer-eprof-live`
+  read-only; control belongs to a sibling `rizer-eprof-blocking`
   crate at layer 5 (phase 9.5 of the roadmap, status:
   candidate). The live crate composes `rizer-rpc` for the
   wire layer, drives `eprof:start_profiling`/`analyze`,
@@ -325,7 +325,7 @@ for integer columns (`calls`, `time_us`).
 ### Deferred (with engineering reason)
 
 - **Re-running eprof to capture analysis.** Lands as
-  `rizer-eprof-live` (phase 9.5, candidate -- not deferred).
+  `rizer-eprof-blocking` (phase 9.5, candidate -- not deferred).
   *Engineering reason for being a separate crate, not part
   of v0.1 here:* requires driving an Erlang node lifecycle
   via RPC, choosing process roots, and propagating eprof's

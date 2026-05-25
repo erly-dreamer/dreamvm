@@ -330,7 +330,7 @@ never panics on unexpected input from the peer.
   involved. The governing rule: when a standard OTP BIF closes the loop
   over RPC with a bounded payload, do it inline; otherwise leave
   retrieval as an operator-tier concern. See
-  `docs/crates/rizer-eprof-live.md` for the eprof-live side of this
+  `docs/crates/rizer-eprof-blocking.md` for the eprof-live side of this
   contrast.
 - **`FprofProcs::CallerSpawned` for backwards-compatible default.**
   When no `{procs, ...}` option is given, fprof traces the remote RPC

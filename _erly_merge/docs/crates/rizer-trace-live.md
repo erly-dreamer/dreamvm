@@ -878,7 +878,7 @@ session, by design).
   larger out-of-scope decision.
 - **`dbg`'s IO routes to `user`, not `group_leader()`.**
   Load-bearing reason this crate does **not** need the
-  `bootstrap_default_gleader` pattern that `rizer-eprof-live`
+  `bootstrap_default_gleader` pattern that `rizer-eprof-blocking`
   and `rizer-fprof-live` adopt (see
   `docs/stewardship/capability-family-shape.md` *Group-leader
   handling at connect time*). The dbg server inherits the

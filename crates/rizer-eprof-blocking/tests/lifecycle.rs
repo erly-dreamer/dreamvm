@@ -2,7 +2,7 @@
 //!
 //! Per the scope doc DoD:
 //! - `start -> log -> start_profiling -> stop_profiling -> analyze -> stop`
-//!   sequence on one `EprofLive` records six envelopes in order.
+//!   sequence on one `EprofClient` records six envelopes in order.
 //! - `sample` records nine envelopes: start, log, start_profiling, sleep,
 //!   stop_profiling, analyze, read_file, delete_file, stop.
 //! - Drop sends nothing (no cleanup RPC needed).
@@ -16,7 +16,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
-use rizer_eprof_live::{EprofLive, EprofLiveError, EprofPattern, EprofScope};
+use rizer_eprof_blocking::{EprofClient, EprofClientError, EprofPattern, EprofScope};
 use rizer_erldist::DistMessage;
 use rizer_etf::Term;
 use rizer_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
@@ -26,9 +26,9 @@ fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).unwrap()
 }
 
-fn build_live(replies: Vec<Term>) -> (EprofLive<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
+fn build_live(replies: Vec<Term>) -> (EprofClient<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
     let (adapter, sent) = MockAdapter::new(replies);
-    let live = EprofLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let live = EprofClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     (live, sent)
 }
 
@@ -226,7 +226,7 @@ fn unexpected_reply_connection_remains_usable() {
 
     let first = live.start_profiling(&EprofScope::Empty, &EprofPattern::ANY);
     assert!(
-        matches!(first, Err(EprofLiveError::UnexpectedReply { .. })),
+        matches!(first, Err(EprofClientError::UnexpectedReply { .. })),
         "expected UnexpectedReply, got {first:?}"
     );
 
@@ -247,7 +247,7 @@ fn invalid_window_zero_duration_sends_no_envelope() {
         .sample(&EprofScope::Empty, &EprofPattern::ANY, Duration::ZERO)
         .unwrap_err();
     assert!(
-        matches!(err, EprofLiveError::InvalidWindow(_)),
+        matches!(err, EprofClientError::InvalidWindow(_)),
         "expected InvalidWindow, got {err:?}"
     );
     assert!(
@@ -260,10 +260,10 @@ fn invalid_window_zero_duration_sends_no_envelope() {
 #[test]
 fn channel_close_after_send_surfaces_as_nodedown() {
     let (adapter, _sent) = MockAdapter::dropping_after_send();
-    let mut live = EprofLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let mut live = EprofClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     let result = live.start();
     assert!(
-        matches!(result, Err(EprofLiveError::NodeDown { .. })),
+        matches!(result, Err(EprofClientError::NodeDown { .. })),
         "expected NodeDown after channel closure, got {result:?}"
     );
 }
@@ -272,10 +272,10 @@ fn channel_close_after_send_surfaces_as_nodedown() {
 #[test]
 fn failing_adapter_returns_adapter_error() {
     let (adapter, _sent) = MockAdapter::failing();
-    let mut live = EprofLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let mut live = EprofClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     let result = live.start_profiling(&EprofScope::Empty, &EprofPattern::ANY);
     assert!(
-        matches!(result, Err(EprofLiveError::Adapter(_))),
+        matches!(result, Err(EprofClientError::Adapter(_))),
         "expected Adapter error, got {result:?}"
     );
 }
@@ -334,7 +334,7 @@ fn sample_mid_sleep_channel_close_surfaces_nodedown() {
                                                              // 4th send (sleep) and the next poll emits Closed.
     ];
     let (adapter, sent) = MockAdapter::replies_then_drop(replies);
-    let mut live = EprofLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let mut live = EprofClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     let start = std::time::Instant::now();
     let result = live.sample(
         &EprofScope::Empty,
@@ -343,7 +343,7 @@ fn sample_mid_sleep_channel_close_surfaces_nodedown() {
     );
     let elapsed = start.elapsed();
     assert!(
-        matches!(result, Err(EprofLiveError::NodeDown { .. })),
+        matches!(result, Err(EprofClientError::NodeDown { .. })),
         "expected NodeDown after mid-sleep channel closure, got {result:?}"
     );
     // Channel close fires fast; the cleanup attempts must NOT wait the

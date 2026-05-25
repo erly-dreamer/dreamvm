@@ -1,8 +1,8 @@
-//! Real-OTP integration tests for `rizer-eprof-live`.
+//! Real-OTP integration tests for `rizer-eprof-blocking`.
 //!
 //! Tests self-skip via `OtpFixture::start` returning `None` when
 //! `epmd`/`erl` are absent. Run directly:
-//!   cargo test -p rizer-eprof-live --test realotp
+//!   cargo test -p rizer-eprof-blocking --test realotp
 //!
 //! Requires `epmd` and `erl` on PATH (from the `mise.toml`-pinned OTP
 //! toolchain). If either binary is absent the harness skips the test
@@ -20,7 +20,7 @@
 use std::thread;
 use std::time::Duration;
 
-use rizer_eprof_live::{EprofLive, EprofLiveError, EprofMode, EprofPattern, EprofScope};
+use rizer_eprof_blocking::{EprofClient, EprofClientError, EprofMode, EprofPattern, EprofScope};
 use rizer_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep};
 use rizer_symbols::Atom;
 
@@ -28,21 +28,21 @@ fn known_atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("test atom fits OTP cap")
 }
 
-fn connect_to_fixture(fixture: &OtpFixture) -> EprofLive {
+fn connect_to_fixture(fixture: &OtpFixture) -> EprofClient {
     fixture
         .connect_live_with_retry(
             "eproflive",
             Duration::from_secs(10),
-            |local, peer, cookie, opts| EprofLive::connect(local, peer, cookie, opts).ok(),
+            |local, peer, cookie, opts| EprofClient::connect(local, peer, cookie, opts).ok(),
             |live| match live.probe() {
                 Ok(_) => SentinelStep::Ready,
-                Err(EprofLiveError::NodeDown { .. })
-                | Err(EprofLiveError::RpcTimeout { .. })
-                | Err(EprofLiveError::UnexpectedReply { .. }) => SentinelStep::Transient,
+                Err(EprofClientError::NodeDown { .. })
+                | Err(EprofClientError::RpcTimeout { .. })
+                | Err(EprofClientError::UnexpectedReply { .. }) => SentinelStep::Transient,
                 Err(e) => SentinelStep::Fatal(format!("probe sentinel: {e:?}")),
             },
         )
-        .expect("warmed EprofLive within 10s")
+        .expect("warmed EprofClient within 10s")
 }
 
 /// Boot `-eval` for the workload fixture: spawn a peer-local process that
@@ -84,7 +84,7 @@ const WORKLOAD_EVAL: &str = "W = spawn(fun Loop() -> \
 /// the same module. **NOT `rex`**: profiling rex would mean tracing the
 /// very process that handles our `eprof:analyze/2` RPC, which produces
 /// surprising self-referential behaviour even though the underlying GL
-/// hang is fixed (see `EprofLive::bootstrap_default_gleader`).
+/// hang is fixed (see `EprofClient::bootstrap_default_gleader`).
 /// application_controller is idle but always present and never handles
 /// our RPCs.
 #[test]
@@ -107,7 +107,7 @@ fn sample_lifecycle_against_real_otp() {
             let (total_calls, _) = analysis.totals();
             eprintln!("sample: total_calls={total_calls} (no workload, may be zero)");
         }
-        Err(rizer_eprof_live::EprofLiveError::NothingToAnalyze) => {
+        Err(rizer_eprof_blocking::EprofClientError::NothingToAnalyze) => {
             eprintln!("sample: nothing_to_analyze (quiescent app_controller over 100ms)");
         }
         Err(e) => panic!("sample lifecycle: unexpected error {e:?}"),
@@ -272,7 +272,7 @@ fn named_scope_profiles_code_server() {
             let (total_calls, _) = analysis.totals();
             eprintln!("named scope: total_calls={total_calls}");
         }
-        Err(rizer_eprof_live::EprofLiveError::NothingToAnalyze) => {
+        Err(rizer_eprof_blocking::EprofClientError::NothingToAnalyze) => {
             eprintln!("named scope: nothing_to_analyze");
         }
         Err(e) => panic!("named scope sample: unexpected error {e:?}"),

@@ -8,11 +8,11 @@ use rizer_etf::Term;
 use rizer_file::FileError;
 use rizer_rpc::SpawnNotNegotiated;
 
-/// Errors returned by [`EprofLive`](crate::EprofLive).
+/// Errors returned by [`EprofClient`](crate::EprofClient).
 #[derive(Debug, thiserror::Error)]
-pub enum EprofLiveError {
+pub enum EprofClientError {
     /// Connect / dist-handshake failure during
-    /// [`EprofLive::connect`](crate::EprofLive::connect).
+    /// [`EprofClient::connect`](crate::EprofClient::connect).
     #[error("dist connect failed: {0}")]
     Connect(#[source] DistBlockingError),
 
@@ -125,7 +125,7 @@ pub enum EprofLiveError {
     ZeroCreation(rizer_rpc::ZeroCreation),
 }
 
-impl rizer_rpc_live::LiveError for EprofLiveError {
+impl rizer_rpc_live::LiveError for EprofClientError {
     fn from_connect(err: DistBlockingError) -> Self {
         Self::Connect(err)
     }
@@ -143,23 +143,23 @@ impl rizer_rpc_live::LiveError for EprofLiveError {
     }
 }
 
-impl From<SpawnNotNegotiated> for EprofLiveError {
+impl From<SpawnNotNegotiated> for EprofClientError {
     fn from(e: SpawnNotNegotiated) -> Self {
-        EprofLiveError::SpawnNotNegotiated(e)
+        EprofClientError::SpawnNotNegotiated(e)
     }
 }
 
-impl From<FileError> for EprofLiveError {
+impl From<FileError> for EprofClientError {
     fn from(e: FileError) -> Self {
-        EprofLiveError::FileRead(e)
+        EprofClientError::FileRead(e)
     }
 }
 
-impl From<EprofError> for EprofLiveError {
+impl From<EprofError> for EprofClientError {
     fn from(e: EprofError) -> Self {
         // EprofError variants map to Decode. Call site supplies the label;
         // this impl is used in contexts where the call is "eprof:analyze/2".
-        EprofLiveError::Decode {
+        EprofClientError::Decode {
             call: "eprof:analyze/2",
             source: e,
         }
@@ -182,7 +182,7 @@ mod tests {
 
     #[test]
     fn unexpected_reply_displays_call_name() {
-        let err = EprofLiveError::UnexpectedReply {
+        let err = EprofClientError::UnexpectedReply {
             call: "eprof:start_profiling/1",
             term: Box::new(Term::Atom(known_atom("nope"))),
         };
@@ -196,7 +196,7 @@ mod tests {
             line: 1,
             detail: "test".to_string(),
         };
-        let err = EprofLiveError::Decode {
+        let err = EprofClientError::Decode {
             call: "eprof:analyze/2",
             source,
         };
@@ -206,15 +206,15 @@ mod tests {
 
     #[test]
     fn invalid_window_displays_message() {
-        let err = EprofLiveError::InvalidWindow("sample requires a non-zero window");
+        let err = EprofClientError::InvalidWindow("sample requires a non-zero window");
         let msg = err.to_string();
         assert!(msg.contains("non-zero"), "{msg}");
     }
 
     #[test]
     fn spawn_not_negotiated_from_impl() {
-        let err = EprofLiveError::from(SpawnNotNegotiated);
-        assert!(matches!(err, EprofLiveError::SpawnNotNegotiated(_)));
+        let err = EprofClientError::from(SpawnNotNegotiated);
+        assert!(matches!(err, EprofClientError::SpawnNotNegotiated(_)));
     }
 
     #[test]
@@ -223,13 +223,13 @@ mod tests {
             line: 1,
             detail: "from test".to_string(),
         };
-        let err = EprofLiveError::from(inner);
-        assert!(matches!(err, EprofLiveError::Decode { .. }));
+        let err = EprofClientError::from(inner);
+        assert!(matches!(err, EprofClientError::Decode { .. }));
     }
 
     #[test]
     fn rpc_timeout_displays_call_name() {
-        let err = EprofLiveError::RpcTimeout {
+        let err = EprofClientError::RpcTimeout {
             call: "eprof:analyze/2",
         };
         assert!(err.to_string().contains("eprof:analyze/2"));
@@ -237,7 +237,7 @@ mod tests {
 
     #[test]
     fn node_down_displays_call_name() {
-        let err = EprofLiveError::NodeDown {
+        let err = EprofClientError::NodeDown {
             call: "eprof:stop_profiling/0",
         };
         assert!(err.to_string().contains("eprof:stop_profiling/0"));
@@ -254,27 +254,27 @@ mod tests {
         }
         impl std::error::Error for MockErr {}
 
-        let err = EprofLiveError::Adapter(Box::new(MockErr));
+        let err = EprofClientError::Adapter(Box::new(MockErr));
         assert!(err.to_string().contains("mock adapter err"));
     }
 
     #[test]
     fn connect_error_displays_source_message() {
-        let err = EprofLiveError::Connect(DistBlockingError::Closed);
+        let err = EprofClientError::Connect(DistBlockingError::Closed);
         let msg = err.to_string();
         assert!(msg.contains("dist connect failed"), "{msg}");
     }
 
     #[test]
     fn nothing_to_analyze_displays() {
-        let err = EprofLiveError::NothingToAnalyze;
+        let err = EprofClientError::NothingToAnalyze;
         assert!(err.to_string().contains("nothing_to_analyze"));
     }
 
     #[test]
     fn file_read_wraps_file_error() {
         use rizer_file::{FileError, PosixError};
-        let err = EprofLiveError::FileRead(FileError::Posix {
+        let err = EprofClientError::FileRead(FileError::Posix {
             call: "file:read_file/1",
             reason: PosixError::Enoent,
         });
@@ -285,7 +285,7 @@ mod tests {
 
     #[test]
     fn file_read_utf8_displays() {
-        let err = EprofLiveError::FileReadUtf8;
+        let err = EprofClientError::FileReadUtf8;
         assert!(err.to_string().contains("UTF-8"), "{}", err);
     }
 
@@ -296,7 +296,7 @@ mod tests {
             call: "file:read_file/1",
             reason: PosixError::Eacces,
         };
-        let err = EprofLiveError::from(fe);
-        assert!(matches!(err, EprofLiveError::FileRead(_)));
+        let err = EprofClientError::from(fe);
+        assert!(matches!(err, EprofClientError::FileRead(_)));
     }
 }

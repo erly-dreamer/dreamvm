@@ -439,7 +439,7 @@ impl<'a, A: Adapter> Session<'a, A> {
 `Session::probe` calls `erlang:node/0` and returns the peer's own node
 name atom. It is zero-side-effect on the peer and matches the convention
 adopted across the `-live` family (`TraceLive::probe`,
-`EprofLive::probe`, `FprofLive::probe`).
+`EprofClient::probe`, `FprofLive::probe`).
 
 The probe absorbs the fresh-connection `NodeDown` race: under workspace-
 parallel test load, BEAM's `net_kernel` accepts the handshake a beat

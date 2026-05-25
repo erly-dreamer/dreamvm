@@ -1,15 +1,15 @@
 //! Typed live wrapper over OTP's call-time profiling API.
 //!
-//! A tool builder calls [`EprofLive::sample`] to run a controlled
+//! A tool builder calls [`EprofClient::sample`] to run a controlled
 //! measurement window -- start the gen_server, log to file,
 //! start_profiling, sleep remotely, stop_profiling, analyze, read
 //! the file, parse -- and get back an [`EprofAnalysis`] value; or
-//! uses the fine-grained [`EprofLive::start`] /
-//! [`EprofLive::start_profiling`] / [`EprofLive::stop_profiling`] /
-//! [`EprofLive::analyze`] / [`EprofLive::stop`] controls for longer
+//! uses the fine-grained [`EprofClient::start`] /
+//! [`EprofClient::start_profiling`] / [`EprofClient::stop_profiling`] /
+//! [`EprofClient::analyze`] / [`EprofClient::stop`] controls for longer
 //! profiling passes.
 //!
-//! See `docs/crates/rizer-eprof-live.md` for full scope, behavioural
+//! See `docs/crates/rizer-eprof-blocking.md` for full scope, behavioural
 //! guarantees, performance budget, test strategy, and design notes.
 //!
 //! Layer 5 per `crates/xtask/src/main.rs::layer_map`. Same-layer DAG
@@ -19,8 +19,8 @@
 //!
 //! ```no_run
 //! use std::time::Duration;
-//! use rizer_eprof_live::{
-//!     ConnectOptions, EprofLive, EprofPattern, EprofScope, DFlags, HandshakeIdentity,
+//! use rizer_eprof_blocking::{
+//!     ConnectOptions, EprofClient, EprofPattern, EprofScope, DFlags, HandshakeIdentity,
 //!     HandshakeRole,
 //! };
 //! use rizer_symbols::{Atom, NodeName};
@@ -32,7 +32,7 @@
 //!     DFlags::default(),
 //! );
 //! let peer = NodeName::parse("target@127.0.0.1").unwrap();
-//! let mut live = EprofLive::connect(
+//! let mut live = EprofClient::connect(
 //!     &local, &peer, "cookie", &ConnectOptions::default()
 //! ).unwrap();
 //!
@@ -71,8 +71,8 @@ mod error;
 mod scope;
 mod wire;
 
-pub use client::EprofLive;
-pub use error::EprofLiveError;
+pub use client::EprofClient;
+pub use error::EprofClientError;
 pub use rizer_erldist_blocking::Adapter;
 pub use scope::{EprofPattern, EprofScope, PatternArity, PatternPart};
 

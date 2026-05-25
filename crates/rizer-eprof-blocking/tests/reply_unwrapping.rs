@@ -38,15 +38,15 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
-use rizer_eprof_live::{EprofLive, EprofLiveError, EprofMode, EprofPattern, EprofScope};
+use rizer_eprof_blocking::{EprofClient, EprofClientError, EprofMode, EprofPattern, EprofScope};
 use rizer_erldist::DistMessage;
 use rizer_etf::Term;
 use rizer_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
 use rizer_symbols::Atom;
 
-fn build_live(replies: Vec<Term>) -> (EprofLive<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
+fn build_live(replies: Vec<Term>) -> (EprofClient<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
     let (adapter, sent) = MockAdapter::new(replies);
-    let live = EprofLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let live = EprofClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     (live, sent)
 }
 
@@ -139,7 +139,7 @@ fn start_unexpected_reply_is_unexpected() {
     assert!(
         matches!(
             err,
-            EprofLiveError::UnexpectedReply {
+            EprofClientError::UnexpectedReply {
                 call: "eprof:start/0",
                 ..
             }
@@ -166,7 +166,7 @@ fn log_error_reply_is_unexpected() {
     assert!(
         matches!(
             err,
-            EprofLiveError::UnexpectedReply {
+            EprofClientError::UnexpectedReply {
                 call: "eprof:log/1",
                 ..
             }
@@ -194,7 +194,7 @@ fn start_profiling_error_tuple_is_unexpected() {
         .start_profiling(&EprofScope::Empty, &EprofPattern::ANY)
         .unwrap_err();
     assert!(
-        matches!(err, EprofLiveError::UnexpectedReply { .. }),
+        matches!(err, EprofClientError::UnexpectedReply { .. }),
         "expected UnexpectedReply, got {err:?}"
     );
 }
@@ -208,7 +208,7 @@ fn start_profiling_atom_error_is_unexpected() {
     assert!(
         matches!(
             err,
-            EprofLiveError::UnexpectedReply {
+            EprofClientError::UnexpectedReply {
                 call: "eprof:start_profiling/2",
                 ..
             }
@@ -242,7 +242,7 @@ fn stop_profiling_unexpected_reply_is_unexpected() {
     assert!(
         matches!(
             err,
-            EprofLiveError::UnexpectedReply {
+            EprofClientError::UnexpectedReply {
                 call: "eprof:stop_profiling/0",
                 ..
             }
@@ -277,7 +277,7 @@ fn analyze_nothing_to_analyze_returns_error() {
     let (mut live, _) = build_live(vec![atom_term("nothing_to_analyze")]);
     let err = live.analyze().unwrap_err();
     assert!(
-        matches!(err, EprofLiveError::NothingToAnalyze),
+        matches!(err, EprofClientError::NothingToAnalyze),
         "expected NothingToAnalyze, got {err:?}"
     );
 }
@@ -289,7 +289,7 @@ fn analyze_unexpected_reply_is_unexpected() {
     assert!(
         matches!(
             err,
-            EprofLiveError::UnexpectedReply {
+            EprofClientError::UnexpectedReply {
                 call: "eprof:analyze/2",
                 ..
             }
@@ -307,7 +307,7 @@ fn analyze_file_read_error_returns_file_read_error() {
     let (mut live, _) = build_live(replies);
     let err = live.analyze().unwrap_err();
     assert!(
-        matches!(err, EprofLiveError::FileRead(_)),
+        matches!(err, EprofClientError::FileRead(_)),
         "expected FileRead, got {err:?}"
     );
 }
@@ -321,7 +321,7 @@ fn analyze_invalid_utf8_in_file_returns_file_read_utf8() {
     let (mut live, _) = build_live(replies);
     let err = live.analyze().unwrap_err();
     assert!(
-        matches!(err, EprofLiveError::FileReadUtf8),
+        matches!(err, EprofClientError::FileReadUtf8),
         "expected FileReadUtf8 for bad UTF-8, got {err:?}"
     );
 }
@@ -336,7 +336,7 @@ fn analyze_malformed_text_returns_decode_error() {
     assert!(
         matches!(
             err,
-            EprofLiveError::Decode {
+            EprofClientError::Decode {
                 call: "eprof:analyze/2",
                 ..
             }
@@ -378,7 +378,7 @@ fn analyze_procs_nothing_to_analyze_returns_error() {
     let (mut live, _) = build_live(vec![atom_term("nothing_to_analyze")]);
     let err = live.analyze_procs().unwrap_err();
     assert!(
-        matches!(err, EprofLiveError::NothingToAnalyze),
+        matches!(err, EprofClientError::NothingToAnalyze),
         "expected NothingToAnalyze, got {err:?}"
     );
 }
@@ -401,7 +401,7 @@ fn stop_unexpected_reply_is_unexpected() {
     assert!(
         matches!(
             err,
-            EprofLiveError::UnexpectedReply {
+            EprofClientError::UnexpectedReply {
                 call: "eprof:stop/0",
                 ..
             }
@@ -446,7 +446,7 @@ fn sample_zero_duration_is_invalid_window() {
         .sample(&EprofScope::Empty, &EprofPattern::ANY, Duration::ZERO)
         .unwrap_err();
     assert!(
-        matches!(err, EprofLiveError::InvalidWindow(_)),
+        matches!(err, EprofClientError::InvalidWindow(_)),
         "expected InvalidWindow, got {err:?}"
     );
     assert!(
@@ -468,14 +468,14 @@ fn unexpected_reply_does_not_prevent_subsequent_call() {
 
     let first = live.start_profiling(&EprofScope::Empty, &EprofPattern::ANY);
     assert!(
-        matches!(first, Err(EprofLiveError::UnexpectedReply { .. })),
+        matches!(first, Err(EprofClientError::UnexpectedReply { .. })),
         "first call should fail with UnexpectedReply, got {first:?}"
     );
 
     let second = live.start_profiling(&EprofScope::Empty, &EprofPattern::ANY);
     assert!(
         second.is_ok(),
-        "second call on same EprofLive should succeed; got {second:?}"
+        "second call on same EprofClient should succeed; got {second:?}"
     );
 }
 
@@ -515,7 +515,7 @@ fn start_badrpc_surfaces_typed_error() {
     assert!(
         matches!(
             err,
-            EprofLiveError::BadRpc {
+            EprofClientError::BadRpc {
                 call: "eprof:start/0",
                 ..
             }
@@ -541,7 +541,7 @@ fn start_profiling_badrpc_surfaces_typed_error() {
     assert!(
         matches!(
             err,
-            EprofLiveError::BadRpc {
+            EprofClientError::BadRpc {
                 call: "eprof:start_profiling/2",
                 ..
             }
@@ -561,7 +561,7 @@ fn stop_profiling_badrpc_surfaces_typed_error() {
     assert!(
         matches!(
             err,
-            EprofLiveError::BadRpc {
+            EprofClientError::BadRpc {
                 call: "eprof:stop_profiling/0",
                 ..
             }
@@ -585,7 +585,7 @@ fn analyze_badrpc_surfaces_typed_error() {
     assert!(
         matches!(
             err,
-            EprofLiveError::BadRpc {
+            EprofClientError::BadRpc {
                 call: "eprof:analyze/2",
                 ..
             }
@@ -605,7 +605,7 @@ fn stop_badrpc_surfaces_typed_error() {
     assert!(
         matches!(
             err,
-            EprofLiveError::BadRpc {
+            EprofClientError::BadRpc {
                 call: "eprof:stop/0",
                 ..
             }
@@ -625,7 +625,7 @@ fn probe_badrpc_surfaces_typed_error() {
     assert!(
         matches!(
             err,
-            EprofLiveError::BadRpc {
+            EprofClientError::BadRpc {
                 call: "erlang:node/0",
                 ..
             }
@@ -658,7 +658,7 @@ fn sample_sleep_badrpc_surfaces_typed_error() {
     assert!(
         matches!(
             err,
-            EprofLiveError::BadRpc {
+            EprofClientError::BadRpc {
                 call: "timer:sleep/1",
                 ..
             }

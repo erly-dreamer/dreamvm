@@ -1,4 +1,4 @@
-//! `EprofLive` connection type and BIF wrappers.
+//! `EprofClient` connection type and BIF wrappers.
 
 use std::time::Duration;
 
@@ -12,7 +12,7 @@ use rizer_rpc::{Rpc, is_badrpc};
 use rizer_rpc_live::LiveClient;
 use rizer_symbols::{Atom, NodeName, Pid};
 
-use crate::error::EprofLiveError;
+use crate::error::EprofClientError;
 use crate::scope::{EprofPattern, EprofScope};
 use crate::wire::{
     self, RpcEnvelope, encode_analyze_call, encode_analyze_procs_call, encode_delete_file_call,
@@ -45,8 +45,8 @@ pub const ANALYZE_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 /// target platforms.
 ///
 /// The path is per-instance and includes the sanitised peer node name
-/// (e.g. `/tmp/rizer_eprof_live_eproflivetest@localhost.log`). This
-/// prevents two `EprofLive` sessions connected to different remote nodes that
+/// (e.g. `/tmp/rizer_eprof_blocking_eproflivetest@localhost.log`). This
+/// prevents two `EprofClient` sessions connected to different remote nodes that
 /// share the same `/tmp` -- multi-node-on-one-host deployments and the realotp
 /// test setup both qualify -- from colliding: `eprof:log/1` overwrites the
 /// file; a racing `file:read_file/1` in another session would see the other
@@ -58,7 +58,10 @@ pub const ANALYZE_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 /// left as-is because they are filesystem-safe on all target platforms and
 /// keep the path human-readable.
 fn eprof_log_path(peer_name: &str) -> String {
-    format!("/tmp/rizer_eprof_live_{}.log", sanitize_for_path(peer_name))
+    format!(
+        "/tmp/rizer_eprof_blocking_{}.log",
+        sanitize_for_path(peer_name)
+    )
 }
 
 /// Replace characters that could escape path semantics.
@@ -85,7 +88,7 @@ fn sanitize_for_path(s: &str) -> String {
 /// the RPC correlation state machine, and the per-call timeout); this type
 /// adds the typed eprof query surface. Generic over the control-plane adapter
 /// so tests can substitute a recording mock; production code uses the default
-/// [`DistConnection`] adapter via [`EprofLive::connect`].
+/// [`DistConnection`] adapter via [`EprofClient::connect`].
 ///
 /// ## Lifecycle
 ///
@@ -100,14 +103,14 @@ fn sanitize_for_path(s: &str) -> String {
 /// as `UnexpectedReply`). The caller is responsible for ensuring the
 /// correct sequence.
 ///
-/// [`start`]: EprofLive::start
-/// [`start_profiling`]: EprofLive::start_profiling
-/// [`stop_profiling`]: EprofLive::stop_profiling
-/// [`analyze`]: EprofLive::analyze
-/// [`stop`]: EprofLive::stop
-pub struct EprofLive<A: Adapter = DistConnection>(LiveClient<A, EprofLiveError>);
+/// [`start`]: EprofClient::start
+/// [`start_profiling`]: EprofClient::start_profiling
+/// [`stop_profiling`]: EprofClient::stop_profiling
+/// [`analyze`]: EprofClient::analyze
+/// [`stop`]: EprofClient::stop
+pub struct EprofClient<A: Adapter = DistConnection>(LiveClient<A, EprofClientError>);
 
-impl EprofLive<DistConnection> {
+impl EprofClient<DistConnection> {
     /// Connect to a remote BEAM node and prepare for call-time profiling.
     ///
     /// Performs the full EPMD lookup + dist handshake via
@@ -146,7 +149,7 @@ impl EprofLive<DistConnection> {
         peer: &NodeName,
         cookie: &str,
         options: &ConnectOptions,
-    ) -> Result<Self, EprofLiveError> {
+    ) -> Result<Self, EprofClientError> {
         let mut inner = LiveClient::connect(local, peer, cookie, options)?;
         // LiveClient defaults to 5s; eprof's default is also 5s so no override
         // is needed. Bootstrap the default group leader before any profiling RPC.
@@ -155,19 +158,19 @@ impl EprofLive<DistConnection> {
     }
 }
 
-impl<A: Adapter> EprofLive<A> {
-    /// Build an `EprofLive` from caller-supplied parts.
+impl<A: Adapter> EprofClient<A> {
+    /// Build an `EprofClient` from caller-supplied parts.
     ///
     /// Test-only entry point used to drive the lifecycle through a
     /// recording mock adapter; production code calls
-    /// [`EprofLive::connect`].
+    /// [`EprofClient::connect`].
     #[doc(hidden)]
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         Self(LiveClient::with_adapter(adapter, rpc, peer_info))
     }
 
     /// The per-call RPC timeout (the round-trip deadline each query waits
-    /// for a reply before returning [`EprofLiveError::RpcTimeout`]).
+    /// for a reply before returning [`EprofClientError::RpcTimeout`]).
     /// Defaults to [`DEFAULT_RPC_TIMEOUT`] (5s).
     ///
     /// Note: `stop_profiling` and `analyze` always use [`ANALYZE_RPC_TIMEOUT`]
@@ -190,7 +193,7 @@ impl<A: Adapter> EprofLive<A> {
         self.0.peer()
     }
 
-    /// Explicit close. Equivalent to letting `EprofLive` drop;
+    /// Explicit close. Equivalent to letting `EprofClient` drop;
     /// surfaced for symmetry with `rizer-erldist-blocking::DistConnection`.
     pub fn close(self) {
         self.0.close();
@@ -198,7 +201,7 @@ impl<A: Adapter> EprofLive<A> {
 
     /// Per-instance temp file path for `eprof:log/1` and `file:read_file/1`.
     ///
-    /// Derived from the sanitised peer node name so two `EprofLive` sessions
+    /// Derived from the sanitised peer node name so two `EprofClient` sessions
     /// connected to different remote nodes on the same host write to distinct
     /// files. See module-level `eprof_log_path` for the sanitisation rules.
     fn log_path(&self) -> String {
@@ -214,7 +217,7 @@ impl<A: Adapter> EprofLive<A> {
     /// realotp tests.
     ///
     /// Returns the peer's `node()` atom on success.
-    pub fn probe(&mut self) -> Result<Atom, EprofLiveError> {
+    pub fn probe(&mut self) -> Result<Atom, EprofClientError> {
         let env = RpcEnvelope {
             module: wire::atom("erlang"),
             function: wire::atom("node"),
@@ -223,14 +226,14 @@ impl<A: Adapter> EprofLive<A> {
         };
         let reply = self.0.run_rpc(env)?;
         if let Some(reason) = is_badrpc(&reply) {
-            return Err(EprofLiveError::BadRpc {
+            return Err(EprofClientError::BadRpc {
                 call: "erlang:node/0",
                 reason: Box::new(reason.clone()),
             });
         }
         match reply {
             Term::Atom(a) => Ok(a),
-            other => Err(EprofLiveError::UnexpectedReply {
+            other => Err(EprofClientError::UnexpectedReply {
                 call: "erlang:node/0",
                 term: Box::new(other),
             }),
@@ -251,7 +254,7 @@ impl<A: Adapter> EprofLive<A> {
     /// indicate the server is available.
     ///
     /// Reference: `eprof.erl` `start/0` (line 93).
-    pub fn start(&mut self) -> Result<(), EprofLiveError> {
+    pub fn start(&mut self) -> Result<(), EprofClientError> {
         let reply = self.0.run_rpc(encode_eprof_start_call())?;
         extract_start_reply(reply)
     }
@@ -263,7 +266,7 @@ impl<A: Adapter> EprofLive<A> {
     /// host write to distinct files.
     ///
     /// Reference: `eprof.erl` `log/1` (line 323).
-    pub fn log(&mut self) -> Result<(), EprofLiveError> {
+    pub fn log(&mut self) -> Result<(), EprofClientError> {
         let path = self.log_path();
         let reply = self.0.run_rpc(encode_log_call(path.as_bytes()))?;
         extract_ok_reply(reply, "eprof:log/1")
@@ -286,7 +289,7 @@ impl<A: Adapter> EprofLive<A> {
         &mut self,
         scope: &EprofScope,
         pattern: &EprofPattern,
-    ) -> Result<(), EprofLiveError> {
+    ) -> Result<(), EprofClientError> {
         self.start_profiling_inner(scope, pattern)
     }
 
@@ -294,7 +297,7 @@ impl<A: Adapter> EprofLive<A> {
         &mut self,
         scope: &EprofScope,
         pattern: &EprofPattern,
-    ) -> Result<(), EprofLiveError> {
+    ) -> Result<(), EprofClientError> {
         if matches!(scope, EprofScope::AllProcesses) {
             // Expand AllProcesses: call erlang:processes/0 first.
             let proc_reply = self.0.run_rpc(encode_erlang_processes_call())?;
@@ -320,7 +323,7 @@ impl<A: Adapter> EprofLive<A> {
     /// regardless of prior state.
     ///
     /// Reference: `eprof.erl` `stop_profiling/0` (line 379).
-    pub fn stop_profiling(&mut self) -> Result<(), EprofLiveError> {
+    pub fn stop_profiling(&mut self) -> Result<(), EprofClientError> {
         // stop_profiling triggers eprof's collect_bpd which queries
         // trace_info for every MFA in every loaded module. Use the longer
         // ANALYZE_RPC_TIMEOUT, not DEFAULT_RPC_TIMEOUT.
@@ -342,7 +345,7 @@ impl<A: Adapter> EprofLive<A> {
     /// errors are ignored (best-effort cleanup).
     ///
     /// Reference: `eprof.erl` `analyze/2` (line 145).
-    pub fn analyze(&mut self) -> Result<EprofAnalysis, EprofLiveError> {
+    pub fn analyze(&mut self) -> Result<EprofAnalysis, EprofClientError> {
         // analyze walks the per-MFA Bpd table collected by stop_profiling
         // and writes the full report to the log file. Use the longer
         // ANALYZE_RPC_TIMEOUT for the same reason stop_profiling does.
@@ -351,7 +354,7 @@ impl<A: Adapter> EprofLive<A> {
             .run_rpc_with_timeout(encode_analyze_call(), ANALYZE_RPC_TIMEOUT)?;
         let analyzed = extract_analyze_reply(reply)?;
         if !analyzed {
-            return Err(EprofLiveError::NothingToAnalyze);
+            return Err(EprofClientError::NothingToAnalyze);
         }
         self.read_and_parse_log()
     }
@@ -368,16 +371,16 @@ impl<A: Adapter> EprofLive<A> {
     /// `NothingToAnalyze` when eprof reports no data. The temp file is
     /// deleted after a successful parse (best-effort cleanup).
     ///
-    /// [`analyze`]: EprofLive::analyze
+    /// [`analyze`]: EprofClient::analyze
     ///
     /// Reference: `eprof.erl` `analyze/2` (line 145).
-    pub fn analyze_procs(&mut self) -> Result<EprofAnalysis, EprofLiveError> {
+    pub fn analyze_procs(&mut self) -> Result<EprofAnalysis, EprofClientError> {
         let reply = self
             .0
             .run_rpc_with_timeout(encode_analyze_procs_call(), ANALYZE_RPC_TIMEOUT)?;
         let analyzed = extract_analyze_reply(reply)?;
         if !analyzed {
-            return Err(EprofLiveError::NothingToAnalyze);
+            return Err(EprofClientError::NothingToAnalyze);
         }
         self.read_and_parse_log()
     }
@@ -390,7 +393,7 @@ impl<A: Adapter> EprofLive<A> {
     /// to be called again.
     ///
     /// Reference: `eprof.erl` `stop/0` (line 98).
-    pub fn stop(&mut self) -> Result<(), EprofLiveError> {
+    pub fn stop(&mut self) -> Result<(), EprofClientError> {
         let reply = self.0.run_rpc(encode_eprof_stop_call())?;
         extract_stopped_reply(reply)
     }
@@ -423,7 +426,7 @@ impl<A: Adapter> EprofLive<A> {
     /// duration` so the deadline is not exhausted by the window itself.
     ///
     /// `duration` must be non-zero; `Duration::ZERO` is rejected with
-    /// [`EprofLiveError::InvalidWindow`] without sending any RPC.
+    /// [`EprofClientError::InvalidWindow`] without sending any RPC.
     ///
     /// `stop_profiling` is attempted if `start_profiling` succeeded.
     /// `eprof:stop/0` is attempted after any post-step-1 failure so the
@@ -436,9 +439,9 @@ impl<A: Adapter> EprofLive<A> {
         scope: &EprofScope,
         pattern: &EprofPattern,
         duration: Duration,
-    ) -> Result<EprofAnalysis, EprofLiveError> {
+    ) -> Result<EprofAnalysis, EprofClientError> {
         if duration.is_zero() {
-            return Err(EprofLiveError::InvalidWindow(
+            return Err(EprofClientError::InvalidWindow(
                 "sample requires a non-zero window",
             ));
         }
@@ -472,7 +475,7 @@ impl<A: Adapter> EprofLive<A> {
         scope: &EprofScope,
         pattern: &EprofPattern,
         duration: Duration,
-    ) -> Result<EprofAnalysis, EprofLiveError> {
+    ) -> Result<EprofAnalysis, EprofClientError> {
         // Step 2: redirect output to per-instance temp file.
         let path = self.log_path();
         self.0
@@ -501,7 +504,7 @@ impl<A: Adapter> EprofLive<A> {
         let sleep_ok = match sleep_result {
             Ok(sleep_reply) => {
                 if let Some(reason) = is_badrpc(&sleep_reply) {
-                    Err(EprofLiveError::BadRpc {
+                    Err(EprofClientError::BadRpc {
                         call: "timer:sleep/1",
                         reason: Box::new(reason.clone()),
                     })
@@ -527,14 +530,14 @@ impl<A: Adapter> EprofLive<A> {
     ///
     /// Combines the analyze RPC, file:read_file retrieval, and local parse
     /// into one operation. Does not call stop/0.
-    fn analyze_and_collect(&mut self) -> Result<EprofAnalysis, EprofLiveError> {
+    fn analyze_and_collect(&mut self) -> Result<EprofAnalysis, EprofClientError> {
         // ANALYZE_RPC_TIMEOUT for the same reason as the public analyze().
         let reply = self
             .0
             .run_rpc_with_timeout(encode_analyze_call(), ANALYZE_RPC_TIMEOUT)?;
         let analyzed = extract_analyze_reply(reply)?;
         if !analyzed {
-            return Err(EprofLiveError::NothingToAnalyze);
+            return Err(EprofClientError::NothingToAnalyze);
         }
         self.read_and_parse_log()
     }
@@ -543,7 +546,7 @@ impl<A: Adapter> EprofLive<A> {
     ///
     /// `file:delete` is sent unconditionally so the temp file does not
     /// leak on the remote even when the read RPC fails.
-    fn read_and_parse_log(&mut self) -> Result<EprofAnalysis, EprofLiveError> {
+    fn read_and_parse_log(&mut self) -> Result<EprofAnalysis, EprofClientError> {
         let path = self.log_path();
         let read_result = self.0.run_rpc(encode_read_file_call(&path));
 
@@ -551,10 +554,10 @@ impl<A: Adapter> EprofLive<A> {
         let _ = self.0.run_rpc(encode_delete_file_call(path.as_bytes()));
 
         let bytes = rizer_file::parse_read_file_reply(read_result?, None)
-            .map_err(EprofLiveError::FileRead)?;
-        let text = String::from_utf8(bytes).map_err(|_| EprofLiveError::FileReadUtf8)?;
+            .map_err(EprofClientError::FileRead)?;
+        let text = String::from_utf8(bytes).map_err(|_| EprofClientError::FileReadUtf8)?;
 
-        parse(&text).map_err(|source| EprofLiveError::Decode {
+        parse(&text).map_err(|source| EprofClientError::Decode {
             call: "eprof:analyze/2",
             source,
         })
@@ -568,14 +571,14 @@ impl<A: Adapter> EprofLive<A> {
 /// Run `erlang:whereis(user)` on the just-connected peer and, if it returns
 /// a pid, install that pid as the [`LiveClient`]'s default group leader.
 ///
-/// Called once during `EprofLive::connect`: eprof's gen_server inherits the
+/// Called once during `EprofClient::connect`: eprof's gen_server inherits the
 /// rex worker's group leader, which is the `Gleader` slot of our `rpc:call`
 /// envelope. With the synthesised `self_pid` default there is no real io
 /// server behind it; subsequent `io:format` calls in the gen_server block
 /// forever. Setting the peer-side `user` pid here avoids that hang.
 fn bootstrap_default_gleader<A: Adapter>(
-    inner: &mut LiveClient<A, EprofLiveError>,
-) -> Result<(), EprofLiveError> {
+    inner: &mut LiveClient<A, EprofClientError>,
+) -> Result<(), EprofClientError> {
     const WHEREIS_LABEL: &str = "erlang:whereis(user)";
     let reply = inner.run_rpc(RpcEnvelope {
         module: wire::atom("erlang"),
@@ -587,7 +590,7 @@ fn bootstrap_default_gleader<A: Adapter>(
         label: WHEREIS_LABEL,
     })?;
     if let Some(reason) = is_badrpc(&reply) {
-        return Err(EprofLiveError::BadRpc {
+        return Err(EprofClientError::BadRpc {
             call: WHEREIS_LABEL,
             reason: Box::new(reason.clone()),
         });
@@ -599,7 +602,7 @@ fn bootstrap_default_gleader<A: Adapter>(
         // applies and the consumer accepts the documented hang risk.
         Term::Atom(a) if a.as_str() == "undefined" => {}
         other => {
-            return Err(EprofLiveError::UnexpectedReply {
+            return Err(EprofClientError::UnexpectedReply {
                 call: WHEREIS_LABEL,
                 term: Box::new(other),
             });
@@ -617,9 +620,9 @@ fn bootstrap_default_gleader<A: Adapter>(
 /// OTP returns `{ok, Pid}` (fresh start) or
 /// `{error, {already_started, Pid}}` (already running). Both are
 /// treated as success because the server is available in both cases.
-fn extract_start_reply(reply: Term) -> Result<(), EprofLiveError> {
+fn extract_start_reply(reply: Term) -> Result<(), EprofClientError> {
     if let Some(reason) = is_badrpc(&reply) {
-        return Err(EprofLiveError::BadRpc {
+        return Err(EprofClientError::BadRpc {
             call: "eprof:start/0",
             reason: Box::new(reason.clone()),
         });
@@ -643,7 +646,7 @@ fn extract_start_reply(reply: Term) -> Result<(), EprofLiveError> {
         }
         _ => {}
     }
-    Err(EprofLiveError::UnexpectedReply {
+    Err(EprofClientError::UnexpectedReply {
         call: "eprof:start/0",
         term: Box::new(reply),
     })
@@ -652,16 +655,16 @@ fn extract_start_reply(reply: Term) -> Result<(), EprofLiveError> {
 /// Decode an `eprof:stop/0` reply.
 ///
 /// OTP returns the atom `stopped`.
-fn extract_stopped_reply(reply: Term) -> Result<(), EprofLiveError> {
+fn extract_stopped_reply(reply: Term) -> Result<(), EprofClientError> {
     if let Some(reason) = is_badrpc(&reply) {
-        return Err(EprofLiveError::BadRpc {
+        return Err(EprofClientError::BadRpc {
             call: "eprof:stop/0",
             reason: Box::new(reason.clone()),
         });
     }
     match &reply {
         Term::Atom(a) if a.as_str() == "stopped" => Ok(()),
-        _ => Err(EprofLiveError::UnexpectedReply {
+        _ => Err(EprofClientError::UnexpectedReply {
             call: "eprof:stop/0",
             term: Box::new(reply),
         }),
@@ -669,16 +672,16 @@ fn extract_stopped_reply(reply: Term) -> Result<(), EprofLiveError> {
 }
 
 /// Decode a reply that must be the atom `ok`.
-fn extract_ok_reply(reply: Term, call: &'static str) -> Result<(), EprofLiveError> {
+fn extract_ok_reply(reply: Term, call: &'static str) -> Result<(), EprofClientError> {
     if let Some(reason) = is_badrpc(&reply) {
-        return Err(EprofLiveError::BadRpc {
+        return Err(EprofClientError::BadRpc {
             call,
             reason: Box::new(reason.clone()),
         });
     }
     match &reply {
         Term::Atom(a) if a.as_str() == "ok" => Ok(()),
-        _ => Err(EprofLiveError::UnexpectedReply {
+        _ => Err(EprofClientError::UnexpectedReply {
             call,
             term: Box::new(reply),
         }),
@@ -689,9 +692,9 @@ fn extract_ok_reply(reply: Term, call: &'static str) -> Result<(), EprofLiveErro
 ///
 /// OTP returns a proper list of pids. An empty list is valid (unlikely
 /// on a live node but not an error).
-fn extract_processes_reply(reply: Term) -> Result<Vec<Pid>, EprofLiveError> {
+fn extract_processes_reply(reply: Term) -> Result<Vec<Pid>, EprofClientError> {
     if let Some(reason) = is_badrpc(&reply) {
-        return Err(EprofLiveError::BadRpc {
+        return Err(EprofClientError::BadRpc {
             call: "erlang:processes/0",
             reason: Box::new(reason.clone()),
         });
@@ -700,7 +703,7 @@ fn extract_processes_reply(reply: Term) -> Result<Vec<Pid>, EprofLiveError> {
         Term::Nil => Ok(vec![]),
         Term::List { elements, tail } => {
             if !matches!(*tail, Term::Nil) {
-                return Err(EprofLiveError::UnexpectedReply {
+                return Err(EprofClientError::UnexpectedReply {
                     call: "erlang:processes/0",
                     term: Box::new(Term::List { elements, tail }),
                 });
@@ -710,7 +713,7 @@ fn extract_processes_reply(reply: Term) -> Result<Vec<Pid>, EprofLiveError> {
                 match el {
                     Term::Pid(p) => pids.push(p),
                     other => {
-                        return Err(EprofLiveError::UnexpectedReply {
+                        return Err(EprofClientError::UnexpectedReply {
                             call: "erlang:processes/0",
                             term: Box::new(other),
                         });
@@ -719,7 +722,7 @@ fn extract_processes_reply(reply: Term) -> Result<Vec<Pid>, EprofLiveError> {
             }
             Ok(pids)
         }
-        other => Err(EprofLiveError::UnexpectedReply {
+        other => Err(EprofClientError::UnexpectedReply {
             call: "erlang:processes/0",
             term: Box::new(other),
         }),
@@ -729,16 +732,16 @@ fn extract_processes_reply(reply: Term) -> Result<Vec<Pid>, EprofLiveError> {
 /// Decode an `eprof:start_profiling/2` reply.
 ///
 /// OTP returns `profiling` on success or `{error, Reason}` on failure.
-fn extract_profiling_reply(reply: Term) -> Result<(), EprofLiveError> {
+fn extract_profiling_reply(reply: Term) -> Result<(), EprofClientError> {
     if let Some(reason) = is_badrpc(&reply) {
-        return Err(EprofLiveError::BadRpc {
+        return Err(EprofClientError::BadRpc {
             call: "eprof:start_profiling/2",
             reason: Box::new(reason.clone()),
         });
     }
     match &reply {
         Term::Atom(a) if a.as_str() == "profiling" => Ok(()),
-        _ => Err(EprofLiveError::UnexpectedReply {
+        _ => Err(EprofClientError::UnexpectedReply {
             call: "eprof:start_profiling/2",
             term: Box::new(reply),
         }),
@@ -749,9 +752,9 @@ fn extract_profiling_reply(reply: Term) -> Result<(), EprofLiveError> {
 ///
 /// Both `profiling_stopped` and `profiling_already_stopped` are
 /// treated as success: tracing is not active in either case.
-fn extract_stop_profiling_reply(reply: Term) -> Result<(), EprofLiveError> {
+fn extract_stop_profiling_reply(reply: Term) -> Result<(), EprofClientError> {
     if let Some(reason) = is_badrpc(&reply) {
-        return Err(EprofLiveError::BadRpc {
+        return Err(EprofClientError::BadRpc {
             call: "eprof:stop_profiling/0",
             reason: Box::new(reason.clone()),
         });
@@ -762,7 +765,7 @@ fn extract_stop_profiling_reply(reply: Term) -> Result<(), EprofLiveError> {
         {
             Ok(())
         }
-        _ => Err(EprofLiveError::UnexpectedReply {
+        _ => Err(EprofClientError::UnexpectedReply {
             call: "eprof:stop_profiling/0",
             term: Box::new(reply),
         }),
@@ -773,9 +776,9 @@ fn extract_stop_profiling_reply(reply: Term) -> Result<(), EprofLiveError> {
 ///
 /// Returns `true` when the reply was `ok` (data written to file),
 /// `false` when `nothing_to_analyze`.
-fn extract_analyze_reply(reply: Term) -> Result<bool, EprofLiveError> {
+fn extract_analyze_reply(reply: Term) -> Result<bool, EprofClientError> {
     if let Some(reason) = is_badrpc(&reply) {
-        return Err(EprofLiveError::BadRpc {
+        return Err(EprofClientError::BadRpc {
             call: "eprof:analyze/2",
             reason: Box::new(reason.clone()),
         });
@@ -783,7 +786,7 @@ fn extract_analyze_reply(reply: Term) -> Result<bool, EprofLiveError> {
     match &reply {
         Term::Atom(a) if a.as_str() == "ok" => Ok(true),
         Term::Atom(a) if a.as_str() == "nothing_to_analyze" => Ok(false),
-        _ => Err(EprofLiveError::UnexpectedReply {
+        _ => Err(EprofClientError::UnexpectedReply {
             call: "eprof:analyze/2",
             term: Box::new(reply),
         }),
@@ -859,7 +862,7 @@ mod tests {
                 creation: 1,
             };
             let (adapter, _sent) = MockAdapter::new(vec![]);
-            EprofLive::with_adapter(adapter, mock_rpc(), peer_info)
+            EprofClient::with_adapter(adapter, mock_rpc(), peer_info)
         };
 
         let live_a = make_live("eproflivetest@localhost");
@@ -899,11 +902,11 @@ mod tests {
     #[test]
     fn log_path_for_mock_peer_is_stable() {
         let (adapter, _sent) = MockAdapter::new(vec![]);
-        let live = EprofLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+        let live = EprofClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
         // mock_peer_info() is "target@127.0.0.1".
         assert_eq!(
             live.log_path(),
-            "/tmp/rizer_eprof_live_target@127.0.0.1.log"
+            "/tmp/rizer_eprof_blocking_target@127.0.0.1.log"
         );
     }
 }

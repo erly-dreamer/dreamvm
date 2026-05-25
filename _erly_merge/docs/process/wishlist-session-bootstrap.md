@@ -115,7 +115,7 @@ that doesn't exist yet.
 | code loading status (read) | Superseded | Folded into the code-live pair below. |
 | port_info | **New pair**: `rizer-port-info` + `rizer-port-info-live` | erlang:ports/0, port_info/1,2. |
 | ETS key sampling | Already partial | `ets_first_keys` exists + companion module path documented. |
-| file-read via RPC | **New pair**: `rizer-file` + `rizer-file-live` | file:read_file/1, list_dir/1, read_file_info/1. **Verify rizer-eprof-live first** -- the eprof-retrieval wish notes it already has internal file-read; extract rather than rewrite. |
+| file-read via RPC | **New pair**: `rizer-file` + `rizer-file-live` | file:read_file/1, list_dir/1, read_file_info/1. **Verify rizer-eprof-blocking first** -- the eprof-retrieval wish notes it already has internal file-read; extract rather than rewrite. |
 | eprof retrieval | Already done | No-op; pattern documented. |
 | cookie resolution | Tool-level concern | Declined upstream; future `rizer-cli-common` if a second tool surfaces. |
 | hidden node connection | Already available | Via `HandshakeIdentity` dflags. |
@@ -238,7 +238,7 @@ existing read-only sibling fresh).
   (default e.g. 16 MiB) -- correctness bound, not a security limit.
   Larger files require explicit opt-in to avoid silently truncating
   or holding multi-GiB binaries in RPC reply buffers.
-- **Before building**: check `crates/rizer-eprof-live/src/*.rs` for
+- **Before building**: check `crates/rizer-eprof-blocking/src/*.rs` for
   the file-read helper the eprof-retrieval wish references. Extract
   into rizer-file rather than rewriting. If the helper isn't
   extractable cleanly,
@@ -298,7 +298,7 @@ existing read-only sibling fresh).
 
 ## Things to verify before building
 
-- **rizer-eprof-live file-read extraction** -- read its source for
+- **rizer-eprof-blocking file-read extraction** -- read its source for
   a reusable helper; decide extract-vs-fresh-build for rizer-file.
 - **Existing oracle xtask infrastructure** -- look at how
   `rizer-process-info`'s oracle is generated; mirror that pattern
