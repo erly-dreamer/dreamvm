@@ -34,11 +34,30 @@ use std::fmt;
 use std::rc::Rc;
 use std::time::Duration;
 
-use rizer_erldist::{DistEvent, DistMessage, NodeDownReason, PeerInfo};
+use rizer_erldist::{AdapterWaker, DistEvent, DistMessage, NodeDownReason, PeerInfo};
 use rizer_erldist_blocking::Adapter;
 use rizer_etf::Term;
 use rizer_rpc::{LocalCaller, Rpc};
 use rizer_symbols::{Atom, NodeName, Pid, Ref};
+
+// ---------------------------------------------------------------------------
+// MockWaker
+// ---------------------------------------------------------------------------
+
+/// No-op waker for [`MockAdapter`].
+///
+/// The mock adapter never blocks in `poll` (it returns immediately in all
+/// modes) so a real interrupt mechanism is not needed. `MockWaker::wake`
+/// is a no-op; it exists so `MockAdapter` satisfies the `Adapter::Waker`
+/// associated-type contract.
+#[derive(Clone)]
+pub struct MockWaker;
+
+impl AdapterWaker for MockWaker {
+    fn wake(&self) {
+        // No-op: MockAdapter::poll never blocks, so there is nothing to interrupt.
+    }
+}
 
 // ---------------------------------------------------------------------------
 // MockError
@@ -285,6 +304,11 @@ impl MockAdapter {
 
 impl Adapter for MockAdapter {
     type Error = MockError;
+    type Waker = MockWaker;
+
+    fn waker(&self) -> MockWaker {
+        MockWaker
+    }
 
     fn send(&mut self, msg: DistMessage) -> Result<(), MockError> {
         match &mut self.mode {

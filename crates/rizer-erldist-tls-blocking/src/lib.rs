@@ -26,8 +26,9 @@ mod verifier;
 // ---------------------------------------------------------------------------
 
 pub use rizer_erldist::{
-    Adapter, AtomCacheStats, AuthStage, CloseReason, Connection, DFlag, DFlags, DistError,
-    DistEvent, DistMessage, Framing, HandshakeIdentity, HandshakeRole, MonitorTarget, PeerInfo,
+    Adapter, AdapterWaker, AsyncAdapter, AtomCacheStats, AuthStage, CloseReason, Connection, DFlag,
+    DFlags, DistError, DistEvent, DistMessage, Framing, HandshakeIdentity, HandshakeRole,
+    LocalAsyncAdapter, MonitorTarget, PeerInfo,
 };
 
 // ---------------------------------------------------------------------------
@@ -35,7 +36,8 @@ pub use rizer_erldist::{
 // ---------------------------------------------------------------------------
 
 pub use rizer_erldist_blocking::{
-    AcceptDecision, ClockSource, DistConnectionEvent, DistConnectionStats, TickConfig, TimeoutStage,
+    AcceptDecision, ClockSource, DistConnectionEvent, DistConnectionStats, PipeWaker, TickConfig,
+    TimeoutStage,
 };
 
 pub use rizer_epmd_blocking::AddressFamily;

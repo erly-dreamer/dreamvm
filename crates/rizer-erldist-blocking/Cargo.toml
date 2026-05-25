@@ -18,6 +18,10 @@ rizer-epmd-blocking = { path = "../rizer-epmd-blocking" }
 rizer-etf = { path = "../rizer-etf" }
 md-5 = "0.10"
 if-addrs = { workspace = true }
+# nix provides POSIX eventfd / socketpair / select for the PipeWaker
+# (ADR 0030). eventfd is the Linux fast path; socketpair + MSG_NOSIGNAL
+# is the POSIX fallback. select watches two fds per connection.
+nix = { workspace = true }
 
 [dev-dependencies]
 rizer-rpc = { path = "../rizer-rpc" }

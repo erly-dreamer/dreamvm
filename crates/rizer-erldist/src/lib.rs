@@ -14,6 +14,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod async_adapter;
 mod atom_cache;
 mod connection;
 mod dflags;
@@ -23,8 +24,11 @@ mod identity;
 mod message;
 mod observer;
 
+pub use async_adapter::{AsyncAdapter, LocalAsyncAdapter};
 pub use atom_cache::{AtomCache, AtomCacheError, AtomCacheStats};
-pub use connection::{Adapter, Connection, DistEvent, NodeDownReason, UNSUPPORTED_OPS};
+pub use connection::{
+    Adapter, AdapterWaker, Connection, DistEvent, NodeDownReason, UNSUPPORTED_OPS,
+};
 pub use dflags::{DFlag, DFlags};
 pub use error::{AuthStage, CloseReason, DistError, IdentityKind};
 pub use handshake::{

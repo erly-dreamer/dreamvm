@@ -28,12 +28,14 @@ mod listener;
 mod options;
 mod tick;
 mod transport;
+pub mod waker;
 
 // Re-export rizer-erldist public types so consumers do not need it as a direct
 // dependency.
 pub use rizer_erldist::{
-    Adapter, AtomCacheStats, AuthStage, CloseReason, Connection, DFlag, DFlags, DistError,
-    DistEvent, DistMessage, HandshakeIdentity, HandshakeRole, MonitorTarget, PeerInfo,
+    Adapter, AdapterWaker, AsyncAdapter, AtomCacheStats, AuthStage, CloseReason, Connection, DFlag,
+    DFlags, DistError, DistEvent, DistMessage, HandshakeIdentity, HandshakeRole, LocalAsyncAdapter,
+    MonitorTarget, PeerInfo,
 };
 
 // Re-export AddressFamily from rizer-epmd-blocking.
@@ -57,3 +59,4 @@ pub use options::{
 };
 pub use tick::TickConfig;
 pub use transport::BlockingTransport;
+pub use waker::PipeWaker;

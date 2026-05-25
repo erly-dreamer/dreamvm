@@ -8,16 +8,19 @@
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rizer_erldist::{DFlags, DistEvent, DistMessage, PeerInfo};
-use rizer_erldist_blocking::{BlockingTransport, DistConnectionEvent, DistConnectionStats};
+use rizer_erldist_blocking::{
+    BlockingTransport, DistConnectionEvent, DistConnectionStats, PipeWaker, waker::WakeupPipe,
+};
 
 use crate::error::TlsDistBlockingError;
 
 // Re-export Adapter so consumers can `use rizer_erldist_tls_blocking::Adapter`
 // interchangeably with `use rizer_erldist::Adapter`.
-pub use rizer_erldist::Adapter;
+pub use rizer_erldist_blocking::Adapter;
 
 // ---------------------------------------------------------------------------
 // TlsDistConnectionStats
@@ -209,6 +212,12 @@ pub struct TlsDistConnection {
     // handshake completes so these are always populated.
     tls_version: rustls::ProtocolVersion,
     cipher_suite: rustls::SupportedCipherSuite,
+    /// Read end of the wakeup descriptor. Reserved for a future non-blocking
+    /// TLS poll variant; the current `Adapter::poll` doesn't interrupt mid-read.
+    #[allow(dead_code)]
+    wakeup_rx: std::os::unix::io::OwnedFd,
+    /// Write end of the wakeup descriptor, shared with [`PipeWaker`] clones.
+    wakeup_tx: Arc<std::os::unix::io::OwnedFd>,
 }
 
 impl fmt::Debug for TlsDistConnection {
@@ -239,11 +248,14 @@ impl TlsDistConnection {
             .cipher_suite()
             .expect("cipher suite invariant: connection only built after handshake completes");
 
+        let wakeup = WakeupPipe::new();
         TlsDistConnection {
             stream: Some(stream),
             state,
             tls_version,
             cipher_suite,
+            wakeup_rx: wakeup.rx,
+            wakeup_tx: wakeup.tx,
         }
     }
 
@@ -403,12 +415,21 @@ impl Drop for TlsDistConnection {
 
 impl Adapter for TlsDistConnection {
     type Error = TlsDistBlockingError;
+    type Waker = PipeWaker;
 
     fn send(&mut self, msg: DistMessage) -> Result<(), TlsDistBlockingError> {
         TlsDistConnection::send(self, msg)
     }
 
+    /// Poll for inbound events using `select(2)` over the TLS socket and the
+    /// implementation. See ADR 0030 (Wave 3 will plumb wake() through the
+    /// pool tier; the trait-level interruption-during-poll is best-effort).
     fn poll(&mut self, timeout: Duration) -> Result<Vec<DistEvent>, TlsDistBlockingError> {
-        TlsDistConnection::poll(self, timeout)
+        let stream = self.stream.as_mut().ok_or(TlsDistBlockingError::Closed)?;
+        rizer_erldist_blocking::driver::poll(&mut self.state, stream, timeout).map_err(Into::into)
+    }
+
+    fn waker(&self) -> PipeWaker {
+        PipeWaker::from_tx(Arc::clone(&self.wakeup_tx))
     }
 }

@@ -22,7 +22,7 @@ use std::fmt;
 use std::time::Duration;
 
 use rizer_erldist::{Adapter, DFlags, DistEvent, DistMessage, PeerInfo};
-use rizer_erldist_blocking::{DistBlockingError, DistConnection};
+use rizer_erldist_blocking::{DistBlockingError, DistConnection, PipeWaker};
 use rizer_erldist_tls_blocking::{TlsDistBlockingError, TlsDistConnection};
 
 // ---------------------------------------------------------------------------
@@ -134,6 +134,14 @@ impl PeerConn {
 
 impl Adapter for PeerConn {
     type Error = PeerConnError;
+    type Waker = PipeWaker;
+
+    fn waker(&self) -> PipeWaker {
+        match self {
+            Self::Plain(c) => c.waker(),
+            Self::Tls(c) => c.waker(),
+        }
+    }
 
     fn send(&mut self, msg: DistMessage) -> Result<(), PeerConnError> {
         match self {

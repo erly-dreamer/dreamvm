@@ -649,6 +649,10 @@ fn peer_down_reason_adapter_error_classifies() {
     }
     impl rizer_erldist_blocking::Adapter for ErrOnPollAdapter {
         type Error = MockError;
+        type Waker = rizer_otp_harness::mock::MockWaker;
+        fn waker(&self) -> Self::Waker {
+            rizer_otp_harness::mock::MockWaker
+        }
         fn send(&mut self, _: rizer_erldist::DistMessage) -> Result<(), MockError> {
             Ok(())
         }

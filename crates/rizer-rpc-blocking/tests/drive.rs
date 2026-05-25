@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use rizer_erldist::{Adapter, DistEvent, DistMessage};
 use rizer_etf::Term;
-use rizer_otp_harness::mock::{MockAdapter, atom, atom_term, mock_rpc};
+use rizer_otp_harness::mock::{MockAdapter, MockWaker, atom, atom_term, mock_rpc};
 use rizer_rpc::{PendingId, Rpc};
 
 use rizer_rpc_blocking::{DriveError, drive};
@@ -122,6 +122,10 @@ fn node_down_short_circuits_outbound_drain_after_close() {
     }
     impl Adapter for PostCloseStub {
         type Error = SendForbidden;
+        type Waker = MockWaker;
+        fn waker(&self) -> MockWaker {
+            MockWaker
+        }
         fn send(&mut self, _: DistMessage) -> Result<(), Self::Error> {
             Err(SendForbidden)
         }
@@ -186,6 +190,10 @@ fn surfaces_adapter_poll_error() {
     struct PollFails;
     impl Adapter for PollFails {
         type Error = Boom;
+        type Waker = MockWaker;
+        fn waker(&self) -> MockWaker {
+            MockWaker
+        }
         fn send(&mut self, _: DistMessage) -> Result<(), Boom> {
             Ok(())
         }
@@ -225,6 +233,10 @@ fn surfaces_adapter_send_error() {
     }
     impl Adapter for SendFails {
         type Error = Boom;
+        type Waker = MockWaker;
+        fn waker(&self) -> MockWaker {
+            MockWaker
+        }
         fn send(&mut self, _: DistMessage) -> Result<(), Boom> {
             Err(Boom)
         }

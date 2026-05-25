@@ -20,6 +20,7 @@ use crate::internal::{
 };
 use crate::options::{AcceptDecision, AcceptOptions, AliveResolution, ConnectOptions};
 use crate::tick::TickConfig;
+use crate::waker::WakeupPipe;
 
 /// Establish an Erlang distribution connection to `peer`.
 ///
@@ -1118,9 +1119,12 @@ pub(crate) fn build_dist_connection(
         local_node_name,
         local_creation,
     );
+    let wakeup = WakeupPipe::new();
     DistConnection {
         socket: Some(socket),
         state,
+        wakeup_rx: wakeup.rx,
+        wakeup_tx: wakeup.tx,
     }
 }
 

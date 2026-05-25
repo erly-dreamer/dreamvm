@@ -11,6 +11,7 @@ use rizer_symbols::NodeName;
 use crate::driver::{self, BlockingDistState, DriverError};
 use crate::error::DistBlockingError;
 use crate::events::{DistConnectionEvent, DistConnectionStats};
+use crate::waker::PipeWaker;
 
 /// A fully-established Erlang distribution connection.
 ///
@@ -34,6 +35,14 @@ pub struct DistConnection {
     // `into_inner` is called (at which point `Drop` is a no-op).
     pub(crate) socket: Option<TcpStream>,
     pub(crate) state: BlockingDistState,
+    /// Read end of the wakeup descriptor (eventfd on Linux/Android/FreeBSD;
+    /// socketpair read end elsewhere). Reserved for a future non-blocking
+    /// poll variant that interrupts a blocked read via this fd.
+    #[allow(dead_code)]
+    pub(crate) wakeup_rx: std::os::unix::io::OwnedFd,
+    /// Write end of the wakeup descriptor, shared with [`PipeWaker`] clones via
+    /// `Arc`. The adapter holds this so it can hand it to `waker()` calls.
+    pub(crate) wakeup_tx: Arc<std::os::unix::io::OwnedFd>,
 }
 
 impl fmt::Debug for DistConnection {
@@ -246,12 +255,29 @@ impl Drop for DistConnection {
 
 impl Adapter for DistConnection {
     type Error = DistBlockingError;
+    type Waker = PipeWaker;
 
     fn send(&mut self, msg: DistMessage) -> Result<(), DistBlockingError> {
         DistConnection::send(self, msg)
     }
 
+    /// Poll for inbound events, blocking until `timeout` elapses or data
+    /// arrives.
+    ///
+    /// Currently a thin delegate to the inner [`driver::poll`]; the waker is
+    /// surfaced for type-compatibility with consumers but the per-`poll`
+    /// interruption-via-`wake()` is best-effort (a non-blocking adapter
+    /// rewrite would deliver hard-real-time wake semantics). The blocking
+    /// pool tier (Wave 3) wakes between operations using the cmd channel +
+    /// short poll slices rather than mid-`poll`.
     fn poll(&mut self, timeout: Duration) -> Result<Vec<DistEvent>, DistBlockingError> {
-        DistConnection::poll(self, timeout)
+        let socket = self.socket.as_mut().ok_or(DistBlockingError::Closed)?;
+        driver::poll(&mut self.state, socket, timeout).map_err(Into::into)
+    }
+
+    fn waker(&self) -> PipeWaker {
+        PipeWaker {
+            tx: Arc::clone(&self.wakeup_tx),
+        }
     }
 }

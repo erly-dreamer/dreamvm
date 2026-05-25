@@ -22,11 +22,34 @@ use std::fmt;
 use std::rc::Rc;
 use std::time::Duration;
 
-use rizer_erldist::{Adapter, DistEvent, DistMessage};
+use rizer_erldist::{Adapter, AdapterWaker, DistEvent, DistMessage};
 use rizer_symbols::{NodeName, Pid};
 
 use crate::conn::PeerConnError;
 use crate::node::NodeCore;
+
+// ---------------------------------------------------------------------------
+// NodePeerHandleWaker
+// ---------------------------------------------------------------------------
+
+/// No-op waker for [`NodePeerHandle`].
+///
+/// `NodePeerHandle::poll` drives the Node's internal state machine and does
+/// not block in kernel space (it routes through `NodeCore`'s event queue and
+/// socket, which the Node's own thread drives). There is no wakeup descriptor
+/// to signal from another thread; waking is a no-op.
+///
+/// The `Adapter::waker()` bound still requires `Send + Sync + Clone + 'static`,
+/// all of which a zero-size no-op struct satisfies trivially.
+#[derive(Clone)]
+pub struct NodePeerHandleWaker;
+
+impl AdapterWaker for NodePeerHandleWaker {
+    fn wake(&self) {
+        // No-op: NodePeerHandle::poll is driven by the Node's own thread
+        // and does not block at the OS level.
+    }
+}
 
 /// An [`Adapter`] bound to one peer connection owned by a hosting `Node`.
 ///
@@ -62,6 +85,11 @@ impl NodePeerHandle {
 
 impl Adapter for NodePeerHandle {
     type Error = PeerConnError;
+    type Waker = NodePeerHandleWaker;
+
+    fn waker(&self) -> NodePeerHandleWaker {
+        NodePeerHandleWaker
+    }
 
     fn send(&mut self, msg: DistMessage) -> Result<(), Self::Error> {
         self.core.borrow_mut().send_to_peer(&self.peer, msg)

@@ -1889,6 +1889,11 @@ mod session_companion_tests {
 
         impl Adapter for DelayingAdapter {
             type Error = DelayingError;
+            type Waker = rizer_otp_harness::mock::MockWaker;
+
+            fn waker(&self) -> Self::Waker {
+                rizer_otp_harness::mock::MockWaker
+            }
 
             fn send(&mut self, msg: DistMessage) -> Result<(), Self::Error> {
                 if let Some(alias) = extract_alias(&msg) {

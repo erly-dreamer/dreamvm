@@ -24,6 +24,11 @@ struct MockAdapter {
 
 impl Adapter for MockAdapter {
     type Error = MockError;
+    type Waker = rizer_otp_harness::mock::MockWaker;
+
+    fn waker(&self) -> Self::Waker {
+        rizer_otp_harness::mock::MockWaker
+    }
 
     fn send(&mut self, msg: DistMessage) -> Result<(), MockError> {
         if self.fail_send {

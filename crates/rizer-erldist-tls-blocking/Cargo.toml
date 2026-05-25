@@ -22,6 +22,9 @@ md-5 = "0.10"
 # the C compile step; simpler and sufficient for the distribution use case.
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 rustls-pki-types = { workspace = true }
+# nix for the PipeWaker / select-based poll, same as rizer-erldist-blocking.
+# The wakeup pipe in TlsDistConnection is independent of the TLS layer.
+nix = { workspace = true }
 
 [dev-dependencies]
 rizer-rpc = { path = "../rizer-rpc" }

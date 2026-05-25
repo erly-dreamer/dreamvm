@@ -259,6 +259,26 @@ impl BlockingDistState {
         }
     }
 
+    /// Compute the select(2) slice duration for the waker-based poll loop.
+    ///
+    /// Returns `min(remaining, tick_interval, until_next_tick, 1ms floor)`.
+    /// Used by adapter crates to compute their `select(2)` timeout so the
+    /// poll loop wakes for tick management on schedule. Public so the TLS
+    /// sibling crate (`rizer-erldist-tls-blocking`) can use the same logic
+    /// without duplicating field access.
+    pub fn poll_select_slice(
+        &self,
+        now: std::time::Instant,
+        remaining: std::time::Duration,
+    ) -> std::time::Duration {
+        let tick_interval = self.tick.tick_interval();
+        let until_tick = (self.last_write_at + tick_interval).saturating_duration_since(now);
+        remaining
+            .min(tick_interval)
+            .min(until_tick)
+            .max(std::time::Duration::from_millis(1))
+    }
+
     /// The validated identity of the remote peer.
     pub fn peer_info(&self) -> &PeerInfo {
         &self.peer_info

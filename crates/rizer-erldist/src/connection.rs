@@ -1867,19 +1867,41 @@ fn encode_one_spawn_opt(opt: SpawnOption) -> Term {
 
 /// Generic dist-channel I/O contract.
 ///
-/// Defines the minimum surface a transport implementation needs to expose so
-/// consumers (live wrappers, `rizer-cluster::Session`, alternate I/O layers)
-/// can drive the distribution protocol over it: encode-and-send one
-/// [`DistMessage`], then poll for inbound [`DistEvent`]s with a bounded
-/// timeout.
+/// Waker handle for interrupting a blocked [`Adapter::poll`] call.
 ///
-/// The trait lives in `rizer-erldist` (sans-io tier) so it does not couple
-/// consumers to any specific I/O runtime. `rizer-erldist-blocking` provides
-/// the canonical `impl Adapter for DistConnection` over `std::net::TcpStream`;
-/// a hypothetical async sibling crate would implement the same trait against
-/// `tokio::net::TcpStream` etc. Test mocks (e.g.
-/// `rizer_otp_harness::mock::MockAdapter`) implement the trait directly so
-/// unit tests do not need real sockets.
+/// Returned by [`Adapter::waker`]. Implementors hold a write-end reference
+/// (typically an `Arc<OwnedFd>` over an eventfd or socketpair) that can be
+/// cheaply cloned across threads.
+///
+/// # Contract
+///
+/// - **Idempotent and coalescing**: multiple `wake()` calls before the next
+///   `poll` coalesce. Lost wakeups are not allowed; spurious wakeups are.
+/// - **Level-triggered**: the underlying pipe / eventfd is level-triggered.
+///   A `poll` that drains the pipe immediately re-arms on the next wake.
+/// - **Drop safety**: `wake()` after the adapter has been dropped silently
+///   no-ops. The trait does not surface this as an error.
+/// - **Object-safe**: no associated types or generic methods; can be
+///   boxed as `Box<dyn AdapterWaker + Send + Sync>` when type erasure is
+///   needed across heterogeneous adapter types.
+pub trait AdapterWaker: Send + Sync {
+    /// Interrupt the next or in-progress `poll` on the corresponding adapter.
+    ///
+    /// Idempotent: multiple consecutive calls before a `poll` drain have no
+    /// additional effect beyond the first. The adapter's `poll` returns
+    /// promptly with whatever events arrived concurrently (possibly empty).
+    fn wake(&self);
+}
+
+/// Synchronous, blocking I/O adapter for the distribution state machine.
+///
+/// Wraps a live transport (TCP socket, TLS stream, test mock, etc.) and
+/// drives the post-handshake [`Connection`] state machine. Concrete
+/// implementations live in the I/O adapter crates:
+/// `rizer-erldist-blocking::DistConnection` (plaintext TCP) and
+/// `rizer-erldist-tls-blocking::TlsDistConnection` (rustls). Test mocks
+/// (e.g. `rizer_otp_harness::mock::MockAdapter`) implement the trait
+/// directly so unit tests do not need real sockets.
 ///
 /// # Closure contract
 ///
@@ -1896,11 +1918,29 @@ pub trait Adapter {
     /// Errors this adapter can produce.
     type Error: std::error::Error + Send + Sync + 'static;
 
+    /// Concrete waker type for this adapter.
+    ///
+    /// `Send + Sync + Clone` so consumers can hand wakers to other threads
+    /// cheaply. The `Clone` bound allows the pool coordinator, worker
+    /// thread, and consumer code to each hold an independent waker handle
+    /// without additional heap allocation (the concrete impl shares the
+    /// write-end fd via `Arc`).
+    ///
+    /// Consumers who need type erasure can box manually:
+    /// `let boxed: Box<dyn AdapterWaker + Send + Sync> = Box::new(adapter.waker());`
+    type Waker: AdapterWaker + Send + Sync + Clone + 'static;
+
     /// Encode and send a distribution message.
     fn send(&mut self, msg: DistMessage) -> Result<(), Self::Error>;
 
     /// Receive available events, blocking for at most `timeout`.
     fn poll(&mut self, timeout: std::time::Duration) -> Result<Vec<DistEvent>, Self::Error>;
+
+    /// Return a handle that can interrupt the next (or in-progress) `poll`.
+    ///
+    /// Cheap to call repeatedly; the returned waker is `Clone`. The caller
+    /// may hold multiple clones and call `wake()` from any thread.
+    fn waker(&self) -> Self::Waker;
 }
 
 /// Encode a `u64` as the canonical ETF integer term.

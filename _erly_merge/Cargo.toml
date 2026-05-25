@@ -190,3 +190,11 @@ if-addrs = "0.15"
 # PrivateKeyDer::from_pem_reader) used by rizer-erldist-tls-blocking for PEM
 # loading. Replaces the unmaintained rustls-pemfile 2.x (RUSTSEC-2025-0134).
 rustls-pki-types = { version = "1.9", features = ["std"] }
+# trait-variant provides #[trait_variant::make(AsyncAdapter: Send)] for deriving
+# Send-bounded async trait variants from a LocalAsyncAdapter source. Type-only
+# macro machinery; no runtime pull-in. Required by rizer-erldist (ADR 0028).
+# Requires Rust >= 1.75 for RPITIT support (workspace MSRV is already 1.75).
+trait-variant = "0.1"
+# nix provides POSIX wrappers (eventfd, socketpair, select) for the blocking
+# adapter waker (ADR 0030). Used by rizer-erldist-blocking and the TLS sibling.
+nix = { version = "0.31", default-features = false, features = ["poll", "socket", "event"] }
