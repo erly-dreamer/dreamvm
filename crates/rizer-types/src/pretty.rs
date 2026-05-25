@@ -224,7 +224,7 @@ impl<'ctx> Printer<'ctx> {
     fn write_atom(&mut self, atom: &AtomKind) {
         match atom {
             AtomKind::AtomLit(s) => {
-                let _ = write!(self.out, "{s}");
+                rizer_symbols::push_atom_name(&mut self.out, s.as_str());
             }
             AtomKind::AtomAny => self.out.push_str("atom()"),
             AtomKind::IntRange(r) => self.write_int_range(*r),
@@ -398,6 +398,26 @@ mod tests {
         let ctx = TypeCtx::new();
         let ok = ctx.atom_lit("ok".parse().unwrap());
         assert_eq!(render(&ctx, ok), "ok");
+    }
+
+    #[test]
+    fn renders_non_bare_atom_with_single_quotes() {
+        // Atoms whose name is not a bare-name match (reserved word, contains
+        // non-bare characters, etc.) must be single-quoted to round-trip as
+        // valid Erlang source. The canonical quoting facility lives in
+        // `rizer_symbols::push_atom_name`.
+        let ctx = TypeCtx::new();
+        let plus = ctx.atom_lit("+".parse().unwrap());
+        assert_eq!(render(&ctx, plus), "'+'");
+
+        let space = ctx.atom_lit("hello world".parse().unwrap());
+        assert_eq!(render(&ctx, space), "'hello world'");
+
+        let capital = ctx.atom_lit("Foo".parse().unwrap());
+        assert_eq!(render(&ctx, capital), "'Foo'");
+
+        let reserved = ctx.atom_lit("case".parse().unwrap());
+        assert_eq!(render(&ctx, reserved), "'case'");
     }
 
     #[test]
