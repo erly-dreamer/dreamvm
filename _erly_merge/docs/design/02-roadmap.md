@@ -504,6 +504,8 @@ when the crate actually lands. Scope docs at
 | `rizer-node-tokio`             | 7    | 6     | anticipated (Mode A shipped; Mode B/C deferred) |
 | `rizer-genserver-tokio`        | 8    | 7     | anticipated (Wave 7 of the concurrency buildout) |
 | `rizer-supervisor-host-tokio`  | 8    | 7     | anticipated (Wave 7 of the concurrency buildout) |
+| `rizer-pg-host-blocking`       | 8    | 8     | anticipated (Wave 8 of the concurrency buildout; local-node surface; peer-broadcast deferred) |
+| `rizer-pg-host-tokio`          | 8    | 8     | anticipated (Wave 8 of the concurrency buildout; Mode A; local-node surface; peer-broadcast deferred) |
 | `rizer-cover-blocking`             | 7    | 5     | ready (v0.1) |
 | `rizer-cover-types`            | 4    | 9     | ready (v0.1) |
 | `rizer-cover-report`           | 5    | 9     | ready (v0.1) |
