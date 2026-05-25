@@ -97,6 +97,10 @@ pub fn session_error_to_cli(
                     "Sending a net-tick frame failed locally; likely a TCP write error \
                      before the peer's state could be assessed."
                 }
+                Some(NodeDownReason::ConnectionSetupFailed) => {
+                    "The connection failed during the handshake setup phase after a nodeup \
+                     notification was already sent; the peer may have restarted mid-setup."
+                }
             };
             CliError::io(format!(
                 "remote node disconnected during the call ({reason:?}). {hypothesis}"

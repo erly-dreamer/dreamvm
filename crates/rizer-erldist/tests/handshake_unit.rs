@@ -1148,9 +1148,24 @@ fn initiator_rejects_peer_missing_legacy_mandatory_flags() {
     );
     hs.feed_bytes(&build_status(b"ok"));
 
-    // default() carries the named mandatory flags but not the legacy bits;
-    // clearing the digest leaves the legacy bits genuinely absent.
-    let flags = DFlags::default().clear(DFlag::Mandatory25Digest).bits();
+    // Construct a peer flag set that carries all NAMED mandatory flags
+    // (Handshake23, UnlinkId, V4Nc, BigCreation, NewFunTags) but omits all
+    // *unnamed* mandatory-25 bits (ExtendedReferences, FunTags,
+    // ExtendedPidsPorts, ExportPtrTag, BitBinaries, NewFloats, Utf8Atoms,
+    // MapTag) and the Mandatory25Digest shorthand (so expand_mandatory_25_flag
+    // does not restore them). DFlags::default() now includes those individual
+    // bits, so we must clear each one explicitly.
+    let flags = DFlags::default()
+        .clear(DFlag::Mandatory25Digest)
+        .clear(DFlag::ExtendedReferences)
+        .clear(DFlag::FunTags)
+        .clear(DFlag::ExtendedPidsPorts)
+        .clear(DFlag::ExportPtrTag)
+        .clear(DFlag::BitBinaries)
+        .clear(DFlag::NewFloats)
+        .clear(DFlag::Utf8Atoms)
+        .clear(DFlag::MapTag)
+        .bits();
     let events = hs.feed_bytes(&build_send_challenge(flags, 99, 7, "peer@host"));
 
     assert!(

@@ -54,6 +54,10 @@ impl From<rizer_erldist::NodeDownReason> for NodeDownReason {
                 impl std::error::Error for SendNetTickFailed {}
                 NodeDownReason::Error(Arc::new(SendNetTickFailed))
             }
+            // ConnectionSetupFailed: no current rizer emit site; forward-compat
+            // for consumers mapping the full OTP nodedown_reason vocabulary.
+            // Treat as a generic connection close at the rizer-node boundary.
+            Wire::ConnectionSetupFailed => NodeDownReason::Closed,
         }
     }
 }

@@ -85,6 +85,26 @@ pub enum NodeDownReason {
     /// errored). OTP `nodedown_reason`: `{send_net_tick_failed, Error}` (a
     /// 2-tuple in OTP; this variant is the rizer-side flattening of it).
     SendNetTickFailed,
+    /// A connection that had previously triggered a `nodeup` notification
+    /// fails during the handshake setup phase after that notification was
+    /// sent. OTP `nodedown_reason`: `connection_setup_failed`.
+    ///
+    /// In OTP's `net_kernel` this reason is emitted at
+    /// `net_kernel.erl:567` when a `{connection_id, Id}` message arrives
+    /// but the associated connection entry can no longer be found -- the
+    /// connection was torn down between the `nodeup` event and the setup
+    /// completion. Distinct from `connection_closed`: `connection_closed`
+    /// is a post-handshake close of an established link; this variant
+    /// covers the narrower window between `nodeup` and handshake commit.
+    ///
+    /// No rizer emit site currently corresponds to this path. The rizer
+    /// state machine surfaces `ConnectionClosed` for all transport-level
+    /// teardowns including those that occur during setup. This variant is
+    /// exposed so consumers mapping the full OTP `nodedown_reason`
+    /// vocabulary can pattern-match it; a future state-machine extension
+    /// that tracks the `nodeup`-before-handshake-commit window will emit
+    /// it here.
+    ConnectionSetupFailed,
 }
 
 /// Events emitted by [`Connection::feed_bytes`].

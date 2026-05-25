@@ -34,6 +34,25 @@ pub enum DFlag {
     /// `dist.h`: `DFLAG_DIST_MONITOR_NAME = 0x20`
     DistMonitorName,
 
+    /// Atom-cache negotiation flag (internal / deprecated use).
+    ///
+    /// In `dist.h` this bit (`DFLAG_ATOM_CACHE = 0x02`) was historically
+    /// used to negotiate the in-band atom cache.  It is now superseded by
+    /// `DFLAG_DIST_HDR_ATOM_CACHE` (0x2000).  In term_to_binary contexts
+    /// OTP repurposes this bit as `DFLAG_DETERMINISTIC`.  Not set in
+    /// [`DFlags::default`]; named here so raw peer flag words can be
+    /// inspected by tool builders.
+    ///
+    /// `dist.h`: `DFLAG_ATOM_CACHE = 0x02`
+    AtomCache,
+
+    /// Peer supports extended references (longer ref words).
+    ///
+    /// Part of `DFLAG_DIST_MANDATORY_25`; included in [`DFlags::default`].
+    ///
+    /// `dist.h`: `DFLAG_EXTENDED_REFERENCES = 0x04`
+    ExtendedReferences,
+
     /// Internal-only flag related to hidden-node atom-cache state.
     ///
     /// Not set in [`DFlags::default`] and not used in the negotiated
@@ -43,10 +62,52 @@ pub enum DFlag {
     /// `dist.h`: `DFLAG_HIDDEN_ATOM_CACHE = 0x40`
     HiddenAtomCache,
 
+    /// Peer supports `FUN_EXT` tag for fun values (older fun encoding).
+    ///
+    /// Part of `DFLAG_DIST_MANDATORY_25`; included in [`DFlags::default`].
+    ///
+    /// `dist.h`: `DFLAG_FUN_TAGS = 0x10`
+    FunTags,
+
     /// Peer supports `NEW_FUN_EXT` tag for fun values.
     ///
     /// `dist.h`: `DFLAG_NEW_FUN_TAGS = 0x80`
     NewFunTags,
+
+    /// Peer supports extended pid and port encodings.
+    ///
+    /// Part of `DFLAG_DIST_MANDATORY_25`; included in [`DFlags::default`].
+    ///
+    /// `dist.h`: `DFLAG_EXTENDED_PIDS_PORTS = 0x100`
+    ExtendedPidsPorts,
+
+    /// Peer supports the export pointer tag in ETF.
+    ///
+    /// Part of `DFLAG_DIST_MANDATORY_25`; included in [`DFlags::default`].
+    ///
+    /// `dist.h`: `DFLAG_EXPORT_PTR_TAG = 0x200`
+    ExportPtrTag,
+
+    /// Peer supports bit-binary (bitstring) encoding in ETF.
+    ///
+    /// Part of `DFLAG_DIST_MANDATORY_25`; included in [`DFlags::default`].
+    ///
+    /// `dist.h`: `DFLAG_BIT_BINARIES = 0x400`
+    BitBinaries,
+
+    /// Peer supports the new IEEE 754 float encoding in ETF.
+    ///
+    /// Part of `DFLAG_DIST_MANDATORY_25`; included in [`DFlags::default`].
+    ///
+    /// `dist.h`: `DFLAG_NEW_FLOATS = 0x800`
+    NewFloats,
+
+    /// Peer supports Unicode I/O.
+    ///
+    /// Part of `DFLAG_DIST_DEFAULT`; included in [`DFlags::default`].
+    ///
+    /// `dist.h`: `DFLAG_UNICODE_IO = 0x1000`
+    UnicodeIo,
 
     /// Peer wants to use the in-band atom-cache distribution header.
     ///
@@ -58,6 +119,36 @@ pub enum DFlag {
     ///
     /// `dist.h`: `DFLAG_DIST_HDR_ATOM_CACHE = 0x2000`
     DistHdrAtomCache,
+
+    /// Peer supports small atom tags (`SMALL_ATOM_EXT`, tag 115) in ETF.
+    ///
+    /// Part of `DFLAG_DIST_DEFAULT`; included in [`DFlags::default`].
+    ///
+    /// `dist.h`: `DFLAG_SMALL_ATOM_TAGS = 0x4000`
+    SmallAtomTags,
+
+    /// Internal-only flag for ETS compressed tables.
+    ///
+    /// Not set in [`DFlags::default`] and not used in the distribution
+    /// flag exchange.  Named here so raw peer flag words can be
+    /// inspected by tool builders.
+    ///
+    /// `dist.h`: `DFLAG_ETS_COMPRESSED = 0x8000`
+    EtsCompressed,
+
+    /// Peer supports UTF-8 atom encoding in ETF.
+    ///
+    /// Part of `DFLAG_DIST_MANDATORY_25`; included in [`DFlags::default`].
+    ///
+    /// `dist.h`: `DFLAG_UTF8_ATOMS = 0x10000`
+    Utf8Atoms,
+
+    /// Peer supports map encoding in ETF (`MAP_EXT`, tag 116).
+    ///
+    /// Part of `DFLAG_DIST_MANDATORY_25`; included in [`DFlags::default`].
+    ///
+    /// `dist.h`: `DFLAG_MAP_TAG = 0x20000`
+    MapTag,
 
     /// Peer supports 32-bit creation values (OTP 19+).
     ///
@@ -71,6 +162,22 @@ pub enum DFlag {
     ///
     /// `dist.h`: `DFLAG_SEND_SENDER = 0x80000`
     SendSender,
+
+    /// Peer uses big sequence-trace labels.
+    ///
+    /// Part of `DFLAG_DIST_DEFAULT`; included in [`DFlags::default`].
+    ///
+    /// `dist.h`: `DFLAG_BIG_SEQTRACE_LABELS = 0x100000`
+    BigSeqTraceLabels,
+
+    /// Internal-only flag indicating a pending connection attempt.
+    ///
+    /// Not set in [`DFlags::default`] and not used in the external flag
+    /// exchange.  Named here so raw peer flag words can be inspected by
+    /// tool builders.
+    ///
+    /// `dist.h`: `DFLAG_PENDING_CONNECT = 0x200000`
+    PendingConnect,
 
     /// Peer supports `PAYLOAD_EXIT`, `PAYLOAD_EXIT2`, and
     /// `PAYLOAD_MONITOR_P_EXIT` control messages (ops 24, 26, 28).
@@ -161,6 +268,14 @@ pub enum DFlag {
     /// `dist.h`: `DFLAG_ALTACT_SIG = 0x20 << 32` (bit 37)
     AltactSig,
 
+    /// Internal-only flag for local distribution extension (node-local
+    /// term encoding). Not set in [`DFlags::default`] and not used in
+    /// the external flag exchange. Named here so raw peer flag words can
+    /// be inspected by tool builders.
+    ///
+    /// `dist.h`: `DFLAG_LOCAL_EXT = 0x10 << 32` (bit 36)
+    LocalExt,
+
     /// Peer supports native records (`DFLAG_NATIVE_RECORDS`, OTP 29+).
     ///
     /// A forward-compat flag; we do not set it in our outgoing flag set
@@ -179,13 +294,27 @@ impl DFlag {
     pub const fn bits(self) -> u64 {
         match self {
             Self::Published => 0x01,
+            Self::AtomCache => 0x02,
+            Self::ExtendedReferences => 0x04,
             Self::DistMonitor => 0x08,
+            Self::FunTags => 0x10,
             Self::DistMonitorName => 0x20,
             Self::HiddenAtomCache => 0x40,
             Self::NewFunTags => 0x80,
+            Self::ExtendedPidsPorts => 0x100,
+            Self::ExportPtrTag => 0x200,
+            Self::BitBinaries => 0x400,
+            Self::NewFloats => 0x800,
+            Self::UnicodeIo => 0x1000,
             Self::DistHdrAtomCache => 0x2000,
+            Self::SmallAtomTags => 0x4000,
+            Self::EtsCompressed => 0x8000,
+            Self::Utf8Atoms => 0x0001_0000,
+            Self::MapTag => 0x0002_0000,
             Self::BigCreation => 0x0004_0000,
             Self::SendSender => 0x0008_0000,
+            Self::BigSeqTraceLabels => 0x0010_0000,
+            Self::PendingConnect => 0x0020_0000,
             Self::ExitPayload => 0x0040_0000,
             Self::Fragments => 0x0080_0000,
             Self::Handshake23 => 0x0100_0000,
@@ -195,6 +324,7 @@ impl DFlag {
             Self::NameMe => 0x2_0000_0000,
             Self::V4Nc => 0x4_0000_0000,
             Self::Alias => 0x8_0000_0000,
+            Self::LocalExt => 0x10_0000_0000,
             Self::AltactSig => 0x20_0000_0000,
             Self::NativeRecords => 0x40_0000_0000,
         }
@@ -247,14 +377,25 @@ impl DFlags {
 impl Default for DFlags {
     /// The recommended outgoing flag set for v0.1.
     ///
-    /// Mirrors `DFLAG_DIST_DEFAULT` in `dist.h` for a modern (OTP 23+) peer,
-    /// minus the flags we explicitly reject or that OTP sets conditionally:
-    /// - Included: `DIST_MONITOR`, `DIST_MONITOR_NAME`, `NEW_FUN_TAGS`,
-    ///   `BIG_CREATION`, `HANDSHAKE_23`, `UNLINK_ID`, `MANDATORY_25_DIGEST`,
-    ///   `EXIT_PAYLOAD`, `SEND_SENDER`, `V4_NC`, `ALIAS`, `ALTACT_SIG`,
-    ///   `DIST_HDR_ATOM_CACHE`, `SPAWN`.
-    /// - Excluded: `FRAGMENTS` (fragmentation out of scope v0.1),
-    ///   `HIDDEN_ATOM_CACHE`, `NAME_ME`.
+    /// Mirrors `DFLAG_DIST_DEFAULT` in `dist.h` (`dist.h:113-123`) for a
+    /// modern (OTP 23+) peer, minus the flags we explicitly reject or that
+    /// OTP sets conditionally:
+    ///
+    /// - Included (`DFLAG_DIST_MANDATORY_25`, `dist.h:80-90`):
+    ///   `EXTENDED_REFERENCES`, `FUN_TAGS`, `EXTENDED_PIDS_PORTS`,
+    ///   `UTF8_ATOMS`, `NEW_FUN_TAGS`, `BIG_CREATION`, `NEW_FLOATS`,
+    ///   `MAP_TAG`, `EXPORT_PTR_TAG`, `BIT_BINARIES`, `HANDSHAKE_23`.
+    /// - Included (`DFLAG_DIST_MANDATORY_26`, `dist.h:93-94`):
+    ///   `V4_NC`, `UNLINK_ID`.
+    /// - Included (`DFLAG_DIST_HOPEFULLY`, `dist.h:105-110`):
+    ///   `DIST_MONITOR`, `DIST_MONITOR_NAME`, `SPAWN`, `ALTACT_SIG`,
+    ///   `ALIAS`. (`NATIVE_RECORDS` excluded; OTP 29+ only, out of domain.)
+    /// - Included (additional `DFLAG_DIST_DEFAULT` bits):
+    ///   `UNICODE_IO`, `DIST_HDR_ATOM_CACHE`, `SMALL_ATOM_TAGS`,
+    ///   `SEND_SENDER`, `BIG_SEQTRACE_LABELS`, `EXIT_PAYLOAD`,
+    ///   `MANDATORY_25_DIGEST`.
+    /// - Excluded: `FRAGMENTS` (fragmentation out of scope v0.1).
+    /// - Excluded: `HIDDEN_ATOM_CACHE`, `NAME_ME` (internal / opt-in only).
     /// - Excluded: `PUBLISHED`. OTP's `DFLAG_DIST_DEFAULT` does not include
     ///   `DFLAG_PUBLISHED`; OTP sets it conditionally in `adjust_flags` based
     ///   on the node's hidden/published policy (`dist_util.erl:adjust_flags/1`,
@@ -269,21 +410,43 @@ impl Default for DFlags {
     /// (op 33) -- in particular every `rpc:call` / `gen_server:call` reply
     /// (which is sent to an alias). Consumers that decode replies must handle
     /// [`crate::DistMessage::AltactSigSend`] accordingly (`rizer-rpc` does).
+    ///
+    /// The individual mandatory-25 flag bits (`EXTENDED_REFERENCES`,
+    /// `FUN_TAGS`, etc.) are ORed in alongside `MANDATORY_25_DIGEST` so that
+    /// a peer validating raw flag bits without expanding the composite digest
+    /// bit sees each capability flag present independently, matching OTP's own
+    /// `DFLAG_DIST_DEFAULT` layout.
     fn default() -> Self {
-        let bits = DFlag::DistMonitor.bits()
-            | DFlag::DistMonitorName.bits()
+        let bits =
+            // DFLAG_DIST_MANDATORY_25 (dist.h:80-90)
+            DFlag::ExtendedReferences.bits()
+            | DFlag::FunTags.bits()
+            | DFlag::ExtendedPidsPorts.bits()
+            | DFlag::Utf8Atoms.bits()
             | DFlag::NewFunTags.bits()
             | DFlag::BigCreation.bits()
+            | DFlag::NewFloats.bits()
+            | DFlag::MapTag.bits()
+            | DFlag::ExportPtrTag.bits()
+            | DFlag::BitBinaries.bits()
             | DFlag::Handshake23.bits()
-            | DFlag::UnlinkId.bits()
-            | DFlag::Mandatory25Digest.bits()
-            | DFlag::ExitPayload.bits()
-            | DFlag::SendSender.bits()
+            // DFLAG_DIST_MANDATORY_26 (dist.h:93-94)
             | DFlag::V4Nc.bits()
-            | DFlag::Alias.bits()
+            | DFlag::UnlinkId.bits()
+            // DFLAG_DIST_HOPEFULLY subset (dist.h:105-110)
+            | DFlag::DistMonitor.bits()
+            | DFlag::DistMonitorName.bits()
+            | DFlag::Spawn.bits()
             | DFlag::AltactSig.bits()
+            | DFlag::Alias.bits()
+            // Additional DFLAG_DIST_DEFAULT bits (dist.h:113-123)
+            | DFlag::UnicodeIo.bits()
             | DFlag::DistHdrAtomCache.bits()
-            | DFlag::Spawn.bits();
+            | DFlag::SmallAtomTags.bits()
+            | DFlag::SendSender.bits()
+            | DFlag::BigSeqTraceLabels.bits()
+            | DFlag::ExitPayload.bits()
+            | DFlag::Mandatory25Digest.bits();
         Self(bits)
     }
 }

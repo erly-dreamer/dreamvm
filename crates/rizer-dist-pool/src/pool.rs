@@ -593,6 +593,10 @@ impl<A: Adapter> Pool<A> {
                                 )),
                                 String::from("send net tick failed"),
                             ),
+                            NodeDownReason::ConnectionSetupFailed => (
+                                PeerDownReason::Closed,
+                                String::from("connection setup failed"),
+                            ),
                         };
                         self.transition_peer_down(node, peer_reason, now, detail);
                         return;
