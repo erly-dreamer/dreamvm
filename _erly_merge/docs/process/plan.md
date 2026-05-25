@@ -69,27 +69,26 @@ status to ready):**
 capability codec, add a `-tokio` client matching the `-blocking`
 sibling. Priority order per buildout plan.
 
-**Wave 4 landed so far (12 of ~17):**
-- `rizer-supervisor-tokio`
-- `rizer-pg-tokio`
-- `rizer-global-tokio`
-- `rizer-net-kernel-tokio`
-- `rizer-app-runtime-tokio`
-- `rizer-cluster-tokio` (rolls its own ClusterClient like the
-  blocking sibling)
-- `rizer-code-tokio`
-- `rizer-process-info-tokio`
-- `rizer-system-info-tokio`
-- `rizer-msacc-tokio`
-- `rizer-persistent-term-tokio`
-- `rizer-cprof-tokio`
+**Wave 4 landed (15 of 17):**
+- `rizer-supervisor-tokio`, `rizer-pg-tokio`, `rizer-global-tokio`
+- `rizer-net-kernel-tokio`, `rizer-app-runtime-tokio`
+- `rizer-cluster-tokio` (rolls its own ClusterClient)
+- `rizer-code-tokio`, `rizer-process-info-tokio`
+- `rizer-system-info-tokio`, `rizer-msacc-tokio`
+- `rizer-persistent-term-tokio`, `rizer-cprof-tokio`
+- `rizer-fprof-tokio`, `rizer-trace-tokio` (lifecycle), `rizer-instrument-tokio`
 
-**Wave 4 remaining (5):** eprof (Gleader-discipline; one attempted
-buildout left borrow-checker errors with the `tokio::sync::Mutex`
-guard double-`&mut` pattern -- needs careful re-attempt), fprof
-(same Gleader discipline), trace (lifecycle-shaped), instrument,
-cover (capstone -- needs async-anchor + async-cluster-fanout that
-do not yet exist; lifecycle-shaped session surface).
+**Wave 4 remaining (2):**
+- `rizer-eprof-tokio` -- Gleader-discipline async wrapper. One
+  attempted buildout left borrow-checker errors (`tokio::sync::Mutex`
+  guard double-`&mut`). Re-attempt with `adapter` and `rpc` in
+  separate `Mutex` cells (or via take-then-put pattern) instead of
+  one wrapping `Mutex<(adapter, rpc)>`.
+- `rizer-cover-tokio` -- the capstone lifecycle wrapper. Gated by
+  Wave 3 deferrals: needs `rizer-anchor-tokio` (cleanup-on-disconnect
+  for tokio) and an async `rizer-cluster-fanout` for
+  `ClusterCoverSession`. The native-path async session can ship
+  before those; the form-patch and ClusterCoverSession paths wait.
 
 Done criteria: a `rizer-X-tokio` crate exists for every codec that
 has a `rizer-X-blocking` consumer; `just preflight` green; status
