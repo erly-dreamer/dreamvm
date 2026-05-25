@@ -616,3 +616,152 @@ fn duplicate_module_in_program_input_surfaces_typed_error() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Edge cases: self-loop SCC, module-exists-function-absent, multi-module SCC
+// ---------------------------------------------------------------------------
+
+#[test]
+fn self_loop_forms_singleton_scc() {
+    // f/0 -> f/0 (self-recursive call).
+    // Tarjan must produce one SCC containing [f/0] and the self-loop
+    // edge must be visible via direct_callees.
+    let body = apply(var_fname("f", 0), vec![]);
+    let m = mk_module("self_loop", vec![(fname("f", 0), body)]);
+    let pg = build_program(vec![m]).unwrap();
+    let f = fref("self_loop", "f", 0);
+
+    // Self-loop edge is present in the local call map.
+    let callees: Vec<_> = pg
+        .modules
+        .values()
+        .next()
+        .unwrap()
+        .direct_callees(&f)
+        .cloned()
+        .collect();
+    assert!(
+        callees.contains(&f),
+        "expected self-loop edge f -> f in direct_callees, got: {callees:?}"
+    );
+
+    // SCC must be a single component containing f/0.
+    let sccs = pg.sccs();
+    assert_eq!(sccs.len(), 1, "expected one SCC, got: {sccs:?}");
+    assert_eq!(sccs[0], vec![f], "expected SCC [f/0], got: {sccs:?}");
+}
+
+#[test]
+fn module_exists_function_absent_surfaces_in_unresolved() {
+    // mod_a defines only mod_a:exists/0.
+    // A call to mod_a:nonexistent/0 must appear in unresolved_remote_calls
+    // even though mod_a is present in the program (function-level filter).
+    let caller_body = call(lit_atom("mod_a"), lit_atom("nonexistent"), vec![]);
+    let mod_caller = mk_module("caller", vec![(fname("f", 0), caller_body)]);
+    let mod_a = mk_module("mod_a", vec![(fname("exists", 0), lit_atom("ok"))]);
+
+    let pg = build_program(vec![mod_caller, mod_a]).unwrap();
+    let target = fref("mod_a", "nonexistent", 0);
+
+    let unresolved: Vec<_> = pg.unresolved_remote_calls().collect();
+    assert!(
+        unresolved.iter().any(|(_, t)| **t == target),
+        "expected mod_a:nonexistent/0 in unresolved (function-level filter), got: {unresolved:?}"
+    );
+
+    // mod_a:exists/0 must NOT appear in unresolved.
+    let exists = fref("mod_a", "exists", 0);
+    assert!(
+        !unresolved.iter().any(|(_, t)| **t == exists),
+        "mod_a:exists/0 must not appear in unresolved, got: {unresolved:?}"
+    );
+}
+
+#[test]
+fn cross_module_cycle_forms_single_scc() {
+    // mod_a:f/0 -> mod_b:g/0; mod_b:g/0 -> mod_a:f/0.
+    // Both functions must land in the same SCC.
+    let mod_a = mk_module(
+        "mod_a",
+        vec![(
+            fname("f", 0),
+            call(lit_atom("mod_b"), lit_atom("g"), vec![]),
+        )],
+    );
+    let mod_b = mk_module(
+        "mod_b",
+        vec![(
+            fname("g", 0),
+            call(lit_atom("mod_a"), lit_atom("f"), vec![]),
+        )],
+    );
+
+    let pg = build_program(vec![mod_a, mod_b]).unwrap();
+    let f = fref("mod_a", "f", 0);
+    let g = fref("mod_b", "g", 0);
+
+    let sccs = pg.sccs();
+    let found = sccs
+        .iter()
+        .any(|comp| comp.contains(&f) && comp.contains(&g));
+    assert!(
+        found,
+        "expected a single SCC containing both mod_a:f/0 and mod_b:g/0, got: {sccs:?}"
+    );
+
+    // The cross-module SCC must be a 2-element component.
+    let cross = sccs
+        .iter()
+        .find(|comp| comp.contains(&f) && comp.contains(&g))
+        .unwrap();
+    assert_eq!(
+        cross.len(),
+        2,
+        "cross-module SCC must contain exactly 2 functions, got: {cross:?}"
+    );
+}
+
+#[test]
+fn direct_callers_deduplicates_caller_in_both_maps() {
+    // Build a fragment manually where the same caller appears in both
+    // local_calls and remote_calls with edges to the same callee.
+    // direct_callers must yield the caller exactly once.
+    use rizer_callgraph::ModuleCallGraph;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let caller = fref("m", "caller_fn", 0);
+    let callee = fref("m", "callee_fn", 0);
+    let module = ModuleRef::Erlang(atom("m"));
+
+    let mut local_calls: BTreeMap<FunctionRef, BTreeSet<FunctionRef>> = BTreeMap::new();
+    local_calls
+        .entry(caller.clone())
+        .or_default()
+        .insert(callee.clone());
+
+    let mut remote_calls: BTreeMap<FunctionRef, BTreeSet<FunctionRef>> = BTreeMap::new();
+    remote_calls
+        .entry(caller.clone())
+        .or_default()
+        .insert(callee.clone());
+
+    let frag = ModuleCallGraph {
+        module,
+        defined: [caller.clone(), callee.clone()].into_iter().collect(),
+        local_calls,
+        remote_calls,
+        dynamic_call_count: BTreeMap::new(),
+    };
+
+    let pg = ProgramCallGraph {
+        modules: [(frag.module.clone(), frag)].into_iter().collect(),
+    };
+
+    let callers: Vec<_> = pg.direct_callers(&callee).collect();
+    assert_eq!(
+        callers.len(),
+        1,
+        "direct_callers must deduplicate: caller appears in both maps, expected 1 result, got: {callers:?}"
+    );
+    assert_eq!(*callers[0], caller);
+}

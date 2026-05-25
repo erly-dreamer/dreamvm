@@ -45,10 +45,12 @@ impl ModuleCallGraph {
 
 /// Whole-program call graph stitched from per-module fragments.
 ///
-/// Static remote calls whose target module is in the program resolve
-/// into queryable edges; calls whose target module is not in the
-/// program are reported via [`Self::unresolved_remote_calls`] and do
-/// not surface in [`Self::direct_callees`].
+/// Static remote calls whose target function (specific
+/// Module:Function/Arity, not just Module) is defined in the program
+/// resolve into queryable edges; calls whose target function is not
+/// defined in any of the program's modules are reported via
+/// [`Self::unresolved_remote_calls`] and do not surface in
+/// [`Self::direct_callees`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProgramCallGraph {
     /// Per-module fragments, keyed by module name. Iteration is
@@ -70,18 +72,27 @@ impl ProgramCallGraph {
     }
 
     /// All known callers of `callee` across the program. O(E) over
-    /// total edges.
+    /// total edges. Each caller is yielded at most once even when it
+    /// appears in both `local_calls` and `remote_calls` for the same
+    /// callee (matches xref's relation-set semantics;
+    /// `xref_base.erl:1685-1688` `sofs:union` naturally deduplicates).
     pub fn direct_callers<'a>(
         &'a self,
         callee: &'a FunctionRef,
     ) -> impl Iterator<Item = &'a FunctionRef> + 'a {
-        self.modules.values().flat_map(move |frag| {
-            frag.local_calls
-                .iter()
-                .chain(frag.remote_calls.iter())
-                .filter(move |(_, targets)| targets.contains(callee))
-                .map(|(caller, _)| caller)
-        })
+        // Collect with dedup: a caller present in both local_calls and
+        // remote_calls for the same callee would otherwise be yielded
+        // twice from the chained iterators.
+        let mut seen: BTreeSet<&'a FunctionRef> = BTreeSet::new();
+        let mut out: Vec<&'a FunctionRef> = Vec::new();
+        for frag in self.modules.values() {
+            for (caller, targets) in frag.local_calls.iter().chain(frag.remote_calls.iter()) {
+                if targets.contains(callee) && seen.insert(caller) {
+                    out.push(caller);
+                }
+            }
+        }
+        out.into_iter()
     }
 
     /// Transitive callees: BFS over [`Self::direct_callees`]. Each
@@ -103,12 +114,18 @@ impl ProgramCallGraph {
         crate::scc::tarjan(self)
     }
 
-    /// Static-remote calls whose target module is not in this
-    /// program graph. Yields `(caller, target)` pairs in
-    /// `(caller, target)` lexicographic order; this falls out of
-    /// `BTreeMap` iteration (modules-by-`ModuleRef`,
-    /// callers-by-`FunctionRef`, targets-by-`FunctionRef`) -- a
-    /// future swap to `HashMap` would silently break it.
+    /// Static-remote calls whose target function (specific
+    /// Module:Function/Arity, not just Module) is not defined in any
+    /// of the program's modules. A call to `mod_a:nonexistent/0` is
+    /// included even when `mod_a` is present but does not define
+    /// `nonexistent/0`. This matches xref's function-level filter
+    /// (`xref_base.erl:1706` `family_difference(XU, F)`).
+    ///
+    /// Yields `(caller, target)` pairs in `(caller, target)`
+    /// lexicographic order; this falls out of `BTreeMap` iteration
+    /// (modules-by-`ModuleRef`, callers-by-`FunctionRef`,
+    /// targets-by-`FunctionRef`) -- a future swap to `HashMap` would
+    /// silently break it.
     pub fn unresolved_remote_calls(
         &self,
     ) -> impl Iterator<Item = (&FunctionRef, &FunctionRef)> + '_ {
