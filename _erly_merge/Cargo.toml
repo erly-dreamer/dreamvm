@@ -103,6 +103,7 @@ members = [
     "crates/rizer-trace-blocking",
     "crates/rizer-instrument-blocking",
     "crates/rizer-msacc-blocking",
+    "crates/rizer-msacc-tokio",
     "crates/rizer-cprof-blocking",
     "crates/rizer-eprof-blocking",
     "crates/rizer-fprof-blocking",

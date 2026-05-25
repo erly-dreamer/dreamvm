@@ -2681,6 +2681,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-msacc-tokio"
+version = "0.0.0"
+dependencies = [
+ "rizer-erldist",
+ "rizer-erldist-tokio",
+ "rizer-etf",
+ "rizer-msacc",
+ "rizer-otp-harness",
+ "rizer-rpc",
+ "rizer-rpc-tokio",
+ "rizer-symbols",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "rizer-net-kernel"
 version = "0.0.0"
 dependencies = [
