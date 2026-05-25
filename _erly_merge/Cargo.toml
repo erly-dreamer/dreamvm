@@ -40,7 +40,7 @@ members = [
     "crates/rizer-hcr-safety",
     "crates/rizer-app-resource",
     "crates/rizer-app-runtime",
-    "crates/rizer-app-runtime-live",
+    "crates/rizer-app-runtime-blocking",
     "crates/rizer-pg",
     "crates/rizer-pg-live",
     "crates/rizer-global",

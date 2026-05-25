@@ -1,4 +1,4 @@
-//! Error type for the live application-runtime wrapper.
+//! Error type for the blocking application-runtime wrapper.
 //!
 //! Wraps `rizer_app_runtime::AppRuntimeError` (the sans-io codec
 //! error) and adds the five live-drive-loop failure modes:
@@ -14,14 +14,14 @@ use rizer_erldist_blocking::DistBlockingError;
 use rizer_etf::Term;
 
 // ---------------------------------------------------------------------------
-// AppRuntimeLiveError
+// AppRuntimeClientError
 // ---------------------------------------------------------------------------
 
-/// Errors returned by [`AppRuntimeLive`](crate::AppRuntimeLive).
+/// Errors returned by [`AppRuntimeClient`](crate::AppRuntimeClient).
 #[derive(Debug, thiserror::Error)]
-pub enum AppRuntimeLiveError {
+pub enum AppRuntimeClientError {
     /// Connect / dist-handshake failure during
-    /// [`AppRuntimeLive::connect`](crate::AppRuntimeLive::connect).
+    /// [`AppRuntimeClient::connect`](crate::AppRuntimeClient::connect).
     #[error("dist connect failed: {0}")]
     Connect(#[source] DistBlockingError),
 
@@ -87,7 +87,7 @@ pub enum AppRuntimeLiveError {
     ZeroCreation(rizer_rpc::ZeroCreation),
 }
 
-impl rizer_rpc_live::LiveError for AppRuntimeLiveError {
+impl rizer_rpc_live::LiveError for AppRuntimeClientError {
     fn from_connect(err: DistBlockingError) -> Self {
         Self::Connect(err)
     }
@@ -105,7 +105,7 @@ impl rizer_rpc_live::LiveError for AppRuntimeLiveError {
     }
 }
 
-impl From<AppRuntimeError> for AppRuntimeLiveError {
+impl From<AppRuntimeError> for AppRuntimeClientError {
     fn from(e: AppRuntimeError) -> Self {
         match e {
             AppRuntimeError::BadRpc { call, reason } => Self::BadRpc { call, reason },
@@ -127,7 +127,7 @@ mod tests {
 
     #[test]
     fn rpc_timeout_displays_call_name() {
-        let err = AppRuntimeLiveError::RpcTimeout {
+        let err = AppRuntimeClientError::RpcTimeout {
             call: "application:get_key",
         };
         assert!(err.to_string().contains("application:get_key"));
@@ -135,7 +135,7 @@ mod tests {
 
     #[test]
     fn node_down_displays_call_name() {
-        let err = AppRuntimeLiveError::NodeDown {
+        let err = AppRuntimeClientError::NodeDown {
             call: "application:get_all_env",
         };
         assert!(err.to_string().contains("application:get_all_env"));
@@ -152,7 +152,7 @@ mod tests {
         }
         impl std::error::Error for MockErr {}
 
-        let err = AppRuntimeLiveError::Adapter(Box::new(MockErr));
+        let err = AppRuntimeClientError::Adapter(Box::new(MockErr));
         assert!(err.to_string().contains("mock adapter failure"));
     }
 
@@ -162,9 +162,9 @@ mod tests {
             call: "application:which_applications",
             reason: Box::new(atom_term("nodedown")),
         };
-        let live_err: AppRuntimeLiveError = codec_err.into();
+        let live_err: AppRuntimeClientError = codec_err.into();
         match live_err {
-            AppRuntimeLiveError::BadRpc { call, .. } => {
+            AppRuntimeClientError::BadRpc { call, .. } => {
                 assert_eq!(call, "application:which_applications");
             }
             other => panic!("expected BadRpc, got {other:?}"),
@@ -178,9 +178,9 @@ mod tests {
             key: ErrorKey::GetAllKey(ApplicationKey::Vsn),
             got: TermDescription::Integer(42),
         };
-        let live_err: AppRuntimeLiveError = codec_err.into();
+        let live_err: AppRuntimeClientError = codec_err.into();
         match live_err {
-            AppRuntimeLiveError::DecodeKey { call, .. } => {
+            AppRuntimeClientError::DecodeKey { call, .. } => {
                 assert_eq!(call, "application:get_all_key");
             }
             other => panic!("expected DecodeKey, got {other:?}"),

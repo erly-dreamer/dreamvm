@@ -1,4 +1,4 @@
-# rizer-app-runtime-live
+# rizer-app-runtime-blocking
 
 Status: ready
 Release: v0.1
@@ -8,25 +8,25 @@ Peer-OTP: 26.0+ (inherits from `rizer-app-runtime`)
 
 ## What this crate is
 
-The live client half of ADR 0017's sans-io / -live pair for the
+The blocking client half of ADR 0017's sans-io / -blocking pair for the
 OTP application BIF family. Pairs with `rizer-app-runtime` (the
 sans-io codec, layer 4); this crate owns the
 connection-driving wrapper:
 
-- `AppRuntimeLive<A: Adapter>` -- a connection-owning client
+- `AppRuntimeClient<A: Adapter>` -- a connection-owning client
   generic over the `rizer-erldist::Adapter` trait (re-exported via `rizer-erldist-blocking`).
-- `AppRuntimeLive::connect(local, peer, cookie, options)` --
+- `AppRuntimeClient::connect(local, peer, cookie, options)` --
   performs the EPMD lookup + dist handshake + local-caller
   synthesis, returning a ready-to-use client. The **standalone**
   constructor per ADR 0022; fabricates a `self_pid`.
 - **Node-bound construction** lives on the host crate as
-  [`Node::start_app_runtime_live`](rizer-node.md), per ADR 0025.
-  The Node-bound entry point cannot live on `AppRuntimeLive`
+  [`Node::start_app_runtime_blocking`](rizer-node.md), per ADR 0025.
+  The Node-bound entry point cannot live on `AppRuntimeClient`
   itself without violating the layer rule (`rizer-node` is
-  layer 7, this crate is layer 5); `Node::start_app_runtime_live`
+  layer 7, this crate is layer 5); `Node::start_app_runtime_blocking`
   borrows a real local pid from the Node's `ProcessRegistry`,
   wires this client to the Node-owned adapter, and returns
-  `(AppRuntimeLive, Pid)` so the consumer can `recv` on the
+  `(AppRuntimeClient, Pid)` so the consumer can `recv` on the
   mailbox. See *Identity sources* below.
 - Seven typed methods covering the six-BIF family plus the
   timeout-aware arity-1 form (`which_applications`,
@@ -35,13 +35,18 @@ connection-driving wrapper:
   each of which encodes its arguments via the sans-io sibling's
   encoder, drives the RPC round trip, and decodes the reply via
   the sibling's decoder.
-- `AppRuntimeLiveError` -- the live error type, with eight
+- `AppRuntimeClientError` -- the blocking error type, with eight
   variants covering both codec-side failures (re-surfaced via
   `From<AppRuntimeError>`: `BadRpc`, `UnexpectedReply`,
-  `DecodeKey`) and live-only failures (`Connect`, `Adapter`,
+  `DecodeKey`) and blocking-only failures (`Connect`, `Adapter`,
   `RpcTimeout`, `NodeDown`, `ZeroCreation`). These come from
   the `rizer-rpc-live::LiveError` trait surface shared with
-  the other phase-9.5 `-live` wrappers.
+  the other phase-9.5 `-blocking` wrappers.
+
+This crate is the blocking client half of the `rizer-app-runtime`
+capability triplet (ADR 0029). The sans-io codec is `rizer-app-runtime`;
+the tokio sibling client is `rizer-app-runtime-tokio`. All three share
+the same wire shape and method names.
 
 Per ADR 0017, the sans-io codec is `rizer-app-runtime`. Tool
 builders that want only the encoders / decoders without the I/O
@@ -49,6 +54,10 @@ stack compose against that crate directly. The cluster-toolkit
 `rizer-cluster::app` is the canonical sans-io consumer.
 
 Reference: `lib/kernel/src/application.erl`.
+
+See `docs/stewardship/capability-family-shape.md` for the
+cross-crate shape conventions (entry points, BadRpc lifting,
+group-leader handling, test strategy).
 
 ## Identity sources
 
@@ -58,7 +67,7 @@ shape (no `rizer-node` present; identity is fabricated) and one
 for the **Node-bound** shape (a hosting `rizer-node`'s
 `ProcessRegistry` is the source of truth for the local pid).
 
-- **Standalone** (`AppRuntimeLive::connect`). The constructor
+- **Standalone** (`AppRuntimeClient::connect`). The constructor
   above synthesises a fabricated `self_pid` against the
   supplied `LocalCaller`. The pid is never registered with any
   peer, serves only as the originator-slot value the wire
@@ -67,7 +76,7 @@ for the **Node-bound** shape (a hosting `rizer-node`'s
   consumers with no `rizer-node` use this path. This is the
   only constructor shipping today.
 
-- **Node-bound** (`Node::start_app_runtime_live`, anticipated;
+- **Node-bound** (`Node::start_app_runtime_blocking`, anticipated;
   hosted on `rizer-node` per ADR 0025). When a consumer is
   running a `rizer_node::Node`, the Node-bound constructor
   borrows a real local pid from the Node's `ProcessRegistry`,
@@ -97,15 +106,15 @@ authority.
 
 What this crate adds on top of the codec:
 
-- The `AppRuntimeLive` type and its `connect` constructor.
-- The seven live methods that drive each BIF round trip through
+- The `AppRuntimeClient` type and its `connect` constructor.
+- The seven blocking methods that drive each BIF round trip through
   an `Adapter` (`which_applications`, `which_applications_with_timeout`,
   `loaded_applications`, `get_all_env`, `get_all_key`,
   `get_application`, `get_key`).
-- The five live-only `AppRuntimeLiveError` variants (`Connect`,
+- The five blocking-only `AppRuntimeClientError` variants (`Connect`,
   `Adapter`, `RpcTimeout`, `NodeDown`, `ZeroCreation`).
-- `From<AppRuntimeError> for AppRuntimeLiveError` so codec
-  errors flatten naturally into the live error during `?`
+- `From<AppRuntimeError> for AppRuntimeClientError` so codec
+  errors flatten naturally into the blocking error during `?`
   propagation.
 
 ## Out of scope
@@ -122,14 +131,8 @@ What this crate adds on top of the codec:
 
 ### Deferred (with engineering reason)
 
-- **Async drive loop.** The `Adapter` trait is generic over
-  blocking-vs-async; a future async backend would land as a
-  sibling adapter (e.g. via a `rizer-erldist-tokio` adapter
-  crate). *Engineering reason:* a consumer profile that needs
-  non-blocking I/O has not surfaced. The blocking shape is
-  sufficient for `rizer-explorer` and the cluster-toolkit
-  consumers; deferred until a long-running server-style
-  consumer surfaces.
+- **Tokio runtime** -- handled by the sibling crate `rizer-app-runtime-tokio`
+  per ADR 0028. This crate is blocking-only.
 
 ## Definition of done for v0.1
 
@@ -144,7 +147,7 @@ What this crate adds on top of the codec:
 - Reply-unwrapping tests cover `undefined` / `{ok, _}` /
   malformed paths for each BIF.
 - `From<AppRuntimeError>` flattens each codec variant into the
-  matching live variant.
+  matching blocking variant.
 - All five workspace gates green.
 - Scope-doc Status = `ready`, table row + ADR 0017 reference
   in `02-roadmap.md`.
@@ -153,7 +156,7 @@ What this crate adds on top of the codec:
 
 Inherits from `rizer-erldist-blocking`'s peer model: the peer
 has presented a valid cookie at handshake time. Same posture
-as the rest of the phase-9.5 live family.
+as the rest of the phase-9.5 blocking family.
 
 ## Performance budget
 
@@ -168,12 +171,12 @@ thousands of application-runtime queries per second).
 ## Test strategy
 
 - **Mock-adapter unit / lifecycle tests** (`tests/lifecycle.rs`,
-  `tests/reply_unwrapping.rs`): drive each live method through
+  `tests/reply_unwrapping.rs`): drive each blocking method through
   `rizer_otp_harness::mock::MockAdapter` with canned replies;
   assert lifecycle invariants and reply-shape envelopes. Pure
   decoder edge-cases live next to the codec in
   `rizer-app-runtime::tests::decoding` (re-homed post-ADR-0017);
-  this crate covers the live-driven surface.
+  this crate covers the blocking-driven surface.
 - **Real-OTP integration test** (`tests/realotp.rs`, `#[ignore]`
   by default): runs the five BIFs end-to-end against an
   ephemeral `erl` node from `rizer-otp-harness::OtpFixture`.
@@ -184,15 +187,15 @@ thousands of application-runtime queries per second).
 
 `Send + Sync` (all fields are `Send + Sync`; no interior
 mutability). All BIF methods take `&mut self`, so shared access
-across threads requires wrapping in `Arc<Mutex<AppRuntimeLive>>` --
-but moving an `AppRuntimeLive` to another thread is safe. Matches
-the rest of the phase-9.5 live family.
+across threads requires wrapping in `Arc<Mutex<AppRuntimeClient>>` --
+but moving an `AppRuntimeClient` to another thread is safe. Matches
+the rest of the phase-9.5 blocking family.
 
 ## Open questions
 
-1. **Connection re-use across multiple `XLive` families.** A
+1. **Connection re-use across multiple `XClient` families.** A
    tool builder driving cluster-style queries across multiple
-   BIF families currently builds one `XLive` per family. A
+   BIF families currently builds one `XClient` per family. A
    shared-connection abstraction earns its place when a
    consumer surfaces multi-wrapper composition; not earned at
    v0.1.
@@ -200,13 +203,13 @@ the rest of the phase-9.5 live family.
 ## Notes on design choices
 
 - **Connection-owning, not borrowing.** Same call as the rest
-  of the phase-9.5 live family. v0.1 keeps the connection-
+  of the phase-9.5 blocking family. v0.1 keeps the connection-
   owning shape for symmetry; a borrowed-connection abstraction
   earns its place when a consumer surfaces. `rizer-cluster::
   Session<'a, A>` is the borrowed-adapter alternative for that
   consumer profile; the two shapes are first-class and
   coexist.
-- **Error wrapping over flattening.** `AppRuntimeLiveError`
+- **Error wrapping over flattening.** `AppRuntimeClientError`
   has its own `BadRpc`, `UnexpectedReply`, and `DecodeKey`
   variants (preserving the codec's diagnostic types
   `TermDescription` and `ErrorKey`) rather than carrying a
@@ -219,21 +222,21 @@ the rest of the phase-9.5 live family.
   explicit conversion. `Connect`, `Adapter`, `RpcTimeout`,
   `NodeDown`, and `ZeroCreation` come from the
   `rizer-rpc-live::LiveError` trait surface shared with the
-  other phase-9.5 `-live` wrappers.
+  other phase-9.5 `-blocking` wrappers.
 
 ## Cross-references
 
-Foundation primitives this live crate composes with:
+Foundation primitives this blocking crate composes with:
 
 - **Adapter trait.** Canonical at `rizer-erldist` (sans-io
   tier, next to `DistMessage` / `DistEvent`); concrete impls
   in `rizer-erldist-blocking::DistConnection` (plaintext) and
   `rizer-erldist-tls-blocking::TlsDistConnection` (TLS).
-  `AppRuntimeLive` is generic over the trait, so either
+  `AppRuntimeClient` is generic over the trait, so either
   transport works without code change at the call site.
-- **Multi-peer.** Drive multiple `AppRuntimeLive` instances
+- **Multi-peer.** Drive multiple `AppRuntimeClient` instances
   from a `rizer-dist-pool::Pool` for cluster-wide application
-  / runtime queries. Each peer gets its own live wrapper
+  / runtime queries. Each peer gets its own blocking wrapper
   sharing the pool's connection lifecycle.
 - **Discovery + fan-out.** `rizer-cluster-strategy` for peer
   discovery; `rizer-cluster-fanout` for the fan-out pattern

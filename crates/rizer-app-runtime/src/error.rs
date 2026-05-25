@@ -4,7 +4,7 @@
 //! modes (decoder shape mismatches, encode-side RPC failures). The
 //! live drive loop's failure modes (Connect, Adapter, RpcTimeout,
 //! NodeDown) live in
-//! `rizer_app_runtime_live::AppRuntimeLiveError`, which wraps this
+//! `rizer_app_runtime_blocking::AppRuntimeClientError`, which wraps this
 //! type via `From<AppRuntimeError>`.
 
 use rizer_etf::Term;
@@ -20,8 +20,8 @@ pub use rizer_etf::TermDescription;
 /// Identifies which key family produced a decode error.
 ///
 /// Cheap to clone; carried inside `AppRuntimeError::DecodeKey`
-/// (and the live wrapping `AppRuntimeLiveError::DecodeKey`
-/// downstream in `rizer-app-runtime-live`).
+/// (and the live wrapping `AppRuntimeClientError::DecodeKey`
+/// downstream in `rizer-app-runtime-blocking`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ErrorKey {
     /// Error decoding a `which_applications` reply entry.
@@ -48,7 +48,7 @@ pub enum ErrorKey {
 /// Covers the failure modes that surface without I/O:
 /// decoder-shape mismatches (`UnexpectedReply`, `DecodeKey`, `BadRpc`).
 /// The live-drive-loop failures (Connect, Adapter, RpcTimeout, NodeDown)
-/// live in `rizer_app_runtime_live::AppRuntimeLiveError`, which wraps
+/// live in `rizer_app_runtime_blocking::AppRuntimeClientError`, which wraps
 /// this type.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AppRuntimeError {

@@ -334,7 +334,7 @@ fn parse_master_reply(t: Term) -> Result<Option<Pid>, ReplyParseError> {
 /// `AppRuntimeError` carries the two codec-side variants:
 /// `UnexpectedReply` and `DecodeKey` (decoder shape errors). The
 /// live-wrapper-only variants (`Connect`, `Adapter`, `RpcTimeout`,
-/// `NodeDown`) live one crate up in `rizer-app-runtime-live` and
+/// `NodeDown`) live one crate up in `rizer-app-runtime-blocking` and
 /// never reach this mapping.
 ///
 /// The source codec's `TermDescription` carries list / map / binary

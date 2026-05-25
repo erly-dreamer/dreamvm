@@ -2,10 +2,10 @@
 //!
 //! Per the scope doc DoD:
 //! - A sequence of `which_applications -> get_all_env -> get_all_key ->
-//!   get_application -> get_key` on one `AppRuntimeLive` records five RPC
+//!   get_application -> get_key` on one `AppRuntimeClient` records five RPC
 //!   envelopes in order with the correct (module, function) pair each time
 //!   (Behavioural guarantee 2: reentrant in sequence).
-//! - Dropping `AppRuntimeLive` does not send any extra envelopes.
+//! - Dropping `AppRuntimeClient` does not send any extra envelopes.
 //! - After a `DecodeKey` error, the next call still sends a fresh envelope
 //!   (connection remains usable per Behavioural guarantee 4).
 
@@ -17,13 +17,15 @@ use rizer_etf::Term;
 use rizer_otp_harness::mock::{MockAdapter, atom, atom_term, mock_peer_info, mock_rpc};
 use rizer_symbols::Pid;
 
-use rizer_app_runtime_live::{AppRuntimeLive, AppRuntimeLiveError, ApplicationKey, PidOrModule};
+use rizer_app_runtime_blocking::{
+    AppRuntimeClient, AppRuntimeClientError, ApplicationKey, PidOrModule,
+};
 
 fn build_live_with_replies(
     replies: Vec<Term>,
-) -> (AppRuntimeLive<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
+) -> (AppRuntimeClient<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
     let (adapter, sent) = MockAdapter::new(replies);
-    let live = AppRuntimeLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let live = AppRuntimeClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     (live, sent)
 }
 
@@ -160,7 +162,7 @@ fn decode_error_connection_remains_usable() {
 
     let first = live.which_applications();
     assert!(
-        matches!(first, Err(AppRuntimeLiveError::DecodeKey { .. })),
+        matches!(first, Err(AppRuntimeClientError::DecodeKey { .. })),
         "first call should fail with DecodeKey, got {first:?}"
     );
 
@@ -208,7 +210,7 @@ fn peer_returns_constructed_peer_info() {
     assert_eq!(peer.name.as_str(), "target@127.0.0.1");
 }
 
-/// `Status::Unknown` -> `AppRuntimeLiveError::NodeDown` routing path.
+/// `Status::Unknown` -> `AppRuntimeClientError::NodeDown` routing path.
 /// `MockAdapter::dropping_after_send` records the outgoing call
 /// envelope, then on the next `poll` emits `DistEvent::Closed`.
 /// `Rpc::on_event` handles `Closed` by calling `on_disconnect()`
@@ -218,10 +220,10 @@ fn peer_returns_constructed_peer_info() {
 #[test]
 fn channel_close_after_send_surfaces_as_nodedown() {
     let (adapter, _sent) = MockAdapter::dropping_after_send();
-    let mut live = AppRuntimeLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let mut live = AppRuntimeClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     let result = live.which_applications();
     assert!(
-        matches!(result, Err(AppRuntimeLiveError::NodeDown { .. })),
+        matches!(result, Err(AppRuntimeClientError::NodeDown { .. })),
         "expected NodeDown after channel closure, got {result:?}"
     );
 }

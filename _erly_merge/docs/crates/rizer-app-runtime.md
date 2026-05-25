@@ -35,7 +35,7 @@ connection management, no `Adapter`.
 
 Two consumer profiles compose against this surface:
 
-- **Live**: `rizer-app-runtime-live::AppRuntimeLive` owns a
+- **Live**: `rizer-app-runtime-blocking::AppRuntimeClient` owns a
   `rizer-erldist-blocking` adapter, calls these encoders, drives
   the RPC round trip, and feeds the reply through these
   decoders. Tool builders that want a synchronous client use
@@ -251,10 +251,10 @@ pub enum ErrorKey {
 }
 ```
 
-The live wrapping (`rizer-app-runtime-live::AppRuntimeLiveError`)
+The live wrapping (`rizer-app-runtime-blocking::AppRuntimeClientError`)
 re-surfaces these two variants verbatim and adds four live-only
 variants (`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`).
-`From<AppRuntimeError> for AppRuntimeLiveError` lets live
+`From<AppRuntimeError> for AppRuntimeClientError` lets live
 methods `?`-propagate.
 
 The former `RpcEncode` variant is gone: `Rpc::new` is infallible
@@ -286,9 +286,9 @@ path cannot fail.
 
 ### Out of domain
 
-- **Live drive loop.** `AppRuntimeLive`, `connect`, `peer`,
+- **Live drive loop.** `AppRuntimeClient`, `connect`, `peer`,
   `close`, and the four live-only error variants live in
-  `rizer-app-runtime-live`. ADR 0017 split that surface out so
+  `rizer-app-runtime-blocking`. ADR 0017 split that surface out so
   the sans-io property is preserved by construction.
 - **Mutating application lifecycle.** `application:load/1,2`,
   `unload/1`, `start/1,2`, `stop/1`, `ensure_all_started/1,2,3`,
@@ -336,7 +336,7 @@ path cannot fail.
 - Encoder unit tests pin the module / function / args shape
   (`tests/encoding.rs`).
 - Real-fixture / differential oracle: live-side integration
-  tests in `rizer-app-runtime-live::tests::realotp` validate
+  tests in `rizer-app-runtime-blocking::tests::realotp` validate
   the end-to-end shape against an OTP node; per ADR 0016 the
   oracle is committed alongside whichever fixture the
   workspace's wider phase-9.5 strategy collects. The codec
@@ -374,17 +374,17 @@ adversarial-input expectations.
 - **Unit tests of decoders** (`tests/decoding.rs`): construct
   reply `Term` values directly and call `parse_*_reply`
   functions; assert typed results and per-error-variant shape.
-  Sans-io; no `Adapter`, no `AppRuntimeLive`.
+  Sans-io; no `Adapter`, no `AppRuntimeClient`.
 - **Unit tests of encoders** (`tests/encoding.rs`): call
   `encode_*_call` and assert the `(module, function, args)`
   shape directly. Sans-io.
-- **Live-driven invariants** (in `rizer-app-runtime-live::
+- **Live-driven invariants** (in `rizer-app-runtime-blocking::
   tests::lifecycle` / `reply_unwrapping`): mock-adapter tests
   cover lifecycle invariants (reentrant in sequence, no extra
   envelopes on drop) and reply-shape envelopes (`undefined`
   vs `{ok, _}`) for each BIF. These belong with the live
   client; the codec tests here are pure-function unit tests.
-- **Real-OTP integration** (in `rizer-app-runtime-live::tests::
+- **Real-OTP integration** (in `rizer-app-runtime-blocking::tests::
   realotp`): end-to-end against an `OtpFixture` ephemeral
   node. Per ADR 0016, no separate codec oracle.
 

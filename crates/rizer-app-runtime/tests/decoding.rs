@@ -18,7 +18,7 @@
 //! Per ADR 0017's test-allocation discipline, decoder edge-case tests live
 //! in the codec crate and call `parse_*_reply` directly with hand-built
 //! `Term` values. Lifecycle, reply-envelope unwrapping, and real-OTP
-//! integration tests live in `rizer-app-runtime-live`.
+//! integration tests live in `rizer-app-runtime-blocking`.
 
 use rizer_app_runtime::{
     AppRuntimeError, ApplicationKey, ApplicationKeyValue, ErrorKey, IntegerOrInfinity, ModCallback,

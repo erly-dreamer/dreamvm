@@ -1084,7 +1084,7 @@ return the allocated `Mailbox` alongside the `Pid`:
   derive `spawn_negotiated` from the peer's negotiated DFlags. The
   per-family lines below show the family shape, not the literal
   full signature:
-- `Node::start_app_runtime_live(&self) -> (AppRuntimeLive, Pid)`
+- `Node::start_app_runtime_blocking(&self) -> (AppRuntimeClient, Pid)`
 - `Node::start_cluster_blocking(&self) -> (ClusterClient, Pid)`
 - `Node::start_code_live(&self) -> (CodeLive, Pid)`
 - `Node::start_cprof_live(&self) -> (CprofLive, Pid)`
@@ -2220,7 +2220,7 @@ The node spawns no threads internally. No async, no `tokio` /
      with EPMD; from this point any peer that asks EPMD for the
      short name gets our port.
   4. The test opens an ephemeral Rust-to-OTP RPC connection
-     (e.g. `AppRuntimeLive::connect` or a direct `rpc::Rpc`)
+     (e.g. `AppRuntimeClient::connect` or a direct `rpc::Rpc`)
      and calls `net_kernel:connect_node('rizer@127.0.0.1')` on
      the OTP node.
   5. The OTP node's `net_kernel` looks up our short name in

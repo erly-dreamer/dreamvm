@@ -75,7 +75,7 @@ the `-blocking` suffix:
 - `rizer-dist-pool` -> `rizer-dist-pool-blocking`
 - `rizer-node` -> `rizer-node-blocking`
 
-21 `-live` crates verified at sweep start: `rizer-app-runtime-live`,
+21 `-live` crates verified at sweep start: `rizer-app-runtime-blocking`,
 `rizer-cluster-live`, `rizer-code-live`, `rizer-cover-live`,
 `rizer-cprof-live`, `rizer-eprof-live`, `rizer-file-live`,
 `rizer-fprof-live`, `rizer-global-live`, `rizer-instrument-live`,

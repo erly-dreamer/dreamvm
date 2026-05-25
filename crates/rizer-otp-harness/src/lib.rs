@@ -45,7 +45,7 @@ use rizer_rpc::{LocalCaller, Rpc};
 // overhead is negligible compared to the test run time).
 static FIXTURE_START_LOCK: Mutex<()> = Mutex::new(());
 
-use rizer_app_runtime_live::{AppRuntimeLive, AppRuntimeLiveError};
+use rizer_app_runtime_blocking::{AppRuntimeClient, AppRuntimeClientError};
 use rizer_epmd_blocking::PortResponse;
 use rizer_erldist::{DFlags, HandshakeIdentity, HandshakeRole};
 use rizer_erldist_blocking::{AddressFamily, ConnectOptions, DistConnection};
@@ -530,7 +530,7 @@ impl OtpFixture {
             if Instant::now() >= deadline {
                 return false;
             }
-            let mut live = match AppRuntimeLive::connect(&local, &peer, &self.cookie, &opts) {
+            let mut live = match AppRuntimeClient::connect(&local, &peer, &self.cookie, &opts) {
                 Ok(l) => l,
                 Err(_) => {
                     thread::sleep(READINESS_POLL_INTERVAL);
@@ -548,7 +548,9 @@ impl OtpFixture {
                             return true;
                         }
                     }
-                    Err(AppRuntimeLiveError::NodeDown { .. } | AppRuntimeLiveError::Adapter(_)) => {
+                    Err(
+                        AppRuntimeClientError::NodeDown { .. } | AppRuntimeClientError::Adapter(_),
+                    ) => {
                         // Connection lost. Sleep before reconnecting to avoid
                         // tight-spinning against a hammering peer.
                         thread::sleep(READINESS_POLL_INTERVAL);

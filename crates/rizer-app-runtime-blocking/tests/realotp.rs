@@ -1,8 +1,8 @@
-//! Real-OTP integration tests for `rizer-app-runtime-live`.
+//! Real-OTP integration tests for `rizer-app-runtime-blocking`.
 //!
 //! Tests self-skip via `OtpFixture::start` returning `None` when
 //! `epmd`/`erl` are absent. Run directly:
-//!   cargo test -p rizer-app-runtime-live --test realotp
+//!   cargo test -p rizer-app-runtime-blocking --test realotp
 //!
 //! Requires `epmd` and `erl` on PATH (from the `mise.toml`-pinned OTP
 //! toolchain). If either binary is absent the harness skips the test
@@ -22,28 +22,28 @@
 
 use std::time::Duration;
 
-use rizer_app_runtime_live::{
-    AppRuntimeLive, AppRuntimeLiveError, AppTimeout, ApplicationKey, ApplicationKeyValue,
+use rizer_app_runtime_blocking::{
+    AppRuntimeClient, AppRuntimeClientError, AppTimeout, ApplicationKey, ApplicationKeyValue,
     IntegerOrInfinity, PidOrModule,
 };
 use rizer_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep};
 use rizer_symbols::{Atom, Pid};
 
-fn connect_to_fixture(fixture: &OtpFixture) -> AppRuntimeLive {
+fn connect_to_fixture(fixture: &OtpFixture) -> AppRuntimeClient {
     fixture
         .connect_live_with_retry(
             "appruntime_client",
             Duration::from_secs(10),
-            |local, peer, cookie, opts| AppRuntimeLive::connect(local, peer, cookie, opts).ok(),
+            |local, peer, cookie, opts| AppRuntimeClient::connect(local, peer, cookie, opts).ok(),
             |live| match live.which_applications() {
                 Ok(apps) if apps.iter().any(|a| a.name.as_str() == "kernel") => SentinelStep::Ready,
                 Ok(_)
-                | Err(AppRuntimeLiveError::NodeDown { .. })
-                | Err(AppRuntimeLiveError::RpcTimeout { .. }) => SentinelStep::Transient,
+                | Err(AppRuntimeClientError::NodeDown { .. })
+                | Err(AppRuntimeClientError::RpcTimeout { .. }) => SentinelStep::Transient,
                 Err(e) => SentinelStep::Fatal(format!("which_applications sentinel: {e:?}")),
             },
         )
-        .expect("warmed AppRuntimeLive within 10s")
+        .expect("warmed AppRuntimeClient within 10s")
 }
 
 fn atom(s: &str) -> Atom {

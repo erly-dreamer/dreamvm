@@ -145,7 +145,7 @@ This ADR governs phase-9.5 `-live` wrappers covered by ADR 0017
 applies uniformly to:
 
 - All existing `-live` crates: `rizer-process-info-live`,
-  `rizer-system-info-live`, `rizer-app-runtime-live`,
+  `rizer-system-info-live`, `rizer-app-runtime-blocking`,
   `rizer-pg-live`, `rizer-global-live`,
   `rizer-net-kernel-live`, `rizer-supervisor-live`,
   `rizer-persistent-term-live`, `rizer-sys-live`,

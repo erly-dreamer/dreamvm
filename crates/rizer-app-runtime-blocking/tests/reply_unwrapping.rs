@@ -14,20 +14,20 @@
 
 use std::time::Duration;
 
-use rizer_app_runtime_live::{AppRuntimeLive, AppRuntimeLiveError};
+use rizer_app_runtime_blocking::{AppRuntimeClient, AppRuntimeClientError};
 use rizer_etf::Term;
 use rizer_otp_harness::mock::{
     MockAdapter, atom, atom_term, charlist, mock_peer_info, mock_rpc, ok_reply, proper_list,
 };
 
-fn build_live(replies: Vec<Term>) -> AppRuntimeLive<MockAdapter> {
+fn build_live(replies: Vec<Term>) -> AppRuntimeClient<MockAdapter> {
     let (adapter, _sent) = MockAdapter::new(replies);
-    AppRuntimeLive::with_adapter(adapter, mock_rpc(), mock_peer_info())
+    AppRuntimeClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
 }
 
-fn build_failing_live() -> AppRuntimeLive<MockAdapter> {
+fn build_failing_live() -> AppRuntimeClient<MockAdapter> {
     let (adapter, _sent) = MockAdapter::failing();
-    AppRuntimeLive::with_adapter(adapter, mock_rpc(), mock_peer_info())
+    AppRuntimeClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
 }
 
 // ---------------------------------------------------------------------------
@@ -86,7 +86,7 @@ fn adapter_send_error_surfaces_as_adapter_variant() {
     let mut live = build_failing_live();
     let err = live.which_applications().unwrap_err();
     assert!(
-        matches!(err, AppRuntimeLiveError::Adapter(_)),
+        matches!(err, AppRuntimeClientError::Adapter(_)),
         "expected Adapter error, got {err:?}"
     );
 }
@@ -101,11 +101,11 @@ fn adapter_send_error_surfaces_as_adapter_variant() {
 #[test]
 fn rpc_timeout_surfaces_on_no_reply() {
     let (adapter, _sent) = MockAdapter::new(vec![]); // never replies
-    let mut live = AppRuntimeLive::with_adapter(adapter, mock_rpc(), mock_peer_info())
+    let mut live = AppRuntimeClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
         .with_rpc_timeout(Duration::from_millis(50));
     let err = live.which_applications().unwrap_err();
     assert!(
-        matches!(err, AppRuntimeLiveError::RpcTimeout { .. }),
+        matches!(err, AppRuntimeClientError::RpcTimeout { .. }),
         "expected RpcTimeout, got {err:?}"
     );
 }
@@ -114,7 +114,7 @@ fn rpc_timeout_surfaces_on_no_reply() {
 /// Construct the variant directly to assert its `Display` carries the call name.
 #[test]
 fn node_down_error_displays_call_name() {
-    let err = AppRuntimeLiveError::NodeDown {
+    let err = AppRuntimeClientError::NodeDown {
         call: "application:which_applications",
     };
     let msg = err.to_string();

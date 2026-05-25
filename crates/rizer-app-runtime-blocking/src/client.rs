@@ -1,4 +1,4 @@
-//! `AppRuntimeLive` connection type and BIF wrappers.
+//! `AppRuntimeClient` connection type and BIF wrappers.
 
 use std::time::Duration;
 
@@ -16,7 +16,7 @@ use rizer_rpc::Rpc;
 use rizer_rpc_live::LiveClient;
 use rizer_symbols::{Atom, NodeName};
 
-use crate::error::AppRuntimeLiveError;
+use crate::error::AppRuntimeClientError;
 
 /// A live connection to a remote BEAM node for querying application information.
 ///
@@ -29,10 +29,10 @@ use crate::error::AppRuntimeLiveError;
 /// RPC correlation state machine, and the per-call timeout); this type adds the
 /// typed application-query surface. Generic over the control-plane adapter so
 /// tests can substitute a recording mock; production code uses the default
-/// [`DistConnection`] adapter via [`AppRuntimeLive::connect`].
-pub struct AppRuntimeLive<A: Adapter = DistConnection>(LiveClient<A, AppRuntimeLiveError>);
+/// [`DistConnection`] adapter via [`AppRuntimeClient::connect`].
+pub struct AppRuntimeClient<A: Adapter = DistConnection>(LiveClient<A, AppRuntimeClientError>);
 
-impl AppRuntimeLive<DistConnection> {
+impl AppRuntimeClient<DistConnection> {
     /// Connect to a remote BEAM node and prepare for application queries.
     ///
     /// Performs the full EPMD lookup + dist handshake via
@@ -43,17 +43,17 @@ impl AppRuntimeLive<DistConnection> {
         peer: &NodeName,
         cookie: &str,
         options: &ConnectOptions,
-    ) -> Result<Self, AppRuntimeLiveError> {
+    ) -> Result<Self, AppRuntimeClientError> {
         LiveClient::connect(local, peer, cookie, options).map(Self)
     }
 }
 
-impl<A: Adapter> AppRuntimeLive<A> {
-    /// Build an `AppRuntimeLive` from caller-supplied parts.
+impl<A: Adapter> AppRuntimeClient<A> {
+    /// Build an `AppRuntimeClient` from caller-supplied parts.
     ///
     /// Test-only entry point used to drive the lifecycle through a
     /// recording mock adapter; production code calls
-    /// [`AppRuntimeLive::connect`].
+    /// [`AppRuntimeClient::connect`].
     #[doc(hidden)]
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         Self(LiveClient::with_adapter(adapter, rpc, peer_info))
@@ -75,7 +75,7 @@ impl<A: Adapter> AppRuntimeLive<A> {
         self.0.peer()
     }
 
-    /// Explicit close. Equivalent to letting `AppRuntimeLive` drop;
+    /// Explicit close. Equivalent to letting `AppRuntimeClient` drop;
     /// surfaced for symmetry with `rizer-erldist-blocking::DistConnection`.
     pub fn close(self) {
         self.0.close();
@@ -90,7 +90,7 @@ impl<A: Adapter> AppRuntimeLive<A> {
     ///
     /// Reference: `lib/kernel/src/application.erl::which_applications/0` spec,
     /// lines 710-716.
-    pub fn which_applications(&mut self) -> Result<Vec<ApplicationEntry>, AppRuntimeLiveError> {
+    pub fn which_applications(&mut self) -> Result<Vec<ApplicationEntry>, AppRuntimeClientError> {
         let reply = self.0.run_rpc(encode_which_applications_call())?;
         parse_which_applications_reply(reply, "application:which_applications").map_err(Into::into)
     }
@@ -113,7 +113,7 @@ impl<A: Adapter> AppRuntimeLive<A> {
     pub fn which_applications_with_timeout(
         &mut self,
         timeout: AppTimeout,
-    ) -> Result<Vec<ApplicationEntry>, AppRuntimeLiveError> {
+    ) -> Result<Vec<ApplicationEntry>, AppRuntimeClientError> {
         let reply = self
             .0
             .run_rpc(encode_which_applications_with_timeout_call(timeout))?;
@@ -132,7 +132,7 @@ impl<A: Adapter> AppRuntimeLive<A> {
     ///
     /// Reference: `lib/kernel/src/application.erl::loaded_applications/0` spec,
     /// lines 740-752.
-    pub fn loaded_applications(&mut self) -> Result<Vec<ApplicationEntry>, AppRuntimeLiveError> {
+    pub fn loaded_applications(&mut self) -> Result<Vec<ApplicationEntry>, AppRuntimeClientError> {
         let reply = self.0.run_rpc(encode_loaded_applications_call())?;
         parse_which_applications_reply(reply, "application:loaded_applications").map_err(Into::into)
     }
@@ -147,7 +147,7 @@ impl<A: Adapter> AppRuntimeLive<A> {
     ///
     /// Reference: `lib/kernel/src/application.erl::get_all_env/1` spec,
     /// lines 948-953.
-    pub fn get_all_env(&mut self, app: Atom) -> Result<Vec<(Atom, Term)>, AppRuntimeLiveError> {
+    pub fn get_all_env(&mut self, app: Atom) -> Result<Vec<(Atom, Term)>, AppRuntimeClientError> {
         let reply = self.0.run_rpc(encode_get_all_env_call(app))?;
         parse_get_all_env_reply(reply, "application:get_all_env").map_err(Into::into)
     }
@@ -162,7 +162,7 @@ impl<A: Adapter> AppRuntimeLive<A> {
     ///
     /// Reference: `lib/kernel/src/application.erl::get_all_key/1` spec,
     /// lines 996-1002.
-    pub fn get_all_key(&mut self, app: Atom) -> Result<Option<AppKeys>, AppRuntimeLiveError> {
+    pub fn get_all_key(&mut self, app: Atom) -> Result<Option<AppKeys>, AppRuntimeClientError> {
         let reply = self.0.run_rpc(encode_get_all_key_call(app))?;
         parse_get_all_key_reply(reply, "application:get_all_key").map_err(Into::into)
     }
@@ -184,7 +184,7 @@ impl<A: Adapter> AppRuntimeLive<A> {
     pub fn get_application(
         &mut self,
         arg: PidOrModule,
-    ) -> Result<Option<Atom>, AppRuntimeLiveError> {
+    ) -> Result<Option<Atom>, AppRuntimeClientError> {
         let reply = self.0.run_rpc(encode_get_application_call(arg))?;
         parse_get_application_reply(reply, "application:get_application").map_err(Into::into)
     }
@@ -203,7 +203,7 @@ impl<A: Adapter> AppRuntimeLive<A> {
         &mut self,
         app: Atom,
         key: ApplicationKey,
-    ) -> Result<Option<ApplicationKeyValue>, AppRuntimeLiveError> {
+    ) -> Result<Option<ApplicationKeyValue>, AppRuntimeClientError> {
         let reply = self.0.run_rpc(encode_get_key_call(app, key))?;
         parse_get_key_reply(reply, key, "application:get_key").map_err(Into::into)
     }

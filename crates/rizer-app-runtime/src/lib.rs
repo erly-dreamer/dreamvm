@@ -6,11 +6,11 @@
 //! This crate owns the wire encoders, reply decoders, and typed
 //! shapes. No I/O, no `Adapter`, no connection management. The live
 //! client that drives the round trip lives in
-//! `rizer-app-runtime-live` (ADR 0017's sans-io / -live pair).
+//! `rizer-app-runtime-blocking` (ADR 0017's sans-io / -live pair).
 //!
 //! Consumers compose the codec with their own I/O strategy:
 //!
-//! - The `Live` consumer: `rizer-app-runtime-live` calls the encoder,
+//! - The `Live` consumer: `rizer-app-runtime-blocking` calls the encoder,
 //!   drives the round trip through a `rizer-erldist-blocking`
 //!   adapter, and feeds the reply back through the decoder.
 //! - The sans-io consumer: `rizer-cluster::app` calls the encoder to
