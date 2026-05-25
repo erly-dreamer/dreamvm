@@ -57,8 +57,8 @@ use rizer_erldist::{AltactTarget, DistMessage};
 use rizer_erldist_blocking::{ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole};
 use rizer_erldist_blocking::{DFlag, connect_at};
 use rizer_erldist_tls_blocking::{
-    TlsAcceptOptions, TlsClientMode, TlsConfig, TlsConnectOptions, TlsServerConfig, TlsServerMode,
-    connect_at as tls_connect_at,
+    TlsAcceptOptions, TlsClientMode, TlsConfig, TlsConnectOptions, TlsListener, TlsServerConfig,
+    TlsServerMode, connect_at as tls_connect_at,
 };
 use rizer_etf::Term;
 use rizer_node::identity::ProcessRegistry;
@@ -102,6 +102,7 @@ fn make_config(creation: u32) -> NodeConfig {
         mailbox_overflow_default: MailboxOverflowPolicy::Unbounded,
         net_ticktime: Duration::from_secs(60),
         tls: None,
+        tls_connect: None,
     }
 }
 
@@ -120,6 +121,7 @@ fn make_config_named(name: &str, creation: u32, cookie: &str) -> NodeConfig {
         mailbox_overflow_default: MailboxOverflowPolicy::Unbounded,
         net_ticktime: Duration::from_secs(60),
         tls: None,
+        tls_connect: None,
     }
 }
 
@@ -1389,6 +1391,7 @@ fn tls_inbound_peer_connected_event() {
         mailbox_overflow_default: MailboxOverflowPolicy::Unbounded,
         net_ticktime: Duration::from_secs(60),
         tls: Some(accept_opts),
+        tls_connect: None,
     };
 
     let mut node = Node::start_no_epmd(config).expect("Node::start_no_epmd with TLS");
@@ -1453,6 +1456,112 @@ fn tls_inbound_peer_connected_event() {
     );
 
     node.shutdown().unwrap();
+}
+
+/// F-0006: `NodeConfig::tls_connect` routes outbound connections through TLS.
+///
+/// A Node with `tls_connect` set calls `connect_at_addr` to a raw
+/// `TlsListener` (the listener runs in a background thread since it is `Send`).
+/// The client Node must emit `PeerConnected { direction: Outbound }` and
+/// register the peer -- verifying that the TLS outbound path is wired up in
+/// `Node::connect_at_addr`.
+#[test]
+fn tls_outbound_connect_at_addr_uses_tls_path() {
+    let certs = generate_test_certs();
+    let accept_opts = server_tls_accept_opts(&certs);
+    let cookie = "tls_outb_cookie";
+
+    // Bind a raw TlsListener as the "server" (it just completes the dist
+    // handshake and holds the connection; no Node machinery needed on that side
+    // for this smoke test). TlsListener is Send, so it runs in a thread.
+    let server_name = NodeName::parse("tls_outb_server@127.0.0.1").unwrap();
+    let client_name = NodeName::parse("tls_outb_client@127.0.0.1").unwrap();
+
+    let server_identity = HandshakeIdentity::new(
+        server_name.clone(),
+        5,
+        HandshakeRole::Acceptor,
+        DFlags::default().clear(DFlag::Published),
+    );
+    let mut tls_listener = TlsListener::bind(
+        bind_addr(),
+        server_identity,
+        cookie.to_string(),
+        accept_opts,
+    )
+    .expect("TlsListener::bind");
+    let server_addr = tls_listener.local_addr();
+
+    // Background thread: accept one TLS+dist connection and hold it open until
+    // the sender side signals via the channel. Dropping the connection closes
+    // the server-side socket, which would cause the client to see disconnect
+    // before the assertions run.
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let accept_thread = std::thread::spawn(move || {
+        let result = tls_listener.accept();
+        if result.is_ok() {
+            // Hold the connection open until the test signals done.
+            let _ = done_rx.recv();
+        }
+        result.map(|_| ())
+    });
+
+    // Client Node: tls_connect set so connect_at_addr uses the TLS path.
+    let client_config = NodeConfig {
+        name: client_name.clone(),
+        cookie: cookie.to_string(),
+        mode: NodeMode::Hidden,
+        bind: bind_addr(),
+        creation: 2,
+        epmd: rizer_epmd_blocking::ConnectOptions::default(),
+        spawn_handler: None,
+        global_strategy: GlobalStrategy::HonestStub,
+        net_kernel_strategy: NetKernelStrategy::Minimal,
+        system_message_handler: None,
+        mailbox_overflow_default: MailboxOverflowPolicy::Unbounded,
+        net_ticktime: Duration::from_secs(60),
+        tls: None,
+        tls_connect: Some(client_tls_connect_opts(&certs)),
+    };
+    let mut client = Node::start_no_epmd(client_config).expect("client TLS node");
+
+    // Blocking outbound TLS connect.
+    client
+        .connect_at_addr(&server_name, server_addr)
+        .expect("TLS outbound connect_at_addr must succeed");
+
+    // PeerConnected { direction: Outbound } must be queued (it is inserted into
+    // pending_events by insert_outbound_peer and drained by poll).
+    let events = client.poll(Duration::from_millis(100));
+    let got_outbound = events.iter().any(|ev| {
+        matches!(
+            ev,
+            NodeEvent::PeerConnected {
+                direction: PeerDirection::Outbound,
+                ..
+            }
+        )
+    });
+    assert!(
+        got_outbound,
+        "expected PeerConnected {{ direction: Outbound }} after TLS connect_at_addr"
+    );
+    assert_eq!(
+        client.peer_count(),
+        1,
+        "client should have exactly one TLS outbound peer"
+    );
+
+    // Signal the server thread to release the connection, then join.
+    let _ = done_tx.send(());
+    let accept_result = accept_thread.join().expect("accept thread panicked");
+    assert!(
+        accept_result.is_ok(),
+        "server-side TLS accept should succeed: {:?}",
+        accept_result.unwrap_err()
+    );
+
+    client.shutdown().unwrap();
 }
 
 /// Plaintext regression: the PeerConn::Plain path is unaffected by the TLS
@@ -2610,6 +2719,152 @@ fn altact_sig_send_pid_target_exit_delivers_exit_signal() {
             "AltactSigSend Pid is_exit=true with trap_exit must deliver MailboxEvent::Exit; got {other:?}"
         ),
     }
+
+    node.shutdown().unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// HonestStub init_connect_ack (global.erl:1849-1855 / 1597-1612)
+// ---------------------------------------------------------------------------
+
+/// F-0005: `HonestStub` must send `{init_connect_ack, OurNode, HisTag, MyTag}`
+/// BEFORE `{in_sync, OurNode, true}` when an `init_connect` arrives.
+///
+/// Before the fix: HonestStub sent only the `in_sync` cast. OTP 26+ peers
+/// expect the ack first (global.erl:1849-1855); without it the peer keeps us
+/// in `{pending, OurNode}` and may cancel the sync.
+#[test]
+fn honest_stub_sends_init_connect_ack_then_in_sync() {
+    let cookie = "global_ack_cookie";
+    let node_name_str = "global_ack_node@127.0.0.1";
+    let peer_name_str = "global_ack_peer@127.0.0.1";
+
+    // Visible mode required: Hidden mode suppresses global protocol responses.
+    let mut config = make_config_named(node_name_str, 1, cookie);
+    config.mode = NodeMode::Visible;
+    let mut node = Node::start_no_epmd(config).expect("start");
+    let mut peer_conn = connect_peer_to_node(&mut node, peer_name_str, node_name_str, cookie);
+
+    let _ = drain_until_or_timeout(
+        &mut node,
+        &mut peer_conn,
+        |e| matches!(e, NodeEvent::PeerConnected { .. }),
+        500,
+    );
+
+    // Build a known HisTag for the init_connect message.
+    let his_tag = Term::Atom(atom("his_tag_12345"));
+    // Wire: {$gen_cast, {init_connect, {5, HisTag}, peer_node, {locker, [], [], self}}}
+    let gen_cast_atom = atom("$gen_cast");
+    let global_ns_atom = atom("global_name_server");
+    let peer_pid = make_pid_for_peer(peer_name_str, 1);
+    let init_connect_inner = Term::Tuple(vec![
+        Term::Atom(atom("init_connect")),
+        // {5, HisTag} -- {Vsn, HisTag}
+        Term::Tuple(vec![Term::Integer(5), his_tag.clone()]),
+        // node() = peer node name
+        Term::Atom(atom(peer_name_str)),
+        // {locker, _, [], self} -- simplified locker term
+        Term::Tuple(vec![
+            Term::Atom(atom("locker")),
+            Term::Nil,
+            Term::Nil,
+            Term::Pid(peer_pid.clone()),
+        ]),
+    ]);
+    let init_connect_msg = Term::Tuple(vec![Term::Atom(gen_cast_atom), init_connect_inner]);
+
+    peer_conn
+        .send(DistMessage::RegSend {
+            from: peer_pid.clone(),
+            to_name: global_ns_atom,
+            message: init_connect_msg,
+            trace_token: None,
+        })
+        .expect("send init_connect");
+
+    // Flush: alternate peer/node polls so the init_connect bytes travel to the
+    // node, the node processes them and enqueues replies, then the replies
+    // travel back to the peer side.
+    let mut all_events = Vec::new();
+    let drain_deadline = std::time::Instant::now() + Duration::from_millis(800);
+    while std::time::Instant::now() < drain_deadline {
+        // Drive the peer-side socket so its write buffer flushes to the node.
+        let _ = peer_conn.poll(Duration::from_millis(5));
+        // Drive the node so it reads the incoming RegSend and sends replies.
+        let _ = node.poll(Duration::from_millis(5));
+        // Read what the node has sent back to the peer.
+        let mut batch = peer_conn.poll(Duration::from_millis(5)).unwrap_or_default();
+        all_events.append(&mut batch);
+        if all_events.len() >= 2 {
+            break;
+        }
+    }
+
+    // Extract RegSend messages targeting global_name_server.
+    let reg_sends: Vec<Term> = all_events
+        .into_iter()
+        .filter_map(|ev| {
+            if let rizer_erldist::DistEvent::Message(boxed) = ev
+                && let DistMessage::RegSend {
+                    to_name, message, ..
+                } = *boxed
+                && to_name.as_str() == "global_name_server"
+            {
+                return Some(message);
+            }
+            None
+        })
+        .collect();
+
+    assert!(
+        reg_sends.len() >= 2,
+        "expected at least 2 RegSend messages (ack + in_sync); got {}: {reg_sends:?}",
+        reg_sends.len()
+    );
+
+    // First message must be the init_connect_ack with HisTag echoed back.
+    let first = &reg_sends[0];
+    let ack_inner = match first {
+        Term::Tuple(els) if els.len() == 2 => match &els[1] {
+            Term::Tuple(inner) if inner.len() == 4 => inner,
+            other => panic!("expected 4-element inner tuple in ack; got {other:?}"),
+        },
+        other => panic!("expected {{$gen_cast, inner}} ack message; got {other:?}"),
+    };
+    assert_eq!(
+        ack_inner[0],
+        Term::Atom(atom("init_connect_ack")),
+        "first message inner[0] must be init_connect_ack; got {:?}",
+        ack_inner[0]
+    );
+    assert_eq!(
+        ack_inner[2], his_tag,
+        "ack HisTag (position 2) must echo the tag we sent; got {:?}",
+        ack_inner[2]
+    );
+    // my_tag (position 3) must be populated (any term, just not nil).
+    assert!(
+        !matches!(ack_inner[3], Term::Nil),
+        "ack MyTag (position 3) must be populated; got {:?}",
+        ack_inner[3]
+    );
+
+    // Second message must be in_sync.
+    let second = &reg_sends[1];
+    let in_sync_inner = match second {
+        Term::Tuple(els) if els.len() == 2 => match &els[1] {
+            Term::Tuple(inner) if inner.len() == 3 => inner,
+            other => panic!("expected 3-element inner tuple in in_sync; got {other:?}"),
+        },
+        other => panic!("expected {{$gen_cast, inner}} in_sync message; got {other:?}"),
+    };
+    assert_eq!(
+        in_sync_inner[0],
+        Term::Atom(atom("in_sync")),
+        "second message inner[0] must be in_sync; got {:?}",
+        in_sync_inner[0]
+    );
 
     node.shutdown().unwrap();
 }

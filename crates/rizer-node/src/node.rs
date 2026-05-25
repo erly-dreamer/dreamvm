@@ -12,7 +12,10 @@ use rizer_erldist_blocking::{
     AcceptDecision, AcceptOptions, ConnectOptions, DistBlockingError, DistListener,
     DistListenerNoEpmd, bind, bind_without_epmd, connect, connect_at,
 };
-use rizer_erldist_tls_blocking::{TlsDistBlockingError, TlsDistConnection, TlsListener};
+use rizer_erldist_tls_blocking::{
+    TlsDistBlockingError, TlsDistConnection, TlsListener, connect as tls_connect_peer,
+    connect_at as tls_connect_at,
+};
 use rizer_etf::Term;
 use rizer_process_info_live::ProcessInfoLive;
 use rizer_rpc::{LocalCaller, Rpc};
@@ -239,6 +242,12 @@ pub struct Node {
     /// See `docs/crates/rizer-node.md` Open Q 5 and
     /// `net_kernel.erl:1500-1542` for the OTP behaviour being modelled.
     pending_outbounds: Arc<Mutex<HashSet<NodeName>>>,
+    /// TLS outbound connect configuration. `Some` when the node uses TLS
+    /// distribution; `None` for plaintext. Held behind `Arc` because
+    /// `TlsConnectOptions` contains `Arc<dyn ...>` fields and is not `Clone`.
+    /// All `connect` / `connect_at_addr` calls share the same config via the
+    /// `Arc`. See `NodeConfig::tls_connect` and `docs/crates/rizer-node.md`.
+    tls_connect: Option<Arc<rizer_erldist_tls_blocking::TlsConnectOptions>>,
     /// Shared routing + registry state. Held behind `Rc<RefCell<>>` so a
     /// Node-hosted client adapter can drive the same routing target as
     /// [`Node::poll`] without a `&mut Node` borrow spanning the client's
@@ -417,6 +426,7 @@ impl Node {
             epmd_opts: config.epmd,
             net_ticktime: config.net_ticktime,
             pending_outbounds,
+            tls_connect: config.tls_connect.map(Arc::new),
             core: Rc::new(RefCell::new(core)),
         })
     }
@@ -1209,7 +1219,9 @@ impl NodeCore {
         let mut for_client = Vec::new();
         for ev in events {
             match &ev {
-                DistEvent::Message(m) if Self::is_rpc_reply(m, self_pid) => for_client.push(ev),
+                DistEvent::Message(m) if Self::is_rpc_reply(m, self_pid, &|_| true) => {
+                    for_client.push(ev)
+                }
                 // A disconnect is terminal: clean up the Node (mapping the wire
                 // reason onto the event reason faithfully, ADR 0026) and
                 // surface the original `Closed` to the client's drive loop
@@ -1253,26 +1265,38 @@ impl NodeCore {
     /// pid is `self_pid` (return it to the client's `Rpc`), vs Node traffic to
     /// route normally.
     ///
-    /// Only the RPC-reply carriers qualify: the alias-targeted reply (returned
-    /// without a target check since the alias `Ref` names no pid; safe because
-    /// at most one alias request is outstanding at a time in the single-threaded
-    /// blocking tier, ADR 0025) and the erpc / spawn replies `SpawnReply` /
-    /// `MonitorPExit` / `PayloadMonitorPExit` addressed to `self_pid`.
+    /// Only the RPC-reply carriers qualify:
     ///
-    /// The alias reply arrives as `AltactSigSend` to an alias target (op 37) on
-    /// a modern `DFLAG_ALTACT_SIG` peer (the default), or as `AliasSend` (op 33)
-    /// on an OTP 24-27 peer; both are RPC replies. An ALTACT *exit* signal is
-    /// not a reply. Everything else -- including `Send` / `MonitorP` to
-    /// `self_pid` (peer-side IO and real monitors, which belong to the Node's
-    /// mailbox / monitor machinery) -- routes to the Node.
-    pub(crate) fn is_rpc_reply(m: &DistMessage, self_pid: &Pid) -> bool {
+    /// - `AliasSend { alias }`: OTP 24-27 alias path (op 33). Checked against
+    ///   `alias_outstanding(alias)` so only an alias registered by an in-flight
+    ///   call is routed to the client. When no outstanding alias matches, the
+    ///   message is not an RPC reply and falls through to normal routing.
+    /// - `AltactSigSend(Alias, is_exit=false)`: OTP 28+ alias path (op 37),
+    ///   same alias check.
+    /// - `SpawnReply` / `MonitorPExit` / `PayloadMonitorPExit` addressed to
+    ///   `self_pid`: erpc worker reply / exit.
+    ///
+    /// An ALTACT exit signal is not a reply. Everything else -- including
+    /// `Send` / `MonitorP` to `self_pid` (peer-side IO and real monitors, which
+    /// belong to the Node's mailbox / monitor machinery) -- routes to the Node.
+    ///
+    /// `alias_outstanding`: predicate supplied by the caller to check whether a
+    /// given alias `Ref` has an outstanding RPC call registered against it.
+    /// `Rpc::has_pending_alias` satisfies this. When the caller cannot access
+    /// `Rpc` (e.g. the `NodePeerHandle` Adapter impl), pass `|_| true` to
+    /// preserve the previous "accept all AliasSend" behaviour.
+    pub(crate) fn is_rpc_reply(
+        m: &DistMessage,
+        self_pid: &Pid,
+        alias_outstanding: &dyn Fn(&Ref) -> bool,
+    ) -> bool {
         match m {
             DistMessage::AltactSigSend {
-                to: AltactTarget::Alias(_),
+                to: AltactTarget::Alias(alias),
                 is_exit: false,
                 ..
-            } => true,
-            DistMessage::AliasSend { .. } => true,
+            } => alias_outstanding(alias),
+            DistMessage::AliasSend { alias, .. } => alias_outstanding(alias),
             DistMessage::SpawnReply { to, .. }
             | DistMessage::MonitorPExit { to, .. }
             | DistMessage::PayloadMonitorPExit { to, .. } => to == self_pid,
@@ -1349,6 +1373,10 @@ impl Node {
 
     /// Establish an outbound dist connection to `peer`.
     ///
+    /// Uses TLS when `NodeConfig::tls_connect` is set; plaintext otherwise.
+    /// OTP's `proto_dist` is node-wide and homogeneous -- nodes that accept
+    /// TLS inbound connections should also set `tls_connect` for outbound.
+    ///
     /// Returns `Ok(())` once the peer is connected (or was already connected).
     ///
     /// Note (NodeCore split): this previously returned `&mut DistConnection`.
@@ -1366,33 +1394,51 @@ impl Node {
             HandshakeRole::Initiator,
             self.dflags,
         );
-        let conn_opts = ConnectOptions {
-            epmd: self.epmd_opts.clone(),
-            tick: rizer_erldist_blocking::TickConfig {
-                net_ticktime: self.net_ticktime,
-                ..rizer_erldist_blocking::TickConfig::default()
-            },
-            ..ConnectOptions::default()
-        };
         // Register pending outbound for the simultaneous-connect tiebreak;
         // RAII guard clears it on any return path. The blocking handshake runs
         // with no core borrow held; we re-borrow only to insert.
         let _guard = PendingOutboundGuard::insert(&self.pending_outbounds, peer.clone());
-        let conn = connect(&identity, peer, &self.cookie, &conn_opts).map_err(|e| {
-            NodeError::ConnectFailed {
-                node: peer.clone(),
-                reason: e.to_string(),
-            }
-        })?;
 
-        self.core
-            .borrow_mut()
-            .insert_outbound_peer(peer.clone(), PeerConn::from_plain(conn));
+        if let Some(ref tls_opts) = self.tls_connect {
+            // TLS outbound path. The TlsConnectOptions (including tick and cert
+            // config) is shared via Arc; consumers set tick to match net_ticktime
+            // at NodeConfig construction time.
+            let conn = tls_connect_peer(&identity, peer, &self.cookie, tls_opts).map_err(|e| {
+                NodeError::ConnectFailed {
+                    node: peer.clone(),
+                    reason: e.to_string(),
+                }
+            })?;
+            self.core
+                .borrow_mut()
+                .insert_outbound_peer(peer.clone(), PeerConn::from_tls(conn));
+        } else {
+            let conn_opts = ConnectOptions {
+                epmd: self.epmd_opts.clone(),
+                tick: rizer_erldist_blocking::TickConfig {
+                    net_ticktime: self.net_ticktime,
+                    ..rizer_erldist_blocking::TickConfig::default()
+                },
+                ..ConnectOptions::default()
+            };
+            let conn = connect(&identity, peer, &self.cookie, &conn_opts).map_err(|e| {
+                NodeError::ConnectFailed {
+                    node: peer.clone(),
+                    reason: e.to_string(),
+                }
+            })?;
+            self.core
+                .borrow_mut()
+                .insert_outbound_peer(peer.clone(), PeerConn::from_plain(conn));
+        }
         Ok(())
     }
 
     /// Establish an outbound dist connection to `peer` at a known `addr`,
     /// bypassing EPMD.
+    ///
+    /// Uses TLS when `NodeConfig::tls_connect` is set; plaintext otherwise.
+    /// See [`Node::connect`] for the transport-selection note.
     ///
     /// Returns `Ok(())` once connected; see [`Node::connect`] for the return-
     /// type note.
@@ -1409,27 +1455,40 @@ impl Node {
             self.dflags,
         );
         let _guard = PendingOutboundGuard::insert(&self.pending_outbounds, peer.clone());
-        let conn = connect_at(
-            addr,
-            &identity,
-            peer,
-            &self.cookie,
-            &ConnectOptions {
-                tick: rizer_erldist_blocking::TickConfig {
-                    net_ticktime: self.net_ticktime,
-                    ..rizer_erldist_blocking::TickConfig::default()
-                },
-                ..ConnectOptions::default()
-            },
-        )
-        .map_err(|e| NodeError::ConnectFailed {
-            node: peer.clone(),
-            reason: e.to_string(),
-        })?;
 
-        self.core
-            .borrow_mut()
-            .insert_outbound_peer(peer.clone(), PeerConn::from_plain(conn));
+        if let Some(ref tls_opts) = self.tls_connect {
+            let conn =
+                tls_connect_at(addr, &identity, peer, &self.cookie, tls_opts).map_err(|e| {
+                    NodeError::ConnectFailed {
+                        node: peer.clone(),
+                        reason: e.to_string(),
+                    }
+                })?;
+            self.core
+                .borrow_mut()
+                .insert_outbound_peer(peer.clone(), PeerConn::from_tls(conn));
+        } else {
+            let conn = connect_at(
+                addr,
+                &identity,
+                peer,
+                &self.cookie,
+                &ConnectOptions {
+                    tick: rizer_erldist_blocking::TickConfig {
+                        net_ticktime: self.net_ticktime,
+                        ..rizer_erldist_blocking::TickConfig::default()
+                    },
+                    ..ConnectOptions::default()
+                },
+            )
+            .map_err(|e| NodeError::ConnectFailed {
+                node: peer.clone(),
+                reason: e.to_string(),
+            })?;
+            self.core
+                .borrow_mut()
+                .insert_outbound_peer(peer.clone(), PeerConn::from_plain(conn));
+        }
         Ok(())
     }
 
@@ -2105,8 +2164,25 @@ impl NodeCore {
         let action = match &temp {
             GlobalStrategy::Refuse => GlobalAction::Drop,
             GlobalStrategy::HonestStub => {
-                if matches!(phase, GlobalPhase::InitConnect { .. }) {
-                    GlobalAction::SendInSync
+                if let GlobalPhase::InitConnect { ref version_tag } = phase {
+                    // OTP 26+ peers expect {init_connect_ack, OurNode,
+                    // HisTag, MyTag} before {in_sync, OurNode, true}.
+                    // global.erl:1849-1855 (sender) and
+                    // global.erl:1597-1612 (handler).
+                    //
+                    // The wire `version_tag` is `{Vsn, HisTag}` (els[1] of
+                    // the init_connect tuple). Extract HisTag as the second
+                    // element; fall back to the whole term for pre-26 peers
+                    // that do not include a tag.
+                    let his_tag = match version_tag {
+                        Term::Tuple(els) if els.len() >= 2 => els[1].clone(),
+                        other => other.clone(),
+                    };
+                    // MyTag: a fresh ref identifying this sync session.
+                    // Allocated here so the borrow of `temp` is short-lived;
+                    // stored in the action and used after strategy is restored.
+                    let my_tag = Term::Reference(self.process_registry.allocate_ref());
+                    GlobalAction::SendInitConnectAckThenInSync { his_tag, my_tag }
                 } else {
                     GlobalAction::Drop
                 }
@@ -2146,6 +2222,11 @@ impl NodeCore {
             GlobalAction::SendInSync => {
                 self.send_global_in_sync(from_peer);
             }
+            GlobalAction::SendInitConnectAckThenInSync { his_tag, my_tag } => {
+                // Send ack first (global.erl:1852), then in_sync (global.erl:1302).
+                self.send_global_init_connect_ack(from_peer, his_tag, my_tag);
+                self.send_global_in_sync(from_peer);
+            }
             GlobalAction::Disconnect => {
                 self.peer_registry.remove(from_peer);
                 self.on_peer_disconnect(from_peer);
@@ -2175,6 +2256,40 @@ impl NodeCore {
                     reason: NodeDownReason::Closed,
                 });
             }
+        }
+    }
+
+    /// Send `{init_connect_ack, OurNode, HisTag, MyTag}` as a gen_cast to
+    /// `global_name_server` on `peer`.
+    ///
+    /// OTP 26+ peers expect this ack before the `in_sync` cast; without it
+    /// the peer keeps us in `{pending, OurNode}` and may cancel the sync.
+    /// Wire shape per `global.erl:1849-1855` (sender) and
+    /// `global.erl:1597-1612` (receiver).
+    ///
+    /// `his_tag` = the `HisTag` term extracted from the peer's
+    /// `{init_connect, {Vsn, HisTag}, ...}` message.
+    /// `my_tag` = a fresh term (reference) identifying this sync session.
+    fn send_global_init_connect_ack(&mut self, peer: &NodeName, his_tag: Term, my_tag: Term) {
+        let our_node = Term::Atom(
+            Atom::from_utf8(self.name.as_str().as_bytes())
+                .expect("NodeName already validated UTF-8"),
+        );
+        let gen_cast_atom = Atom::from_utf8(b"$gen_cast").expect("valid atom");
+        let ack_atom = Atom::from_utf8(b"init_connect_ack").expect("valid atom");
+        let global_ns_atom = Atom::from_utf8(b"global_name_server").expect("valid atom");
+        // Message: {$gen_cast, {init_connect_ack, OurNode, HisTag, MyTag}}
+        let inner = Term::Tuple(vec![Term::Atom(ack_atom), our_node, his_tag, my_tag]);
+        let message = Term::Tuple(vec![Term::Atom(gen_cast_atom), inner]);
+        let self_pid = self.process_registry.peek_or_synthetic_pid(&self.name);
+        if let Some(entry) = self.peer_registry.get_mut(peer) {
+            let msg = DistMessage::RegSend {
+                from: self_pid,
+                to_name: global_ns_atom,
+                message,
+                trace_token: None,
+            };
+            let _ = entry.connection.send(msg);
         }
     }
 
@@ -2945,6 +3060,17 @@ impl PidNodeName for Pid {
 enum GlobalAction {
     Drop,
     SendInSync,
+    /// Send the OTP 26+ `init_connect_ack` before the `in_sync` cast.
+    ///
+    /// `his_tag` is the `HisTag` extracted from the peer's
+    /// `{init_connect, {Vsn, HisTag}, ...}` message (position 1 of the
+    /// inner `{Vsn, HisTag}` tuple, i.e. `version_tag[1]`).
+    /// `my_tag` is a fresh term we generate to identify this session;
+    /// the peer echoes it back in subsequent messages so we can correlate.
+    SendInitConnectAckThenInSync {
+        his_tag: Term,
+        my_tag: Term,
+    },
     Disconnect,
     Panic {
         phase_kind: GlobalPhaseKind,
@@ -3256,32 +3382,77 @@ mod client_split_tests {
         Ref::new(atom("n@h"), 4, &[1, 2, 3]).expect("test ref")
     }
 
+    /// Convenience: accept all aliases (the NodePeerHandle adapter's default
+    /// when it cannot inspect the Rpc's alias index).
+    fn any_alias(_: &Ref) -> bool {
+        true
+    }
+
+    /// Convenience: reject all aliases (simulates an Rpc with no outstanding calls).
+    fn no_alias(_: &Ref) -> bool {
+        false
+    }
+
     #[test]
-    fn alias_send_goes_to_client() {
-        // The modern gen_server:call / rpc:call reply carrier. Returned to the
-        // client regardless of target (the alias Ref names no pid); safe under
-        // the one-outstanding-alias invariant.
+    fn alias_send_goes_to_client_when_alias_outstanding() {
+        // AliasSend with a matching outstanding alias is an RPC reply.
+        let r = aref();
+        let m = DistMessage::AliasSend {
+            from: pid(9),
+            alias: r.clone(),
+            message: Term::Nil,
+            trace_token: None,
+        };
+        assert!(NodeCore::is_rpc_reply(&m, &pid(1), &|a| a == &r));
+    }
+
+    #[test]
+    fn alias_send_not_rpc_reply_when_alias_not_outstanding() {
+        // F-0008: AliasSend whose alias is NOT in the outstanding index must
+        // return false so the message routes to the normal Node path rather than
+        // being silently consumed by the Rpc layer.
+        let r = aref();
+        let other_ref = Ref::new(atom("n@h"), 4, &[9, 9, 9]).expect("other ref");
+        let m = DistMessage::AliasSend {
+            from: pid(9),
+            alias: other_ref,
+            message: Term::Nil,
+            trace_token: None,
+        };
+        // The outstanding set contains only `r`; `other_ref` is not in it.
+        assert!(!NodeCore::is_rpc_reply(&m, &pid(1), &|a| a == &r));
+    }
+
+    #[test]
+    fn alias_send_with_any_alias_predicate_always_goes_to_client() {
+        // The NodePeerHandle adapter passes |_| true to preserve the previous
+        // "accept all AliasSend" behaviour when Rpc is not accessible.
         let m = DistMessage::AliasSend {
             from: pid(9),
             alias: aref(),
             message: Term::Nil,
             trace_token: None,
         };
-        assert!(NodeCore::is_rpc_reply(&m, &pid(1)));
+        assert!(NodeCore::is_rpc_reply(&m, &pid(1), &any_alias));
     }
 
     #[test]
     fn altact_alias_reply_goes_to_client_but_exit_does_not() {
         // Modern OTP-28+ peers deliver the alias reply via ALTACT_SIG_SEND.
+        let r = aref();
         let reply = DistMessage::AltactSigSend {
             from: pid(9),
-            to: AltactTarget::Alias(aref()),
+            to: AltactTarget::Alias(r.clone()),
             is_exit: false,
             prio: false,
             payload: Term::Nil,
             trace_token: None,
         };
-        assert!(NodeCore::is_rpc_reply(&reply, &pid(1)));
+        assert!(NodeCore::is_rpc_reply(&reply, &pid(1), &|a| a == &r));
+
+        // Same alias, but not outstanding -> not an RPC reply.
+        assert!(!NodeCore::is_rpc_reply(&reply, &pid(1), &no_alias));
+
         // An ALTACT exit signal is peer traffic, not an RPC reply.
         let exit = DistMessage::AltactSigSend {
             from: pid(9),
@@ -3291,7 +3462,7 @@ mod client_split_tests {
             payload: Term::Atom(atom("killed")),
             trace_token: None,
         };
-        assert!(!NodeCore::is_rpc_reply(&exit, &pid(1)));
+        assert!(!NodeCore::is_rpc_reply(&exit, &pid(1), &any_alias));
     }
 
     #[test]
@@ -3309,8 +3480,8 @@ mod client_split_tests {
             ref_: aref(),
             reason: Term::Nil,
         };
-        assert!(NodeCore::is_rpc_reply(&mpx_me, &me));
-        assert!(!NodeCore::is_rpc_reply(&mpx_other, &me));
+        assert!(NodeCore::is_rpc_reply(&mpx_me, &me, &any_alias));
+        assert!(!NodeCore::is_rpc_reply(&mpx_other, &me, &any_alias));
 
         let pmx_me = DistMessage::PayloadMonitorPExit {
             from: MonitorTarget::Pid(pid(9)),
@@ -3318,7 +3489,7 @@ mod client_split_tests {
             ref_: aref(),
             reason: Term::Nil,
         };
-        assert!(NodeCore::is_rpc_reply(&pmx_me, &me));
+        assert!(NodeCore::is_rpc_reply(&pmx_me, &me, &any_alias));
     }
 
     #[test]
@@ -3331,7 +3502,7 @@ mod client_split_tests {
             message: Term::Nil,
             trace_token: None,
         };
-        assert!(!NodeCore::is_rpc_reply(&send_me, &me));
+        assert!(!NodeCore::is_rpc_reply(&send_me, &me, &any_alias));
 
         // MonitorP-to-self_pid is a real monitor on a real pid -> the Node.
         let mon_me = DistMessage::MonitorP {
@@ -3339,7 +3510,7 @@ mod client_split_tests {
             to: MonitorTarget::Pid(me.clone()),
             ref_: aref(),
         };
-        assert!(!NodeCore::is_rpc_reply(&mon_me, &me));
+        assert!(!NodeCore::is_rpc_reply(&mon_me, &me, &any_alias));
 
         // RegSend (incoming named send / call) -> the Node.
         let reg = DistMessage::RegSend {
@@ -3348,7 +3519,7 @@ mod client_split_tests {
             message: Term::Nil,
             trace_token: None,
         };
-        assert!(!NodeCore::is_rpc_reply(&reg, &me));
+        assert!(!NodeCore::is_rpc_reply(&reg, &me, &any_alias));
     }
 }
 

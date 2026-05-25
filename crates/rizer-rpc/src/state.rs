@@ -1226,6 +1226,18 @@ impl Rpc {
         &self.self_pid
     }
 
+    /// Whether `alias` maps to an outstanding (not-yet-resolved) RPC call.
+    ///
+    /// Used by transport routers (e.g. `rizer-node`'s `is_rpc_reply`) to
+    /// decide whether an inbound `AliasSend` / `AltactSigSend(Alias)` is an
+    /// RPC reply for this client or unrelated alias traffic that should be
+    /// routed elsewhere. Returns `true` only when `alias` is present in the
+    /// internal alias index; i.e., a `call` / `gen_server_call` registered
+    /// it and no reply has been matched yet.
+    pub fn has_pending_alias(&self, alias: &Ref) -> bool {
+        self.alias_index.contains_key(alias)
+    }
+
     // -----------------------------------------------------------------------
     // Private helpers
     // -----------------------------------------------------------------------

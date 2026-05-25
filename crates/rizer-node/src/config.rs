@@ -60,6 +60,25 @@ pub struct NodeConfig {
     /// See `docs/crates/rizer-node.md` for the design decision (enum-over-
     /// generics, node-side EPMD registration for TLS, deferred OTP differential).
     pub tls: Option<rizer_erldist_tls_blocking::TlsAcceptOptions>,
+
+    /// Optional TLS outbound connect configuration.
+    ///
+    /// When `Some`, [`crate::node::Node::connect`] and
+    /// [`crate::node::Node::connect_at_addr`] use TLS for outbound connections.
+    /// Must be set alongside `tls` (accept) when the node uses TLS distribution;
+    /// OTP's `proto_dist` is node-wide and homogeneous -- both inbound and
+    /// outbound use the same transport. When `None` (the default), outbound
+    /// connections use plaintext TCP.
+    ///
+    /// The inbound (`tls`) and outbound (`tls_connect`) configs are intentionally
+    /// separate types because TLS server config (`TlsAcceptOptions`) and TLS
+    /// client config (`TlsConnectOptions`) carry different certificate shapes.
+    ///
+    /// Set `tls_connect.tick.net_ticktime` to match `net_ticktime` so the
+    /// outbound connection's tick interval is consistent with the node's
+    /// configured net_ticktime. The `tick` in `TlsConnectOptions` is used as-is
+    /// by `Node::connect` and `Node::connect_at_addr`.
+    pub tls_connect: Option<rizer_erldist_tls_blocking::TlsConnectOptions>,
 }
 
 impl NodeConfig {

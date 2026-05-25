@@ -159,14 +159,15 @@ ecosystem follows their lead):
   handler; line 1853 sender) was introduced at
   `?verify_connect_vsn`; for OTP 26+ the peer **expects an
   ack** echoing `{init_connect_ack, OurNode, HisTag, MyTag}`
-  before considering us pending. `HonestStub` instead
-  short-circuits with `gen_server:cast({global_name_server,
-  Peer}, {in_sync, OurNode, true})`, which removes us from
-  the peer's `{pending, OurNode}` map at line 1302; the peer
+  before considering us pending. **`HonestStub` now sends the
+  ack** (extracting `HisTag` from `{Vsn, HisTag}` at
+  `version_tag[1]`, generating a fresh `MyTag` ref) before
+  the existing `{in_sync, OurNode, true}` cast; the peer
   treats us as synced without going through the lock /
-  exchange / resolved dance. The init_connect_ack path
-  remains a deferred behaviour (Open question 11) if any peer
-  surfaces that gates on it.
+  exchange / resolved dance. The init_connect_ack is
+  implemented; the broader `global` consensus protocol (lock /
+  exchange / resolved dance) remains deferred (see the
+  *Full `global` participation* deferred entry).
 - `SPAWN_REQUEST` receive flow:
   `~/github/erlang/otp/erts/emulator/beam/dist.c:2884-3009`.
   Opcodes: 29 (`SPAWN_REQUEST`), 30 (`SPAWN_REQUEST_TT`), 31
@@ -1212,15 +1213,14 @@ single-commit buildout. The seven subsystems are:
    enumerate the full set.
 
    Dispatch per `GlobalStrategy`:
-   - `HonestStub` responds `InSync` to `InitConnect`
-     (immediately casting `{in_sync, OurNode, true}` back to
-     `global_name_server` on the peer, which removes us from
-     the peer's `{pending, OurNode}` map per
-     `global.erl:1302`), drops the other phases silently.
-     The init_connect_ack roundtrip introduced at
-     `?verify_connect_vsn` is short-circuited by the
-     immediate in_sync; peers that gate strictly on the ack
-     are a deferred design question (Open question 11).
+   - `HonestStub` responds to `InitConnect` with
+     `{init_connect_ack, OurNode, HisTag, MyTag}` (OTP 26+
+     per `global.erl:1849-1855`) followed immediately by
+     `{in_sync, OurNode, true}` (which removes us from the
+     peer's `{pending, OurNode}` map per `global.erl:1302`).
+     All other phases are dropped silently. The init_connect_ack
+     is now implemented; the broader consensus protocol (lock /
+     exchange / resolved) stays deferred.
    - `Refuse` drops every phase. The peer's
      `global_name_server` keeps us in `{pending, OurNode}`
      until cancellation; some peer-side logging may surface.
@@ -1851,27 +1851,40 @@ crate does not pick these up.
 
 ### Must build before ready
 
-(None outstanding.) Inbound TLS dist shipped via
-`NodeConfig.tls: Option<TlsAcceptOptions>`. **Design as built:** the
-connection-type variation lives in an internal `PeerConn` enum
-(`Plain(Box<DistConnection>)` / `Tls(Box<TlsDistConnection>)`) that
-`impl`s `Adapter` (dispatching `send`/`poll`) and forwards the only two
-other methods the node calls on a peer connection (`peer()`,
-`negotiated_flags()`). Chosen over a generic `Node<A: Adapter>` because
-the `DistConnection` coupling was only ~6 sites, so the enum is less
-work and -- decisively -- keeps `Node` / `NodePeerHandle` /
-`Node::start_X` non-generic, so the ADR-0025 public surface did not
-ripple (the one surface change is `NodePeerHandle`'s `Adapter::Error`,
-now the typed `PeerConnError` rather than `DistBlockingError`; pre-1.0,
-acceptable). The node is homogeneous (OTP `proto_dist` is node-wide), so
-the enum's one theoretical impurity -- mixed peers -- cannot occur by
-construction (the bind path is the sole producer; invariant documented
-in `conn.rs`). `TlsListener::bind` is no-EPMD, so `Node::start` performs
-the EPMD registration node-side via `rizer_epmd_blocking::register`
-(holding the `EpmdRegistration` in the `NodeListener::Tls` variant; the
-test path passes `None`). `rizer-erldist-tls-blocking` gained an
-additive `TlsListener::accept_with_timeout` (parity with the plaintext
-`DistListener`); it stays `ready`.
+(None outstanding.) Both inbound and outbound TLS dist are supported when
+the corresponding `NodeConfig` field is set:
+
+- **Inbound TLS** via `NodeConfig.tls: Option<TlsAcceptOptions>`.
+  **Design as built:** the connection-type variation lives in an internal
+  `PeerConn` enum (`Plain(Box<DistConnection>)` /
+  `Tls(Box<TlsDistConnection>)`) that `impl`s `Adapter` (dispatching
+  `send`/`poll`) and forwards the only two other methods the node calls on
+  a peer connection (`peer()`, `negotiated_flags()`). Chosen over a
+  generic `Node<A: Adapter>` because the `DistConnection` coupling was
+  only ~6 sites, so the enum is less work and -- decisively -- keeps
+  `Node` / `NodePeerHandle` / `Node::start_X` non-generic, so the
+  ADR-0025 public surface did not ripple (the one surface change is
+  `NodePeerHandle`'s `Adapter::Error`, now the typed `PeerConnError`
+  rather than `DistBlockingError`; pre-1.0, acceptable). The node is
+  homogeneous (OTP `proto_dist` is node-wide), so the enum's one
+  theoretical impurity -- mixed peers -- cannot occur by construction (the
+  bind path is the sole producer; invariant documented in `conn.rs`).
+  `TlsListener::bind` is no-EPMD, so `Node::start` performs the EPMD
+  registration node-side via `rizer_epmd_blocking::register` (holding the
+  `EpmdRegistration` in the `NodeListener::Tls` variant; the test path
+  passes `None`). `rizer-erldist-tls-blocking` gained an additive
+  `TlsListener::accept_with_timeout` (parity with the plaintext
+  `DistListener`); it stays `ready`.
+
+- **Outbound TLS** via `NodeConfig.tls_connect:
+  Option<TlsConnectOptions>`. When set, `Node::connect` and
+  `Node::connect_at_addr` dispatch through
+  `rizer_erldist_tls_blocking::connect` / `connect_at` and wrap the
+  result as `PeerConn::Tls`. Consumers with TLS nodes set both `tls`
+  (accept) and `tls_connect` (dial); OTP's `proto_dist` is node-wide and
+  homogeneous. `TlsConnectOptions` is not `Clone` (its `TlsConfig` holds
+  `Arc<dyn ...>` verifier fields); it is held behind an `Arc` on `Node`
+  and shared across calls.
 
 ### Deferred (with engineering reason)
 
