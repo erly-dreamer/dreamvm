@@ -352,17 +352,7 @@ impl DistListener {
         {
             for event in conn.feed_bytes(&remainder) {
                 if let rizer_erldist::DistEvent::BadFrame { source } = event {
-                    dist_conn.state.closed_signaled = true;
-                    dist_conn
-                        .state
-                        .push_lifecycle(crate::events::DistConnectionEvent::Closed);
-                    dist_conn
-                        .state
-                        .event_queue
-                        .push_back(rizer_erldist::DistEvent::Closed {
-                            reason: rizer_erldist::NodeDownReason::ConnectionClosed,
-                        });
-                    return Err(DistBlockingError::DecodeAfterHandshake { source });
+                    return Err(dist_conn.state.signal_remainder_close(source));
                 }
                 dist_conn.state.event_queue.push_back(event);
             }

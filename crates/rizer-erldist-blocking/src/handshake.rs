@@ -337,19 +337,7 @@ fn run_handshake(
     {
         for event in conn.feed_bytes(&remainder) {
             if let rizer_erldist::DistEvent::BadFrame { source } = event {
-                // Inline signal_closed_or_err for the remainder path (DistError
-                // does not implement Clone so we cannot use the helper directly).
-                dist_conn.state.closed_signaled = true;
-                dist_conn
-                    .state
-                    .push_lifecycle(crate::events::DistConnectionEvent::Closed);
-                dist_conn
-                    .state
-                    .event_queue
-                    .push_back(rizer_erldist::DistEvent::Closed {
-                        reason: rizer_erldist::NodeDownReason::ConnectionClosed,
-                    });
-                return Err(DistBlockingError::DecodeAfterHandshake { source });
+                return Err(dist_conn.state.signal_remainder_close(source));
             }
             dist_conn.state.event_queue.push_back(event);
         }
@@ -626,17 +614,7 @@ pub(crate) fn run_acceptor_state_machine_inner(
     {
         for event in conn.feed_bytes(&remainder) {
             if let rizer_erldist::DistEvent::BadFrame { source } = event {
-                dist_conn.state.closed_signaled = true;
-                dist_conn
-                    .state
-                    .push_lifecycle(crate::events::DistConnectionEvent::Closed);
-                dist_conn
-                    .state
-                    .event_queue
-                    .push_back(rizer_erldist::DistEvent::Closed {
-                        reason: rizer_erldist::NodeDownReason::ConnectionClosed,
-                    });
-                return Err(DistBlockingError::DecodeAfterHandshake { source });
+                return Err(dist_conn.state.signal_remainder_close(source));
             }
             dist_conn.state.event_queue.push_back(event);
         }
@@ -911,17 +889,7 @@ fn run_up_pending_state_machine_inner(
     {
         for event in conn.feed_bytes(&remainder) {
             if let rizer_erldist::DistEvent::BadFrame { source } = event {
-                dist_conn.state.closed_signaled = true;
-                dist_conn
-                    .state
-                    .push_lifecycle(crate::events::DistConnectionEvent::Closed);
-                dist_conn
-                    .state
-                    .event_queue
-                    .push_back(rizer_erldist::DistEvent::Closed {
-                        reason: rizer_erldist::NodeDownReason::ConnectionClosed,
-                    });
-                return Err(DistBlockingError::DecodeAfterHandshake { source });
+                return Err(dist_conn.state.signal_remainder_close(source));
             }
             dist_conn.state.event_queue.push_back(event);
         }

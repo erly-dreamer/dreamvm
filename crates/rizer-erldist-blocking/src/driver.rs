@@ -387,6 +387,31 @@ impl BlockingDistState {
         self.event_queue.push_back(DistEvent::Closed { reason });
         Ok(self.event_queue.drain(..).collect())
     }
+
+    /// Close-signal helper for post-handshake remainder bytes.
+    ///
+    /// Called by the four handshake-completion sites in `handshake.rs` and
+    /// `listener.rs` when `feed_bytes` on pipelined post-handshake data yields
+    /// a `BadFrame` event.
+    ///
+    /// Unlike `signal_closed_or_err` (which operates on `DriverError` and
+    /// returns `Result<Vec<DistEvent>, DriverError>`), this helper bridges the
+    /// `DistError` boundary: the `source` comes from the `BadFrame` event
+    /// payload, and the returned error is the blocking-adapter's
+    /// `DistBlockingError`. It always sets `closed_signaled` unconditionally
+    /// (the connection is brand-new at this point; the flag cannot already be
+    /// set) and enqueues `DistEvent::Closed { ConnectionClosed }`.
+    pub(crate) fn signal_remainder_close(
+        &mut self,
+        source: rizer_erldist::DistError,
+    ) -> crate::error::DistBlockingError {
+        self.closed_signaled = true;
+        self.push_lifecycle(DistConnectionEvent::Closed);
+        self.event_queue.push_back(DistEvent::Closed {
+            reason: NodeDownReason::ConnectionClosed,
+        });
+        crate::error::DistBlockingError::DecodeAfterHandshake { source }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -690,11 +715,18 @@ pub fn poll<T: BlockingTransport>(
 /// not accept stay queued for the next `poll` call. Returns
 /// `Err(WriteBufferFull)` if the total queued bytes would exceed
 /// `TickConfig::max_pending_writes_bytes` after appending the encoded message.
+///
+/// Returns `Err(Closed)` if `state.closed_signaled` is set (defense-in-depth;
+/// `DistConnection::send` checks first, but callers that hold a raw
+/// `BlockingDistState` -- e.g. the TLS adapter -- need the same guard).
 pub fn send<T: BlockingTransport>(
     state: &mut BlockingDistState,
     transport: &mut T,
     msg: DistMessage,
 ) -> Result<(), DriverError> {
+    if state.closed_signaled {
+        return Err(DriverError::Closed);
+    }
     let conn = state.connection.as_mut().ok_or(DriverError::Closed)?;
 
     let bytes = conn

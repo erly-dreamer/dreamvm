@@ -129,7 +129,15 @@ impl DistConnection {
     ///
     /// Returns `Err(WriteBufferFull)` if the total queued bytes would exceed
     /// `TickConfig::max_pending_writes_bytes` after appending the encoded message.
+    ///
+    /// Returns `Err(Closed)` immediately if the connection has already emitted
+    /// a `DistEvent::Closed` (i.e. the peer sent a TCP FIN or the dead-peer
+    /// deadline fired). The TCP socket may still be technically open in the
+    /// half-close sense, but any data written after `Closed` is silently lost.
     pub fn send(&mut self, msg: DistMessage) -> Result<(), DistBlockingError> {
+        if self.state.closed_signaled {
+            return Err(DistBlockingError::Closed);
+        }
         let socket = self.socket.as_mut().ok_or(DistBlockingError::Closed)?;
         driver::send(&mut self.state, socket, msg).map_err(Into::into)
     }
