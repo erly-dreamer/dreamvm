@@ -1,6 +1,6 @@
 //! ETF encoding for system-info BIF RPC envelopes.
 //!
-//! One entry point per public `SystemInfoLive` method:
+//! One entry point per public `SystemInfoClient` method:
 //!
 //! - `encode_system_info_call` -- `erlang:system_info(Key)`
 //! - `encode_statistics_call` -- `erlang:statistics(Key)`

@@ -69,13 +69,13 @@ impl Node {
 }
 ```
 
-The canonical signature for each `-live` family
-(`rizer-process-info-live`, `rizer-system-info-live`, etc.):
+The canonical signature for each `-blocking` family
+(`rizer-process-info-blocking`, `rizer-system-info-blocking`, etc.):
 
 ```rust
 impl Node {
-    pub fn start_process_info_live(&self) -> (ProcessInfoLive, Pid);
-    pub fn start_system_info_live(&self) -> (SystemInfoLive, Pid);
+    pub fn start_process_info_blocking(&self) -> (ProcessInfoClient, Pid);
+    pub fn start_system_info_blocking(&self) -> (SystemInfoClient, Pid);
     // ... one per family per the ADR 0024 scope list ...
 }
 ```

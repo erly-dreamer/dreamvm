@@ -75,9 +75,9 @@ the `-blocking` suffix:
 - `rizer-dist-pool` -> `rizer-dist-pool-blocking`
 - `rizer-node` -> `rizer-node-blocking`
 
-Remaining `-live` crates after Wave 1 pilot + fan-out: `rizer-rpc-live`,
-`rizer-system-info-live`, `rizer-trace-live`. (All others renamed to
-`-blocking` in the Wave 1 sweep: cluster, process-info, supervisor, sys.) (Verify
+Remaining `-live` crates after Wave 1 pilot + fan-out: `rizer-rpc-live`.
+(All others renamed to `-blocking` in the Wave 1 sweep: cluster,
+process-info, supervisor, sys, system-info, trace.) (Verify
 exhaustively at apply time -- new `-live` crates may have
 been added since this doc.)
 

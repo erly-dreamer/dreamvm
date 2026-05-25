@@ -16,16 +16,16 @@
 
 use rizer_etf::{BigInt, Sign, Term};
 use rizer_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
-use rizer_system_info_live::{SystemInfoKey, SystemInfoLive, SystemInfoLiveError};
+use rizer_system_info_blocking::{SystemInfoClient, SystemInfoClientError, SystemInfoKey};
 
-fn build_live(replies: Vec<Term>) -> SystemInfoLive<MockAdapter> {
+fn build_live(replies: Vec<Term>) -> SystemInfoClient<MockAdapter> {
     let (adapter, _sent) = MockAdapter::new(replies);
-    SystemInfoLive::with_adapter(adapter, mock_rpc(), mock_peer_info())
+    SystemInfoClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
 }
 
-fn build_failing_live() -> SystemInfoLive<MockAdapter> {
+fn build_failing_live() -> SystemInfoClient<MockAdapter> {
     let (adapter, _sent) = MockAdapter::failing();
-    SystemInfoLive::with_adapter(adapter, mock_rpc(), mock_peer_info())
+    SystemInfoClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
 }
 
 fn uint(n: i32) -> Term {
@@ -40,7 +40,7 @@ fn uint(n: i32) -> Term {
 /// Construct the variant directly to assert its `Display` carries the call name.
 #[test]
 fn node_down_error_displays_call_name() {
-    let err = SystemInfoLiveError::NodeDown {
+    let err = SystemInfoClientError::NodeDown {
         call: "erlang:system_info",
     };
     let msg = err.to_string();
@@ -59,18 +59,18 @@ fn rpc_timeout_surfaces_on_no_reply() {
     live.set_rpc_timeout(std::time::Duration::from_millis(50));
     let err = live.system_info(SystemInfoKey::OtpRelease).unwrap_err();
     assert!(
-        matches!(err, SystemInfoLiveError::RpcTimeout { .. }),
+        matches!(err, SystemInfoClientError::RpcTimeout { .. }),
         "expected RpcTimeout, got {err:?}"
     );
 }
 
-/// `Adapter` `send` failure surfaces as `SystemInfoLiveError::Adapter`.
+/// `Adapter` `send` failure surfaces as `SystemInfoClientError::Adapter`.
 #[test]
 fn adapter_send_error_surfaces_as_adapter_variant() {
     let mut live = build_failing_live();
     let err = live.system_info(SystemInfoKey::OtpRelease).unwrap_err();
     assert!(
-        matches!(err, SystemInfoLiveError::Adapter(_)),
+        matches!(err, SystemInfoClientError::Adapter(_)),
         "expected Adapter error, got {err:?}"
     );
 }
@@ -84,7 +84,7 @@ fn adapter_send_error_surfaces_as_adapter_variant() {
 /// stays as the one site exercising `From<SystemInfoError>` for the
 /// `UnexpectedReply` arm end-to-end through the drive loop -- i.e. that
 /// `call` survives the conversion and surfaces as
-/// `SystemInfoLiveError::UnexpectedReply`.
+/// `SystemInfoClientError::UnexpectedReply`.
 #[test]
 fn unexpected_reply_memory_non_list() {
     let mut live = build_live(vec![atom_term("garbage")]);
@@ -92,7 +92,7 @@ fn unexpected_reply_memory_non_list() {
     assert!(
         matches!(
             err,
-            SystemInfoLiveError::UnexpectedReply {
+            SystemInfoClientError::UnexpectedReply {
                 call: "erlang:memory",
                 ..
             }
@@ -128,7 +128,7 @@ fn schedulers_online_rejects_value_exceeding_u32_max() {
     let mut live = build_live(vec![large_bigint]);
     let err = live.schedulers_online().unwrap_err();
     assert!(
-        matches!(err, SystemInfoLiveError::DecodeKey { .. }),
+        matches!(err, SystemInfoClientError::DecodeKey { .. }),
         "expected DecodeKey for out-of-range scheduler count, got {err:?}"
     );
 }

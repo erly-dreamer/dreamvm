@@ -1,4 +1,4 @@
-//! `SystemInfoLive` connection type and BIF wrappers.
+//! `SystemInfoClient` connection type and BIF wrappers.
 
 use std::time::Duration;
 
@@ -18,7 +18,7 @@ use rizer_system_info::{
     parse_system_flag_reply, parse_system_info_reply,
 };
 
-use crate::error::SystemInfoLiveError;
+use crate::error::SystemInfoClientError;
 
 /// A live connection to a remote BEAM node for querying VM-wide information.
 ///
@@ -30,10 +30,10 @@ use crate::error::SystemInfoLiveError;
 /// the RPC correlation state machine, and the per-call timeout); this type
 /// adds the typed system-info query surface. Generic over the control-plane
 /// adapter so tests can substitute a recording mock; production code uses the
-/// default [`DistConnection`] adapter via [`SystemInfoLive::connect`].
-pub struct SystemInfoLive<A: Adapter = DistConnection>(LiveClient<A, SystemInfoLiveError>);
+/// default [`DistConnection`] adapter via [`SystemInfoClient::connect`].
+pub struct SystemInfoClient<A: Adapter = DistConnection>(LiveClient<A, SystemInfoClientError>);
 
-impl SystemInfoLive<DistConnection> {
+impl SystemInfoClient<DistConnection> {
     /// Connect to a remote BEAM node and prepare for system-info queries.
     ///
     /// Performs the full EPMD lookup + dist handshake via
@@ -44,24 +44,24 @@ impl SystemInfoLive<DistConnection> {
         peer: &NodeName,
         cookie: &str,
         options: &ConnectOptions,
-    ) -> Result<Self, SystemInfoLiveError> {
+    ) -> Result<Self, SystemInfoClientError> {
         LiveClient::connect(local, peer, cookie, options).map(Self)
     }
 }
 
-impl<A: Adapter> SystemInfoLive<A> {
-    /// Build a `SystemInfoLive` from caller-supplied parts.
+impl<A: Adapter> SystemInfoClient<A> {
+    /// Build a `SystemInfoClient` from caller-supplied parts.
     ///
     /// Test-only entry point used to drive the lifecycle through a
     /// recording mock adapter; production code calls
-    /// [`SystemInfoLive::connect`].
+    /// [`SystemInfoClient::connect`].
     #[doc(hidden)]
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         Self(LiveClient::with_adapter(adapter, rpc, peer_info))
     }
 
     /// The per-call RPC timeout (the round-trip deadline each query waits
-    /// for a reply before returning [`SystemInfoLiveError::RpcTimeout`]).
+    /// for a reply before returning [`SystemInfoClientError::RpcTimeout`]).
     /// Defaults to 5s.
     pub fn rpc_timeout(&self) -> Duration {
         self.0.rpc_timeout()
@@ -79,7 +79,7 @@ impl<A: Adapter> SystemInfoLive<A> {
         self.0.peer()
     }
 
-    /// Explicit close. Equivalent to letting `SystemInfoLive` drop;
+    /// Explicit close. Equivalent to letting `SystemInfoClient` drop;
     /// surfaced for symmetry with `rizer-erldist-blocking::DistConnection`.
     pub fn close(self) {
         self.0.close();
@@ -95,7 +95,7 @@ impl<A: Adapter> SystemInfoLive<A> {
     pub fn system_info(
         &mut self,
         key: SystemInfoKey,
-    ) -> Result<SystemInfoValue, SystemInfoLiveError> {
+    ) -> Result<SystemInfoValue, SystemInfoClientError> {
         let reply = self.0.run_rpc(encode_system_info_call(key.clone()))?;
         parse_system_info_reply(reply, key, "erlang:system_info").map_err(Into::into)
     }
@@ -111,7 +111,7 @@ impl<A: Adapter> SystemInfoLive<A> {
     pub fn system_info_many(
         &mut self,
         keys: &[SystemInfoKey],
-    ) -> Result<SystemInfo, SystemInfoLiveError> {
+    ) -> Result<SystemInfo, SystemInfoClientError> {
         let mut info = SystemInfo::default();
         for key in keys {
             let val = self.system_info(key.clone())?;
@@ -128,7 +128,7 @@ impl<A: Adapter> SystemInfoLive<A> {
     pub fn statistics(
         &mut self,
         key: StatisticsKey,
-    ) -> Result<StatisticsValue, SystemInfoLiveError> {
+    ) -> Result<StatisticsValue, SystemInfoClientError> {
         let reply = self.0.run_rpc(encode_statistics_call(key))?;
         parse_statistics_reply(reply, key, "erlang:statistics").map_err(Into::into)
     }
@@ -141,7 +141,7 @@ impl<A: Adapter> SystemInfoLive<A> {
     /// Unknown categories from newer OTP releases are silently ignored.
     ///
     /// Reference: `erts/preloaded/src/erlang.erl::memory/0`, lines 13018-13035.
-    pub fn memory(&mut self) -> Result<MemorySnapshot, SystemInfoLiveError> {
+    pub fn memory(&mut self) -> Result<MemorySnapshot, SystemInfoClientError> {
         let reply = self.0.run_rpc(encode_memory_call())?;
         parse_memory_reply(reply, "erlang:memory").map_err(Into::into)
     }
@@ -151,7 +151,7 @@ impl<A: Adapter> SystemInfoLive<A> {
     /// Returns a `u64` byte count for the requested type.
     ///
     /// Reference: `erts/preloaded/src/erlang.erl::memory/1`, lines 13062-13099.
-    pub fn memory_one(&mut self, ty: MemoryType) -> Result<u64, SystemInfoLiveError> {
+    pub fn memory_one(&mut self, ty: MemoryType) -> Result<u64, SystemInfoClientError> {
         let reply = self.0.run_rpc(encode_memory_one_call(ty))?;
         parse_memory_one_reply(reply, ty, "erlang:memory").map_err(Into::into)
     }
@@ -161,7 +161,7 @@ impl<A: Adapter> SystemInfoLive<A> {
     /// Query `erlang:nodes()` -- visible connected nodes.
     ///
     /// Reference: `erts/preloaded/src/erlang.erl::nodes/0`, lines 11530-11639.
-    pub fn nodes(&mut self) -> Result<Vec<NodeName>, SystemInfoLiveError> {
+    pub fn nodes(&mut self) -> Result<Vec<NodeName>, SystemInfoClientError> {
         let reply = self.0.run_rpc(encode_nodes_call())?;
         parse_nodes_reply(reply, "erlang:nodes").map_err(Into::into)
     }
@@ -172,8 +172,8 @@ impl<A: Adapter> SystemInfoLive<A> {
     pub fn nodes_filtered(
         &mut self,
         filter: NodeFilter,
-    ) -> Result<Vec<NodeName>, SystemInfoLiveError> {
-        let envelope = encode_nodes_filtered_call(&filter).map_err(SystemInfoLiveError::from)?;
+    ) -> Result<Vec<NodeName>, SystemInfoClientError> {
+        let envelope = encode_nodes_filtered_call(&filter).map_err(SystemInfoClientError::from)?;
         let reply = self.0.run_rpc(envelope)?;
         parse_nodes_reply(reply, "erlang:nodes").map_err(Into::into)
     }
@@ -185,9 +185,9 @@ impl<A: Adapter> SystemInfoLive<A> {
         &mut self,
         filter: NodeFilter,
         opts: NodesInfoOptions,
-    ) -> Result<Vec<NodeInfo>, SystemInfoLiveError> {
+    ) -> Result<Vec<NodeInfo>, SystemInfoClientError> {
         let envelope =
-            encode_nodes_with_info_call(&filter, &opts).map_err(SystemInfoLiveError::from)?;
+            encode_nodes_with_info_call(&filter, &opts).map_err(SystemInfoClientError::from)?;
         let reply = self.0.run_rpc(envelope)?;
         parse_nodes_with_info_reply(reply, &filter, &opts, "erlang:nodes").map_err(Into::into)
     }
@@ -204,8 +204,8 @@ impl<A: Adapter> SystemInfoLive<A> {
     pub fn system_flag(
         &mut self,
         flag: SystemFlag,
-    ) -> Result<SystemFlagPrevious, SystemInfoLiveError> {
-        let env = encode_system_flag_call(&flag).map_err(SystemInfoLiveError::from)?;
+    ) -> Result<SystemFlagPrevious, SystemInfoClientError> {
+        let env = encode_system_flag_call(&flag).map_err(SystemInfoClientError::from)?;
         let reply = self.0.run_rpc(env)?;
         parse_system_flag_reply(reply, &flag, "erlang:system_flag").map_err(Into::into)
     }
@@ -215,17 +215,17 @@ impl<A: Adapter> SystemInfoLive<A> {
     /// Equivalent to `system_info(SchedulersOnline)` with the integer cast to `u32`.
     ///
     /// One round trip. Sugar over the typed `system_info` call.
-    pub fn schedulers_online(&mut self) -> Result<u32, SystemInfoLiveError> {
+    pub fn schedulers_online(&mut self) -> Result<u32, SystemInfoClientError> {
         let val = self.system_info(SystemInfoKey::SchedulersOnline)?;
         match val {
             SystemInfoValue::UnsignedInteger(n) => {
-                u32::try_from(n).map_err(|_| SystemInfoLiveError::DecodeKey {
+                u32::try_from(n).map_err(|_| SystemInfoClientError::DecodeKey {
                     call: "erlang:system_info",
                     key: rizer_system_info::ErrorKey::SystemInfo(SystemInfoKey::SchedulersOnline),
                     got: rizer_system_info::TermDescription::Integer(n as i64),
                 })
             }
-            _other => Err(SystemInfoLiveError::DecodeKey {
+            _other => Err(SystemInfoClientError::DecodeKey {
                 call: "erlang:system_info",
                 key: rizer_system_info::ErrorKey::SystemInfo(SystemInfoKey::SchedulersOnline),
                 got: rizer_system_info::TermDescription::OtherShape,

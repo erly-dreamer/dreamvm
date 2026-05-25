@@ -1,7 +1,7 @@
-//! Error type for the live system-info wrapper.
+//! Error type for the blocking system-info client.
 //!
 //! Wraps `rizer_system_info::SystemInfoError` (the sans-io codec
-//! error) and adds the four live-drive-loop failure modes.
+//! error) and adds the four blocking-drive-loop failure modes.
 
 use std::error::Error as StdError;
 
@@ -10,14 +10,14 @@ use rizer_etf::Term;
 use rizer_system_info::{ErrorKey, SystemInfoError, TermDescription};
 
 // ---------------------------------------------------------------------------
-// SystemInfoLiveError
+// SystemInfoClientError
 // ---------------------------------------------------------------------------
 
-/// Errors returned by [`SystemInfoLive`](crate::SystemInfoLive).
+/// Errors returned by [`SystemInfoClient`](crate::SystemInfoClient).
 #[derive(Debug, thiserror::Error)]
-pub enum SystemInfoLiveError {
+pub enum SystemInfoClientError {
     /// Connect / dist-handshake failure during
-    /// [`SystemInfoLive::connect`](crate::SystemInfoLive::connect).
+    /// [`SystemInfoClient::connect`](crate::SystemInfoClient::connect).
     #[error("dist connect failed: {0}")]
     Connect(#[source] DistBlockingError),
 
@@ -104,7 +104,7 @@ pub enum SystemInfoLiveError {
     ZeroCreation(rizer_rpc::ZeroCreation),
 }
 
-impl rizer_rpc_live::LiveError for SystemInfoLiveError {
+impl rizer_rpc_live::LiveError for SystemInfoClientError {
     fn from_connect(err: DistBlockingError) -> Self {
         Self::Connect(err)
     }
@@ -122,7 +122,7 @@ impl rizer_rpc_live::LiveError for SystemInfoLiveError {
     }
 }
 
-impl From<SystemInfoError> for SystemInfoLiveError {
+impl From<SystemInfoError> for SystemInfoClientError {
     fn from(e: SystemInfoError) -> Self {
         match e {
             SystemInfoError::BadRpc { call, reason } => Self::BadRpc { call, reason },
@@ -151,9 +151,9 @@ mod tests {
             call: "erlang:system_info",
             reason: Box::new(atom_term("nodedown")),
         };
-        let live_err: SystemInfoLiveError = codec_err.into();
-        match live_err {
-            SystemInfoLiveError::BadRpc { call, .. } => {
+        let client_err: SystemInfoClientError = codec_err.into();
+        match client_err {
+            SystemInfoClientError::BadRpc { call, .. } => {
                 assert_eq!(call, "erlang:system_info");
             }
             other => panic!("expected BadRpc, got {other:?}"),
@@ -166,16 +166,16 @@ mod tests {
             call: "erlang:memory",
             term: Box::new(atom_term("garbage")),
         };
-        let live_err: SystemInfoLiveError = codec_err.into();
+        let client_err: SystemInfoClientError = codec_err.into();
         assert!(
             matches!(
-                live_err,
-                SystemInfoLiveError::UnexpectedReply {
+                client_err,
+                SystemInfoClientError::UnexpectedReply {
                     call: "erlang:memory",
                     ..
                 }
             ),
-            "expected UnexpectedReply, got {live_err:?}"
+            "expected UnexpectedReply, got {client_err:?}"
         );
     }
 }

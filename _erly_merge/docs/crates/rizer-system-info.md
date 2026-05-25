@@ -31,7 +31,7 @@ codec error type `SystemInfoError`. Pure functions; no I/O.
 
 Two consumer profiles compose against this surface:
 
-- **Live**: `rizer-system-info-live::SystemInfoLive` owns a
+- **Blocking**: `rizer-system-info-blocking::SystemInfoClient` owns a
   `rizer-erldist-blocking` adapter, calls these encoders,
   drives the RPC round trip, and feeds the reply through
   these decoders.
@@ -153,8 +153,8 @@ pub enum ErrorKey {
 }
 ```
 
-The live wrapping (`rizer-system-info-live::SystemInfoLiveError`)
-re-surfaces these variants and adds the four live-only variants
+The blocking wrapping (`rizer-system-info-blocking::SystemInfoClientError`)
+re-surfaces these variants and adds the four blocking-only variants
 (`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`). The former
 `RpcEncode` variant is gone: `Rpc::new` is infallible
 (`LocalCaller::creation` is `NonZeroU32`; ADR 0012).
@@ -180,9 +180,9 @@ re-surfaces these variants and adds the four live-only variants
 
 ### Out of domain
 
-- **Live drive loop.** `SystemInfoLive`, `connect`, `peer`,
-  `close`, and the four live-only error variants live in
-  `rizer-system-info-live`.
+- **Blocking drive loop.** `SystemInfoClient`, `connect`, `peer`,
+  `close`, and the four blocking-only error variants live in
+  `rizer-system-info-blocking`.
 - **Per-VM mutation beyond `system_flag/2`.**
   `garbage_collect/0,1,2`, `process_flag/3`, etc. are
   process-scoped and out of this crate's domain.
@@ -243,10 +243,10 @@ bytes of a real OTP reply.
 - **Decoder unit tests** (`tests/decoding.rs`): construct
   reply `Term` values directly and call `parse_*_reply`
   functions; assert typed results and per-error-variant shape.
-  Sans-io; no `Adapter`, no `SystemInfoLive`.
+  Sans-io; no `Adapter`, no `SystemInfoClient`.
 - **Lifecycle / reply-unwrapping invariants** live in
-  `rizer-system-info-live::tests`.
-- **Real-OTP integration** lives in the live crate.
+  `rizer-system-info-blocking::tests`.
+- **Real-OTP integration** lives in the blocking crate.
 
 ## Runtime stance
 

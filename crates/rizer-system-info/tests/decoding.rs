@@ -6,7 +6,7 @@
 //!
 //! Per ADR 0017's test-allocation discipline, decoder edge-case tests live
 //! in the codec crate. Lifecycle, reply-envelope unwrapping, and real-OTP
-//! integration tests live in `rizer-system-info-live`.
+//! integration tests live in `rizer-system-info-blocking`.
 
 use rizer_etf::Term;
 use rizer_otp_harness::mock::atom_term;

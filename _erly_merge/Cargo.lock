@@ -2444,7 +2444,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "rizer-system-info-live"
+name = "rizer-system-info-blocking"
 version = "0.0.0"
 dependencies = [
  "rizer-epmd-blocking",

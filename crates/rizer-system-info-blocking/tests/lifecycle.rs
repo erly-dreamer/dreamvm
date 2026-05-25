@@ -2,9 +2,9 @@
 //!
 //! Per the scope doc DoD:
 //! - A sequence of `system_info -> statistics -> memory -> nodes -> system_flag`
-//!   on one `SystemInfoLive` records five RPC envelopes in order
+//!   on one `SystemInfoClient` records five RPC envelopes in order
 //!   (Behavioural guarantee 2: reentrant in sequence).
-//! - Dropping `SystemInfoLive` does not send any extra envelopes.
+//! - Dropping `SystemInfoClient` does not send any extra envelopes.
 //! - After a `DecodeKey` error, the next call still sends a fresh envelope
 //!   (connection remains usable per Behavioural guarantee 4).
 
@@ -14,16 +14,16 @@ use std::rc::Rc;
 use rizer_erldist::DistMessage;
 use rizer_etf::Term;
 use rizer_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
-use rizer_system_info_live::{
-    MemoryType, NodeFilter, NodesInfoOptions, StatisticsKey, SystemFlag, SystemInfoKey,
-    SystemInfoLive, SystemInfoLiveError,
+use rizer_system_info_blocking::{
+    MemoryType, NodeFilter, NodesInfoOptions, StatisticsKey, SystemFlag, SystemInfoClient,
+    SystemInfoClientError, SystemInfoKey,
 };
 
 fn build_live_with_replies(
     replies: Vec<Term>,
-) -> (SystemInfoLive<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
+) -> (SystemInfoClient<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
     let (adapter, sent) = MockAdapter::new(replies);
-    let live = SystemInfoLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let live = SystemInfoClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     (live, sent)
 }
 
@@ -161,7 +161,7 @@ fn decode_error_connection_remains_usable() {
 
     let first = live.system_info(SystemInfoKey::SchedulersOnline);
     assert!(
-        matches!(first, Err(SystemInfoLiveError::DecodeKey { .. })),
+        matches!(first, Err(SystemInfoClientError::DecodeKey { .. })),
         "first call should fail with DecodeKey, got {first:?}"
     );
 
@@ -203,7 +203,7 @@ fn system_info_many_sends_n_envelopes() {
     assert_eq!(messages.len(), 3);
 }
 
-/// `Status::Unknown` -> `SystemInfoLiveError::NodeDown` routing path.
+/// `Status::Unknown` -> `SystemInfoClientError::NodeDown` routing path.
 /// `MockAdapter::dropping_after_send` records the outgoing call
 /// envelope, then on the next `poll` emits `DistEvent::Closed`.
 /// `Rpc::on_event` handles `Closed` by calling `on_disconnect()`
@@ -213,10 +213,10 @@ fn system_info_many_sends_n_envelopes() {
 #[test]
 fn channel_close_after_send_surfaces_as_nodedown() {
     let (adapter, _sent) = MockAdapter::dropping_after_send();
-    let mut live = SystemInfoLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let mut live = SystemInfoClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     let result = live.schedulers_online();
     assert!(
-        matches!(result, Err(SystemInfoLiveError::NodeDown { .. })),
+        matches!(result, Err(SystemInfoClientError::NodeDown { .. })),
         "expected NodeDown after channel closure, got {result:?}"
     );
 }

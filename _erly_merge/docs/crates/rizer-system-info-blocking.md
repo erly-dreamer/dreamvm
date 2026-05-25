@@ -1,4 +1,4 @@
-# rizer-system-info-live
+# rizer-system-info-blocking
 
 Status: ready
 Release: v0.1
@@ -8,34 +8,43 @@ Peer-OTP: 26.0+ (inherits from `rizer-system-info`)
 
 ## What this crate is
 
-The live client half of ADR 0017's sans-io / -live pair for
+The blocking client half of ADR 0017's sans-io / -live pair for
 the VM-wide introspection BIFs. Pairs with `rizer-system-info`
 (the sans-io codec, layer 4); this crate owns the
 connection-driving wrapper:
 
-- `SystemInfoLive<A: Adapter>` -- a connection-owning client
+This crate is the blocking client of the `rizer-system-info`
+capability per ADR 0029. The tokio sibling
+`rizer-system-info-tokio` is Wave 4 work. Both share the same
+wire shape and method names.
+
+See `docs/stewardship/capability-family-shape.md` for the
+cross-crate shape conventions (entry points, BadRpc lifting,
+group-leader handling, test strategy).
+
+- `SystemInfoClient<A: Adapter>` -- a connection-owning client
   generic over the `rizer-erldist::Adapter` trait (re-exported via `rizer-erldist-blocking`).
-- `SystemInfoLive::connect(local, peer, cookie, options)` --
+- `SystemInfoClient::connect(local, peer, cookie, options)` --
   the **standalone** constructor per ADR 0022; fabricates a
   `self_pid`.
 - **Node-bound construction** lives on the host crate as
-  [`Node::start_system_info_live`](rizer-node.md), per ADR 0025.
-  The Node-bound entry point cannot live on `SystemInfoLive`
+  [`Node::start_system_info_blocking`](rizer-node.md), per ADR 0025.
+  The Node-bound entry point cannot live on `SystemInfoClient`
   itself without violating the layer rule (`rizer-node` is
   layer 7, this crate is layer 5);
-  `Node::start_system_info_live` borrows a real local pid from
+  `Node::start_system_info_blocking` borrows a real local pid from
   the Node's `ProcessRegistry`, wires this client to the
-  Node-owned adapter, and returns `(SystemInfoLive, Pid)` so
+  Node-owned adapter, and returns `(SystemInfoClient, Pid)` so
   the consumer can `recv` on the mailbox. See *Identity
   sources* below.
 - Typed methods: `system_info`, `system_info_many`,
   `statistics`, `memory`, `memory_one`, `nodes`,
   `nodes_filtered`, `nodes_with_info`, `system_flag`,
   `schedulers_online`.
-- `SystemInfoLiveError` -- ten variants (five codec-side
+- `SystemInfoClientError` -- ten variants (five codec-side
   re-surfaced via `From<SystemInfoError>`: `BadRpc`,
   `UnexpectedReply`, `DecodeKey`, `FlagValueOverflow`,
-  `NestedMultiFilter`; five live-only: `Connect`, `Adapter`,
+  `NestedMultiFilter`; five blocking-only: `Connect`, `Adapter`,
   `RpcTimeout`, `NodeDown`, `ZeroCreation`).
 
 Tool builders that want only the encoders / decoders without
@@ -51,7 +60,7 @@ shape (no `rizer-node` present; identity is fabricated) and one
 for the **Node-bound** shape (a hosting `rizer-node`'s
 `ProcessRegistry` is the source of truth for the local pid).
 
-- **Standalone** (`SystemInfoLive::connect`). The constructor
+- **Standalone** (`SystemInfoClient::connect`). The constructor
   above synthesises a fabricated `self_pid` against the
   supplied `LocalCaller`. The pid is never registered with any
   peer, serves only as the originator-slot value the wire
@@ -60,7 +69,7 @@ for the **Node-bound** shape (a hosting `rizer-node`'s
   consumers with no `rizer-node` use this path. This is the
   only constructor shipping today.
 
-- **Node-bound** (`Node::start_system_info_live`, anticipated;
+- **Node-bound** (`Node::start_system_info_blocking`, anticipated;
   hosted on `rizer-node` per ADR 0025). When a consumer is
   running a `rizer_node::Node`, the Node-bound constructor
   borrows a real local pid from the Node's `ProcessRegistry`,
@@ -88,13 +97,13 @@ strategy live in `docs/crates/rizer-system-info.md`.
 
 What this crate adds on top of the codec:
 
-- The `SystemInfoLive` type and its `connect` constructor.
-- The ten live methods (`system_info`, `system_info_many`,
+- The `SystemInfoClient` type and its `connect` constructor.
+- The ten blocking methods (`system_info`, `system_info_many`,
   `statistics`, `memory`, `memory_one`, `nodes`,
   `nodes_filtered`, `nodes_with_info`, `system_flag`,
   `schedulers_online`).
-- The four live-only `SystemInfoLiveError` variants.
-- `From<SystemInfoError> for SystemInfoLiveError`.
+- The four blocking-only `SystemInfoClientError` variants.
+- `From<SystemInfoError> for SystemInfoClientError`.
 
 ## Out of scope
 
@@ -105,18 +114,18 @@ What this crate adds on top of the codec:
   `rizer-system-info`.
 - **Wire-format hardening / DoS resistance.** Trust model:
   cookie-authenticated peer.
+- **Tokio runtime -- handled by the sibling crate
+  `rizer-system-info-tokio` per ADR 0028. This crate is
+  blocking-only.**
 
 ### Deferred (with engineering reason)
 
-- **Async drive loop.** *Engineering reason:* no async
-  consumer has surfaced. Lands as a sibling adapter when a
-  long-running server consumer needs non-blocking I/O.
 - **Streaming `nodes_with_info`.** *Engineering reason:* no
   cluster-of-thousands consumer profile yet.
 
 ## Definition of done for v0.1
 
-- All ten live methods work end-to-end against a real OTP node.
+- All ten blocking methods work end-to-end against a real OTP node.
 - Mock-adapter lifecycle tests confirm the standard invariants
   (reentrant in sequence, no extra envelopes on drop,
   connection-usable after error).
@@ -125,7 +134,7 @@ What this crate adds on top of the codec:
 - Decoder edge-case tests cover each `SystemInfoKey` /
   `StatisticsKey` / `MemoryType` / `NodeFilter` variant.
 - `From<SystemInfoError>` flattens each codec variant into
-  the matching live variant.
+  the matching blocking variant.
 - All five workspace gates green.
 
 ## Trust model
@@ -141,12 +150,12 @@ trigger per ADR 0015.
 ## Test strategy
 
 - **Mock-adapter tests** (`tests/lifecycle.rs`,
-  `tests/reply_unwrapping.rs`): drive each live method through
+  `tests/reply_unwrapping.rs`): drive each blocking method through
   `rizer_otp_harness::mock::MockAdapter`; assert lifecycle
   invariants and reply-shape envelopes. Pure decoder edge-cases
   live next to the codec in
   `rizer-system-info::tests::decoding` (re-homed post-ADR-0017).
-- **Real-OTP integration** (`tests/realotp.rs`, `#[ignore]`):
+- **Real-OTP integration** (`tests/realotp.rs`):
   end-to-end against an ephemeral `erl` node from
   `rizer-otp-harness::OtpFixture`. Per ADR 0016, no codec
   oracle.
@@ -159,20 +168,20 @@ norm; callers needing multi-threaded access must serialise externally.
 
 ## Open questions
 
-1. **Connection re-use across `XLive` families.** Same as the
-   rest of the phase-9.5 live family.
+1. **Connection re-use across blocking client families.** Same as the
+   rest of the phase-9.5 blocking family.
 
 ## Cross-references
 
-Foundation primitives this live crate composes with:
+Foundation primitives this blocking crate composes with:
 
 - **Adapter trait.** Canonical at `rizer-erldist` (sans-io
   tier, next to `DistMessage` / `DistEvent`); concrete impls
   in `rizer-erldist-blocking::DistConnection` (plaintext) and
   `rizer-erldist-tls-blocking::TlsDistConnection` (TLS).
-  `SystemInfoLive` is generic over the trait, so either
+  `SystemInfoClient` is generic over the trait, so either
   transport works without code change at the call site.
-- **Multi-peer.** Drive multiple `SystemInfoLive` instances
+- **Multi-peer.** Drive multiple `SystemInfoClient` instances
   from a `rizer-dist-pool::Pool` for cluster-wide system-info
   scans ("how many schedulers does each cluster member have?").
 - **Discovery + fan-out.** `rizer-cluster-strategy` for peer

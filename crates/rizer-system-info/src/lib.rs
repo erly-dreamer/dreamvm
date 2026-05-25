@@ -4,7 +4,7 @@
 //! This crate owns the wire encoders, reply decoders, typed key
 //! enums, and typed reply shapes for the VM-wide introspection BIFs.
 //! No I/O, no `Adapter`, no connection management. The live client
-//! lives in `rizer-system-info-live` (ADR 0017's sans-io / -live
+//! lives in `rizer-system-info-blocking` (ADR 0017's sans-io / -live
 //! pair).
 //!
 //! See `docs/crates/rizer-system-info.md` for full scope,

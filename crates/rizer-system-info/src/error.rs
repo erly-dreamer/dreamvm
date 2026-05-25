@@ -4,7 +4,7 @@
 //! modes (decoder shape mismatches, encode-side RPC failures). The
 //! live drive loop's failure modes (Connect, Adapter, RpcTimeout,
 //! NodeDown) live in
-//! `rizer_system_info_live::SystemInfoLiveError`, which wraps this
+//! `rizer_system_info_blocking::SystemInfoClientError`, which wraps this
 //! type via `From<SystemInfoError>`.
 
 use rizer_etf::Term;
@@ -21,7 +21,7 @@ pub use rizer_etf::TermDescription;
 ///
 /// Cheap to clone; carried inside `SystemInfoError::DecodeKey`
 /// (and the live wrapping `SystemInfoLiveError::DecodeKey`
-/// downstream in `rizer-system-info-live`).
+/// downstream in `rizer-system-info-blocking`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ErrorKey {
     /// Error decoding a `system_info` key.
@@ -44,7 +44,7 @@ pub enum ErrorKey {
 ///
 /// Covers the codec-side failure modes. The live drive loop's
 /// failure modes (Connect, Adapter, RpcTimeout, NodeDown) live in
-/// `rizer_system_info_live::SystemInfoLiveError`, which wraps this type.
+/// `rizer_system_info_blocking::SystemInfoClientError`, which wraps this type.
 #[derive(Debug, thiserror::Error)]
 pub enum SystemInfoError {
     /// The remote node wrapped the reply in a `{badrpc, Reason}` envelope.

@@ -1102,8 +1102,8 @@ return the allocated `Mailbox` alongside the `Pid`:
   `(&mut self, peer: &NodeName) -> Result<(ProcessInfoClient<NodePeerHandle>, Pid, Mailbox), NodeError>`
 - `Node::start_supervisor_blocking(&self) -> (SupervisorClient, Pid)`
 - `Node::start_sys_blocking(&self) -> (SysClient, Pid)`
-- `Node::start_system_info_live(&self) -> (SystemInfoLive, Pid)`
-- `Node::start_trace_live(&self) -> (TraceLive, Pid)`
+- `Node::start_system_info_blocking(&self) -> (SystemInfoClient, Pid)`
+- `Node::start_trace_blocking(&self) -> (TraceClient, Pid)`
 
 The adapter-borrow shape ADR 0025 deferred is resolved (amendment):
 `NodePeerHandle`, an `Adapter` impl over `Rc<RefCell<NodeCore>>`,

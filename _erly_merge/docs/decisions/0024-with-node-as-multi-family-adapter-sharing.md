@@ -144,8 +144,8 @@ This ADR governs phase-9.5 `-live` wrappers covered by ADR 0017
 (trigger-and-collect and lifecycle-style BIF-query clients). It
 applies uniformly to:
 
-- All existing `-live` crates: `rizer-process-info-live`,
-  `rizer-system-info-live`, `rizer-app-runtime-blocking`,
+- All existing `-blocking` crates: `rizer-process-info-blocking`,
+  `rizer-system-info-blocking`, `rizer-app-runtime-blocking`,
   `rizer-pg-live`, `rizer-global-live`,
   `rizer-net-kernel-live`, `rizer-supervisor-live`,
   `rizer-persistent-term-live`, `rizer-sys-live`,

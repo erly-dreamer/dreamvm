@@ -23,31 +23,31 @@
 //! - `statistics(RunQueue)` -> assert `Integer(_)`.
 
 use rizer_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep, expected_otp_release};
-use rizer_system_info_live::{
+use rizer_system_info_blocking::{
     NodeFilter, NodesInfoOptions, StatisticsKey, StatisticsValue, SystemFlag, SystemFlagPrevious,
-    SystemInfoKey, SystemInfoLive, SystemInfoLiveError, SystemInfoValue,
+    SystemInfoClient, SystemInfoClientError, SystemInfoKey, SystemInfoValue,
 };
 
-fn connect_to_fixture(fixture: &OtpFixture) -> SystemInfoLive {
+fn connect_to_fixture(fixture: &OtpFixture) -> SystemInfoClient {
     fixture
         .connect_live_with_retry(
             "sysinfo_client",
             std::time::Duration::from_secs(10),
-            |local, peer, cookie, opts| SystemInfoLive::connect(local, peer, cookie, opts).ok(),
+            |local, peer, cookie, opts| SystemInfoClient::connect(local, peer, cookie, opts).ok(),
             |live| match live.schedulers_online() {
                 Ok(_) => SentinelStep::Ready,
-                Err(SystemInfoLiveError::NodeDown { .. })
-                | Err(SystemInfoLiveError::RpcTimeout { .. })
-                | Err(SystemInfoLiveError::UnexpectedReply { .. }) => SentinelStep::Transient,
+                Err(SystemInfoClientError::NodeDown { .. })
+                | Err(SystemInfoClientError::RpcTimeout { .. })
+                | Err(SystemInfoClientError::UnexpectedReply { .. }) => SentinelStep::Transient,
                 Err(e) => SentinelStep::Fatal(format!("schedulers_online sentinel: {e:?}")),
             },
         )
-        .expect("warmed SystemInfoLive within 10s")
+        .expect("warmed SystemInfoClient within 10s")
 }
 
 /// Connect, exercise every public method per the DoD.
 #[test]
-fn system_info_live_against_real_otp() {
+fn system_info_blocking_against_real_otp() {
     let fixture = match OtpFixture::start(&OtpNodeSpec::new("systeminfotest")) {
         Some(f) => f,
         None => return, // toolchain not available; skip gracefully.
