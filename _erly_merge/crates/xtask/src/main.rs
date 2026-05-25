@@ -2019,6 +2019,12 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-erpc-host-tokio", 8),
         ("rizer-code-host-blocking", 8),
         ("rizer-code-host-tokio", 8),
+        ("rizer-global-host-blocking", 8),
+        ("rizer-global-host-tokio", 8),
+        ("rizer-io-host-blocking", 8),
+        ("rizer-io-host-tokio", 8),
+        ("rizer-net-kernel-host-blocking", 8),
+        ("rizer-net-kernel-host-tokio", 8),
         // Layer 9: applications (HCR safety, observer, ...).
         ("rizer-explorer", 9),
     ];

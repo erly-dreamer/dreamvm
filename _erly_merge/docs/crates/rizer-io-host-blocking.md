@@ -1,0 +1,94 @@
+# rizer-io-host-blocking
+
+**Status:** anticipated (Wave 9 of the concurrency buildout)
+
+**Layer:** 8 (depends on `rizer-node-blocking` at layer 7; ADR 0031)
+
+**Purpose:** `io_protocol` group-leader host for `rizer-node-blocking`. `IoHost`
+registers a local pid as `group_leader` and handles inbound `io_protocol`
+messages from peer processes (peer-side `io:format/1,2`, `io:write/1,2`,
+`io:put_chars/1,2`, `io:nl/0,1`). Each decoded request is dispatched to a
+consumer-supplied `IoSink` trait implementation.
+
+Primary use case: logging redirect -- peer-side IO output dispatched to a
+consumer-chosen sink (stderr, a structured logger, a buffer for test
+assertions).
+
+---
+
+## Scope
+
+### In scope
+
+- `IoHost<S: IoSink>::with_node(&mut Node, sink: S) -> Result<Self, IoHostError>`
+  -- constructs the host, allocates a local pid, subscribes a mailbox, and
+  registers the pid under the `group_leader` atom.
+- `IoHost::mailbox() -> &mut Mailbox` -- consumer drive-loop access.
+- `IoHost::pid() -> &Pid` -- the registered group_leader pid.
+- `IoHost::handle_mailbox_event(MailboxEvent, &mut Node) -> Result<(), IoHostError>`
+  -- decodes `{io_request, From, MRef, Request}`, calls the sink, and sends
+  `{io_reply, MRef, ok}` back to the sender.
+- `IoSink` trait: `fn handle(&mut self, req: &IoRequest)`.
+- `IoRequest` enum: `PutChars { encoding, text }`, `Requests { requests }`,
+  `Other(Term)`.
+- Wire encoding: charlist (list of codepoint integers) or binary; both decoded
+  to Rust `String` via UTF-8 lossless conversion.
+- `{requests, [...]}` batch: decoded recursively; sink receives one `Requests`
+  event.
+- `IoHostError`: `Node`, `AlreadyRegistered`.
+
+### Out of scope
+
+- **`get_chars` / `get_until` / `get_line`** (deferred): input-mode io requests
+  require a reply carrying the read data. Only the output path (`put_chars`) is
+  implemented at v0.1. Trigger: a consumer needs interactive REPL-style IO
+  redirect.
+- **Multiple group leaders per node** (deferred; architecture question): OTP
+  allows per-process group leaders; rizer's node tracks a single `group_leader`
+  registration. A consumer wanting per-pid group leaders would need the node
+  to expose a `set_group_leader(pid, gl)` API. Trigger: a consumer with a
+  multi-group-leader scenario files an issue.
+- **Structured formatting** (out-of-domain): `IoHost` does not interpret format
+  strings; it decodes the final rendered output that OTP's io library already
+  computed. Structured format-argument access is not available here.
+- **Thread ownership** (out-of-domain): the host does not own or spawn threads.
+- **`{setopts, ...}` / `{getopts, ...}`** (deferred): terminal option queries;
+  not exercised in logging-redirect workflows.
+
+---
+
+## Design notes
+
+The `{io_request, From, MRef, Request}` wire shape is defined at
+`stdlib/src/io.erl:1668`. The `Request` field carries the typed request; the
+`MRef` is used as the reply correlation tag in `{io_reply, MRef, ok}`
+(`io.erl:1671`).
+
+The host registers as `group_leader` because OTP's `group.erl` drive loop uses
+that name to locate the current group leader. Processes whose `group_leader`
+resolves to our pid will send `io_request` messages here.
+
+`IoSink` is synchronous (`fn handle`, not `async fn`) to keep the blocking
+host free of executor concerns. The sink may block; io replies are delayed
+while it does, which is acceptable for logging-redirect.
+
+---
+
+## OTP compatibility
+
+The `io_protocol` wire shape is stable since OTP R12. The `put_chars` request
+shape (`{put_chars, unicode, Chars}`) is unchanged across OTP 23-29.
+
+---
+
+## Benchmarks
+
+Cold-path, "don't be embarrassing". Deferred per ADR 0015; trigger: a consumer
+reporting measurable overhead from io_protocol dispatch in a high-throughput
+logging scenario.
+
+---
+
+## Open questions
+
+None.

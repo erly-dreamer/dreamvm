@@ -1,0 +1,22 @@
+[package]
+name = "rizer-io-host-tokio"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "io_protocol group-leader host for rizer-node-tokio: receives peer-side io:format/write traffic and dispatches it to a consumer-supplied async sink."
+
+# Layer 8: depends on rizer-node-tokio (layer 7). Provides IoHost which
+# registers a local pid as group_leader and decodes inbound io_protocol
+# messages (OTP {io_request, From, Ref, Request} wire shape).
+# Surface declared in `docs/crates/rizer-io-host-tokio.md`.
+
+[dependencies]
+rizer-node-tokio = { path = "../rizer-node-tokio" }
+rizer-symbols = { path = "../rizer-symbols" }
+rizer-etf = { path = "../rizer-etf" }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync", "rt", "macros"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

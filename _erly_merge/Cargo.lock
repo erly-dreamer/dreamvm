@@ -2674,6 +2674,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-global-host-blocking"
+version = "0.0.0"
+dependencies = [
+ "rizer-epmd-blocking",
+ "rizer-etf",
+ "rizer-node-blocking",
+ "rizer-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "rizer-global-host-tokio"
+version = "0.0.0"
+dependencies = [
+ "rizer-etf",
+ "rizer-node-tokio",
+ "rizer-symbols",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "rizer-global-tokio"
 version = "0.0.0"
 dependencies = [
@@ -2750,6 +2772,28 @@ dependencies = [
  "rizer-otp-harness",
  "rizer-rpc",
  "rizer-rpc-tokio",
+ "rizer-symbols",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "rizer-io-host-blocking"
+version = "0.0.0"
+dependencies = [
+ "rizer-epmd-blocking",
+ "rizer-etf",
+ "rizer-node-blocking",
+ "rizer-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "rizer-io-host-tokio"
+version = "0.0.0"
+dependencies = [
+ "rizer-etf",
+ "rizer-node-tokio",
  "rizer-symbols",
  "thiserror",
  "tokio",
@@ -2839,6 +2883,26 @@ dependencies = [
  "rizer-rpc-blocking",
  "rizer-symbols",
  "thiserror",
+]
+
+[[package]]
+name = "rizer-net-kernel-host-blocking"
+version = "0.0.0"
+dependencies = [
+ "rizer-epmd-blocking",
+ "rizer-etf",
+ "rizer-node-blocking",
+ "rizer-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "rizer-net-kernel-host-tokio"
+version = "0.0.0"
+dependencies = [
+ "rizer-node-tokio",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]
