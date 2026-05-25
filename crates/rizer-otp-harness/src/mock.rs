@@ -458,17 +458,42 @@ fn synthesise_alias_reply(
 // ---------------------------------------------------------------------------
 
 /// Extract the alias-reply tag and originating pid from an outgoing
-/// `RegSend` envelope produced by `rizer-rpc`.
+/// dist message produced by `rizer-rpc`.
 ///
-/// `rizer-rpc` encodes outgoing calls as a `RegSend` whose payload
-/// `{label, {From, [Tag | AliasRef]}, Request}` carries the
-/// alias-reference at the tail of an improper list. Returns `None`
-/// for any other shape (so an envelope this helper does not
-/// understand is dropped silently and `poll` returns `[]`, mirroring
-/// the original per-crate helper's behaviour).
+/// Matches two shapes:
+///
+/// - `RegSend` -- registered-name `gen_server_call`. The dist-layer
+///   `from` field carries the sender pid; the alias is in the payload
+///   at `{label, {From, [Tag | AliasRef]}, Request}[1][1].tail`.
+///
+/// - `Send` -- pid-targeted `gen_server_call`
+///   (`GenServerTarget::Pid`). There is no dist-layer `from` field;
+///   the sender pid is embedded in the message body at
+///   `{'$gen_call', {From, [Tag | AliasRef]}, Request}[1][0]`.
+///   Both the alias and the `from` pid are extracted from the body.
+///
+/// Returns `None` for any other shape (so an envelope this helper
+/// does not understand is dropped silently and `poll` returns `[]`,
+/// mirroring the original per-crate helper's behaviour).
 pub fn extract_alias(msg: &DistMessage) -> Option<(Ref, Pid)> {
-    let DistMessage::RegSend { from, message, .. } = msg else {
-        return None;
+    let (from, message) = match msg {
+        DistMessage::RegSend { from, message, .. } => (from.clone(), message),
+        DistMessage::Send { message, .. } => {
+            // The sender pid is embedded in the $gen_call envelope body:
+            // message = {'$gen_call', {From, [alias | AliasRef]}, Request}
+            // Extract From from message[1][0].
+            let Term::Tuple(elems) = message else {
+                return None;
+            };
+            let Term::Tuple(from_with_alias) = elems.get(1)? else {
+                return None;
+            };
+            let Term::Pid(from_pid) = from_with_alias.first()? else {
+                return None;
+            };
+            (from_pid.clone(), message)
+        }
+        _ => return None,
     };
     let Term::Tuple(elems) = message else {
         return None;
@@ -485,7 +510,7 @@ pub fn extract_alias(msg: &DistMessage) -> Option<(Ref, Pid)> {
     let Term::Reference(alias_ref) = tail.as_ref() else {
         return None;
     };
-    Some((alias_ref.clone(), from.clone()))
+    Some((alias_ref.clone(), from))
 }
 
 // ---------------------------------------------------------------------------
@@ -592,10 +617,40 @@ mod tests {
 
     use rizer_erldist::DistEvent;
     use rizer_erldist_blocking::Adapter;
+    use rizer_etf::Term;
+    use rizer_rpc::{GenServerTarget, Rpc};
 
-    use super::MockAdapter;
+    use super::{MockAdapter, atom, mock_rpc};
 
     const NO_WAIT: Duration = Duration::ZERO;
+
+    // -----------------------------------------------------------------------
+    // Helpers
+    // -----------------------------------------------------------------------
+
+    /// Build a `RegSend` carrying a proper `$gen_call` envelope via
+    /// [`Rpc::gen_server_call`]. Returns `(rpc, pending_id, dist_message)`.
+    fn make_named_call(rpc: &mut Rpc, target: &str, request: Term) -> rizer_erldist::DistMessage {
+        let (_pending_id, msg) = rpc.gen_server_call(GenServerTarget::Named(atom(target)), request);
+        msg
+    }
+
+    /// Build a `Send` carrying a proper `$gen_call` envelope for a
+    /// pid-targeted call. Uses a dummy `nonode@nohost` pid as the target.
+    fn make_pid_call(rpc: &mut Rpc, request: Term) -> rizer_erldist::DistMessage {
+        use rizer_erldist::DistMessage;
+        use rizer_symbols::{NodeName, Pid};
+        let node = NodeName::parse("nonode@nohost").unwrap();
+        let target_pid = Pid::new(atom("nonode@nohost"), 0, 0, 1);
+        drop(node); // only needed for Pid construction
+        let (_pending_id, msg) = rpc.gen_server_call(GenServerTarget::Pid(target_pid), request);
+        assert!(matches!(msg, DistMessage::Send { .. }), "expected Send");
+        msg
+    }
+
+    // -----------------------------------------------------------------------
+    // Closing mode
+    // -----------------------------------------------------------------------
 
     #[test]
     fn closing_first_poll_yields_closed() {
@@ -616,6 +671,187 @@ mod tests {
         assert!(
             events.is_empty(),
             "expected empty after close, got {events:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Replies mode
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn replies_mode_delivers_replies_in_queue_order() {
+        let reply_a = Term::Atom(atom("reply_a"));
+        let reply_b = Term::Atom(atom("reply_b"));
+        let (mut adapter, sent) = MockAdapter::new(vec![reply_a.clone(), reply_b.clone()]);
+        let mut rpc = mock_rpc();
+
+        // First call: send RegSend, poll to receive AliasSend reply.
+        let msg_a = make_named_call(&mut rpc, "server", Term::Atom(atom("req_a")));
+        adapter.send(msg_a).expect("send ok");
+        let events_a = adapter.poll(NO_WAIT).expect("poll ok");
+        assert_eq!(events_a.len(), 1, "expected one event for reply_a");
+        assert!(
+            matches!(events_a[0], DistEvent::Message(_)),
+            "expected Message event, got {events_a:?}"
+        );
+
+        // Second call: same sequence for reply_b.
+        let msg_b = make_named_call(&mut rpc, "server", Term::Atom(atom("req_b")));
+        adapter.send(msg_b).expect("send ok");
+        let events_b = adapter.poll(NO_WAIT).expect("poll ok");
+        assert_eq!(events_b.len(), 1, "expected one event for reply_b");
+        assert!(
+            matches!(events_b[0], DistEvent::Message(_)),
+            "expected Message event, got {events_b:?}"
+        );
+
+        // Both sends should have been recorded.
+        assert_eq!(sent.borrow().len(), 2, "expected two recorded sends");
+    }
+
+    #[test]
+    fn replies_mode_empty_queue_yields_empty_events() {
+        let (mut adapter, _sent) = MockAdapter::new(vec![]);
+        let mut rpc = mock_rpc();
+        let msg = make_named_call(&mut rpc, "server", Term::Atom(atom("req")));
+        adapter.send(msg).expect("send ok");
+        let events = adapter.poll(NO_WAIT).expect("poll ok");
+        assert!(
+            events.is_empty(),
+            "expected no events with empty reply queue, got {events:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Failing mode
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn failing_mode_send_returns_err() {
+        let (mut adapter, sent) = MockAdapter::failing();
+        let mut rpc = mock_rpc();
+        let msg = make_named_call(&mut rpc, "server", Term::Atom(atom("req")));
+        let result = adapter.send(msg);
+        assert!(result.is_err(), "expected send to fail, got Ok");
+        // Nothing should have been recorded (send fails before reaching recorder).
+        assert!(sent.borrow().is_empty(), "sent handle should be empty");
+    }
+
+    #[test]
+    fn failing_mode_poll_yields_empty() {
+        let (mut adapter, _sent) = MockAdapter::failing();
+        let events = adapter.poll(NO_WAIT).expect("poll ok");
+        assert!(
+            events.is_empty(),
+            "expected empty events in Failing mode, got {events:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // DroppingAfterSend mode
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn dropping_after_send_emits_closed_after_send() {
+        let (mut adapter, _sent) = MockAdapter::dropping_after_send();
+        let mut rpc = mock_rpc();
+        let msg = make_named_call(&mut rpc, "server", Term::Atom(atom("req")));
+        adapter.send(msg).expect("send ok");
+        let events = adapter.poll(NO_WAIT).expect("poll ok");
+        assert_eq!(events.len(), 1, "expected one event after send");
+        assert!(
+            matches!(events[0], DistEvent::Closed { .. }),
+            "expected Closed, got {events:?}"
+        );
+    }
+
+    #[test]
+    fn dropping_after_send_no_send_no_close() {
+        let (mut adapter, _sent) = MockAdapter::dropping_after_send();
+        // Poll without a prior send: no close event yet.
+        let events = adapter.poll(NO_WAIT).expect("poll ok");
+        assert!(
+            events.is_empty(),
+            "expected empty before any send, got {events:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Ticking mode
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn ticking_mode_every_poll_yields_tick() {
+        let (mut adapter, _sent) = MockAdapter::ticking();
+        for _ in 0..3 {
+            let events = adapter.poll(NO_WAIT).expect("poll ok");
+            assert_eq!(events.len(), 1, "expected one event per poll");
+            assert!(
+                matches!(events[0], DistEvent::Tick),
+                "expected Tick, got {events:?}"
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // RepliesThenDrop mode
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn replies_then_drop_delivers_replies_then_closes() {
+        let reply = Term::Atom(atom("ok_reply"));
+        let (mut adapter, sent) = MockAdapter::replies_then_drop(vec![reply.clone()]);
+        let mut rpc = mock_rpc();
+
+        // First send: gets a reply.
+        let msg1 = make_named_call(&mut rpc, "server", Term::Atom(atom("req_1")));
+        adapter.send(msg1).expect("first send ok");
+        let events1 = adapter.poll(NO_WAIT).expect("first poll ok");
+        assert_eq!(events1.len(), 1, "expected reply event for first call");
+        assert!(
+            matches!(events1[0], DistEvent::Message(_)),
+            "expected Message, got {events1:?}"
+        );
+
+        // Second send (N+1 = trailing): reply queue now empty; next poll yields Closed.
+        let msg2 = make_named_call(&mut rpc, "server", Term::Atom(atom("req_2")));
+        adapter.send(msg2).expect("trailing send ok");
+        let events2 = adapter.poll(NO_WAIT).expect("trailing poll ok");
+        assert_eq!(events2.len(), 1, "expected one event for trailing send");
+        assert!(
+            matches!(events2[0], DistEvent::Closed { .. }),
+            "expected Closed after reply queue drained, got {events2:?}"
+        );
+
+        // Both sends recorded.
+        assert_eq!(sent.borrow().len(), 2, "expected two recorded sends");
+    }
+
+    // -----------------------------------------------------------------------
+    // extract_alias: pid-targeted Send
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn extract_alias_handles_pid_targeted_send() {
+        use super::extract_alias;
+        use rizer_erldist::DistMessage;
+
+        let mut rpc = mock_rpc();
+        let msg = make_pid_call(&mut rpc, Term::Atom(atom("request")));
+        let result = extract_alias(&msg);
+        assert!(
+            result.is_some(),
+            "extract_alias should succeed for DistMessage::Send, got None"
+        );
+        // Verify it doesn't match the RegSend-only path either.
+        let non_send = DistMessage::Send {
+            to: rizer_symbols::Pid::new(atom("nonode@nohost"), 0, 0, 1),
+            message: Term::Atom(atom("not_a_gen_call")),
+            trace_token: None,
+        };
+        assert!(
+            extract_alias(&non_send).is_none(),
+            "extract_alias on non-gen_call Send should return None"
         );
     }
 }

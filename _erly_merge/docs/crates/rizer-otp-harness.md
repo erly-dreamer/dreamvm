@@ -305,6 +305,34 @@ impl MockAdapter {
     /// `drive_pending` surfaces `NodeDown`. Use for tests of
     /// the `Status::Unknown -> NodeDown` routing path.
     pub fn dropping_after_send() -> (Self, Rc<RefCell<Vec<DistMessage>>>);
+
+    /// Unconditional-close mode: emits `DistEvent::Closed` on
+    /// the first `poll` regardless of whether a prior `send`
+    /// has occurred. Carries `NodeDownReason::ConnectionClosed`.
+    /// Use for pool-style consumers that drive `poll` in their
+    /// lifecycle loop without sending first.
+    pub fn closing() -> (Self, Rc<RefCell<Vec<DistMessage>>>);
+
+    /// Like `closing()` but the emitted `DistEvent::Closed`
+    /// carries the supplied `reason`. Lets pool-style consumers
+    /// assert that specific OTP nodedown reasons (e.g.
+    /// `NetTickTimeout`) map onto the right consumer-facing
+    /// down-reason.
+    pub fn closing_with_reason(reason: NodeDownReason) -> (Self, Rc<RefCell<Vec<DistMessage>>>);
+
+    /// Tick mode: every `poll` emits a single `DistEvent::Tick`.
+    /// Models a healthy idle peer sending periodic dist ticks
+    /// without application traffic. Use to assert that inbound
+    /// ticks count as liveness.
+    pub fn ticking() -> (Self, Rc<RefCell<Vec<DistMessage>>>);
+
+    /// Reply-then-drop mode: replies normally for the first
+    /// `replies.len()` sends, then on the (N+1)th send records
+    /// the envelope but does NOT capture an alias; the subsequent
+    /// `poll` emits `DistEvent::Closed` exactly once. Use for
+    /// testing the orphan-aware error path of multi-RPC install
+    /// flows.
+    pub fn replies_then_drop(replies: Vec<Term>) -> (Self, Rc<RefCell<Vec<DistMessage>>>);
 }
 
 impl rizer_erldist::Adapter for MockAdapter { /* dispatch on internal Mode */ }
@@ -323,9 +351,11 @@ pub fn charlist(s: &str) -> Term;
 pub fn binary_str(s: &str) -> Term;
 ```
 
-The three constructors back three internal `Mode` enum
-variants; adding a fourth mode adds an enum arm, not a
-struct field with conditional invariants.
+The seven constructors back six internal `Mode` enum
+variants (`Replies`, `Failing`, `DroppingAfterSend`, `Closing`,
+`Ticking`, `RepliesThenDrop`); `closing` and `closing_with_reason`
+share the `Closing` variant. Adding a new mode adds an enum arm,
+not a struct field with conditional invariants.
 
 Per-consumer test wiring shrinks to a thin `build_live`
 helper around the harness primitives:
@@ -585,9 +615,10 @@ each, with `cite` pointing at the implementation.
   accessor present; bumped in lock-step with `mise.toml`'s
   `erlang` entry.
 - `mock` cargo feature gates a `mock` module with
-  `MockAdapter` (impl `rizer_erldist::Adapter`, three
-  behaviour modes: replies-queue / failing /
-  dropping-after-send), `MockError`, `extract_alias`,
+  `MockAdapter` (impl `rizer_erldist::Adapter`, six
+  behaviour modes via seven constructors: `new` / `failing` /
+  `dropping_after_send` / `closing` / `closing_with_reason` /
+  `ticking` / `replies_then_drop`), `MockError`, `extract_alias`,
   `mock_local_caller`, `mock_rpc`, `mock_peer_info`, `atom`,
   `atom_term`. Plus the `poll_until` + `PollStep` polling
   helper at the crate root (not gated; used by realotp tests

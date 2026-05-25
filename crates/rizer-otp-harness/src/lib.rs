@@ -45,7 +45,7 @@ use rizer_rpc::{LocalCaller, Rpc};
 // overhead is negligible compared to the test run time).
 static FIXTURE_START_LOCK: Mutex<()> = Mutex::new(());
 
-use rizer_app_runtime_live::AppRuntimeLive;
+use rizer_app_runtime_live::{AppRuntimeLive, AppRuntimeLiveError};
 use rizer_epmd_blocking::PortResponse;
 use rizer_erldist::{DFlags, HandshakeIdentity, HandshakeRole};
 use rizer_erldist_blocking::{AddressFamily, ConnectOptions, DistConnection};
@@ -497,11 +497,16 @@ impl OtpFixture {
     /// every app named in `required` as running, or `budget` elapses.
     ///
     /// Opens one connection, polls at 50ms cadence, and only reconnects
-    /// when `which_applications` returns an error (NodeDown or I/O
-    /// failure). The connect attempt uses a 1-second timeout so a
-    /// failing peer cannot burn more than ~1s per attempt rather than
-    /// the full 10s `connect_timeout` from `connect_options()`.
-    /// Returns `true` once all names appear; `false` on budget exhaustion.
+    /// when `which_applications` returns a connection-level error
+    /// (`NodeDown` or `Adapter`). Semantic decode errors (`BadRpc`,
+    /// `UnexpectedReply`, `DecodeKey`) indicate a peer-side problem that
+    /// will not clear on reconnect; they fail fast and return `false`
+    /// immediately rather than spinning until the budget expires.
+    /// The connect attempt uses a 1-second timeout so a failing peer
+    /// cannot burn more than ~1s per attempt rather than the full 10s
+    /// `connect_timeout` from `connect_options()`.
+    /// Returns `true` once all names appear; `false` on budget exhaustion
+    /// or a non-connection error.
     ///
     /// Use this before any test that exercises application BIFs to close
     /// the application_controller boot race: the EPMD readiness probe in
@@ -543,11 +548,17 @@ impl OtpFixture {
                             return true;
                         }
                     }
-                    Err(_) => {
+                    Err(AppRuntimeLiveError::NodeDown { .. } | AppRuntimeLiveError::Adapter(_)) => {
                         // Connection lost. Sleep before reconnecting to avoid
                         // tight-spinning against a hammering peer.
                         thread::sleep(READINESS_POLL_INTERVAL);
                         break; // back to outer loop to reconnect.
+                    }
+                    Err(_) => {
+                        // Semantic decode error (BadRpc, UnexpectedReply,
+                        // DecodeKey, RpcTimeout, ZeroCreation). These will
+                        // not resolve on reconnect -- fail fast.
+                        return false;
                     }
                 }
                 if Instant::now() >= deadline {
