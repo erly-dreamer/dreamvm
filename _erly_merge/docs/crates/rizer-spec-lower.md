@@ -142,9 +142,12 @@ excluded from local shadowing and not registered as a body, so references
 resolve to the lattice builtin (`atom()` -> `ctx.atom_any()`), not to a
 self-referential `user_type(erlang:atom/0)`. A genuine redefinition (a
 builtin name with a *non*-self-ref body) still shadows the builtin per
-OTP-26+ semantics. (`record/0` is a recognized builtin erlang.erl
-self-refers but neither `is_builtin_type` nor `lower_builtin` models it
-yet; harmless -- no `-spec` references bare `record()`.)
+OTP-26+ semantics. `record/0` (the OTP-29 native-records predefined
+type) is recognised and lowered to the `tuple()` approximation: every
+record value is a tagged tuple, so `tuple()` is a sound supertype that
+participates correctly in subtyping. A dedicated record lattice variant
+is out of scope until a consumer surfaces that needs to distinguish a
+record from an arbitrary tagged tuple at the lattice level.
 
 ### `when`-constraints and parametric polymorphism
 
@@ -158,9 +161,10 @@ List2 :: [B], A :: term(), B :: term()` lowers to `(fun((A) -> B), [A]) ->
 [B]` with `A`, `B` as free `Param`s linking the positions, not the lossy
 `(fun((any()) -> any()), [any()]) -> [any()]`. Free element variables that
 appear only inside a bound (`T` in `A :: [T]`) likewise stay `Param`s.
-(A bare spec variable with no `when` constraint at all -- `-spec id(X) ->
-X.` -- still lowers to `any()`; binding constraint-free spec variables to
-`Param`s is a deferred follow-up.)
+Constraint-free polymorphic specs like `-spec id(X) -> X.` are also
+handled: the args / return walk binds any free variable into the scope
+as a fresh `Param`, so the linkage survives just like a
+`when`-constrained spec.
 
 ## Out of scope
 

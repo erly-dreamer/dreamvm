@@ -390,14 +390,19 @@ fn lower_local_call(
 /// `builtin_types_const_covers_lower_builtin` enforces that every entry
 /// actually fires a `lower_builtin` arm (catches drift in both directions).
 ///
-/// Known gap: `record/0` is a predefined type per `erl_internal:is_type`
-/// and `erlang.erl` declares it self-referentially, but neither this list
-/// nor `lower_builtin` models it (no `-spec` in the corpus references bare
-/// `record()`; record *types* are written `#name{}`, which is a different
-/// form). If a referenced `record()` ever surfaces, add it here AND add a
-/// corresponding arm to `lower_builtin` -- an entry here without a
-/// `lower_builtin` arm would still produce a dangling nominal -- after
-/// deciding its lattice meaning against `erl_types` (likely `tuple()`).
+/// `record/0` is an OTP-29 predefined type added with native records
+/// (`-type record() :: record().` in `erts/preloaded/src/erlang.erl`);
+/// `erl_internal:is_type(record, 0) -> true`. Dialyzer's `erl_types`
+/// keeps `t_record()` as its own lattice node distinct from `t_tuple()`,
+/// but rizer's lattice has no record-specific encoding and there is no
+/// engineering blocker to adding one. The OTP-faithful approximation is
+/// `tuple()`: every record value is a tagged tuple, so `tuple()` is a
+/// sound supertype that participates correctly in subtyping (a record
+/// value matches `tuple()` checks, and intersecting `record()` with a
+/// shape-specific tuple does not collapse to `none`). This is an
+/// approximation that loses the record-vs-arbitrary-tuple distinction;
+/// a dedicated lattice variant is deferred until a consumer surfaces
+/// that needs the distinction.
 pub(crate) const BUILTIN_TYPES: &[(&str, usize)] = &[
     // Universals.
     ("any", 0),
@@ -441,9 +446,9 @@ pub(crate) const BUILTIN_TYPES: &[(&str, usize)] = &[
     ("nonempty_maybe_improper_list", 2),
     // Tuples.
     ("tuple", 0),
+    ("record", 0),
     // Functions.
     ("function", 0),
-    ("fun", 0),
     // Identifiers.
     ("pid", 0),
     ("port", 0),
@@ -572,9 +577,13 @@ fn lower_builtin(
 
         // Tuples.
         ("tuple", 0) => ctx.tuple_any(),
+        // OTP 29's predefined `record/0` (native records). Approximated as
+        // `tuple()` since every record value is a tagged tuple; see the
+        // BUILTIN_TYPES doc for the rationale.
+        ("record", 0) => ctx.tuple_any(),
 
         // Functions.
-        ("function", 0) | ("fun", 0) => ctx.function_any(),
+        ("function", 0) => ctx.function_any(),
 
         // Identifiers.
         ("pid", 0) => ctx.pid(),
@@ -767,7 +776,7 @@ mod tests {
             ("map", ctx.map_any()),
             ("tuple", ctx.tuple_any()),
             ("function", ctx.function_any()),
-            ("fun", ctx.function_any()),
+            ("record", ctx.tuple_any()),
         ];
         for (name, expected) in cases {
             let got = lower_type_expr(&ctx, &builtin(name), &s);

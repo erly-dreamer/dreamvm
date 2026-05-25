@@ -38,9 +38,10 @@
 //! `integer()` is *not* a subtype of a bare `param(N)`. A param that
 //! appears in several positions (e.g. an element type linking two args)
 //! must be *unified* across them, not satisfied by a single one-position
-//! substitution. (A bare spec variable with no `when` constraint at all --
-//! `-spec id(X) -> X.` -- still lowers to `any()`; binding those is a
-//! deferred follow-up.)
+//! substitution. Constraint-free polymorphic specs like
+//! `-spec id(X) -> X.` are also handled: the args / return walk binds
+//! any free variable into the scope as a fresh `Param`, so the linkage
+//! survives just like a `when`-constrained spec.
 //!
 //! The lowering algorithm is borrowed from the sister analyzer's Erlang
 //! spec lifter (per CLAUDE.md) but adapted to consume rizer's
