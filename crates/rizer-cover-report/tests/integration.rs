@@ -375,7 +375,12 @@ fn html_output_has_balanced_tags() {
 
 #[test]
 fn empty_report_lcov_is_valid_empty() {
-    let report = CoverageReport { files: vec![] };
+    let report = CoverageReport {
+        files: vec![],
+        mode: None,
+        path_used: None,
+        at: None,
+    };
     let lcov = to_lcov(&report);
     // Empty report -> empty string (no records).
     assert!(
@@ -386,7 +391,12 @@ fn empty_report_lcov_is_valid_empty() {
 
 #[test]
 fn empty_report_cobertura_is_valid_xml() {
-    let report = CoverageReport { files: vec![] };
+    let report = CoverageReport {
+        files: vec![],
+        mode: None,
+        path_used: None,
+        at: None,
+    };
     let xml = to_cobertura(&report);
     assert!(xml.contains("<?xml"), "must have XML declaration");
     assert!(xml.contains("<coverage "), "must have <coverage> element");
@@ -400,7 +410,12 @@ fn empty_report_cobertura_is_valid_xml() {
 
 #[test]
 fn empty_report_coveralls_is_valid_json() {
-    let report = CoverageReport { files: vec![] };
+    let report = CoverageReport {
+        files: vec![],
+        mode: None,
+        path_used: None,
+        at: None,
+    };
     let json_str = to_coveralls(&report);
     let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
     assert_eq!(
@@ -412,7 +427,12 @@ fn empty_report_coveralls_is_valid_json() {
 
 #[test]
 fn empty_report_html_is_valid() {
-    let report = CoverageReport { files: vec![] };
+    let report = CoverageReport {
+        files: vec![],
+        mode: None,
+        path_used: None,
+        at: None,
+    };
     let html = to_html(&report);
     assert!(html.contains("</html>"), "must produce valid HTML");
     assert!(html.contains("<tbody>"), "must have tbody");
@@ -1033,6 +1053,62 @@ fn cobertura_uses_total_from_branch_count_as_denominator() {
         xml.contains("condition-coverage=\"33% (1/3)\""),
         "cobertura condition-coverage must use total from BranchLabel:\n{xml}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// F-0004: CoverageSnapshot metadata (mode, path_used, at) round-trips
+// ---------------------------------------------------------------------------
+
+#[test]
+fn snapshot_metadata_round_trips_into_coverage_report() {
+    // A snapshot with mode=Branch, path_used=FormPatch, and a known `at`
+    // must have those values present in the report returned by from_snapshot.
+    let before = std::time::Instant::now();
+    let snap = CoverageSnapshot {
+        modules: vec![],
+        mode: CoverageMode::Branch,
+        path_used: CoverPath::FormPatch,
+        at: std::time::Instant::now(),
+    };
+    let after = std::time::Instant::now();
+
+    let report = CoverageReport::from_snapshot(&snap);
+
+    assert_eq!(
+        report.mode,
+        Some(CoverageMode::Branch),
+        "mode must round-trip"
+    );
+    assert_eq!(
+        report.path_used,
+        Some(CoverPath::FormPatch),
+        "path_used must round-trip"
+    );
+    let at = report
+        .at
+        .expect("at must be Some for snapshot-sourced reports");
+    assert!(
+        at >= before && at <= after,
+        "at must be within the snapshot creation window"
+    );
+}
+
+#[test]
+fn cover_data_report_has_none_metadata() {
+    // The from_cover_data path has no snapshot metadata; all three fields
+    // must be None.
+    use rizer_cover::CoverData;
+    let data = CoverData::from_items(vec![]);
+    let report = CoverageReport::from_cover_data(&data);
+    assert!(
+        report.mode.is_none(),
+        "mode must be None for coverdata reports"
+    );
+    assert!(
+        report.path_used.is_none(),
+        "path_used must be None for coverdata reports"
+    );
+    assert!(report.at.is_none(), "at must be None for coverdata reports");
 }
 
 // ---------------------------------------------------------------------------

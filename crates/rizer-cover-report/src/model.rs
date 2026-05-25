@@ -17,11 +17,25 @@ use rizer_symbols::Atom;
 
 /// Input-agnostic coverage report: a set of files, each with line,
 /// function, and (where available) branch coverage.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// The three optional metadata fields (`mode`, `path_used`, `at`) are
+/// populated only by the snapshot adapters ([`CoverageReport::from_snapshot`]
+/// and [`CoverageReport::from_snapshot_with_paths`]). The `.coverdata` path
+/// adapter ([`CoverageReport::from_cover_data`]) leaves them `None`.
+#[derive(Debug, Clone)]
 pub struct CoverageReport {
     /// One entry per instrumented source file (or module, for snapshots
     /// without supplied paths). Order mirrors the adapter's iteration order.
     pub files: Vec<FileCoverage>,
+    /// Coverage granularity in effect when the snapshot was taken.
+    /// `None` when the report was built from a `.coverdata` file.
+    pub mode: Option<rizer_cover_types::CoverageMode>,
+    /// Instrumentation path used for this session.
+    /// `None` when the report was built from a `.coverdata` file.
+    pub path_used: Option<rizer_cover_types::CoverPath>,
+    /// Wall-clock instant when the snapshot was assembled on the Rust side.
+    /// `None` when the report was built from a `.coverdata` file.
+    pub at: Option<std::time::Instant>,
 }
 
 /// Coverage data for one source file (or module name used as the file name).
@@ -221,7 +235,12 @@ impl CoverageReport {
             });
         }
 
-        CoverageReport { files }
+        CoverageReport {
+            files,
+            mode: None,
+            path_used: None,
+            at: None,
+        }
     }
 
     /// Build a report from a live snapshot. File `name` is the module name
@@ -254,6 +273,10 @@ fn from_snapshot_impl(
     snap: &CoverageSnapshot,
     paths: Option<&BTreeMap<Atom, String>>,
 ) -> CoverageReport {
+    let mode = Some(snap.mode);
+    let path_used = Some(snap.path_used);
+    let at = Some(snap.at);
+
     let mut files: Vec<FileCoverage> = Vec::with_capacity(snap.modules.len());
 
     for mod_cov in &snap.modules {
@@ -386,5 +409,10 @@ fn from_snapshot_impl(
         });
     }
 
-    CoverageReport { files }
+    CoverageReport {
+        files,
+        mode,
+        path_used,
+        at,
+    }
 }
