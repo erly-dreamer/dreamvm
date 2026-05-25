@@ -65,17 +65,48 @@ status to ready):**
 - `rizer-dist-pool-tokio-local` (Pattern G: per-core `LocalSet` /
   `LocalAsyncAdapter` variant).
 
-**Wave 4 -- async capability clients.** For each capability codec,
-add a `-tokio` client matching the `-blocking` sibling. Priority
-order per buildout plan: supervisor, pg, global, net-kernel,
-app-runtime, cluster, code, process-info, system-info, then the
-long tail (msacc, statistics-if-added, persistent-term, cover,
-cprof, eprof, fprof, trace, instrument). Each is ~200-400 LOC
-mechanical wrapping; parallelisable across subagents.
+**Wave 4 -- async capability clients (in flight).** For each
+capability codec, add a `-tokio` client matching the `-blocking`
+sibling. Priority order per buildout plan.
+
+**Wave 4 landed so far (5 of ~17):**
+- `rizer-supervisor-tokio`
+- `rizer-pg-tokio`
+- `rizer-global-tokio`
+- `rizer-net-kernel-tokio`
+- `rizer-app-runtime-tokio`
+
+**Wave 4 remaining:** cluster (rolls its own `ClusterClient` per
+the blocking sibling), code, process-info, system-info, msacc,
+persistent-term, cover, cprof, eprof, fprof, trace, instrument.
+Each ~200-400 LOC mechanical wrapping; parallelisable across
+subagents in batches of 2-3 (above that, context exhaustion).
 
 Done criteria: a `rizer-X-tokio` crate exists for every codec that
 has a `rizer-X-blocking` consumer; `just preflight` green; status
 flips to ready as Wave 6 (`rizer-node-tokio`) gains consumers.
+
+## Up next (post-Wave-4)
+
+- **Wave 3 deferrals**: dist-pool-blocking re-architecture (per
+  ADR 0030: thread-per-peer + adapter waker; remove `tick`).
+  Invasive consumer migration affects `rizer-cluster-fanout`,
+  `rizer-cover-blocking`, `rizer-anchor`, possibly
+  `rizer-node-blocking`. Also `rizer-dist-pool-tokio-local`
+  (Pattern G).
+- **Wave 2 deferral**: async acceptor-path handshake bug in
+  `rizer-erldist-tokio` (and `rizer-erldist-tls-tokio` by
+  inheritance). Test `#[ignore]`'d at
+  `crates/rizer-erldist-tokio/tests/realotp.rs::listener_accept_no_epmd`.
+  Must be fixed before Wave 6 (`rizer-node-tokio`).
+- **Wave 5 -- host tier 1 blocking**: `rizer-genserver-blocking`,
+  `rizer-supervisor-host-blocking`. Surfaces `rizer-node-blocking`
+  API extensions (mailbox-enriched gen_call dispatch, sys-message
+  routing, atomic spawn-and-register).
+- **Wave 6 -- `rizer-node-tokio` rewrite**: not a port. Choose
+  ownership model (Arc<Mutex<>> vs actor pattern) against Wave
+  5's stabilised API. Requires Wave 2 acceptor-handshake fix.
+- **Waves 7-10**: host tier 1 tokio, host tiers 2 + 3, opportunistic.
 
 ## Last completed
 
