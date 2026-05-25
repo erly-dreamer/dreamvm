@@ -1894,7 +1894,7 @@ impl NodeCore {
                 function: function.clone(),
                 arity,
             },
-            args: vec![arg_list],
+            args: arg_list,
             opts: SpawnOpts {
                 link: opts.link,
                 monitor: opts.monitor,

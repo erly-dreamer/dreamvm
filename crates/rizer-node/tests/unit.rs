@@ -1712,6 +1712,95 @@ fn spawn_request_handle_new_and_deferred_flags() {
 }
 
 // ---------------------------------------------------------------------------
+// SpawnRequest.args is a single Term, not Vec<Term>
+// ---------------------------------------------------------------------------
+
+/// F-0002: `SpawnRequest.args` delivers the arg list as a single payload
+/// `Term` (matching OTP's wire shape, dist.c:1842-1876). A 3-arg spawn
+/// must yield `request.args == Term::List([a, b, c])` directly, not wrapped
+/// in a `Vec`.
+#[test]
+fn spawn_request_args_is_single_term() {
+    use rizer_erldist::SpawnOption;
+    use rizer_node::SpawnHandler;
+    use std::sync::{Arc, Mutex};
+
+    // Capture the args term from the first request.
+    #[derive(Clone)]
+    struct CaptureArgs(Arc<Mutex<Option<Term>>>);
+    impl SpawnHandler for CaptureArgs {
+        fn handle(&self, req: SpawnRequest) -> SpawnDecision {
+            *self.0.lock().unwrap() = Some(req.args);
+            SpawnDecision::Reply(SpawnResponse::default_refused())
+        }
+    }
+
+    let captured: Arc<Mutex<Option<Term>>> = Arc::new(Mutex::new(None));
+    let handler = CaptureArgs(Arc::clone(&captured));
+
+    let cookie = "spawn_args_cookie";
+    let node_name_str = "spawn_args_node@127.0.0.1";
+    let peer_name_str = "spawn_args_peer@127.0.0.1";
+
+    let mut config = make_config_named(node_name_str, 1, cookie);
+    config.spawn_handler = Some(Box::new(handler));
+    let mut node = Node::start_no_epmd(config).expect("start");
+    let mut peer_conn = connect_peer_to_node(&mut node, peer_name_str, node_name_str, cookie);
+
+    drain_until_or_timeout(
+        &mut node,
+        &mut peer_conn,
+        |e| matches!(e, NodeEvent::PeerConnected { .. }),
+        500,
+    );
+
+    // Build arg list [a, b, c] as a Term::List.
+    let a = Term::Atom(atom("a"));
+    let b = Term::Atom(atom("b"));
+    let c = Term::Atom(atom("c"));
+    let arg_list = Term::List {
+        elements: vec![a.clone(), b.clone(), c.clone()],
+        tail: Box::new(Term::Nil),
+    };
+
+    let spawner = make_pid_for_peer(peer_name_str, 1);
+    let req_ref = make_ref_for_peer(peer_name_str);
+    let gl = make_pid_for_peer(peer_name_str, 2);
+
+    peer_conn
+        .send(DistMessage::SpawnRequest {
+            request_id: req_ref.clone(),
+            from: spawner.clone(),
+            group_leader: gl,
+            module: atom("my_mod"),
+            function: atom("my_fun"),
+            arity: 3,
+            options: vec![SpawnOption::Link],
+            arg_list: arg_list.clone(),
+            trace_token: None,
+        })
+        .expect("send spawn request");
+
+    // Poll until the handler fires.
+    drain_until_or_timeout(
+        &mut node,
+        &mut peer_conn,
+        |_| captured.lock().unwrap().is_some(),
+        500,
+    );
+
+    let got = captured.lock().unwrap().clone();
+    assert!(got.is_some(), "handler should have been called");
+    assert_eq!(
+        got.unwrap(),
+        arg_list,
+        "SpawnRequest.args must be the arg list Term directly, not wrapped in Vec"
+    );
+
+    node.shutdown().unwrap();
+}
+
+// ---------------------------------------------------------------------------
 // process_info shape correctness (erl_bif_info.c:1810-1814, erlang.erl:8452)
 // ---------------------------------------------------------------------------
 

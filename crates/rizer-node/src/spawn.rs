@@ -34,8 +34,11 @@ pub struct SpawnRequest {
     pub ref_: Ref,
     /// The requested MFA.
     pub mfa: SpawnMfa,
-    /// The argument list.
-    pub args: Vec<Term>,
+    /// The spawn argument list as a single payload term, matching OTP's wire
+    /// shape (`dist.c:1842-1876`). The spawned process destructures this term
+    /// itself; rizer-node does not parse individual arguments. Typically a
+    /// `Term::List` or `Term::Nil` for zero-argument calls.
+    pub args: Term,
     /// The spawn options.
     pub opts: SpawnOpts,
     /// The trace token term, if this was a `SPAWN_REQUEST_TT` (op 30).
