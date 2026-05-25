@@ -42,3 +42,4 @@ pub use coveralls::to_coveralls;
 pub use html::to_html;
 pub use lcov::to_lcov;
 pub use model::{BranchCount, CoverageReport, FileCoverage, FunctionCount, LineCount};
+pub use rizer_cover_types::{BranchKind, CoverPath, CoverageMode};

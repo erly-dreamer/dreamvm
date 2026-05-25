@@ -1036,6 +1036,68 @@ fn cobertura_uses_total_from_branch_count_as_denominator() {
 }
 
 // ---------------------------------------------------------------------------
+// F-0003: BranchCoverage.generated and branch_kind round-trip through BranchCount
+// ---------------------------------------------------------------------------
+
+#[test]
+fn branch_count_carries_generated_and_branch_kind() {
+    // A synthetic snapshot with generated=true, branch_kind=Case must produce
+    // a BranchCount with those fields preserved.
+    let snap = make_snapshot(
+        CoverageMode::Branch,
+        vec![ModuleCoverage {
+            module: atom("gmod"),
+            file: None,
+            functions: vec![FunctionCoverage {
+                function: atom("g"),
+                arity: 0,
+                hit: None,
+                call_count: None,
+                clauses: vec![ClauseCoverage {
+                    clause_index: 0,
+                    hit: true,
+                    call_count: None,
+                }],
+                line_coverage: vec![],
+                branch_coverage: vec![
+                    BranchCoverage {
+                        node_line: 15,
+                        label: BranchLabel::Clause { index: 0, total: 2 },
+                        branch_kind: BranchKind::Case,
+                        generated: false,
+                        hit: true,
+                        call_count: Some(2),
+                    },
+                    BranchCoverage {
+                        node_line: 15,
+                        label: BranchLabel::Clause { index: 1, total: 2 },
+                        branch_kind: BranchKind::Case,
+                        generated: true, // compiler-synthesised else-arm
+                        hit: false,
+                        call_count: Some(0),
+                    },
+                ],
+            }],
+        }],
+    );
+
+    let report = CoverageReport::from_snapshot(&snap);
+    let file = &report.files[0];
+    assert_eq!(file.branches.len(), 2);
+
+    let b0 = &file.branches[0];
+    assert_eq!(b0.branch_kind, BranchKind::Case);
+    assert!(!b0.generated, "first arm is not generated");
+
+    let b1 = &file.branches[1];
+    assert_eq!(b1.branch_kind, BranchKind::Case);
+    assert!(
+        b1.generated,
+        "second arm is compiler-synthesised (generated=true)"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // F-0001: orphan bumps (no FileDecl) synthesise <module>.erl path
 // ---------------------------------------------------------------------------
 

@@ -95,6 +95,11 @@ pub struct BranchCount {
     /// counting arms at render time; zero means the field was not populated
     /// (not a realistic value from OTP instrumentation).
     pub total: u32,
+    /// What kind of branch node this arm belongs to (e.g. `case`, `if`).
+    pub branch_kind: rizer_cover_types::BranchKind,
+    /// Whether this arm was synthesised by the compiler (e.g. an implicit
+    /// else-arm in Elixir `if`/`cond`).
+    pub generated: bool,
     /// Number of times this arm was taken (0 = not taken).
     pub taken: u64,
 }
@@ -339,6 +344,8 @@ fn from_snapshot_impl(
                     block,
                     branch: branch_index,
                     total,
+                    branch_kind: bc.branch_kind,
+                    generated: bc.generated,
                     taken,
                 });
             }
