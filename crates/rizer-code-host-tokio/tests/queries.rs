@@ -1,0 +1,208 @@
+//! Unit tests for `CodeHost` (tokio) query dispatch.
+//!
+//! Tests verify `get_object_code` and `is_loaded` queries against a
+//! consumer-supplied module table, and message handling.
+//!
+//! All tests use `Node::new` so no port binding occurs.
+//!
+//! Coverage:
+//! - `with_node` registers `code_server` on the node.
+//! - `get_object_code` returns `{Module, Binary, Filename}` for a known module.
+//! - `get_object_code` returns `error` for an unknown module.
+//! - `is_loaded` returns `{file, Filename}` for a known module.
+//! - `is_loaded` returns `false` for an unknown module.
+//! - `handle_mailbox_event` dispatches `{code_call, Pid, {get_object_code, Mod}}`.
+//! - `handle_mailbox_event` silently ignores unrecognised messages.
+//! - `with_node` returns `AlreadyRegistered` when called twice.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use rizer_etf::Term;
+use rizer_node_tokio::{MailboxEvent, MailboxOverflowPolicy, Node, NodeConfig, NodeMode};
+use rizer_symbols::{Atom, NodeName};
+
+use rizer_code_host_tokio::{CodeHost, CodeHostError, ModuleEntry};
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn atom(s: &str) -> Atom {
+    Atom::from_utf8(s.as_bytes()).expect("valid atom")
+}
+
+fn test_node_config() -> NodeConfig {
+    NodeConfig {
+        name: NodeName::parse("codehost_tokio_test@127.0.0.1").expect("valid name"),
+        cookie: "test_cookie".to_string(),
+        mode: NodeMode::Hidden,
+        bind: "127.0.0.1:0".parse::<SocketAddr>().expect("valid addr"),
+        creation: 1,
+        epmd_address: "127.0.0.1:4369".parse::<SocketAddr>().expect("valid addr"),
+        spawn_handler: None,
+        mailbox_overflow_default: MailboxOverflowPolicy::Unbounded,
+        net_ticktime: Duration::from_secs(60),
+    }
+}
+
+fn test_node() -> Node {
+    Node::new(test_node_config()).expect("node builds")
+}
+
+fn beam_bytes() -> Vec<u8> {
+    b"FOR1\x00\x00\x00\x00BEAM".to_vec()
+}
+
+fn test_module() -> ModuleEntry {
+    ModuleEntry {
+        module: atom("mymod"),
+        object_code: beam_bytes(),
+        source_path: PathBuf::from("/usr/lib/erlang/mymod.beam"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests: construction
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn with_node_registers_code_server_name() {
+    let node = test_node();
+    let _host = CodeHost::with_node(&node, vec![test_module()])
+        .await
+        .expect("creates ok");
+    let names = node.registered_names().await;
+    assert!(
+        names.iter().any(|n| n.as_str() == "code_server"),
+        "expected code_server registered; got {:?}",
+        names
+    );
+}
+
+#[tokio::test]
+async fn with_node_returns_already_registered_if_called_twice() {
+    let node = test_node();
+    let _h1 = CodeHost::with_node(&node, vec![]).await.expect("first ok");
+    let result = CodeHost::with_node(&node, vec![]).await;
+    assert!(
+        matches!(result, Err(CodeHostError::AlreadyRegistered)),
+        "expected AlreadyRegistered; got {:?}",
+        result
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Tests: get_object_code
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn get_object_code_known_module_returns_tuple() {
+    let node = test_node();
+    let host = CodeHost::with_node(&node, vec![test_module()])
+        .await
+        .expect("creates ok");
+
+    let result = host.get_object_code(&atom("mymod"));
+    match result {
+        Term::Tuple(ref fields) if fields.len() == 3 => {
+            assert_eq!(fields[0], Term::Atom(atom("mymod")));
+            assert!(matches!(fields[1], Term::Binary(_)));
+        }
+        other => panic!("expected 3-tuple, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn get_object_code_unknown_module_returns_error() {
+    let node = test_node();
+    let host = CodeHost::with_node(&node, vec![test_module()])
+        .await
+        .expect("creates ok");
+    assert_eq!(
+        host.get_object_code(&atom("unknown")),
+        Term::Atom(atom("error"))
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Tests: is_loaded
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn is_loaded_known_module_returns_file_tuple() {
+    let node = test_node();
+    let host = CodeHost::with_node(&node, vec![test_module()])
+        .await
+        .expect("creates ok");
+
+    let result = host.is_loaded(&atom("mymod"));
+    match result {
+        Term::Tuple(ref fields) if fields.len() == 2 => {
+            assert_eq!(fields[0], Term::Atom(atom("file")));
+        }
+        other => panic!("expected 2-tuple {{file, Filename}}, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn is_loaded_unknown_returns_false() {
+    let node = test_node();
+    let host = CodeHost::with_node(&node, vec![test_module()])
+        .await
+        .expect("creates ok");
+    assert_eq!(host.is_loaded(&atom("missing")), Term::Atom(atom("false")));
+}
+
+// ---------------------------------------------------------------------------
+// Tests: mailbox event dispatch
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn handle_mailbox_event_get_object_code_dispatches() {
+    let node = test_node();
+    let mut host = CodeHost::with_node(&node, vec![test_module()])
+        .await
+        .expect("creates ok");
+
+    // Build a {code_call, LocalPid, {get_object_code, mymod}} message.
+    let caller_pid = node.local_pid().await;
+    let request = Term::Tuple(vec![
+        Term::Atom(atom("get_object_code")),
+        Term::Atom(atom("mymod")),
+    ]);
+    let msg = Term::Tuple(vec![
+        Term::Atom(atom("code_call")),
+        Term::Pid(caller_pid),
+        request,
+    ]);
+    let event = MailboxEvent::Message(msg);
+    let result = host.handle_mailbox_event(event, &node).await;
+    assert!(result.is_ok(), "dispatch should not error: {result:?}");
+}
+
+#[tokio::test]
+async fn handle_mailbox_event_ignores_non_code_call() {
+    let node = test_node();
+    let mut host = CodeHost::with_node(&node, vec![])
+        .await
+        .expect("creates ok");
+
+    let event = MailboxEvent::Message(Term::Atom(atom("other")));
+    let result = host.handle_mailbox_event(event, &node).await;
+    assert!(result.is_ok(), "non-code-call message should not error");
+}
+
+#[tokio::test]
+async fn empty_table_returns_error_for_any_query() {
+    let node = test_node();
+    let host = CodeHost::with_node(&node, vec![])
+        .await
+        .expect("creates ok");
+    assert_eq!(
+        host.get_object_code(&atom("erlang")),
+        Term::Atom(atom("error"))
+    );
+    assert_eq!(host.is_loaded(&atom("kernel")), Term::Atom(atom("false")));
+}

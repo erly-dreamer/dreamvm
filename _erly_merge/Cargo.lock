@@ -1964,6 +1964,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-code-host-blocking"
+version = "0.0.0"
+dependencies = [
+ "rizer-epmd-blocking",
+ "rizer-etf",
+ "rizer-node-blocking",
+ "rizer-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "rizer-code-host-tokio"
+version = "0.0.0"
+dependencies = [
+ "rizer-etf",
+ "rizer-node-tokio",
+ "rizer-symbols",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "rizer-code-server-model"
 version = "0.0.0"
 dependencies = [
@@ -2441,6 +2463,29 @@ dependencies = [
  "rizer-erldist-blocking",
  "rizer-otp-harness",
  "rizer-rpc",
+ "rizer-symbols",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "rizer-erpc-host-blocking"
+version = "0.0.0"
+dependencies = [
+ "crossbeam-channel",
+ "rizer-epmd-blocking",
+ "rizer-etf",
+ "rizer-node-blocking",
+ "rizer-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "rizer-erpc-host-tokio"
+version = "0.0.0"
+dependencies = [
+ "rizer-etf",
+ "rizer-node-tokio",
  "rizer-symbols",
  "thiserror",
  "tokio",

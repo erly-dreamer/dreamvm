@@ -2008,13 +2008,17 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-hcr-safety", 7),
         ("rizer-node-blocking", 7),
         ("rizer-node-tokio", 7),
-        // Layer 8: host crates (genserver, supervisor-host, pg-host).
+        // Layer 8: host crates (genserver, supervisor-host, pg-host, erpc-host, code-host).
         ("rizer-genserver-blocking", 8),
         ("rizer-supervisor-host-blocking", 8),
         ("rizer-genserver-tokio", 8),
         ("rizer-supervisor-host-tokio", 8),
         ("rizer-pg-host-blocking", 8),
         ("rizer-pg-host-tokio", 8),
+        ("rizer-erpc-host-blocking", 8),
+        ("rizer-erpc-host-tokio", 8),
+        ("rizer-code-host-blocking", 8),
+        ("rizer-code-host-tokio", 8),
         // Layer 9: applications (HCR safety, observer, ...).
         ("rizer-explorer", 9),
     ];
