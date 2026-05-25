@@ -97,12 +97,13 @@ pub fn parse_gleam_deps_tree(text: &str) -> Result<DepTree, ParseError> {
     // First line: root node. Format: `name v1.0.0` (no prefix, no indent).
     let (root_name, root_version) = parse_gleam_root_line(lines[0], 1)?;
 
+    let (children, _) = build_gleam_children(&lines, 1, 0)?;
     let root_node = DepNode {
         name: root_name,
         version: VersionSpec::Pinned(root_version),
         source: SourceTag::ProjectApp,
         is_override: false,
-        children: build_gleam_children(&lines, 1, 0)?,
+        children,
     };
 
     Ok(DepTree { root: root_node })
@@ -176,11 +177,15 @@ fn parse_gleam_root_line(line: &str, line_num: usize) -> Result<(String, String)
 /// Recursively build children at `target_depth` starting from `start`.
 /// Gleam uses 4-char indent units (`│   ` or `    `) and `├── ` / `└── `
 /// prefixes (two ─).
+///
+/// Returns `(children, next_index)` where `next_index` is the first line
+/// index at or shallower than `parent_depth` (i.e. past this group), mirroring
+/// `parse_mix_children`. Single-pass: no separate `count_gleam_subtree` walk.
 fn build_gleam_children(
     lines: &[&str],
     start: usize,
     parent_depth: usize,
-) -> Result<Vec<DepNode>, ParseError> {
+) -> Result<(Vec<DepNode>, usize), ParseError> {
     if parent_depth >= PARSER_DEPTH_CAP {
         return Err(ParseError {
             tool: ToolKind::Gleam,
@@ -200,12 +205,12 @@ fn build_gleam_children(
         let depth = gleam_line_depth(line);
 
         if depth < target_depth {
+            // Shallower level: stop, hand back control.
             break;
         }
         if depth == target_depth {
             let (name, version, source) = parse_gleam_dep_line(line, i + 1)?;
-            let sub_children = build_gleam_children(lines, i + 1, target_depth)?;
-            let consumed = count_gleam_subtree(lines, i + 1, target_depth);
+            let (sub_children, next) = build_gleam_children(lines, i + 1, target_depth)?;
             children.push(DepNode {
                 name,
                 version,
@@ -213,7 +218,7 @@ fn build_gleam_children(
                 is_override: false,
                 children: sub_children,
             });
-            i += 1 + consumed;
+            i = next;
         } else {
             // Depth gap: valid gleam output never produces this shape.
             return Err(ParseError {
@@ -227,21 +232,7 @@ fn build_gleam_children(
         }
     }
 
-    Ok(children)
-}
-
-fn count_gleam_subtree(lines: &[&str], start: usize, parent_depth: usize) -> usize {
-    let mut count = 0;
-    let mut i = start;
-    while i < lines.len() {
-        let depth = gleam_line_depth(lines[i]);
-        if depth <= parent_depth {
-            break;
-        }
-        count += 1;
-        i += 1;
-    }
-    count
+    Ok((children, i))
 }
 
 /// Compute depth of a gleam tree line.

@@ -4,6 +4,7 @@ use std::path::Path;
 use std::process::Command;
 
 use crate::error::{ParseError, ProbeError};
+use crate::rebar3::strip_ansi;
 use crate::types::{DepNode, DepTree, SourceTag, ToolKind, VersionSpec};
 
 // Depth cap: correctness bound, not a security limit (trust model: user's own
@@ -42,7 +43,8 @@ pub fn mix_deps_tree(root: &Path) -> Result<DepTree, ProbeError> {
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    parse_mix_deps_tree(&stdout).map_err(ProbeError::from)
+    let stripped = strip_ansi(&stdout);
+    parse_mix_deps_tree(&stripped).map_err(ProbeError::from)
 }
 
 // ---------------------------------------------------------------------------
@@ -56,8 +58,14 @@ pub fn mix_deps_tree(root: &Path) -> Result<DepTree, ProbeError> {
 /// forms are decoded via [`crate::latin1_escape::decode_latin1_escapes`]
 /// before parsing.
 pub fn parse_mix_deps_tree(text: &str) -> Result<DepTree, ParseError> {
-    // Decode any \x{NNNN} sequences first.
-    let decoded = crate::latin1_escape::decode_latin1_escapes(text);
+    // Strip ANSI escape sequences before decoding. Mix's interactive output
+    // wraps bright/dim sequences around tokens like ` *override*` via
+    // IO.ANSI.format/1; the pure parser should not require the caller to
+    // pre-strip. The subprocess wrapper also strips, so this is a no-op in the
+    // common path.
+    let ansi_clean = strip_ansi(text);
+    // Decode any \x{NNNN} sequences.
+    let decoded = crate::latin1_escape::decode_latin1_escapes(&ansi_clean);
 
     let lines: Vec<&str> = decoded
         .lines()

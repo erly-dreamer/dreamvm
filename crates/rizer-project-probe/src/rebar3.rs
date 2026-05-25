@@ -44,26 +44,21 @@ pub fn rebar3_tree(root: &Path) -> Result<DepTree, ProbeError> {
 
     let raw = String::from_utf8_lossy(&output.stdout).into_owned();
 
-    // Probe for "is this a rebar3 project at all" before delegating to the
-    // parser: the parser cannot distinguish empty-from-non-project from
-    // empty-from-malformed, and rebar3's "not a project" signal is
-    // exit-zero-with-empty-stdout (after stripping ANSI / progress lines).
-    // The parser performs the same cleanup itself; we pass `raw` so a
-    // consumer reading the parser's error gets the original line numbers.
-    let stripped = strip_ansi(&raw);
-    let decoded = decode_latin1_escapes(&stripped);
-    let tree_lines: Vec<&str> = decoded
-        .lines()
-        .filter(|l| !l.trim_start().starts_with("===>"))
-        .filter(|l| !l.trim().is_empty())
-        .collect();
-    if tree_lines.is_empty() {
-        return Err(ProbeError::NotARebar3Project {
-            root: root.to_path_buf(),
-        });
-    }
-
-    parse_rebar3_tree(&raw).map_err(ProbeError::from)
+    // Delegate all strip+decode+filter work to parse_rebar3_tree (single source
+    // of truth). The "not a rebar3 project" signal is exit-zero-with-empty-
+    // stdout; parse_rebar3_tree surfaces this as ParseError{detail: "empty
+    // input ..."}. We intercept that specific case and convert it to
+    // NotARebar3Project, which carries the root path for diagnosis. All other
+    // parse errors propagate as ProbeError::Parse.
+    parse_rebar3_tree(&raw).map_err(|e| {
+        if e.detail.starts_with("empty input") {
+            ProbeError::NotARebar3Project {
+                root: root.to_path_buf(),
+            }
+        } else {
+            ProbeError::from(e)
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------

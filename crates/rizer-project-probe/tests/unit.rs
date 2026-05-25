@@ -474,6 +474,27 @@ fn rebar3_parse_with_continuation_glyph_latin1_escaped() {
 }
 
 // ---------------------------------------------------------------------------
+// Mix: ANSI-decorated override flag
+// ---------------------------------------------------------------------------
+
+#[test]
+fn mix_parse_ansi_override_dep_sets_flag() {
+    // Mix's interactive output wraps *override* in ANSI bright sequences via
+    // IO.ANSI.format([:bright, " *override*"]): ESC[1m *override*ESC[0m.
+    // parse_mix_deps_tree must strip ANSI before checking the suffix so that
+    // is_override is detected regardless of whether the caller pre-stripped.
+    let ansi_override = "\x1b[1m *override*\x1b[0m";
+    let input = format!("my_app\n|-- jason ~> 1.4 (Hex package){ansi_override}\n");
+    let tree = parse_mix_deps_tree(&input).expect("should parse ANSI-decorated override dep");
+    let jason = &tree.root.children[0];
+    assert_eq!(jason.name, "jason");
+    assert!(
+        jason.is_override,
+        "is_override should be true for ANSI-decorated *override* dep"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // rebar3: no-─ separator errors
 // ---------------------------------------------------------------------------
 
