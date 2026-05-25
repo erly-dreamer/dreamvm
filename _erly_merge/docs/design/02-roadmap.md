@@ -822,8 +822,9 @@ For every capability codec, add a `-tokio` client (one per
 existing blocking sibling). Mechanical; parallelisable across
 agents.
 
-Approximate list: `rizer-cluster-tokio`, `rizer-supervisor-tokio`,
-`rizer-pg-tokio`, `rizer-global-tokio`, `rizer-net-kernel-tokio`,
+Landed: `rizer-supervisor-tokio`, `rizer-pg-tokio`, `rizer-global-tokio`.
+
+Remaining: `rizer-cluster-tokio`, `rizer-net-kernel-tokio`,
 `rizer-app-runtime-tokio`, `rizer-code-tokio`,
 `rizer-process-info-tokio`, `rizer-system-info-tokio`,
 `rizer-trace-tokio`, `rizer-msacc-tokio`, `rizer-statistics-tokio`,
