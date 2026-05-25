@@ -218,8 +218,8 @@ fn build_cancel_1(ctx: &TypeCtx) -> Signature {
 fn build_code_change_3(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.any(), ctx.any(), ctx.any()],
-            ret: ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.any()]),
+            args: vec![ctx.any(), ctx.param(0), ctx.any()],
+            ret: ctx.tuple(vec![ctx.atom_lit(a("ok")), ctx.param(0)]),
         }],
     }
 }
@@ -656,7 +656,7 @@ fn build_tc_4(ctx: &TypeCtx) -> Signature {
 fn build_terminate_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.any(), ctx.any()],
+            args: vec![ctx.any(), ctx.param(0)],
             ret: ctx.atom_lit(a("ok")),
         }],
     }

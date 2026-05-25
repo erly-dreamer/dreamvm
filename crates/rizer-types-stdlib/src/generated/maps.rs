@@ -33,16 +33,16 @@ fn build_filter_2(ctx: &TypeCtx) -> Signature {
                 ctx.union(vec![
                     ctx.map_with_shape(MapShape {
                         required: vec![],
-                        optional: vec![(ctx.param(3), ctx.param(4))],
-                        rest: None,
+                        optional: vec![],
+                        rest: Some((ctx.param(3), ctx.param(4))),
                     }),
                     ctx.opaque(tr("maps", "iterator", 2), vec![ctx.param(3), ctx.param(4)]),
                 ]),
             ],
             ret: ctx.map_with_shape(MapShape {
                 required: vec![],
-                optional: vec![(ctx.param(3), ctx.param(4))],
-                rest: None,
+                optional: vec![],
+                rest: Some((ctx.param(3), ctx.param(4))),
             }),
         }],
     }
@@ -64,16 +64,16 @@ fn build_filtermap_2(ctx: &TypeCtx) -> Signature {
                 ctx.union(vec![
                     ctx.map_with_shape(MapShape {
                         required: vec![],
-                        optional: vec![(ctx.param(3), ctx.param(4))],
-                        rest: None,
+                        optional: vec![],
+                        rest: Some((ctx.param(3), ctx.param(4))),
                     }),
                     ctx.opaque(tr("maps", "iterator", 2), vec![ctx.param(3), ctx.param(4)]),
                 ]),
             ],
             ret: ctx.map_with_shape(MapShape {
                 required: vec![],
-                optional: vec![(ctx.param(3), ctx.union(vec![ctx.param(4), ctx.param(5)]))],
-                rest: None,
+                optional: vec![],
+                rest: Some((ctx.param(3), ctx.union(vec![ctx.param(4), ctx.param(5)]))),
             }),
         }],
     }
@@ -87,7 +87,7 @@ fn build_find_2(ctx: &TypeCtx) -> Signature {
                 ctx.param(1),
                 ctx.map_with_shape(MapShape {
                     required: vec![],
-                    optional: vec![(ctx.param(1), ctx.param(2))],
+                    optional: vec![],
                     rest: Some((ctx.any(), ctx.any())),
                 }),
             ],
@@ -116,8 +116,8 @@ fn build_fold_3(ctx: &TypeCtx) -> Signature {
                 ctx.union(vec![
                     ctx.map_with_shape(MapShape {
                         required: vec![],
-                        optional: vec![(ctx.param(5), ctx.param(6))],
-                        rest: None,
+                        optional: vec![],
+                        rest: Some((ctx.param(5), ctx.param(6))),
                     }),
                     ctx.opaque(tr("maps", "iterator", 2), vec![ctx.param(5), ctx.param(6)]),
                 ]),
@@ -136,8 +136,8 @@ fn build_foreach_2(ctx: &TypeCtx) -> Signature {
                 ctx.union(vec![
                     ctx.map_with_shape(MapShape {
                         required: vec![],
-                        optional: vec![(ctx.param(2), ctx.param(3))],
-                        rest: None,
+                        optional: vec![],
+                        rest: Some((ctx.param(2), ctx.param(3))),
                     }),
                     ctx.opaque(tr("maps", "iterator", 2), vec![ctx.param(2), ctx.param(3)]),
                 ]),
@@ -200,12 +200,12 @@ fn build_get_3(ctx: &TypeCtx) -> Signature {
                 ctx.param(1),
                 ctx.map_with_shape(MapShape {
                     required: vec![],
-                    optional: vec![(ctx.param(1), ctx.param(2))],
+                    optional: vec![],
                     rest: Some((ctx.any(), ctx.any())),
                 }),
-                ctx.any(),
+                ctx.param(3),
             ],
-            ret: ctx.any(),
+            ret: ctx.union(vec![ctx.param(2), ctx.param(3)]),
         }],
     }
 }
@@ -220,8 +220,8 @@ fn build_groups_from_list_2(ctx: &TypeCtx) -> Signature {
             ],
             ret: ctx.map_with_shape(MapShape {
                 required: vec![],
-                optional: vec![(ctx.param(2), ctx.proper_list(ctx.param(5)))],
-                rest: None,
+                optional: vec![],
+                rest: Some((ctx.param(2), ctx.proper_list(ctx.param(5)))),
             }),
         }],
     }
@@ -252,8 +252,8 @@ fn build_intersect_2(ctx: &TypeCtx) -> Signature {
             args: vec![
                 ctx.map_with_shape(MapShape {
                     required: vec![],
-                    optional: vec![(ctx.param(3), ctx.any())],
-                    rest: None,
+                    optional: vec![],
+                    rest: Some((ctx.param(3), ctx.any())),
                 }),
                 ctx.map_with_shape(MapShape {
                     required: vec![],
@@ -263,8 +263,8 @@ fn build_intersect_2(ctx: &TypeCtx) -> Signature {
             ],
             ret: ctx.map_with_shape(MapShape {
                 required: vec![],
-                optional: vec![(ctx.param(3), ctx.param(4))],
-                rest: None,
+                optional: vec![],
+                rest: Some((ctx.param(3), ctx.param(4))),
             }),
         }],
     }
@@ -278,8 +278,8 @@ fn build_intersect_with_3(ctx: &TypeCtx) -> Signature {
                 ctx.function(vec![ctx.param(4), ctx.param(5), ctx.param(6)], ctx.param(7)),
                 ctx.map_with_shape(MapShape {
                     required: vec![],
-                    optional: vec![(ctx.param(4), ctx.param(5))],
-                    rest: None,
+                    optional: vec![],
+                    rest: Some((ctx.param(4), ctx.param(5))),
                 }),
                 ctx.map_with_shape(MapShape {
                     required: vec![],
@@ -289,8 +289,8 @@ fn build_intersect_with_3(ctx: &TypeCtx) -> Signature {
             ],
             ret: ctx.map_with_shape(MapShape {
                 required: vec![],
-                optional: vec![(ctx.param(4), ctx.param(7))],
-                rest: None,
+                optional: vec![],
+                rest: Some((ctx.param(4), ctx.param(7))),
             }),
         }],
     }
@@ -329,8 +329,8 @@ fn build_iterator_1(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![ctx.map_with_shape(MapShape {
                 required: vec![],
-                optional: vec![(ctx.param(2), ctx.param(3))],
-                rest: None,
+                optional: vec![],
+                rest: Some((ctx.param(2), ctx.param(3))),
             })],
             ret: ctx.opaque(tr("maps", "iterator", 2), vec![ctx.param(2), ctx.param(3)]),
         }],
@@ -344,8 +344,8 @@ fn build_iterator_2(ctx: &TypeCtx) -> Signature {
             args: vec![
                 ctx.map_with_shape(MapShape {
                     required: vec![],
-                    optional: vec![(ctx.param(3), ctx.param(4))],
-                    rest: None,
+                    optional: vec![],
+                    rest: Some((ctx.param(3), ctx.param(4))),
                 }),
                 ctx.user_type(tr("maps", "iterator_order", 1), vec![ctx.param(3)]),
             ],
@@ -360,8 +360,8 @@ fn build_keys_1(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![ctx.map_with_shape(MapShape {
                 required: vec![],
-                optional: vec![(ctx.param(2), ctx.any())],
-                rest: None,
+                optional: vec![],
+                rest: Some((ctx.param(2), ctx.any())),
             })],
             ret: ctx.proper_list(ctx.param(2)),
         }],
@@ -377,16 +377,16 @@ fn build_map_2(ctx: &TypeCtx) -> Signature {
                 ctx.union(vec![
                     ctx.map_with_shape(MapShape {
                         required: vec![],
-                        optional: vec![(ctx.param(3), ctx.param(4))],
-                        rest: None,
+                        optional: vec![],
+                        rest: Some((ctx.param(3), ctx.param(4))),
                     }),
                     ctx.opaque(tr("maps", "iterator", 2), vec![ctx.param(3), ctx.param(4)]),
                 ]),
             ],
             ret: ctx.map_with_shape(MapShape {
                 required: vec![],
-                optional: vec![(ctx.param(3), ctx.param(5))],
-                rest: None,
+                optional: vec![],
+                rest: Some((ctx.param(3), ctx.param(5))),
             }),
         }],
     }
@@ -425,23 +425,22 @@ fn build_merge_with_3(ctx: &TypeCtx) -> Signature {
                 ctx.function(vec![ctx.param(4), ctx.param(5), ctx.param(7)], ctx.param(8)),
                 ctx.map_with_shape(MapShape {
                     required: vec![],
-                    optional: vec![(ctx.param(4), ctx.param(5))],
-                    rest: None,
+                    optional: vec![],
+                    rest: Some((ctx.param(4), ctx.param(5))),
                 }),
                 ctx.map_with_shape(MapShape {
                     required: vec![],
-                    optional: vec![(ctx.param(6), ctx.param(7))],
-                    rest: None,
+                    optional: vec![],
+                    rest: Some((ctx.param(6), ctx.param(7))),
                 }),
             ],
             ret: ctx.map_with_shape(MapShape {
                 required: vec![],
-                optional: vec![
-                    (ctx.param(4), ctx.param(5)),
-                    (ctx.param(4), ctx.param(8)),
-                    (ctx.param(6), ctx.param(7)),
-                ],
-                rest: None,
+                optional: vec![],
+                rest: Some((
+                    ctx.union(vec![ctx.param(4), ctx.param(6)]),
+                    ctx.union(vec![ctx.param(5), ctx.param(7), ctx.param(8)]),
+                )),
             }),
         }],
     }
@@ -546,7 +545,7 @@ fn build_take_2(ctx: &TypeCtx) -> Signature {
                 ctx.param(2),
                 ctx.map_with_shape(MapShape {
                     required: vec![],
-                    optional: vec![(ctx.param(2), ctx.param(3))],
+                    optional: vec![],
                     rest: Some((ctx.any(), ctx.any())),
                 }),
             ],
@@ -572,8 +571,8 @@ fn build_to_list_1(ctx: &TypeCtx) -> Signature {
             args: vec![ctx.union(vec![
                 ctx.map_with_shape(MapShape {
                     required: vec![],
-                    optional: vec![(ctx.param(1), ctx.param(2))],
-                    rest: None,
+                    optional: vec![],
+                    rest: Some((ctx.param(1), ctx.param(2))),
                 }),
                 ctx.opaque(tr("maps", "iterator", 2), vec![ctx.param(1), ctx.param(2)]),
             ])],
@@ -636,7 +635,7 @@ fn build_update_with_4(ctx: &TypeCtx) -> Signature {
                 ctx.param(6),
                 ctx.map_with_shape(MapShape {
                     required: vec![],
-                    optional: vec![(ctx.param(3), ctx.param(4))],
+                    optional: vec![],
                     rest: Some((ctx.any(), ctx.any())),
                 }),
             ],
@@ -671,14 +670,14 @@ fn build_with_2(ctx: &TypeCtx) -> Signature {
                 ctx.proper_list(ctx.param(3)),
                 ctx.map_with_shape(MapShape {
                     required: vec![],
-                    optional: vec![(ctx.param(3), ctx.param(4))],
+                    optional: vec![],
                     rest: Some((ctx.any(), ctx.any())),
                 }),
             ],
             ret: ctx.map_with_shape(MapShape {
                 required: vec![],
-                optional: vec![(ctx.param(3), ctx.param(4))],
-                rest: None,
+                optional: vec![],
+                rest: Some((ctx.param(3), ctx.param(4))),
             }),
         }],
     }

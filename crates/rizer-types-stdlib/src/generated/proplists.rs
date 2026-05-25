@@ -73,8 +73,8 @@ fn build_from_map_1(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![ctx.map_with_shape(MapShape {
                 required: vec![],
-                optional: vec![(ctx.param(2), ctx.param(3))],
-                rest: None,
+                optional: vec![],
+                rest: Some((ctx.param(2), ctx.param(3))),
             })],
             ret: ctx.proper_list(ctx.tuple(vec![ctx.param(2), ctx.param(3)])),
         }],
@@ -256,11 +256,11 @@ fn build_to_map_1(ctx: &TypeCtx) -> Signature {
             args: vec![ctx.proper_list(ctx.any())],
             ret: ctx.map_with_shape(MapShape {
                 required: vec![],
-                optional: vec![
-                    (ctx.atom_any(), ctx.atom_lit(a("true"))),
-                    (ctx.param(3), ctx.param(4)),
-                ],
-                rest: None,
+                optional: vec![],
+                rest: Some((
+                    ctx.union(vec![ctx.atom_any(), ctx.param(3)]),
+                    ctx.union(vec![ctx.atom_lit(a("true")), ctx.param(4)]),
+                )),
             }),
         }],
     }

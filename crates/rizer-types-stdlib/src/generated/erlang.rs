@@ -1219,8 +1219,11 @@ fn build_decode_packet_3(ctx: &TypeCtx) -> Signature {
 fn build_delay_trap_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.any(), ctx.user_type(tr("erlang", "timeout", 0), vec![])],
-            ret: ctx.any(),
+            args: vec![
+                ctx.param(0),
+                ctx.user_type(tr("erlang", "timeout", 0), vec![]),
+            ],
+            ret: ctx.param(0),
         }],
     }
 }
@@ -5342,7 +5345,8 @@ fn build_statistics_1(ctx: &TypeCtx) -> Signature {
                                 ctx.atom_lit(a("counters")),
                                 ctx.map_with_shape(MapShape {
                                     required: vec![],
-                                    optional: vec![(
+                                    optional: vec![],
+                                    rest: Some((
                                         ctx.union(vec![
                                             ctx.atom_lit(a("alloc")),
                                             ctx.atom_lit(a("aux")),
@@ -5364,8 +5368,7 @@ fn build_statistics_1(ctx: &TypeCtx) -> Signature {
                                             low: IntBound::Value(0),
                                             high: IntBound::PosInf,
                                         }),
-                                    )],
-                                    rest: None,
+                                    )),
                                 }),
                             ),
                             (

@@ -4328,8 +4328,8 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         0,
         ctx.map_with_shape(MapShape {
             required: vec![],
-            optional: vec![(ctx.atom_any(), ctx.any())],
-            rest: None,
+            optional: vec![],
+            rest: Some((ctx.atom_any(), ctx.any())),
         }),
     );
     ctx.define_body(
@@ -4429,7 +4429,6 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
         ctx.map_with_shape(MapShape {
             required: vec![],
             optional: vec![
-                (ctx.atom_any(), ctx.any()),
                 (ctx.atom_lit(a("domain")), ctx.proper_list(ctx.atom_any())),
                 (
                     ctx.atom_lit(a("file")),
@@ -4464,7 +4463,7 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
                     ctx.user_type(tr("logger", "timestamp", 0), vec![]),
                 ),
             ],
-            rest: None,
+            rest: Some((ctx.atom_any(), ctx.any())),
         }),
     );
     ctx.define_body(
@@ -5262,11 +5261,11 @@ pub(super) fn register(ctx: &rizer_types::TypeCtx) {
             ctx.proper_list(ctx.user_type(tr("supervisor", "child_id", 0), vec![])),
             ctx.map_with_shape(MapShape {
                 required: vec![],
-                optional: vec![(
+                optional: vec![],
+                rest: Some((
                     ctx.user_type(tr("supervisor", "child_id", 0), vec![]),
                     ctx.user_type(tr("supervisor", "child_rec", 0), vec![]),
-                )],
-                rest: None,
+                )),
             }),
         ]),
     );

@@ -38,8 +38,8 @@ fn build_add_element_2(ctx: &TypeCtx) -> Signature {
 fn build_contract_segs_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.user_type(tr("sets", "segs", 1), vec![ctx.any()])],
-            ret: ctx.user_type(tr("sets", "segs", 1), vec![ctx.any()]),
+            args: vec![ctx.user_type(tr("sets", "segs", 1), vec![ctx.param(0)])],
+            ret: ctx.user_type(tr("sets", "segs", 1), vec![ctx.param(0)]),
         }],
     }
 }
@@ -62,10 +62,10 @@ fn build_expand_segs_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![
-                ctx.user_type(tr("sets", "segs", 1), vec![ctx.any()]),
+                ctx.user_type(tr("sets", "segs", 1), vec![ctx.param(0)]),
                 ctx.user_type(tr("sets", "seg", 0), vec![]),
             ],
-            ret: ctx.user_type(tr("sets", "segs", 1), vec![ctx.any()]),
+            ret: ctx.user_type(tr("sets", "segs", 1), vec![ctx.param(0)]),
         }],
     }
 }
@@ -172,7 +172,10 @@ fn build_get_bucket_2(ctx: &TypeCtx) -> Signature {
 fn build_get_slot_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.opaque(tr("sets", "set", 1), vec![ctx.any()]), ctx.any()],
+            args: vec![
+                ctx.opaque(tr("sets", "set", 1), vec![ctx.param(0)]),
+                ctx.param(0),
+            ],
             ret: ctx.int_range(IntRange {
                 low: IntBound::Value(0),
                 high: IntBound::PosInf,
@@ -212,10 +215,10 @@ fn build_intersection1_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![
-                ctx.opaque(tr("sets", "set", 1), vec![ctx.any()]),
-                ctx.proper_list(ctx.opaque(tr("sets", "set", 1), vec![ctx.any()])),
+                ctx.opaque(tr("sets", "set", 1), vec![ctx.param(0)]),
+                ctx.proper_list(ctx.opaque(tr("sets", "set", 1), vec![ctx.param(0)])),
             ],
-            ret: ctx.opaque(tr("sets", "set", 1), vec![ctx.any()]),
+            ret: ctx.opaque(tr("sets", "set", 1), vec![ctx.param(0)]),
         }],
     }
 }
@@ -310,13 +313,13 @@ fn build_maybe_contract_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![
-                ctx.opaque(tr("sets", "set", 1), vec![ctx.any()]),
+                ctx.opaque(tr("sets", "set", 1), vec![ctx.param(0)]),
                 ctx.int_range(IntRange {
                     low: IntBound::Value(0),
                     high: IntBound::PosInf,
                 }),
             ],
-            ret: ctx.opaque(tr("sets", "set", 1), vec![ctx.any()]),
+            ret: ctx.opaque(tr("sets", "set", 1), vec![ctx.param(0)]),
         }],
     }
 }
@@ -325,8 +328,8 @@ fn build_maybe_contract_2(ctx: &TypeCtx) -> Signature {
 fn build_maybe_contract_segs_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.opaque(tr("sets", "set", 1), vec![ctx.any()])],
-            ret: ctx.opaque(tr("sets", "set", 1), vec![ctx.any()]),
+            args: vec![ctx.opaque(tr("sets", "set", 1), vec![ctx.param(0)])],
+            ret: ctx.opaque(tr("sets", "set", 1), vec![ctx.param(0)]),
         }],
     }
 }
@@ -335,8 +338,8 @@ fn build_maybe_contract_segs_1(ctx: &TypeCtx) -> Signature {
 fn build_maybe_expand_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.opaque(tr("sets", "set", 1), vec![ctx.any()])],
-            ret: ctx.opaque(tr("sets", "set", 1), vec![ctx.any()]),
+            args: vec![ctx.opaque(tr("sets", "set", 1), vec![ctx.param(0)])],
+            ret: ctx.opaque(tr("sets", "set", 1), vec![ctx.param(0)]),
         }],
     }
 }
@@ -345,8 +348,8 @@ fn build_maybe_expand_1(ctx: &TypeCtx) -> Signature {
 fn build_maybe_expand_segs_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.opaque(tr("sets", "set", 1), vec![ctx.any()])],
-            ret: ctx.opaque(tr("sets", "set", 1), vec![ctx.any()]),
+            args: vec![ctx.opaque(tr("sets", "set", 1), vec![ctx.param(0)])],
+            ret: ctx.opaque(tr("sets", "set", 1), vec![ctx.param(0)]),
         }],
     }
 }
@@ -395,7 +398,7 @@ fn build_rehash_4(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![
-                ctx.proper_list(ctx.any()),
+                ctx.proper_list(ctx.param(0)),
                 ctx.int_range(IntRange {
                     low: IntBound::NegInf,
                     high: IntBound::PosInf,
@@ -409,7 +412,10 @@ fn build_rehash_4(ctx: &TypeCtx) -> Signature {
                     high: IntBound::PosInf,
                 }),
             ],
-            ret: ctx.tuple(vec![ctx.proper_list(ctx.any()), ctx.proper_list(ctx.any())]),
+            ret: ctx.tuple(vec![
+                ctx.proper_list(ctx.param(0)),
+                ctx.proper_list(ctx.param(0)),
+            ]),
         }],
     }
 }
@@ -478,10 +484,10 @@ fn build_union1_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![
-                ctx.opaque(tr("sets", "set", 1), vec![ctx.any()]),
-                ctx.proper_list(ctx.opaque(tr("sets", "set", 1), vec![ctx.any()])),
+                ctx.opaque(tr("sets", "set", 1), vec![ctx.param(0)]),
+                ctx.proper_list(ctx.opaque(tr("sets", "set", 1), vec![ctx.param(0)])),
             ],
-            ret: ctx.opaque(tr("sets", "set", 1), vec![ctx.any()]),
+            ret: ctx.opaque(tr("sets", "set", 1), vec![ctx.param(0)]),
         }],
     }
 }

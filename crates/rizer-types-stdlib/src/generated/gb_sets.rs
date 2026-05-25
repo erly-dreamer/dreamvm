@@ -420,9 +420,9 @@ fn build_mk_set_2(ctx: &TypeCtx) -> Signature {
                     low: IntBound::Value(0),
                     high: IntBound::PosInf,
                 }),
-                ctx.user_type(tr("gb_sets", "gb_set_node", 1), vec![ctx.any()]),
+                ctx.user_type(tr("gb_sets", "gb_set_node", 1), vec![ctx.param(0)]),
             ],
-            ret: ctx.opaque(tr("gb_sets", "set", 1), vec![ctx.any()]),
+            ret: ctx.opaque(tr("gb_sets", "set", 1), vec![ctx.param(0)]),
         }],
     }
 }
@@ -457,8 +457,8 @@ fn build_next_1(ctx: &TypeCtx) -> Signature {
 fn build_singleton_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.any()],
-            ret: ctx.opaque(tr("gb_sets", "set", 1), vec![ctx.any()]),
+            args: vec![ctx.param(0)],
+            ret: ctx.opaque(tr("gb_sets", "set", 1), vec![ctx.param(0)]),
         }],
     }
 }

@@ -788,8 +788,8 @@ fn build_rkeymerge_3(ctx: &TypeCtx) -> Signature {
 fn build_rmerge_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.proper_list(ctx.any()), ctx.proper_list(ctx.any())],
-            ret: ctx.proper_list(ctx.any()),
+            args: vec![ctx.proper_list(ctx.param(0)), ctx.proper_list(ctx.param(1))],
+            ret: ctx.proper_list(ctx.union(vec![ctx.param(0), ctx.param(1)])),
         }],
     }
 }
@@ -800,13 +800,13 @@ fn build_rmerge_3(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![
                 ctx.function(
-                    vec![ctx.any(), ctx.any()],
+                    vec![ctx.param(0), ctx.param(1)],
                     ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
                 ),
-                ctx.proper_list(ctx.any()),
-                ctx.proper_list(ctx.any()),
+                ctx.proper_list(ctx.param(0)),
+                ctx.proper_list(ctx.param(1)),
             ],
-            ret: ctx.proper_list(ctx.any()),
+            ret: ctx.proper_list(ctx.union(vec![ctx.param(0), ctx.param(1)])),
         }],
     }
 }
@@ -816,11 +816,11 @@ fn build_rmerge3_3(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![
-                ctx.proper_list(ctx.any()),
-                ctx.proper_list(ctx.any()),
-                ctx.proper_list(ctx.any()),
+                ctx.proper_list(ctx.param(0)),
+                ctx.proper_list(ctx.param(1)),
+                ctx.proper_list(ctx.param(2)),
             ],
-            ret: ctx.proper_list(ctx.any()),
+            ret: ctx.proper_list(ctx.union(vec![ctx.param(0), ctx.param(1), ctx.param(2)])),
         }],
     }
 }
@@ -846,8 +846,8 @@ fn build_rukeymerge_3(ctx: &TypeCtx) -> Signature {
 fn build_rumerge_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.proper_list(ctx.any()), ctx.proper_list(ctx.any())],
-            ret: ctx.proper_list(ctx.any()),
+            args: vec![ctx.proper_list(ctx.param(0)), ctx.proper_list(ctx.param(1))],
+            ret: ctx.proper_list(ctx.union(vec![ctx.param(0), ctx.param(1)])),
         }],
     }
 }
@@ -858,13 +858,13 @@ fn build_rumerge_3(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![
                 ctx.function(
-                    vec![ctx.any(), ctx.any()],
+                    vec![ctx.param(0), ctx.param(1)],
                     ctx.union(vec![ctx.atom_lit(a("false")), ctx.atom_lit(a("true"))]),
                 ),
-                ctx.proper_list(ctx.any()),
-                ctx.proper_list(ctx.any()),
+                ctx.proper_list(ctx.param(0)),
+                ctx.proper_list(ctx.param(1)),
             ],
-            ret: ctx.proper_list(ctx.any()),
+            ret: ctx.proper_list(ctx.union(vec![ctx.param(0), ctx.param(1)])),
         }],
     }
 }
@@ -874,11 +874,11 @@ fn build_rumerge3_3(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![
-                ctx.proper_list(ctx.any()),
-                ctx.proper_list(ctx.any()),
-                ctx.proper_list(ctx.any()),
+                ctx.proper_list(ctx.param(0)),
+                ctx.proper_list(ctx.param(1)),
+                ctx.proper_list(ctx.param(2)),
             ],
-            ret: ctx.proper_list(ctx.any()),
+            ret: ctx.proper_list(ctx.union(vec![ctx.param(0), ctx.param(1), ctx.param(2)])),
         }],
     }
 }
@@ -1274,16 +1274,16 @@ fn build_zf_2(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![
                 ctx.function(
-                    vec![ctx.any()],
+                    vec![ctx.param(0)],
                     ctx.union(vec![
                         ctx.atom_lit(a("false")),
                         ctx.atom_lit(a("true")),
-                        ctx.tuple(vec![ctx.atom_lit(a("true")), ctx.any()]),
+                        ctx.tuple(vec![ctx.atom_lit(a("true")), ctx.param(1)]),
                     ]),
                 ),
-                ctx.proper_list(ctx.any()),
+                ctx.proper_list(ctx.param(0)),
             ],
-            ret: ctx.proper_list(ctx.any()),
+            ret: ctx.proper_list(ctx.union(vec![ctx.param(0), ctx.param(1)])),
         }],
     }
 }

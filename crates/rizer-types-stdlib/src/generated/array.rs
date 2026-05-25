@@ -25,8 +25,8 @@ fn tr(module: &str, name: &str, arity: u8) -> rizer_symbols::TypeRef {
 fn build_default_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.opaque(tr("array", "array", 1), vec![ctx.any()])],
-            ret: ctx.any(),
+            args: vec![ctx.opaque(tr("array", "array", 1), vec![ctx.param(0)])],
+            ret: ctx.param(0),
         }],
     }
 }
@@ -57,8 +57,8 @@ fn build_find_max_2(ctx: &TypeCtx) -> Signature {
 fn build_fix_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.opaque(tr("array", "array", 1), vec![ctx.any()])],
-            ret: ctx.opaque(tr("array", "array", 1), vec![ctx.any()]),
+            args: vec![ctx.opaque(tr("array", "array", 1), vec![ctx.param(0)])],
+            ret: ctx.opaque(tr("array", "array", 1), vec![ctx.param(0)]),
         }],
     }
 }
@@ -94,22 +94,22 @@ fn build_foldl_3_6(ctx: &TypeCtx) -> Signature {
                     high: IntBound::PosInf,
                 }),
                 ctx.any(),
-                ctx.any(),
+                ctx.param(0),
                 ctx.user_type(tr("array", "array_indx", 0), vec![]),
                 ctx.function(
                     vec![
                         ctx.user_type(tr("array", "array_indx", 0), vec![]),
                         ctx.any(),
-                        ctx.any(),
+                        ctx.param(0),
                     ],
-                    ctx.any(),
+                    ctx.param(1),
                 ),
                 ctx.int_range(IntRange {
                     low: IntBound::NegInf,
                     high: IntBound::PosInf,
                 }),
             ],
-            ret: ctx.any(),
+            ret: ctx.param(1),
         }],
     }
 }
@@ -146,17 +146,17 @@ fn build_foldr_3_5(ctx: &TypeCtx) -> Signature {
                     low: IntBound::NegInf,
                     high: IntBound::PosInf,
                 }),
-                ctx.any(),
+                ctx.param(0),
                 ctx.function(
                     vec![
                         ctx.user_type(tr("array", "array_indx", 0), vec![]),
                         ctx.any(),
-                        ctx.any(),
+                        ctx.param(0),
                     ],
-                    ctx.any(),
+                    ctx.param(1),
                 ),
             ],
-            ret: ctx.any(),
+            ret: ctx.param(1),
         }],
     }
 }
@@ -165,8 +165,8 @@ fn build_foldr_3_5(ctx: &TypeCtx) -> Signature {
 fn build_from_list_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.proper_list(ctx.any())],
-            ret: ctx.opaque(tr("array", "array", 1), vec![ctx.any()]),
+            args: vec![ctx.proper_list(ctx.param(0))],
+            ret: ctx.opaque(tr("array", "array", 1), vec![ctx.param(0)]),
         }],
     }
 }
@@ -175,8 +175,8 @@ fn build_from_list_1(ctx: &TypeCtx) -> Signature {
 fn build_from_list_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.proper_list(ctx.any()), ctx.any()],
-            ret: ctx.opaque(tr("array", "array", 1), vec![ctx.any()]),
+            args: vec![ctx.proper_list(ctx.param(0)), ctx.any()],
+            ret: ctx.opaque(tr("array", "array", 1), vec![ctx.param(0)]),
         }],
     }
 }
@@ -185,8 +185,8 @@ fn build_from_list_2(ctx: &TypeCtx) -> Signature {
 fn build_from_orddict_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.user_type(tr("array", "indx_pairs", 1), vec![ctx.any()])],
-            ret: ctx.opaque(tr("array", "array", 1), vec![ctx.any()]),
+            args: vec![ctx.user_type(tr("array", "indx_pairs", 1), vec![ctx.param(0)])],
+            ret: ctx.opaque(tr("array", "array", 1), vec![ctx.param(0)]),
         }],
     }
 }
@@ -196,10 +196,10 @@ fn build_from_orddict_2(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
             args: vec![
-                ctx.user_type(tr("array", "indx_pairs", 1), vec![ctx.any()]),
-                ctx.any(),
+                ctx.user_type(tr("array", "indx_pairs", 1), vec![ctx.param(0)]),
+                ctx.param(0),
             ],
-            ret: ctx.opaque(tr("array", "array", 1), vec![ctx.any()]),
+            ret: ctx.opaque(tr("array", "array", 1), vec![ctx.param(0)]),
         }],
     }
 }
@@ -210,9 +210,9 @@ fn build_get_2(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![
                 ctx.user_type(tr("array", "array_indx", 0), vec![]),
-                ctx.opaque(tr("array", "array", 1), vec![ctx.any()]),
+                ctx.opaque(tr("array", "array", 1), vec![ctx.param(0)]),
             ],
-            ret: ctx.any(),
+            ret: ctx.param(0),
         }],
     }
 }
@@ -279,9 +279,9 @@ fn build_map_3_7(ctx: &TypeCtx) -> Signature {
                     low: IntBound::Value(0),
                     high: IntBound::PosInf,
                 }),
-                ctx.proper_list(ctx.any()),
+                ctx.proper_list(ctx.param(0)),
             ],
-            ret: ctx.proper_list(ctx.any()),
+            ret: ctx.proper_list(ctx.param(0)),
         }],
     }
 }
@@ -333,9 +333,9 @@ fn build_push_pairs_4(ctx: &TypeCtx) -> Signature {
                 }),
                 ctx.user_type(tr("array", "array_indx", 0), vec![]),
                 ctx.any(),
-                ctx.user_type(tr("array", "indx_pairs", 1), vec![ctx.any()]),
+                ctx.user_type(tr("array", "indx_pairs", 1), vec![ctx.param(0)]),
             ],
-            ret: ctx.user_type(tr("array", "indx_pairs", 1), vec![ctx.any()]),
+            ret: ctx.user_type(tr("array", "indx_pairs", 1), vec![ctx.param(0)]),
         }],
     }
 }
@@ -351,9 +351,9 @@ fn build_push_tuple_pairs_4(ctx: &TypeCtx) -> Signature {
                 }),
                 ctx.user_type(tr("array", "array_indx", 0), vec![]),
                 ctx.any(),
-                ctx.user_type(tr("array", "indx_pairs", 1), vec![ctx.any()]),
+                ctx.user_type(tr("array", "indx_pairs", 1), vec![ctx.param(0)]),
             ],
-            ret: ctx.user_type(tr("array", "indx_pairs", 1), vec![ctx.any()]),
+            ret: ctx.user_type(tr("array", "indx_pairs", 1), vec![ctx.param(0)]),
         }],
     }
 }
@@ -362,8 +362,8 @@ fn build_push_tuple_pairs_4(ctx: &TypeCtx) -> Signature {
 fn build_relax_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.opaque(tr("array", "array", 1), vec![ctx.any()])],
-            ret: ctx.opaque(tr("array", "array", 1), vec![ctx.any()]),
+            args: vec![ctx.opaque(tr("array", "array", 1), vec![ctx.param(0)])],
+            ret: ctx.opaque(tr("array", "array", 1), vec![ctx.param(0)]),
         }],
     }
 }
@@ -374,9 +374,9 @@ fn build_reset_2(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![
                 ctx.user_type(tr("array", "array_indx", 0), vec![]),
-                ctx.opaque(tr("array", "array", 1), vec![ctx.any()]),
+                ctx.opaque(tr("array", "array", 1), vec![ctx.param(0)]),
             ],
-            ret: ctx.opaque(tr("array", "array", 1), vec![ctx.any()]),
+            ret: ctx.opaque(tr("array", "array", 1), vec![ctx.param(0)]),
         }],
     }
 }
@@ -385,8 +385,8 @@ fn build_reset_2(ctx: &TypeCtx) -> Signature {
 fn build_resize_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.opaque(tr("array", "array", 1), vec![ctx.any()])],
-            ret: ctx.opaque(tr("array", "array", 1), vec![ctx.any()]),
+            args: vec![ctx.opaque(tr("array", "array", 1), vec![ctx.param(0)])],
+            ret: ctx.opaque(tr("array", "array", 1), vec![ctx.param(0)]),
         }],
     }
 }
@@ -400,9 +400,9 @@ fn build_resize_2(ctx: &TypeCtx) -> Signature {
                     low: IntBound::Value(0),
                     high: IntBound::PosInf,
                 }),
-                ctx.opaque(tr("array", "array", 1), vec![ctx.any()]),
+                ctx.opaque(tr("array", "array", 1), vec![ctx.param(0)]),
             ],
-            ret: ctx.opaque(tr("array", "array", 1), vec![ctx.any()]),
+            ret: ctx.opaque(tr("array", "array", 1), vec![ctx.param(0)]),
         }],
     }
 }
@@ -413,10 +413,10 @@ fn build_set_3(ctx: &TypeCtx) -> Signature {
         clauses: vec![SigClause {
             args: vec![
                 ctx.user_type(tr("array", "array_indx", 0), vec![]),
-                ctx.any(),
-                ctx.opaque(tr("array", "array", 1), vec![ctx.any()]),
+                ctx.param(0),
+                ctx.opaque(tr("array", "array", 1), vec![ctx.param(0)]),
             ],
-            ret: ctx.opaque(tr("array", "array", 1), vec![ctx.any()]),
+            ret: ctx.opaque(tr("array", "array", 1), vec![ctx.param(0)]),
         }],
     }
 }
@@ -484,18 +484,18 @@ fn build_sparse_foldr_3_6(ctx: &TypeCtx) -> Signature {
                 ctx.user_type(tr("array", "array_indx", 0), vec![]),
                 ctx.any(),
                 ctx.user_type(tr("array", "array_indx", 0), vec![]),
-                ctx.any(),
+                ctx.param(0),
                 ctx.function(
                     vec![
                         ctx.user_type(tr("array", "array_indx", 0), vec![]),
                         ctx.any(),
-                        ctx.any(),
+                        ctx.param(0),
                     ],
-                    ctx.any(),
+                    ctx.param(1),
                 ),
                 ctx.any(),
             ],
-            ret: ctx.any(),
+            ret: ctx.param(1),
         }],
     }
 }
@@ -538,9 +538,9 @@ fn build_sparse_map_3_6(ctx: &TypeCtx) -> Signature {
                     ctx.any(),
                 ),
                 ctx.any(),
-                ctx.proper_list(ctx.any()),
+                ctx.proper_list(ctx.param(0)),
             ],
-            ret: ctx.proper_list(ctx.any()),
+            ret: ctx.proper_list(ctx.param(0)),
         }],
     }
 }
@@ -557,9 +557,9 @@ fn build_sparse_push_tuple_pairs_5(ctx: &TypeCtx) -> Signature {
                 ctx.user_type(tr("array", "array_indx", 0), vec![]),
                 ctx.any(),
                 ctx.any(),
-                ctx.user_type(tr("array", "indx_pairs", 1), vec![ctx.any()]),
+                ctx.user_type(tr("array", "indx_pairs", 1), vec![ctx.param(0)]),
             ],
-            ret: ctx.user_type(tr("array", "indx_pairs", 1), vec![ctx.any()]),
+            ret: ctx.user_type(tr("array", "indx_pairs", 1), vec![ctx.param(0)]),
         }],
     }
 }
@@ -581,8 +581,8 @@ fn build_sparse_size_1(ctx: &TypeCtx) -> Signature {
 fn build_sparse_to_list_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.opaque(tr("array", "array", 1), vec![ctx.any()])],
-            ret: ctx.proper_list(ctx.any()),
+            args: vec![ctx.opaque(tr("array", "array", 1), vec![ctx.param(0)])],
+            ret: ctx.proper_list(ctx.param(0)),
         }],
     }
 }
@@ -591,8 +591,8 @@ fn build_sparse_to_list_1(ctx: &TypeCtx) -> Signature {
 fn build_sparse_to_orddict_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.opaque(tr("array", "array", 1), vec![ctx.any()])],
-            ret: ctx.user_type(tr("array", "indx_pairs", 1), vec![ctx.any()]),
+            args: vec![ctx.opaque(tr("array", "array", 1), vec![ctx.param(0)])],
+            ret: ctx.user_type(tr("array", "indx_pairs", 1), vec![ctx.param(0)]),
         }],
     }
 }
@@ -601,8 +601,8 @@ fn build_sparse_to_orddict_1(ctx: &TypeCtx) -> Signature {
 fn build_to_list_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.opaque(tr("array", "array", 1), vec![ctx.any()])],
-            ret: ctx.proper_list(ctx.any()),
+            args: vec![ctx.opaque(tr("array", "array", 1), vec![ctx.param(0)])],
+            ret: ctx.proper_list(ctx.param(0)),
         }],
     }
 }
@@ -611,8 +611,8 @@ fn build_to_list_1(ctx: &TypeCtx) -> Signature {
 fn build_to_orddict_1(ctx: &TypeCtx) -> Signature {
     Signature {
         clauses: vec![SigClause {
-            args: vec![ctx.opaque(tr("array", "array", 1), vec![ctx.any()])],
-            ret: ctx.user_type(tr("array", "indx_pairs", 1), vec![ctx.any()]),
+            args: vec![ctx.opaque(tr("array", "array", 1), vec![ctx.param(0)])],
+            ret: ctx.user_type(tr("array", "indx_pairs", 1), vec![ctx.param(0)]),
         }],
     }
 }
