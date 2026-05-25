@@ -2553,6 +2553,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-fprof-tokio"
+version = "0.0.0"
+dependencies = [
+ "rizer-erldist",
+ "rizer-erldist-tokio",
+ "rizer-etf",
+ "rizer-fprof",
+ "rizer-fprof-blocking",
+ "rizer-otp-harness",
+ "rizer-rpc",
+ "rizer-rpc-tokio",
+ "rizer-symbols",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "rizer-gleam-cache"
 version = "0.0.0"
 dependencies = [
@@ -2652,6 +2669,23 @@ dependencies = [
  "rizer-rpc-blocking",
  "rizer-symbols",
  "thiserror",
+]
+
+[[package]]
+name = "rizer-instrument-tokio"
+version = "0.0.0"
+dependencies = [
+ "rizer-erldist",
+ "rizer-erldist-tokio",
+ "rizer-etf",
+ "rizer-instrument",
+ "rizer-instrument-blocking",
+ "rizer-otp-harness",
+ "rizer-rpc",
+ "rizer-rpc-tokio",
+ "rizer-symbols",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -3241,6 +3275,24 @@ dependencies = [
  "rizer-symbols",
  "serde",
  "toml 0.8.23",
+]
+
+[[package]]
+name = "rizer-trace-tokio"
+version = "0.0.0"
+dependencies = [
+ "rizer-erldist",
+ "rizer-erldist-tokio",
+ "rizer-etf",
+ "rizer-otp-harness",
+ "rizer-rpc",
+ "rizer-rpc-tokio",
+ "rizer-symbols",
+ "rizer-trace-blocking",
+ "rizer-trace-events",
+ "rizer-tracer-client",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]

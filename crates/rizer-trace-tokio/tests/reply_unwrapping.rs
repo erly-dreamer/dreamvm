@@ -1,0 +1,140 @@
+//! Reply-shape unwrapping tests for the async trace client.
+//!
+//! Exercises the control-plane RPC reply paths (setup RPCs and the cleanup
+//! RPC) via `MockAsyncAdapter`. The tracer data stream (TCP) requires a
+//! real network port, so stream-reading tests are in `realotp.rs`
+//! (not built here -- deferred to the realotp gate).
+//!
+//! What stays here:
+//! - `dbg:tracer` `{error, Reason}` -> `RemoteRefused`.
+//! - `dbg:tracer` `{badrpc, _}` -> `BadRpc`.
+//! - `dbg:tracer` unexpected shape -> `UnexpectedReply`.
+//! - `NodeDown` (adapter send error in async tier drains wakers).
+//! - Error type unit tests.
+
+use rizer_etf::Term;
+use rizer_otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
+use rizer_symbols::Atom;
+use rizer_trace_tokio::{
+    Limits, ProcessFlags, ProcessSelector, Recipe, TraceTokioClient, TraceTokioClientError,
+};
+
+fn atom(s: &str) -> Atom {
+    Atom::from_utf8(s.as_bytes()).unwrap()
+}
+
+fn atom_term(s: &str) -> Term {
+    Term::Atom(atom(s))
+}
+
+fn badrpc(reason: Term) -> Term {
+    Term::Tuple(vec![atom_term("badrpc"), reason])
+}
+
+fn minimal_recipe() -> Recipe {
+    Recipe {
+        patterns: vec![],
+        processes: ProcessSelector::All,
+        flags: ProcessFlags::default(),
+        limits: Limits {
+            max_events: Some(1),
+            max_duration: None,
+            read_timeout: None,
+        },
+    }
+}
+
+fn build_live(replies: Vec<Term>) -> TraceTokioClient<MockAsyncAdapter> {
+    let (adapter, _sent) = MockAsyncAdapter::new(replies);
+    TraceTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
+}
+
+fn build_failing_live() -> TraceTokioClient<MockAsyncAdapter> {
+    let (adapter, _sent) = MockAsyncAdapter::failing();
+    TraceTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
+}
+
+// Utility: run trace() and extract the error, panicking with a message if Ok.
+// We can't use .unwrap_err() because TraceTokioSession doesn't implement Debug.
+async fn trace_err(
+    client: &mut TraceTokioClient<MockAsyncAdapter>,
+    recipe: &Recipe,
+) -> TraceTokioClientError {
+    match client.trace(recipe).await {
+        Err(e) => e,
+        Ok(_session) => panic!("expected Err from trace(), got Ok(session)"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// dbg:tracer reply paths
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn tracer_refused_surfaces_remote_refused() {
+    // trace_port_spec -> port_fun placeholder, tracer -> {error, already_started}
+    let port_fun = atom_term("fun_placeholder");
+    let tracer_refused = Term::Tuple(vec![atom_term("error"), atom_term("already_started")]);
+    let mut live = build_live(vec![port_fun, tracer_refused]);
+    let err = trace_err(&mut live, &minimal_recipe()).await;
+    assert!(
+        matches!(
+            err,
+            TraceTokioClientError::RemoteRefused {
+                call: "dbg:tracer",
+                ..
+            }
+        ),
+        "expected RemoteRefused for dbg:tracer, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn tracer_badrpc_surfaces_badrpc() {
+    let port_fun = atom_term("fun_placeholder");
+    let tracer_reply = badrpc(atom_term("nodedown"));
+    let mut live = build_live(vec![port_fun, tracer_reply]);
+    let err = trace_err(&mut live, &minimal_recipe()).await;
+    assert!(
+        matches!(
+            err,
+            TraceTokioClientError::BadRpc {
+                call: "dbg:tracer",
+                ..
+            }
+        ),
+        "expected BadRpc for dbg:tracer, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn tracer_unexpected_shape_surfaces_unexpected_reply() {
+    let port_fun = atom_term("fun_placeholder");
+    let tracer_reply = atom_term("nope");
+    let mut live = build_live(vec![port_fun, tracer_reply]);
+    let err = trace_err(&mut live, &minimal_recipe()).await;
+    assert!(
+        matches!(
+            err,
+            TraceTokioClientError::UnexpectedReply {
+                call: "dbg:tracer",
+                ..
+            }
+        ),
+        "expected UnexpectedReply for dbg:tracer, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// NodeDown -- adapter send error drains wakers
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn node_down_surfaces_node_down() {
+    let mut live = build_failing_live();
+    let err = trace_err(&mut live, &minimal_recipe()).await;
+    assert!(
+        matches!(err, TraceTokioClientError::NodeDown { .. }),
+        "expected NodeDown on adapter send failure, got {err:?}"
+    );
+}

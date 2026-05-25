@@ -1,0 +1,582 @@
+//! `TraceTokioClient` and `TraceTokioSession` runtime.
+
+use std::net::TcpStream;
+use std::time::Duration;
+
+use rizer_erldist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
+use rizer_etf::Term;
+use rizer_rpc::{LocalCaller, Rpc, is_badrpc};
+use rizer_rpc_tokio::AsyncClient;
+use rizer_symbols::{Atom, NodeName};
+use rizer_trace_blocking::{_recipe_internals as recipe, Limits, Recipe, TraceClientError};
+use rizer_tracer_client::{TraceEvent, TracerClient};
+
+use crate::error::TraceTokioClientError;
+
+/// Map a `TraceClientError` from the blocking recipe encoders into the
+/// equivalent `TraceTokioClientError`.
+///
+/// The recipe encoders (encode_recipe_envelopes, Limits::validate) return
+/// `TraceClientError`; only `InvalidRecipe` can occur from encoding.
+/// Any other variant (Connect, Adapter, ...) would indicate a programming
+/// error in the encoder -- surface as InvalidRecipe with a static message.
+fn map_recipe_error(e: TraceClientError) -> TraceTokioClientError {
+    match e {
+        TraceClientError::InvalidRecipe(msg) => TraceTokioClientError::InvalidRecipe(msg),
+        _ => TraceTokioClientError::InvalidRecipe("unexpected error from recipe encoder"),
+    }
+}
+
+/// An async live tracer attached to a remote BEAM node.
+///
+/// Owns the dist control plane (via [`AsyncClient`]) and a [`Rpc`] state
+/// machine. At most one [`TraceTokioSession`] can be active at a time;
+/// the borrow on `&'a mut self` enforces this at compile time.
+///
+/// Generic over the control-plane adapter so tests can substitute a
+/// recording mock; production code uses the default
+/// [`rizer_erldist_tokio::DistConnection`] adapter via
+/// [`TraceTokioClient::connect`].
+pub struct TraceTokioClient<A: AsyncAdapter + Send + 'static> {
+    inner: AsyncClient<A, TraceTokioClientError>,
+    peer_info: PeerInfo,
+    /// Whether the sender-discriminator receive match spec has already
+    /// been installed on the remote node for this session.
+    recv_match_spec_installed: bool,
+}
+
+impl TraceTokioClient<rizer_erldist_tokio::DistConnection> {
+    /// Connect to a remote BEAM node and prepare for tracing.
+    pub async fn connect(
+        local: &HandshakeIdentity,
+        peer: &NodeName,
+        cookie: &str,
+        options: &rizer_erldist_tokio::ConnectOptions,
+    ) -> Result<Self, TraceTokioClientError> {
+        let conn = rizer_erldist_tokio::connect(local, peer, cookie, options)
+            .await
+            .map_err(TraceTokioClientError::Connect)?;
+        let peer_info = conn.peer().clone();
+        let lc = LocalCaller::try_from(local).map_err(TraceTokioClientError::ZeroCreation)?;
+        let rpc = Rpc::new(lc, false);
+        let inner = AsyncClient::spawn(conn, rpc);
+        Ok(Self {
+            inner,
+            peer_info,
+            recv_match_spec_installed: false,
+        })
+    }
+}
+
+impl<A: AsyncAdapter + Send + 'static> TraceTokioClient<A> {
+    /// Build a `TraceTokioClient` from caller-supplied parts.
+    ///
+    /// Test-only entry point; production code calls
+    /// [`TraceTokioClient::connect`].
+    #[doc(hidden)]
+    pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
+        Self {
+            inner: AsyncClient::spawn(adapter, rpc),
+            peer_info,
+            recv_match_spec_installed: false,
+        }
+    }
+
+    /// The per-call RPC timeout.
+    pub fn rpc_timeout(&self) -> Duration {
+        self.inner.rpc_timeout()
+    }
+
+    /// Set the per-call RPC timeout.
+    pub fn set_rpc_timeout(&mut self, timeout: Duration) {
+        self.inner.set_rpc_timeout(timeout);
+    }
+
+    /// The validated identity of the remote peer.
+    pub fn peer(&self) -> &PeerInfo {
+        &self.peer_info
+    }
+
+    /// Graceful shutdown.
+    pub async fn close(self) {
+        let _ = self.inner.shutdown().await;
+    }
+
+    /// Start a trace session per `recipe_cfg`.
+    ///
+    /// Issues the setup RPCs (`dbg:trace_port`, `dbg:tracer`, one
+    /// `dbg:tp` / `dbg:tpl` per pattern, one `dbg:p` per process
+    /// selector entry) and connects to the remote tracer port.
+    ///
+    /// Returns a [`TraceTokioSession`] that yields typed events.
+    pub async fn trace(
+        &mut self,
+        recipe_cfg: &Recipe,
+    ) -> Result<TraceTokioSession<'_, A>, TraceTokioClientError> {
+        recipe_cfg.limits.validate().map_err(map_recipe_error)?;
+
+        // Step 1: ask the remote node for an ip-port spec fun.
+        let port_fun = self
+            .inner
+            .run_rpc(recipe::encode_trace_port_spec_call())
+            .await?;
+
+        // Step 2: install the tracer using the spec fun.
+        let tracer_reply = self
+            .inner
+            .run_rpc(recipe::encode_tracer_call(port_fun))
+            .await?;
+        if let Some(reason) = is_badrpc(&tracer_reply) {
+            return Err(TraceTokioClientError::BadRpc {
+                call: "dbg:tracer",
+                reason: Box::new(reason.clone()),
+            });
+        }
+        match &tracer_reply {
+            Term::Tuple(elements)
+                if elements.len() == 2 && atom_eq(&elements[0], "ok") && is_pid(&elements[1]) => {}
+            Term::Tuple(elements) if elements.len() >= 2 && atom_eq(&elements[0], "error") => {
+                return Err(TraceTokioClientError::RemoteRefused {
+                    call: "dbg:tracer",
+                    reason: Box::new(elements[1].clone()),
+                });
+            }
+            _ => {
+                return Err(TraceTokioClientError::UnexpectedReply {
+                    call: "dbg:tracer",
+                    term: Box::new(tracer_reply),
+                });
+            }
+        }
+
+        // Steps 3-5: run after the tracer is installed. Any error triggers
+        // a best-effort cleanup before propagating.
+        let setup_result = self.setup_after_tracer(recipe_cfg).await;
+        match setup_result {
+            Ok(tracer_client) => Ok(TraceTokioSession {
+                client: &self.inner,
+                tracer: Some(tracer_client),
+                limits: recipe_cfg.limits,
+                stopped: false,
+                stop_reason: StopReason::UserStop,
+                cleanup_done: false,
+            }),
+            Err(setup_err) => {
+                // Best-effort cleanup; discard result.
+                let _ = self.inner.run_rpc(recipe::encode_stop_clear_call()).await;
+                Err(setup_err)
+            }
+        }
+    }
+
+    /// Steps 3-5 of trace setup, after the remote tracer is running.
+    async fn setup_after_tracer(
+        &mut self,
+        recipe_cfg: &Recipe,
+    ) -> Result<TracerClient<TcpStream>, TraceTokioClientError> {
+        // Step 3: ask for the listen port.
+        let listen_port = {
+            let node_atom = node_atom(&self.peer_info.name)?;
+            let reply = self
+                .inner
+                .run_rpc(recipe::encode_trace_port_control_call(node_atom))
+                .await?;
+            parse_listen_port_reply(&reply)?
+        };
+
+        // Step 4a: install the receive match spec when needed and not yet done.
+        if recipe_cfg.flags.recv && !self.recv_match_spec_installed {
+            let reply = self
+                .inner
+                .run_rpc(recipe::encode_receive_match_spec_call())
+                .await?;
+            check_trace_pattern_reply(&reply)?;
+            self.recv_match_spec_installed = true;
+        }
+
+        // Step 4b: install patterns and process flags.
+        let envelopes = recipe::encode_recipe_envelopes(recipe_cfg).map_err(map_recipe_error)?;
+        for env in envelopes {
+            let label = env.label;
+            let reply = self.inner.run_rpc(env).await?;
+            check_setup_reply(label, &reply)?;
+        }
+
+        // Step 5: connect to the tracer port.
+        let host = self.peer_info.name.host();
+        connect_tracer_port(host, listen_port)
+    }
+}
+
+/// A live async trace session.
+///
+/// Yields typed events from the remote tracer port until the consumer calls
+/// [`TraceTokioSession::stop`] or the remote closes. The tracer TCP stream is
+/// driven via `tokio::task::spawn_blocking` so the async runtime is not
+/// blocked on the read.
+///
+/// **Cleanup**: call [`stop`](TraceTokioSession::stop) for a clean shutdown
+/// with `dbg:stop_clear()`. Dropping the session without calling `stop`
+/// is safe (the Drop impl is a no-op); however, the remote tracer process
+/// will persist until OTP's `dbg` server detects the broken TCP connection
+/// or the peer node restarts.
+pub struct TraceTokioSession<'a, A: AsyncAdapter + Send + 'static> {
+    client: &'a AsyncClient<A, TraceTokioClientError>,
+    tracer: Option<TracerClient<TcpStream>>,
+    /// Stored for future `max_events` / `max_duration` enforcement.
+    /// v0.1 does not enforce these client-side; see scope doc Out of scope.
+    #[allow(dead_code)]
+    limits: Limits,
+    stopped: bool,
+    stop_reason: StopReason,
+    cleanup_done: bool,
+}
+
+impl<'a, A: AsyncAdapter + Send + 'static> TraceTokioSession<'a, A> {
+    /// Pull the next typed event asynchronously.
+    ///
+    /// The tracer stream is driven via `tokio::task::spawn_blocking` so the
+    /// async runtime is not blocked on the TCP read. Returns `Ok(None)` on
+    /// clean stop (remote closed or session stopped); `Err(_)` on framing,
+    /// transport, or RPC failure.
+    pub async fn next_event(&mut self) -> Result<Option<TraceEvent>, TraceTokioClientError> {
+        if self.stopped {
+            return Ok(None);
+        }
+
+        let tracer = match self.tracer.take() {
+            Some(t) => t,
+            None => {
+                self.stopped = true;
+                self.stop_reason = StopReason::RemoteClosed;
+                return Ok(None);
+            }
+        };
+
+        // Drive the blocking `TracerClient::next_event` in a thread pool task.
+        let (tracer_back, event_result) = tokio::task::spawn_blocking(move || {
+            let mut t = tracer;
+            let event = t.next_event();
+            (t, event)
+        })
+        .await
+        .expect("spawn_blocking panicked in trace stream read");
+
+        match event_result {
+            Ok(Some(event)) => {
+                self.tracer = Some(tracer_back);
+                Ok(Some(event))
+            }
+            Ok(None) => {
+                self.stopped = true;
+                self.stop_reason = StopReason::RemoteClosed;
+                Ok(None)
+            }
+            Err(e) => {
+                self.stopped = true;
+                self.stop_reason = StopReason::Error;
+                Err(TraceTokioClientError::TraceStream(e))
+            }
+        }
+    }
+
+    /// Stop the session early, issuing `dbg:stop_clear()` and returning a
+    /// [`TraceSummary`].
+    pub async fn stop(mut self) -> Result<TraceSummary, TraceTokioClientError> {
+        let prior_stopped = self.stopped;
+        self.stopped = true;
+        if !prior_stopped {
+            self.stop_reason = StopReason::UserStop;
+        }
+        let result = self.run_cleanup_rpc().await;
+        self.cleanup_done = true;
+        drop(self.tracer.take());
+        let summary = TraceSummary {
+            stop_reason: self.stop_reason,
+        };
+        result.map(|()| summary)
+    }
+
+    /// Send `dbg:stop_clear()` and wait for the reply.
+    async fn run_cleanup_rpc(&self) -> Result<(), TraceTokioClientError> {
+        const LABEL: &str = "dbg:stop_clear";
+        let reply = self
+            .client
+            .run_rpc(recipe::encode_stop_clear_call())
+            .await?;
+        if let Some(reason) = is_badrpc(&reply) {
+            return Err(TraceTokioClientError::BadRpc {
+                call: LABEL,
+                reason: Box::new(reason.clone()),
+            });
+        }
+        match &reply {
+            Term::Atom(a) if a.as_str() == "ok" => Ok(()),
+            _ => Err(TraceTokioClientError::UnexpectedReply {
+                call: LABEL,
+                term: Box::new(reply),
+            }),
+        }
+    }
+}
+
+/// Outcome of a [`TraceTokioSession`].
+#[derive(Debug, Clone)]
+pub struct TraceSummary {
+    /// Why the session ended.
+    pub stop_reason: StopReason,
+}
+
+/// Reason a [`TraceTokioSession`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopReason {
+    /// Remote tracer closed the TCP socket (orderly).
+    RemoteClosed,
+    /// Caller invoked [`TraceTokioSession::stop`].
+    UserStop,
+    /// Transport or RPC error.
+    Error,
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+fn check_trace_pattern_reply(reply: &Term) -> Result<(), TraceTokioClientError> {
+    if let Some(reason) = is_badrpc(reply) {
+        return Err(TraceTokioClientError::BadRpc {
+            call: "erlang:trace_pattern",
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match reply {
+        Term::SmallInteger(_) | Term::Integer(_) => Ok(()),
+        Term::Tuple(elements) if elements.len() >= 2 && atom_eq(&elements[0], "error") => {
+            Err(TraceTokioClientError::RemoteRefused {
+                call: "erlang:trace_pattern",
+                reason: Box::new(elements[1].clone()),
+            })
+        }
+        _ => Err(TraceTokioClientError::UnexpectedReply {
+            call: "erlang:trace_pattern",
+            term: Box::new(reply.clone()),
+        }),
+    }
+}
+
+fn check_setup_reply(label: &'static str, reply: &Term) -> Result<(), TraceTokioClientError> {
+    if let Some(reason) = is_badrpc(reply) {
+        return Err(TraceTokioClientError::BadRpc {
+            call: label,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match reply {
+        Term::Tuple(elements) if elements.len() >= 2 && atom_eq(&elements[0], "error") => {
+            Err(TraceTokioClientError::RemoteRefused {
+                call: label,
+                reason: Box::new(elements[1].clone()),
+            })
+        }
+        Term::Tuple(elements) if elements.len() == 2 && atom_eq(&elements[0], "ok") => {
+            if let Term::List {
+                elements: items, ..
+            } = &elements[1]
+            {
+                for item in items {
+                    if let Term::Tuple(t) = item
+                        && t.len() == 4
+                        && atom_eq(&t[0], "matched")
+                    {
+                        return Err(TraceTokioClientError::TracePatternRefused {
+                            call: label,
+                            node: Box::new(t[1].clone()),
+                            rpc_error: Box::new(t[3].clone()),
+                        });
+                    }
+                }
+            }
+            Ok(())
+        }
+        _ => Err(TraceTokioClientError::UnexpectedReply {
+            call: label,
+            term: Box::new(reply.clone()),
+        }),
+    }
+}
+
+fn parse_listen_port_reply(reply: &Term) -> Result<u16, TraceTokioClientError> {
+    if let Some(reason) = is_badrpc(reply) {
+        return Err(TraceTokioClientError::BadRpc {
+            call: "dbg:trace_port_control",
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match reply {
+        Term::Tuple(elements) if elements.len() == 2 && atom_eq(&elements[0], "ok") => {
+            match &elements[1] {
+                Term::SmallInteger(n) => Ok(*n as u16),
+                Term::Integer(n) if (0..=u16::MAX as i32).contains(n) => Ok(*n as u16),
+                _ => Err(TraceTokioClientError::UnexpectedReply {
+                    call: "dbg:trace_port_control",
+                    term: Box::new(reply.clone()),
+                }),
+            }
+        }
+        Term::Tuple(elements) if elements.len() >= 2 && atom_eq(&elements[0], "error") => {
+            Err(TraceTokioClientError::RemoteRefused {
+                call: "dbg:trace_port_control",
+                reason: Box::new(elements[1].clone()),
+            })
+        }
+        _ => Err(TraceTokioClientError::UnexpectedReply {
+            call: "dbg:trace_port_control",
+            term: Box::new(reply.clone()),
+        }),
+    }
+}
+
+fn connect_tracer_port(
+    host: &str,
+    port: u16,
+) -> Result<TracerClient<TcpStream>, TraceTokioClientError> {
+    let stream = TcpStream::connect((host, port)).map_err(TraceTokioClientError::TracerListen)?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(TraceTokioClientError::TracerListen)?;
+    Ok(TracerClient::new(stream))
+}
+
+fn node_atom(node_name: &rizer_symbols::NodeName) -> Result<Atom, TraceTokioClientError> {
+    Atom::from_utf8(node_name.as_str().as_bytes()).map_err(|_| {
+        TraceTokioClientError::InvalidRecipe("peer node name does not fit in an OTP atom")
+    })
+}
+
+fn atom_eq(t: &Term, name: &str) -> bool {
+    matches!(t, Term::Atom(a) if a.as_str() == name)
+}
+
+fn is_pid(t: &Term) -> bool {
+    matches!(t, Term::Pid(_))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn known_atom(s: &str) -> Atom {
+        Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits the OTP cap")
+    }
+
+    #[test]
+    fn check_trace_pattern_reply_detects_badrpc() {
+        let reply = Term::Tuple(vec![
+            Term::Atom(known_atom("badrpc")),
+            Term::Atom(known_atom("nodedown")),
+        ]);
+        let err = check_trace_pattern_reply(&reply).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                TraceTokioClientError::BadRpc {
+                    call: "erlang:trace_pattern",
+                    ..
+                }
+            ),
+            "expected BadRpc for erlang:trace_pattern, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn check_setup_reply_detects_badrpc() {
+        let reply = Term::Tuple(vec![
+            Term::Atom(known_atom("badrpc")),
+            Term::Atom(known_atom("nodedown")),
+        ]);
+        let err = check_setup_reply("dbg:tp", &reply).unwrap_err();
+        assert!(
+            matches!(err, TraceTokioClientError::BadRpc { call: "dbg:tp", .. }),
+            "expected BadRpc for dbg:tp, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn parse_listen_port_reply_detects_badrpc() {
+        let reply = Term::Tuple(vec![
+            Term::Atom(known_atom("badrpc")),
+            Term::Atom(known_atom("nodedown")),
+        ]);
+        let err = parse_listen_port_reply(&reply).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                TraceTokioClientError::BadRpc {
+                    call: "dbg:trace_port_control",
+                    ..
+                }
+            ),
+            "expected BadRpc for dbg:trace_port_control, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn check_trace_pattern_reply_accepts_small_integer() {
+        assert!(check_trace_pattern_reply(&Term::SmallInteger(1)).is_ok());
+    }
+
+    #[test]
+    fn parse_listen_port_reply_ok() {
+        let reply = Term::Tuple(vec![Term::Atom(known_atom("ok")), Term::Integer(54321)]);
+        assert_eq!(parse_listen_port_reply(&reply).unwrap(), 54321);
+    }
+
+    #[test]
+    fn parse_listen_port_reply_small_integer() {
+        let reply = Term::Tuple(vec![Term::Atom(known_atom("ok")), Term::SmallInteger(42)]);
+        assert_eq!(parse_listen_port_reply(&reply).unwrap(), 42);
+    }
+
+    #[test]
+    fn check_setup_reply_accepts_ok_match_list() {
+        let reply = Term::Tuple(vec![
+            Term::Atom(known_atom("ok")),
+            Term::List {
+                elements: vec![Term::Tuple(vec![
+                    Term::Atom(known_atom("matched")),
+                    Term::Atom(known_atom("node@host")),
+                    Term::SmallInteger(3),
+                ])],
+                tail: Box::new(Term::Nil),
+            },
+        ]);
+        assert!(check_setup_reply("dbg:tp", &reply).is_ok());
+    }
+
+    #[test]
+    fn check_setup_reply_detects_four_tuple_failure() {
+        let rpc_error = Term::Tuple(vec![
+            Term::Atom(known_atom("error")),
+            Term::Atom(known_atom("some_reason")),
+        ]);
+        let reply = Term::Tuple(vec![
+            Term::Atom(known_atom("ok")),
+            Term::List {
+                elements: vec![Term::Tuple(vec![
+                    Term::Atom(known_atom("matched")),
+                    Term::Atom(known_atom("node@host")),
+                    Term::SmallInteger(0),
+                    rpc_error.clone(),
+                ])],
+                tail: Box::new(Term::Nil),
+            },
+        ]);
+        let err = check_setup_reply("dbg:tp", &reply).unwrap_err();
+        match err {
+            TraceTokioClientError::TracePatternRefused { call, .. } => {
+                assert_eq!(call, "dbg:tp");
+            }
+            other => panic!("expected TracePatternRefused, got {other:?}"),
+        }
+    }
+}
