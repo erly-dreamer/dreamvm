@@ -24,6 +24,7 @@ members = [
     "crates/rizer-rpc",
     "crates/rizer-epmd-blocking",
     "crates/rizer-epmd-tokio",
+    "crates/rizer-erldist-tokio",
     "crates/rizer-erldist-blocking",
     "crates/rizer-rpc-blocking",
     "crates/rizer-erldist-tls-blocking",

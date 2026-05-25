@@ -1929,6 +1929,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         // trace lifecycle in lockstep with the dist control plane.
         ("rizer-epmd-blocking", 5),
         ("rizer-epmd-tokio", 5),
+        ("rizer-erldist-tokio", 5),
         ("rizer-erldist-blocking", 5),
         ("rizer-erldist-tls-blocking", 5),
         // Blocking RPC drive loop + shared BlockingClient<A, E> base over
