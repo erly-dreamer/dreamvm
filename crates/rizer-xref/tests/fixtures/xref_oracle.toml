@@ -9,25 +9,29 @@
 #
 # Schema:
 #   [[entry]]
-#   module        -- module name
-#   deprecated    -- [[M, F, A], ...] xmfa triples deprecated and called
-#   undefined     -- [[M, F, A], ...] xmfa triples that are undefined
-#   unused_exports -- [[M, F, A], ...] exports not used by any analysed module
+#   module             -- module name
+#   deprecated         -- [[M, F, A], ...] xmfa triples deprecated and called
+#   undefined          -- [[M, F, A], ...] xmfa triples that are undefined
+#   unused_exports     -- [[M, F, A], ...] exports not used by any analysed module
+#   module_call_graph  -- [[from, to], ...] module-level call edges from this module
 
 [[entry]]
 module = "xref_demo_main"
 deprecated = []
 undefined = [["xref_demo_main", "does_not_exist", "2"]]
 unused_exports = [["xref_demo_main", "helper", "1"], ["xref_demo_main", "start", "0"], ["xref_demo_main", "unused_export", "0"]]
+module_call_graph = [["xref_demo_main", "lists"], ["xref_demo_main", "xref_demo_dep"], ["xref_demo_main", "xref_demo_main"], ["xref_demo_main", "xref_demo_util"]]
 
 [[entry]]
 module = "xref_demo_util"
 deprecated = []
 undefined = []
 unused_exports = [["xref_demo_util", "quadruple", "1"], ["xref_demo_util", "triple", "1"]]
+module_call_graph = []
 
 [[entry]]
 module = "xref_demo_dep"
 deprecated = [["xref_demo_dep", "legacy", "0"]]
 undefined = []
 unused_exports = []
+module_call_graph = []

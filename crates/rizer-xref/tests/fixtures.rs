@@ -281,6 +281,8 @@ struct OracleEntry {
     deprecated: Vec<Vec<String>>,
     undefined: Vec<Vec<String>>,
     unused_exports: Vec<Vec<String>>,
+    #[serde(default)]
+    module_call_graph: Vec<Vec<String>>,
 }
 
 fn parse_oracle_mfa(triple: &[String]) -> FunctionId {
@@ -336,36 +338,96 @@ fn differential_oracle() {
         toml::from_str(&oracle_text).unwrap_or_else(|e| panic!("parsing oracle TOML: {e}"));
 
     for entry in &oracle.entry {
-        let module_name = &entry.module;
+        let fixture = &entry.module;
 
-        // Oracle undefined: each [M, F, A] triple should appear in report.undefined_functions.
-        for triple in &entry.undefined {
-            let fid = parse_oracle_mfa(triple);
-            assert!(
-                report.undefined_functions.contains(&fid),
-                "oracle says {module_name} has undefined {fid:?} but not in report: {:?}",
-                report.undefined_functions
+        // -- undefined_functions: bidirectional equality per module ----------
+        {
+            let mut expected: Vec<FunctionId> = entry
+                .undefined
+                .iter()
+                .map(|t| parse_oracle_mfa(t))
+                .collect();
+            let mut actual: Vec<FunctionId> = report
+                .undefined_functions
+                .iter()
+                .filter(|f| f.module == atom(fixture))
+                .cloned()
+                .collect();
+            expected.sort();
+            actual.sort();
+            assert_eq!(
+                actual, expected,
+                "undefined_functions mismatch for {fixture}"
             );
         }
 
-        // Oracle deprecated: each triple should appear in report.deprecated_functions.
-        for triple in &entry.deprecated {
-            let fid = parse_oracle_mfa(triple);
-            assert!(
-                report.deprecated_functions.contains(&fid),
-                "oracle says {module_name} has deprecated call {fid:?} but not in report: {:?}",
-                report.deprecated_functions
+        // -- deprecated_functions: bidirectional equality per module ---------
+        {
+            let mut expected: Vec<FunctionId> = entry
+                .deprecated
+                .iter()
+                .map(|t| parse_oracle_mfa(t))
+                .collect();
+            let mut actual: Vec<FunctionId> = report
+                .deprecated_functions
+                .iter()
+                .filter(|f| f.module == atom(fixture))
+                .cloned()
+                .collect();
+            expected.sort();
+            actual.sort();
+            assert_eq!(
+                actual, expected,
+                "deprecated_functions mismatch for {fixture}"
             );
         }
 
-        // Oracle unused_exports: each triple should appear in report.unused_exports.
-        for triple in &entry.unused_exports {
-            let fid = parse_oracle_mfa(triple);
-            assert!(
-                report.unused_exports.contains(&fid),
-                "oracle says {module_name} has unused export {fid:?} but not in report: {:?}",
-                report.unused_exports
-            );
+        // -- unused_exports: bidirectional equality per module ---------------
+        {
+            let mut expected: Vec<FunctionId> = entry
+                .unused_exports
+                .iter()
+                .map(|t| parse_oracle_mfa(t))
+                .collect();
+            let mut actual: Vec<FunctionId> = report
+                .unused_exports
+                .iter()
+                .filter(|f| f.module == atom(fixture))
+                .cloned()
+                .collect();
+            expected.sort();
+            actual.sort();
+            assert_eq!(actual, expected, "unused_exports mismatch for {fixture}");
+        }
+
+        // -- module_call_graph: bidirectional equality per module ------------
+        // module_call_graph entries are [from_module, to_module] pairs.
+        // If the oracle entry has no module_call_graph field (old TOML), skip.
+        if !entry.module_call_graph.is_empty() {
+            let mut expected: Vec<ModuleEdge> = entry
+                .module_call_graph
+                .iter()
+                .map(|pair| {
+                    assert_eq!(
+                        pair.len(),
+                        2,
+                        "oracle module_call_graph entry must be [from, to]: {pair:?}"
+                    );
+                    ModuleEdge {
+                        from: atom(&pair[0]),
+                        to: atom(&pair[1]),
+                    }
+                })
+                .collect();
+            let mut actual: Vec<ModuleEdge> = report
+                .module_call_graph
+                .iter()
+                .filter(|e| e.from == atom(fixture))
+                .cloned()
+                .collect();
+            expected.sort();
+            actual.sort();
+            assert_eq!(actual, expected, "module_call_graph mismatch for {fixture}");
         }
     }
 }

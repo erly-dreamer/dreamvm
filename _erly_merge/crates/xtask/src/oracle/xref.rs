@@ -27,16 +27,17 @@ const XREF_FIXTURE_GEN_ERL: &str = include_str!("../../oracles/xref/fixtures.erl
 /// Erlang escript that loads all three fixture .beam files into one xref
 /// session and runs the analysis queries that correspond to what our
 /// Rust analyze() function computes. Emits one tab-separated line per module:
-///   module\tdeprecated_mfas\tundefined_mfas\tunused_export_mfas
+///   module\tdeprecated_mfas\tundefined_mfas\tunused_export_mfas\tmodule_call_graph
 ///
 /// Each mfa list is semicolon-separated, each mfa is "M:F/A".
+/// The module_call_graph field is a semicolon-separated list of callee module names.
 ///
-/// Note: we add the three analysed modules into xref and treat no code path
-/// as the "library" (so calls to lists:reverse etc. appear as undefined in
-/// the oracle). The Rust test supplies a LibraryModule for lists/1 which
-/// filters those out. The oracle therefore records the raw xref output; the
-/// Rust test only asserts that oracle undefined entries appear in our output
-/// (subset check), not exact equality, which accommodates the library filter.
+/// Note: we add the three analysed modules into xref but do NOT add library
+/// modules (lists, erlang, etc.), so stdlib calls appear as undefined in the
+/// oracle. The Rust test supplies a LibraryModule for lists which filters those
+/// out. The bidirectional equality check in the differential test therefore
+/// operates per-module: oracle undefined entries for a module must exactly match
+/// what the Rust analyser reports for that module (after the library filter).
 const XREF_ORACLE_ERL: &str = include_str!("../../oracles/xref/oracle.erl");
 
 /// Compile the three xref demo modules to .beam files.
@@ -165,9 +166,9 @@ pub fn gen_xref_oracle() -> Result<(), String> {
 
     for line in stdout.lines().filter(|l| !l.is_empty()) {
         let parts: Vec<&str> = line.split('\t').collect();
-        if parts.len() != 4 {
+        if parts.len() != 5 {
             return Err(format!(
-                "oracle output line has {} fields, expected 4: {line:?}",
+                "oracle output line has {} fields, expected 5: {line:?}",
                 parts.len()
             ));
         }
@@ -175,11 +176,13 @@ pub fn gen_xref_oracle() -> Result<(), String> {
         let deprecated = parse_mfa_list(parts[1])?;
         let undefined = parse_mfa_list(parts[2])?;
         let unused_exports = parse_mfa_list(parts[3])?;
+        let module_call_graph = parse_mod_list(&module, parts[4]);
         entries.push(XrefOracleEntry {
             module,
             deprecated,
             undefined,
             unused_exports,
+            module_call_graph,
         });
     }
 
@@ -204,10 +207,11 @@ pub fn gen_xref_oracle() -> Result<(), String> {
          #\n\
          # Schema:\n\
          #   [[entry]]\n\
-         #   module        -- module name\n\
-         #   deprecated    -- [[M, F, A], ...] xmfa triples deprecated and called\n\
-         #   undefined     -- [[M, F, A], ...] xmfa triples that are undefined\n\
-         #   unused_exports -- [[M, F, A], ...] exports not used by any analysed module\n",
+         #   module             -- module name\n\
+         #   deprecated         -- [[M, F, A], ...] xmfa triples deprecated and called\n\
+         #   undefined          -- [[M, F, A], ...] xmfa triples that are undefined\n\
+         #   unused_exports     -- [[M, F, A], ...] exports not used by any analysed module\n\
+         #   module_call_graph  -- [[from, to], ...] module-level call edges from this module\n",
     );
 
     let count = entries.len();
@@ -237,6 +241,26 @@ struct XrefOracleEntry {
     undefined: Vec<Vec<String>>,
     /// [M, F, A] triples that are exported but not imported by any analysed module.
     unused_exports: Vec<Vec<String>>,
+    /// [from, to] module-level call edges where `from` is this module.
+    module_call_graph: Vec<Vec<String>>,
+}
+
+/// Parse a semicolon-separated list of module names into [[from, to]] pairs.
+///
+/// `from` is the caller module (the current oracle entry's module name).
+/// Each entry in `s` is just the callee module name atom (e.g. "lists").
+/// Returns `[[from, callee], ...]` sorted by callee name.
+/// Empty string returns empty vec.
+fn parse_mod_list(from: &str, s: &str) -> Vec<Vec<String>> {
+    if s.is_empty() {
+        return Vec::new();
+    }
+    let mut pairs: Vec<Vec<String>> = s
+        .split(';')
+        .map(|to| vec![from.to_string(), to.to_string()])
+        .collect();
+    pairs.sort();
+    pairs
 }
 
 /// Parse a semicolon-separated list of "M:F/A" strings into [[M, F, A]] triples.
