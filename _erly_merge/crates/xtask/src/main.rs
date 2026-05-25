@@ -2660,12 +2660,18 @@ fn cmd_check_badrpc_discipline() -> Result<(), String> {
             let all_bodies = all_fn_bodies(&decoding_src);
             for (fn_name, body) in public_decoder_bodies(&decoding_src) {
                 checked_decoders += 1;
-                if !body_invokes_badrpc_transitively(&body, &all_bodies, &mut Vec::new()) {
-                    violations.push(format!(
+                match body_invokes_badrpc_transitively(&body, &all_bodies, &mut Vec::new()) {
+                    BadrpcCheck::Present => {}
+                    BadrpcCheck::Missing => violations.push(format!(
                         "  {crate_name}::decoding::{fn_name} -- no is_badrpc / check_badrpc \
                          call reachable from body (direct or via local helper); remote crashes \
                          will surface as UnexpectedReply instead of BadRpc"
-                    ));
+                    )),
+                    BadrpcCheck::OrderingViolation => violations.push(format!(
+                        "  {crate_name}::decoding::{fn_name} -- ordering violation: \
+                         is_badrpc / check_badrpc call appears after the first `match` in the \
+                         body; the badrpc guard must precede the success-shape match"
+                    )),
                 }
             }
         }
@@ -2696,12 +2702,18 @@ fn cmd_check_badrpc_discipline() -> Result<(), String> {
                 if !body.contains("match ") {
                     continue;
                 }
-                if !body_invokes_badrpc_transitively(&body, &all_bodies, &mut Vec::new()) {
-                    violations.push(format!(
+                match body_invokes_badrpc_transitively(&body, &all_bodies, &mut Vec::new()) {
+                    BadrpcCheck::Present => {}
+                    BadrpcCheck::Missing => violations.push(format!(
                         "  {crate_name}::{file_stem}::{fn_name} -- issues RPC and does inline \
                          match but no is_badrpc / check_badrpc reachable; remote crashes will \
                          surface as UnexpectedReply instead of BadRpc"
-                    ));
+                    )),
+                    BadrpcCheck::OrderingViolation => violations.push(format!(
+                        "  {crate_name}::{file_stem}::{fn_name} -- ordering violation: \
+                         is_badrpc / check_badrpc call appears after the first `match` in the \
+                         body; the badrpc guard must precede the success-shape match"
+                    )),
                 }
             }
         }
@@ -3066,24 +3078,60 @@ fn all_fn_bodies(src: &str) -> std::collections::HashMap<String, String> {
     out
 }
 
+/// Outcome of the badrpc discipline check on a function body.
+#[derive(Debug, PartialEq)]
+enum BadrpcCheck {
+    /// An `is_badrpc(` / `check_badrpc(` call is reachable and appears before
+    /// any `match ` in the body that directly contains it.
+    Present,
+    /// No `is_badrpc(` / `check_badrpc(` call is reachable from this body.
+    Missing,
+    /// An `is_badrpc(` / `check_badrpc(` call is present in a directly-reached
+    /// body, but it appears AFTER the first `match ` in that body.  The check
+    /// must guard the match, not follow it.
+    OrderingViolation,
+}
+
+/// Return `true` if the first `is_badrpc(` / `check_badrpc(` occurrence in
+/// `body` appears strictly before the first `match ` occurrence, or if there
+/// is no `match ` at all.  Returns `false` when the badrpc call is present but
+/// follows the match (ordering violation).
+fn badrpc_precedes_match(body: &str) -> bool {
+    let badrpc_pos = body
+        .find("is_badrpc(")
+        .or_else(|| body.find("check_badrpc("));
+    match (badrpc_pos, body.find("match ")) {
+        (Some(badrpc), Some(first_match)) => badrpc < first_match,
+        // No match keyword -- ordering is vacuously satisfied.
+        (Some(_), None) => true,
+        // No badrpc -- caller should not reach this; treat as not satisfied.
+        (None, _) => false,
+    }
+}
+
 /// Does `body` reach an `is_badrpc(` / `check_badrpc(` call either
 /// directly or via a same-file helper call?
 ///
+/// Also enforces ordering: when the badrpc call is in the body that directly
+/// contains it, it must appear before any `match ` in that body.
+///
 /// Recursion depth is bounded by `seen` (cycle-break + small budget).
-/// Returns `true` on a direct call OR on a call to any locally-defined
-/// fn whose body transitively reaches one.
 fn body_invokes_badrpc_transitively(
     body: &str,
     all_bodies: &std::collections::HashMap<String, String>,
     seen: &mut Vec<String>,
-) -> bool {
+) -> BadrpcCheck {
     if body.contains("is_badrpc(") || body.contains("check_badrpc(") {
-        return true;
+        if badrpc_precedes_match(body) {
+            return BadrpcCheck::Present;
+        } else {
+            return BadrpcCheck::OrderingViolation;
+        }
     }
     // Cap recursion depth at 5 -- generous given that real delegation
     // chains are one or two hops.
     if seen.len() > 5 {
-        return false;
+        return BadrpcCheck::Missing;
     }
     // For each locally-defined fn, check if the body invokes it as
     // `name(` somewhere. If so, recurse into the helper's body.
@@ -3094,22 +3142,22 @@ fn body_invokes_badrpc_transitively(
         let needle = format!("{fn_name}(");
         if body.contains(&needle) {
             seen.push(fn_name.clone());
-            let reached = body_invokes_badrpc_transitively(fn_body, all_bodies, seen);
+            let result = body_invokes_badrpc_transitively(fn_body, all_bodies, seen);
             seen.pop();
-            if reached {
-                return true;
+            if result != BadrpcCheck::Missing {
+                return result;
             }
         }
     }
-    false
+    BadrpcCheck::Missing
 }
 
 #[cfg(test)]
 mod badrpc_discipline_tests {
     use super::{
-        all_fn_bodies, body_invokes_badrpc_transitively, cargo_toml_declares_rizer_rpc,
-        is_decoder_name, preceding_line_exempts, public_decoder_bodies, rpc_issuer_bodies,
-        strip_cfg_test_mods,
+        BadrpcCheck, all_fn_bodies, badrpc_precedes_match, body_invokes_badrpc_transitively,
+        cargo_toml_declares_rizer_rpc, is_decoder_name, preceding_line_exempts,
+        public_decoder_bodies, rpc_issuer_bodies, strip_cfg_test_mods,
     };
 
     #[test]
@@ -3229,11 +3277,10 @@ fn parse_bare_ok_reply(t: Term, call: &'static str) -> Result<(), E> {
         let decoders = public_decoder_bodies(src);
         assert_eq!(decoders.len(), 1);
         let (_, body) = &decoders[0];
-        assert!(body_invokes_badrpc_transitively(
-            body,
-            &all,
-            &mut Vec::new()
-        ));
+        assert_eq!(
+            body_invokes_badrpc_transitively(body, &all, &mut Vec::new()),
+            BadrpcCheck::Present
+        );
     }
 
     #[test]
@@ -3252,11 +3299,10 @@ fn helper(t: Term) -> Result<(), E> {
         let decoders = public_decoder_bodies(src);
         assert_eq!(decoders.len(), 1);
         let (_, body) = &decoders[0];
-        assert!(!body_invokes_badrpc_transitively(
-            body,
-            &all,
-            &mut Vec::new()
-        ));
+        assert_eq!(
+            body_invokes_badrpc_transitively(body, &all, &mut Vec::new()),
+            BadrpcCheck::Missing
+        );
     }
 
     #[test]
@@ -3276,11 +3322,10 @@ fn helper(t: Term) -> Result<(), E> {
         let (_, body) = &decoders[0];
         // Should terminate; should not find badrpc (because it doesn't
         // exist).
-        assert!(!body_invokes_badrpc_transitively(
-            body,
-            &all,
-            &mut Vec::new()
-        ));
+        assert_eq!(
+            body_invokes_badrpc_transitively(body, &all, &mut Vec::new()),
+            BadrpcCheck::Missing
+        );
     }
 
     // ----- Pass 3: broadened decoder name patterns -----
@@ -3493,11 +3538,10 @@ pub fn query(&mut self) -> Result<Atom, E> {
         let (_, body) = &bodies[0];
         assert!(body.contains("match "));
         let all = all_fn_bodies(src);
-        assert!(!body_invokes_badrpc_transitively(
-            body,
-            &all,
-            &mut Vec::new()
-        ));
+        assert_eq!(
+            body_invokes_badrpc_transitively(body, &all, &mut Vec::new()),
+            BadrpcCheck::Missing
+        );
     }
 
     #[test]
@@ -3519,11 +3563,10 @@ pub fn query(&mut self) -> Result<Atom, E> {
         let (_, body) = &bodies[0];
         assert!(body.contains("match "));
         let all = all_fn_bodies(src);
-        assert!(body_invokes_badrpc_transitively(
-            body,
-            &all,
-            &mut Vec::new()
-        ));
+        assert_eq!(
+            body_invokes_badrpc_transitively(body, &all, &mut Vec::new()),
+            BadrpcCheck::Present
+        );
     }
 
     #[test]
@@ -3604,6 +3647,88 @@ pub fn which_applications(&mut self) -> Result<Vec<App>, E> {
         let src = "fn foo() -> u32 { 42 }\n";
         let stripped = strip_cfg_test_mods(src);
         assert_eq!(stripped, src);
+    }
+
+    // ----- Ordering check: badrpc_precedes_match + ordering violation -----
+
+    #[test]
+    fn badrpc_precedes_match_accepts_badrpc_before_match() {
+        let body = "{ if let Some(r) = is_badrpc(&t) { return Err(r); } match t { _ => Ok(()) } }";
+        assert!(badrpc_precedes_match(body));
+    }
+
+    #[test]
+    fn badrpc_precedes_match_rejects_badrpc_after_match() {
+        let body = "{ match t { _ => Ok(()) } is_badrpc(&t); }";
+        assert!(!badrpc_precedes_match(body));
+    }
+
+    #[test]
+    fn badrpc_precedes_match_accepts_badrpc_without_match() {
+        // No match keyword at all -- ordering is vacuously satisfied.
+        let body = "{ if let Some(r) = is_badrpc(&t) { return Err(r); } Ok(()) }";
+        assert!(badrpc_precedes_match(body));
+    }
+
+    #[test]
+    fn flags_decoder_with_badrpc_after_match() {
+        // Regression test for F-0003: is_badrpc is present but appears AFTER
+        // the match -- the gate must flag this as an ordering violation, not
+        // accept it as compliant.
+        let src = r#"
+pub fn parse_foo_reply(t: Term) -> Result<Foo, E> {
+    match t {
+        Term::Atom(a) => Ok(Foo(a)),
+        other => {
+            // is_badrpc comes too late -- after the match already ran
+            if let Some(reason) = is_badrpc(&other) {
+                return Err(E::BadRpc { call: "foo", reason: Box::new(reason.clone()) });
+            }
+            Err(E::UnexpectedReply { call: "foo", got: TermDescription::from(&other) })
+        }
+    }
+}
+"#;
+        let all = all_fn_bodies(src);
+        let decoders = public_decoder_bodies(src);
+        assert_eq!(decoders.len(), 1);
+        let (_, body) = &decoders[0];
+        assert_eq!(
+            body_invokes_badrpc_transitively(body, &all, &mut Vec::new()),
+            BadrpcCheck::OrderingViolation,
+            "is_badrpc after match must yield OrderingViolation, not Present"
+        );
+    }
+
+    #[test]
+    fn transitive_check_propagates_ordering_violation_from_helper() {
+        // If a helper has is_badrpc but it appears after a match in the
+        // helper's body, the top-level call should propagate OrderingViolation.
+        let src = r#"
+pub fn parse_x_reply(t: Term) -> Result<(), E> {
+    inner_decode(t)
+}
+
+fn inner_decode(t: Term) -> Result<(), E> {
+    match t {
+        Term::Atom(_) => Ok(()),
+        other => {
+            if let Some(r) = is_badrpc(&other) {
+                return Err(E::BadRpc { call: "x", reason: Box::new(r.clone()) });
+            }
+            Err(E::Bad)
+        }
+    }
+}
+"#;
+        let all = all_fn_bodies(src);
+        let decoders = public_decoder_bodies(src);
+        assert_eq!(decoders.len(), 1);
+        let (_, body) = &decoders[0];
+        assert_eq!(
+            body_invokes_badrpc_transitively(body, &all, &mut Vec::new()),
+            BadrpcCheck::OrderingViolation,
+        );
     }
 }
 
