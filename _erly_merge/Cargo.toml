@@ -45,6 +45,7 @@ members = [
     "crates/rizer-app-resource",
     "crates/rizer-app-runtime",
     "crates/rizer-app-runtime-blocking",
+    "crates/rizer-app-runtime-tokio",
     "crates/rizer-pg",
     "crates/rizer-pg-blocking",
     "crates/rizer-pg-tokio",

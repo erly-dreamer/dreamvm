@@ -1957,6 +1957,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         // follow in subsequent commits.
         ("rizer-app-runtime", 4),
         ("rizer-app-runtime-blocking", 5),
+        ("rizer-app-runtime-tokio", 5),
         ("rizer-pg", 4),
         ("rizer-pg-blocking", 5),
         ("rizer-pg-tokio", 5),

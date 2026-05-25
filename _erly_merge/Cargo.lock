@@ -1758,6 +1758,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-app-runtime-tokio"
+version = "0.0.0"
+dependencies = [
+ "rizer-app-runtime",
+ "rizer-erldist",
+ "rizer-erldist-tokio",
+ "rizer-etf",
+ "rizer-otp-harness",
+ "rizer-rpc",
+ "rizer-rpc-tokio",
+ "rizer-symbols",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "rizer-appup"
 version = "0.0.0"
 dependencies = [
