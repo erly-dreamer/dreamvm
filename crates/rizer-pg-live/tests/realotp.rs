@@ -38,6 +38,24 @@ const TEST_GROUP: &str = "my_group";
 const BOOT_EVAL: &str =
     "pg:start_link(), spawn(fun() -> pg:join(pg, my_group, self()), receive _ -> ok end end).";
 
+/// Returns `true` when a `BadRpc` reason has the shape
+/// `{'EXIT', {badarg, _}}`, which is what OTP's `pg:which_groups/1`
+/// produces when the ETS table for the scope doesn't exist yet
+/// (`pg.erl` lines 411-413 call `ets:match` with no `try`/`catch`).
+fn is_ets_badarg(reason: &Term) -> bool {
+    // {'EXIT', {badarg, _stacktrace}}
+    if let Term::Tuple(outer) = reason
+        && outer.len() == 2
+        && let Term::Atom(tag) = &outer[0]
+        && tag.as_str() == "EXIT"
+        && let Term::Tuple(inner) = &outer[1]
+        && let Some(Term::Atom(a)) = inner.first()
+    {
+        return a.as_str() == "badarg";
+    }
+    false
+}
+
 fn connect_to_fixture(fixture: &OtpFixture) -> PgLive {
     fixture
         .connect_live_with_retry(
@@ -46,9 +64,12 @@ fn connect_to_fixture(fixture: &OtpFixture) -> PgLive {
             |local, peer, cookie, opts| PgLive::connect(local, peer, cookie, opts).ok(),
             |live| match live.which_groups(default_scope()) {
                 Ok(_) => SentinelStep::Ready,
-                Err(PgLiveError::NodeDown { .. })
-                | Err(PgLiveError::RpcTimeout { .. })
-                | Err(PgLiveError::UnexpectedReply { .. }) => SentinelStep::Transient,
+                Err(PgLiveError::NodeDown { .. }) | Err(PgLiveError::RpcTimeout { .. }) => {
+                    SentinelStep::Transient
+                }
+                Err(PgLiveError::BadRpc { reason, .. }) if is_ets_badarg(&reason) => {
+                    SentinelStep::Transient
+                }
                 Err(e) => SentinelStep::Fatal(format!("which_groups sentinel: {e:?}")),
             },
         )
@@ -68,9 +89,9 @@ fn atom(s: &str) -> Atom {
 /// window:
 ///
 /// - `Ok(vec![])` -- pg is running but the spawned process hasn't joined yet.
-/// - `Err(UnexpectedReply { ... {badrpc, {EXIT, {badarg, ...}}} ... })` -- the
-///   `pg` ETS table does not exist yet because `pg:start_link()` hasn't
-///   returned. Treated as "not yet ready"; we retry.
+/// - `Err(BadRpc { reason: {'EXIT', {badarg, ...}} })` -- the `pg` ETS table
+///   does not exist yet because `pg:start_link()` hasn't returned. Treated as
+///   "not yet ready"; we retry.
 ///
 /// Any other error variant (Adapter, RpcTimeout, NodeDown) propagates
 /// immediately since it indicates an infrastructure fault, not a
@@ -92,7 +113,7 @@ fn wait_for_test_group(live: &mut PgLive, budget: Duration) {
                     PollStep::NotYet
                 }
             }
-            Err(PgLiveError::UnexpectedReply { .. }) => PollStep::NotYet,
+            Err(PgLiveError::BadRpc { reason, .. }) if is_ets_badarg(&reason) => PollStep::NotYet,
             Err(e) => PollStep::Fatal(format!("unexpected live error: {e:?}")),
         },
         budget,

@@ -32,8 +32,17 @@ pub enum PgLiveError {
 
     /// The remote node wrapped the reply in a `{badrpc, Reason}` envelope.
     ///
-    /// Lifted from `rizer_pg::PgError::BadRpc`; see that type for the full
-    /// OTP source reference.
+    /// OTP's `rpc:call/4` wraps remote crashes and nodedown failures in this
+    /// shape (`rpc.erl::execute_call/3` lines 306-323 and
+    /// `rpcify_exception/1` lines 550-563). The `reason` field preserves the
+    /// full reason term so consumers can distinguish `nodedown` from
+    /// `{'EXIT', system_limit}` and other crash shapes.
+    ///
+    /// For `which_groups`, the `{badrpc, {'EXIT', {badarg, _}}}` shape also
+    /// surfaces here (unknown scope: `pg.erl` lines 411-413 has no
+    /// `try`/`catch` around its `ets:match` call). `get_members` and
+    /// `get_local_members` catch `error:badarg` internally and return `[]` for
+    /// unknown scopes, so they produce this variant only for genuine crashes.
     #[error("remote RPC error in {call}: {{badrpc, {reason:?}}}")]
     BadRpc {
         /// The remote call that returned the badrpc envelope.
@@ -43,18 +52,16 @@ pub enum PgLiveError {
         reason: Box<Term>,
     },
 
-    /// RPC reply was an unexpected shape. Two triggers:
+    /// RPC reply was an unexpected shape. Two real-world triggers:
     ///
-    /// 1. `{badrpc, {'EXIT', {badarg, _}}}` from an unknown scope in
-    ///    `pg:which_groups/1`. The BIF calls `ets:match` with no
-    ///    `try`/`catch` (`lib/kernel/src/pg.erl:411-413`), so an unknown
-    ///    scope escapes as `badarg`, the rex worker exits, and the reply
-    ///    arrives wrapped in `{badrpc, {'EXIT', ...}}`. This is current
-    ///    OTP-23-through-29 behaviour, not legacy. Contrast with
-    ///    `pg:get_members/2` and `pg:get_local_members/2`, both of which
-    ///    catch the `badarg` and return `[]`.
-    /// 2. A malformed envelope -- the reply did not match the BIF's
-    ///    documented wire shape.
+    /// 1. **`which_groups` against an unknown scope.** `pg:which_groups/1`
+    ///    (`pg.erl` lines 411-413) has **no `try`/`catch`** around its
+    ///    `ets:match` call, so an unknown scope lets the ETS `badarg`
+    ///    propagate; the rex worker exits and the reply arrives as
+    ///    `{badrpc, {'EXIT', {badarg, _}}}`. This now surfaces as `BadRpc`.
+    /// 2. **Malformed envelope.** A reply term that is not a list at
+    ///    all -- e.g. a bare atom or tuple where the wire shape demands
+    ///    `[Term]` or `[pid()]`.
     #[error("unexpected reply to {call}: {term:?}")]
     UnexpectedReply {
         /// The remote call whose reply was malformed.

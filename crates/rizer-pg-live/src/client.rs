@@ -94,8 +94,9 @@ impl<A: Adapter> PgLive<A> {
     /// around it; an unknown scope therefore lets the ETS `badarg` escape,
     /// the rex worker exits, and the reply arrives as
     /// `{badrpc, {'EXIT', {badarg, _}}}`. This wrapper surfaces that as
-    /// [`Err(PgLiveError::UnexpectedReply)`](PgLiveError::UnexpectedReply) --
-    /// it is **not** an empty-list reply. Contrast with `get_members/2`
+    /// [`Err(PgLiveError::BadRpc)`](PgLiveError::BadRpc) (via
+    /// `rpc.erl::execute_call/3` lines 306-323) -- it is **not** an
+    /// empty-list reply. Contrast with `get_members/2`
     /// (lines 369-375) and `get_local_members/2` (lines 391-398), which
     /// both wrap their `ets:lookup_element` in `try`/`catch error:badarg -> []`
     /// and so return `[]` for an unknown scope. The asymmetry is in OTP
