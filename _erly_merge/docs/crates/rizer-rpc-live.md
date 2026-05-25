@@ -21,8 +21,8 @@ wrapper keeps its own typed error and its domain-specific query
 methods. A wrapper becomes a thin newtype:
 
 ```rust
-pub struct ProcessInfoLive<A: Adapter = DistConnection>(
-    LiveClient<A, ProcessInfoLiveError>,
+pub struct ProcessInfoClient<A: Adapter = DistConnection>(
+    LiveClient<A, ProcessInfoClientError>,
 );
 ```
 
@@ -109,7 +109,7 @@ flagged would otherwise be 17 blind field-adds.
 - The wrappers migrated to the base, proving the newtype shape end-to-end
   against a real OTP node (each wrapper's own realotp suite). Done: all 17
   uniform wrappers are thin newtypes over `LiveClient` (pilot
-  `rizer-process-info-live`, then the profilers and the remaining
+  `rizer-process-info-blocking`, then the profilers and the remaining
   query/lifecycle wrappers). `rizer-cover-blocking` (borrow-based) and the
   `rizer-trace-live` lifecycle sessions stay standalone by design.
 

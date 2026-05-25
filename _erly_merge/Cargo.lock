@@ -2155,7 +2155,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "rizer-pg-live"
+name = "rizer-pg-blocking"
 version = "0.0.0"
 dependencies = [
  "rizer-epmd-blocking",

@@ -80,8 +80,8 @@ the `-blocking` suffix:
 `rizer-cprof-blocking`, `rizer-eprof-blocking`, `rizer-file-blocking`,
 `rizer-fprof-blocking`, `rizer-global-blocking`, `rizer-instrument-blocking`,
 `rizer-msacc-blocking`, `rizer-net-kernel-blocking`,
-`rizer-persistent-term-blocking`, `rizer-pg-live`,
-`rizer-port-info-live`, `rizer-process-info-live`,
+`rizer-persistent-term-blocking`, `rizer-pg-blocking`,
+`rizer-port-info-blocking`, `rizer-process-info-blocking`,
 `rizer-rpc-live`, `rizer-supervisor-live`, `rizer-sys-live`,
 `rizer-system-info-live`, `rizer-trace-live`. (Verify
 exhaustively at apply time -- new `-live` crates may have

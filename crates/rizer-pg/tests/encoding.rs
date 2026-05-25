@@ -4,8 +4,8 @@
 //! `RpcEnvelope`. Args lists are pattern-matched to confirm element shape.
 //!
 //! Per ADR 0017's test-allocation discipline, these tests are pure-function
-//! sans-io; no `Adapter`, no `PgLive`. Lifecycle and real-OTP integration
-//! tests live in `rizer-pg-live`.
+//! sans-io; no `Adapter`, no `PgClient`. Lifecycle and real-OTP integration
+//! tests live in `rizer-pg-blocking`.
 
 use rizer_etf::Term;
 use rizer_otp_harness::mock::{atom, atom_term};

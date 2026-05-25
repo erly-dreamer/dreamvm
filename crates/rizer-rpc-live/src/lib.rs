@@ -1,12 +1,12 @@
-//! Shared blocking live-RPC client base for the `-live` wrapper crates.
+//! Shared blocking live-RPC client base for the `-blocking` wrapper crates.
 //!
-//! The phase-9.5 `-live` wrappers (`rizer-process-info-live`,
+//! The phase-9.5 `-blocking` wrappers (`rizer-process-info-blocking`,
 //! `rizer-supervisor-live`, ...) were each a near-identical
-//! `struct XLive<A> { adapter, rpc, peer_info, rpc_timeout }` with the same
+//! `struct XClient<A> { adapter, rpc, peer_info, rpc_timeout }` with the same
 //! `connect` / `with_adapter` / `peer` / `close` / `run_rpc` plumbing,
 //! differing only in their typed error. This crate hosts that plumbing once as
 //! [`LiveClient<A, E>`] plus the [`LiveError`] trait each wrapper's error
-//! implements; a wrapper becomes a thin `XLive<A>(LiveClient<A, XLiveError>)`
+//! implements; a wrapper becomes a thin `XClient<A>(LiveClient<A, XClientError>)`
 //! newtype that delegates the lifecycle and calls [`LiveClient::run_rpc`] from
 //! each typed query method.
 //!

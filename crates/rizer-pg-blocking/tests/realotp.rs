@@ -1,8 +1,8 @@
-//! Real-OTP integration tests for `rizer-pg-live`.
+//! Real-OTP integration tests for `rizer-pg-blocking`.
 //!
 //! Tests self-skip via `OtpFixture::start` returning `None` when
 //! `epmd`/`erl` are absent. Run directly:
-//!   cargo test -p rizer-pg-live --test realotp
+//!   cargo test -p rizer-pg-blocking --test realotp
 //!
 //! Requires `epmd` and `erl` on PATH (from the `mise.toml`-pinned OTP
 //! toolchain). If either binary is absent the harness skips the test
@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use rizer_etf::Term;
 use rizer_otp_harness::{OtpFixture, OtpNodeSpec, PollStep, SentinelStep, poll_until};
-use rizer_pg_live::{PgLive, PgLiveError, default_scope};
+use rizer_pg_blocking::{PgClient, PgClientError, default_scope};
 use rizer_symbols::Atom;
 
 /// The group atom used by the realotp test.
@@ -56,24 +56,24 @@ fn is_ets_badarg(reason: &Term) -> bool {
     false
 }
 
-fn connect_to_fixture(fixture: &OtpFixture) -> PgLive {
+fn connect_to_fixture(fixture: &OtpFixture) -> PgClient {
     fixture
         .connect_live_with_retry(
             "pgclient",
             Duration::from_secs(10),
-            |local, peer, cookie, opts| PgLive::connect(local, peer, cookie, opts).ok(),
+            |local, peer, cookie, opts| PgClient::connect(local, peer, cookie, opts).ok(),
             |live| match live.which_groups(default_scope()) {
                 Ok(_) => SentinelStep::Ready,
-                Err(PgLiveError::NodeDown { .. }) | Err(PgLiveError::RpcTimeout { .. }) => {
+                Err(PgClientError::NodeDown { .. }) | Err(PgClientError::RpcTimeout { .. }) => {
                     SentinelStep::Transient
                 }
-                Err(PgLiveError::BadRpc { reason, .. }) if is_ets_badarg(&reason) => {
+                Err(PgClientError::BadRpc { reason, .. }) if is_ets_badarg(&reason) => {
                     SentinelStep::Transient
                 }
                 Err(e) => SentinelStep::Fatal(format!("which_groups sentinel: {e:?}")),
             },
         )
-        .expect("warmed PgLive within 10s")
+        .expect("warmed PgClient within 10s")
 }
 
 fn atom(s: &str) -> Atom {
@@ -96,8 +96,8 @@ fn atom(s: &str) -> Atom {
 /// Any other error variant (Adapter, RpcTimeout, NodeDown) propagates
 /// immediately since it indicates an infrastructure fault, not a
 /// transient race.
-fn wait_for_test_group(live: &mut PgLive, budget: Duration) {
-    use rizer_pg_live::PgLiveError;
+fn wait_for_test_group(live: &mut PgClient, budget: Duration) {
+    use rizer_pg_blocking::PgClientError;
 
     let scope = default_scope();
     let target = TEST_GROUP;
@@ -113,7 +113,7 @@ fn wait_for_test_group(live: &mut PgLive, budget: Duration) {
                     PollStep::NotYet
                 }
             }
-            Err(PgLiveError::BadRpc { reason, .. }) if is_ets_badarg(&reason) => PollStep::NotYet,
+            Err(PgClientError::BadRpc { reason, .. }) if is_ets_badarg(&reason) => PollStep::NotYet,
             Err(e) => PollStep::Fatal(format!("unexpected live error: {e:?}")),
         },
         budget,

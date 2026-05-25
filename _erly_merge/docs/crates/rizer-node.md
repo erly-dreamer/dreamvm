@@ -1044,8 +1044,8 @@ applies.
 #### Canonical Node-bound construction surface
 
 **Shipped:** `Node::start_rpc` (the bare RPC client) and
-`Node::start_process_info_live` (the representative owned-adapter
-`-live` family). Both are part of the current Public surface.
+`Node::start_process_info_blocking` (the representative owned-adapter
+`-blocking` family). Both are part of the current Public surface.
 
 **Forward-declared (ship per-family on demand):** the remaining
 `-live` families listed below. Per ADR 0025's sequencing they land
@@ -1096,10 +1096,10 @@ return the allocated `Mailbox` alongside the `Pid`:
 - `Node::start_msacc_blocking(&self) -> (MsaccClient, Pid)`
 - `Node::start_net_kernel_blocking(&self) -> (NetKernelClient, Pid)`
 - `Node::start_persistent_term_blocking(&self) -> (PersistentTermClient, Pid)`
-- `Node::start_pg_live(&self) -> (PgLive, Pid)`
-- `Node::start_port_info_live(&self) -> (PortInfoLive, Pid)`
-- `Node::start_process_info_live` -- **shipped** (see above);
-  `(&mut self, peer: &NodeName) -> Result<(ProcessInfoLive<NodePeerHandle>, Pid, Mailbox), NodeError>`
+- `Node::start_pg_blocking(&self) -> (PgClient, Pid)`
+- `Node::start_port_info_blocking(&self) -> (PortInfoClient, Pid)`
+- `Node::start_process_info_blocking` -- **shipped** (see above);
+  `(&mut self, peer: &NodeName) -> Result<(ProcessInfoClient<NodePeerHandle>, Pid, Mailbox), NodeError>`
 - `Node::start_supervisor_live(&self) -> (SupervisorLive, Pid)`
 - `Node::start_sys_live(&self) -> (SysLive, Pid)`
 - `Node::start_system_info_live(&self) -> (SystemInfoLive, Pid)`
@@ -2787,8 +2787,8 @@ connections?":
   client work, `rizer-dist-pool` for managed outbound peer
   pools, `rizer-anchor` for cleanup-on-disconnect coordination,
   `rizer-rpc` for typed RPC envelopes, `rizer-cluster` and
-  the phase-9.5 BIF wrappers (`rizer-process-info-live`,
-  `rizer-supervisor-live`, etc.) for live queries against the
+  the phase-9.5 BIF wrappers (`rizer-process-info-blocking`,
+  `rizer-supervisor-live`, etc.) for blocking queries against the
   cluster. None of these reach for `rizer-node`.
 - **Mode B / Mode C.** A Rust service that needs to *receive*
   unsolicited messages from peers (because a peer-side

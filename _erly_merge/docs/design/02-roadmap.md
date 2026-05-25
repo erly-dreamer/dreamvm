@@ -341,7 +341,7 @@ Shipped pairs and single-crate live wrappers are listed in the
 Three further ADR-0017 pairs are queued by the tool-builder
 wishlist sweep (consumer profile: the rizer-node operator tool in
 `rizer-tools`): `rizer-code` + `rizer-code-blocking` (code-server
-reads + purge mutations), `rizer-port-info` + `rizer-port-info-live`
+reads + purge mutations), `rizer-port-info` + `rizer-port-info-blocking`
 (port enumeration and per-port info), and `rizer-file` +
 `rizer-file-blocking` (file:read_file / list_dir / read_file_info).
 Two existing pairs widen to absorb destructive verbs in the same

@@ -10,7 +10,7 @@
 //! Per ADR 0017's test-allocation discipline, decoder edge-case tests live
 //! in the codec crate and call `parse_*_reply` directly with hand-built
 //! `Term` values. Lifecycle, reply-envelope unwrapping, and real-OTP
-//! integration tests live in `rizer-pg-live`.
+//! integration tests live in `rizer-pg-blocking`.
 
 use rizer_etf::Term;
 use rizer_otp_harness::mock::{atom, atom_term, proper_list};

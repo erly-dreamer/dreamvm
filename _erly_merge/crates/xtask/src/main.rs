@@ -1951,7 +1951,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-app-runtime", 4),
         ("rizer-app-runtime-blocking", 5),
         ("rizer-pg", 4),
-        ("rizer-pg-live", 5),
+        ("rizer-pg-blocking", 5),
         ("rizer-global", 4),
         ("rizer-global-blocking", 5),
         ("rizer-supervisor", 4),

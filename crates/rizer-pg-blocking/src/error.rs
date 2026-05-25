@@ -1,4 +1,4 @@
-//! Error type for the live `pg` wrapper.
+//! Error type for the blocking `pg` wrapper.
 //!
 //! Wraps `rizer_pg::PgError` (the sans-io codec error) and adds the four
 //! live-drive-loop failure modes: `Connect`, `Adapter`, `RpcTimeout`,
@@ -13,14 +13,14 @@ use rizer_etf::Term;
 use rizer_pg::{PgError, TermDescription};
 
 // ---------------------------------------------------------------------------
-// PgLiveError
+// PgClientError
 // ---------------------------------------------------------------------------
 
-/// Errors returned by [`PgLive`](crate::PgLive).
+/// Errors returned by [`PgClient`](crate::PgClient).
 #[derive(Debug, thiserror::Error)]
-pub enum PgLiveError {
+pub enum PgClientError {
     /// Connect / dist-handshake failure during
-    /// [`PgLive::connect`](crate::PgLive::connect).
+    /// [`PgClient::connect`](crate::PgClient::connect).
     #[error("dist connect failed: {0}")]
     Connect(#[source] DistBlockingError),
 
@@ -100,7 +100,7 @@ pub enum PgLiveError {
     ZeroCreation(rizer_rpc::ZeroCreation),
 }
 
-impl rizer_rpc_live::LiveError for PgLiveError {
+impl rizer_rpc_live::LiveError for PgClientError {
     fn from_connect(err: DistBlockingError) -> Self {
         Self::Connect(err)
     }
@@ -118,7 +118,7 @@ impl rizer_rpc_live::LiveError for PgLiveError {
     }
 }
 
-impl From<PgError> for PgLiveError {
+impl From<PgError> for PgClientError {
     fn from(e: PgError) -> Self {
         match e {
             PgError::BadRpc { call, reason } => Self::BadRpc { call, reason },
@@ -138,7 +138,7 @@ mod tests {
 
     #[test]
     fn rpc_timeout_displays_call_name() {
-        let err = PgLiveError::RpcTimeout {
+        let err = PgClientError::RpcTimeout {
             call: "pg:which_groups",
         };
         assert!(err.to_string().contains("pg:which_groups"));
@@ -146,7 +146,7 @@ mod tests {
 
     #[test]
     fn node_down_displays_call_name() {
-        let err = PgLiveError::NodeDown {
+        let err = PgClientError::NodeDown {
             call: "pg:get_members",
         };
         assert!(err.to_string().contains("pg:get_members"));
@@ -163,7 +163,7 @@ mod tests {
         }
         impl std::error::Error for MockErr {}
 
-        let err = PgLiveError::Adapter(Box::new(MockErr));
+        let err = PgClientError::Adapter(Box::new(MockErr));
         assert!(err.to_string().contains("mock adapter failure"));
     }
 
@@ -175,11 +175,11 @@ mod tests {
             call: "pg:which_groups",
             reason: reason.clone(),
         };
-        let live_err: PgLiveError = codec_err.into();
+        let live_err: PgClientError = codec_err.into();
         assert!(
             matches!(
                 live_err,
-                PgLiveError::BadRpc {
+                PgClientError::BadRpc {
                     call: "pg:which_groups",
                     ..
                 }
@@ -195,9 +195,9 @@ mod tests {
             call: "pg:get_members",
             term: Box::new(atom_term("weird")),
         };
-        let live_err: PgLiveError = codec_err.into();
+        let live_err: PgClientError = codec_err.into();
         assert!(
-            matches!(live_err, PgLiveError::UnexpectedReply { .. }),
+            matches!(live_err, PgClientError::UnexpectedReply { .. }),
             "expected UnexpectedReply, got {live_err:?}"
         );
     }
@@ -209,9 +209,9 @@ mod tests {
             call: "pg:which_groups",
             term: Box::new(atom_term("badrpc")),
         };
-        let live_err: PgLiveError = codec_err.into();
+        let live_err: PgClientError = codec_err.into();
         match live_err {
-            PgLiveError::UnexpectedReply { call, .. } => {
+            PgClientError::UnexpectedReply { call, .. } => {
                 assert_eq!(call, "pg:which_groups");
             }
             other => panic!("expected UnexpectedReply, got {other:?}"),
@@ -224,9 +224,9 @@ mod tests {
             call: "pg:get_members",
             got: TermDescription::Atom("not_a_pid".to_owned()),
         };
-        let live_err: PgLiveError = codec_err.into();
+        let live_err: PgClientError = codec_err.into();
         match live_err {
-            PgLiveError::DecodeMember { call, .. } => {
+            PgClientError::DecodeMember { call, .. } => {
                 assert_eq!(call, "pg:get_members");
             }
             other => panic!("expected DecodeMember, got {other:?}"),
@@ -235,7 +235,7 @@ mod tests {
 
     #[test]
     fn connect_error_displays_source_message() {
-        let err = PgLiveError::Connect(DistBlockingError::Closed);
+        let err = PgClientError::Connect(DistBlockingError::Closed);
         let msg = err.to_string();
         assert!(msg.contains("dist connect failed"), "{msg}");
     }

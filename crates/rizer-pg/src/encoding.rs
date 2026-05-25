@@ -1,6 +1,6 @@
 //! ETF encoding for `pg` BIF RPC envelopes.
 //!
-//! One entry point per public `PgLive` method:
+//! One entry point per public `PgClient` method:
 //!
 //! - [`encode_which_groups_call`] -- `pg:which_groups(Scope)`
 //! - [`encode_get_members_call`] -- `pg:get_members(Scope, Group)`

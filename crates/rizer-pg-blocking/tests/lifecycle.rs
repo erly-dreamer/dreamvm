@@ -2,12 +2,12 @@
 //!
 //! Per the scope doc DoD:
 //! - A sequence of `which_groups -> get_members -> get_local_members` on one
-//!   `PgLive` records three RPC envelopes in order with the correct
+//!   `PgClient` records three RPC envelopes in order with the correct
 //!   (module, function) pair each time (reentrant in sequence).
-//! - Dropping `PgLive` does not send any extra envelopes.
+//! - Dropping `PgClient` does not send any extra envelopes.
 //! - After a `DecodeMember` error, the next call still sends a fresh
 //!   envelope (connection remains usable).
-//! - A `MockAdapter::failing()` adapter surfaces as `PgLiveError::Adapter`.
+//! - A `MockAdapter::failing()` adapter surfaces as `PgClientError::Adapter`.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -18,19 +18,19 @@ use rizer_otp_harness::mock::{
     MockAdapter, atom, atom_term, mock_peer_info, mock_rpc, proper_list,
 };
 
-use rizer_pg_live::{PgLive, PgLiveError};
+use rizer_pg_blocking::{PgClient, PgClientError};
 
 fn build_live_with_replies(
     replies: Vec<Term>,
-) -> (PgLive<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
+) -> (PgClient<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
     let (adapter, sent) = MockAdapter::new(replies);
-    let live = PgLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let live = PgClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     (live, sent)
 }
 
-fn build_failing_live() -> (PgLive<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
+fn build_failing_live() -> (PgClient<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
     let (adapter, sent) = MockAdapter::failing();
-    let live = PgLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let live = PgClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     (live, sent)
 }
 
@@ -146,7 +146,7 @@ fn decode_error_connection_remains_usable() {
 
     let first = live.get_members(scope.clone(), group.clone());
     assert!(
-        matches!(first, Err(PgLiveError::DecodeMember { .. })),
+        matches!(first, Err(PgClientError::DecodeMember { .. })),
         "first call should fail with DecodeMember, got {first:?}"
     );
 
@@ -162,13 +162,13 @@ fn decode_error_connection_remains_usable() {
     );
 }
 
-/// `MockAdapter::failing()` surfaces as `PgLiveError::Adapter`.
+/// `MockAdapter::failing()` surfaces as `PgClientError::Adapter`.
 #[test]
 fn send_failure_surfaces_as_adapter_variant() {
     let (mut live, _) = build_failing_live();
     let err = live.which_groups(atom("pg")).unwrap_err();
     assert!(
-        matches!(err, PgLiveError::Adapter(_)),
+        matches!(err, PgClientError::Adapter(_)),
         "expected Adapter error, got {err:?}"
     );
 }
@@ -181,7 +181,7 @@ fn peer_returns_constructed_peer_info() {
     assert_eq!(peer.name.as_str(), "target@127.0.0.1");
 }
 
-/// `Status::Unknown` -> `PgLiveError::NodeDown` routing path.
+/// `Status::Unknown` -> `PgClientError::NodeDown` routing path.
 /// `MockAdapter::dropping_after_send` records the outgoing call
 /// envelope, then on the next `poll` emits `DistEvent::Closed`.
 /// `Rpc::on_event` handles `Closed` by calling `on_disconnect()`
@@ -191,10 +191,10 @@ fn peer_returns_constructed_peer_info() {
 #[test]
 fn channel_close_after_send_surfaces_as_nodedown() {
     let (adapter, _sent) = MockAdapter::dropping_after_send();
-    let mut live = PgLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let mut live = PgClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     let result = live.which_groups(atom("pg"));
     assert!(
-        matches!(result, Err(PgLiveError::NodeDown { .. })),
+        matches!(result, Err(PgClientError::NodeDown { .. })),
         "expected NodeDown after channel closure, got {result:?}"
     );
 }

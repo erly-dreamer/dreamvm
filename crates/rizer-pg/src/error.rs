@@ -1,9 +1,9 @@
 //! Error type for the sans-io `pg` codec.
 //!
 //! Per ADR 0017, the sans-io error captures the codec-side failure modes
-//! (decoder shape mismatches, encode-side RPC failures). The live drive
+//! (decoder shape mismatches, encode-side RPC failures). The blocking drive
 //! loop's failure modes (Connect, Adapter, RpcTimeout, NodeDown) live in
-//! `rizer_pg_live::PgLiveError`, which wraps this type via
+//! `rizer_pg_blocking::PgClientError`, which wraps this type via
 //! `From<PgError>`.
 
 use rizer_etf::Term;
@@ -19,9 +19,9 @@ pub(crate) use rizer_etf::describe_term;
 ///
 /// Covers the failure modes that surface without I/O: the `{badrpc, Reason}`
 /// remote-crash envelope (`BadRpc`), decoder-shape mismatches
-/// (`UnexpectedReply`, `DecodeMember`). The live-drive-loop failures
-/// (Connect, Adapter, RpcTimeout, NodeDown) live in `rizer_pg_live::PgLiveError`,
-/// which wraps this type.
+/// (`UnexpectedReply`, `DecodeMember`). The blocking-drive-loop failures
+/// (Connect, Adapter, RpcTimeout, NodeDown) live in
+/// `rizer_pg_blocking::PgClientError`, which wraps this type.
 #[derive(Debug, thiserror::Error)]
 pub enum PgError {
     /// The remote node wrapped the reply in a `{badrpc, Reason}` envelope.

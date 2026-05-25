@@ -1,4 +1,4 @@
-# rizer-pg-live
+# rizer-pg-blocking
 
 Status: ready
 Release: v0.1
@@ -8,34 +8,34 @@ Peer-OTP: 26.0+ (inherits from `rizer-pg`)
 
 ## What this crate is
 
-The live client half of ADR 0017's sans-io / -live pair for the
+The blocking client half of ADR 0017's sans-io / -blocking pair for the
 OTP `pg` process-groups module. Pairs with `rizer-pg` (the
 sans-io codec, layer 4); this crate owns the
 connection-driving wrapper:
 
-- `PgLive<A: Adapter>` -- a connection-owning client generic
+- `PgClient<A: Adapter>` -- a connection-owning client generic
   over the `rizer-erldist::Adapter` trait (re-exported via `rizer-erldist-blocking`).
-- `PgLive::connect(local, peer, cookie, options)` -- performs
+- `PgClient::connect(local, peer, cookie, options)` -- performs
   the EPMD lookup + dist handshake + local-caller synthesis,
   returning a ready-to-use client. The **standalone**
   constructor per ADR 0022; fabricates a `self_pid`.
 - **Node-bound construction** lives on the host crate as
-  [`Node::start_pg_live`](rizer-node.md), per ADR 0025.
-  The Node-bound entry point cannot live on `PgLive` itself
+  [`Node::start_pg_blocking`](rizer-node.md), per ADR 0025.
+  The Node-bound entry point cannot live on `PgClient` itself
   without violating the layer rule (`rizer-node` is layer 7,
-  this crate is layer 5); `Node::start_pg_live` borrows a
+  this crate is layer 5); `Node::start_pg_blocking` borrows a
   real local pid from the Node's `ProcessRegistry`, wires
   this client to the Node-owned adapter, and returns
-  `(PgLive, Pid)` so the consumer can `recv` on the mailbox.
+  `(PgClient, Pid)` so the consumer can `recv` on the mailbox.
   See *Identity sources* below.
 - Three typed methods, one per BIF (`which_groups`,
   `get_members`, `get_local_members`), each of which encodes
   its arguments via the sans-io sibling's encoder, drives the
   RPC round trip, and decodes the reply via the sibling's
   decoder.
-- `PgLiveError` -- the live error type, with eight variants
+- `PgClientError` -- the blocking error type, with eight variants
   covering both codec-side failures (re-surfaced via
-  `From<PgError>`) and live-only failures (`Connect`,
+  `From<PgError>`) and blocking-only failures (`Connect`,
   `Adapter`, `RpcTimeout`, `NodeDown`). Includes `BadRpc` lifted
   from the codec so remote crash envelopes are visible at the top
   level.
@@ -43,6 +43,15 @@ connection-driving wrapper:
 Per ADR 0017, the sans-io codec is `rizer-pg`. Tool builders
 that want only the encoders / decoders without the I/O stack
 compose against that crate directly.
+
+This crate is the blocking client half of the `rizer-pg` capability
+triplet (ADR 0029). The sans-io codec is `rizer-pg`; the tokio sibling
+is `rizer-pg-tokio` (Wave 4 work). All three share the same wire shape
+and method names.
+
+See `docs/stewardship/capability-family-shape.md` for the cross-crate
+shape conventions (entry points, BadRpc lifting, group-leader handling,
+test strategy).
 
 Reference: `lib/kernel/src/pg.erl`.
 
@@ -54,7 +63,7 @@ shape (no `rizer-node` present; identity is fabricated) and one
 for the **Node-bound** shape (a hosting `rizer-node`'s
 `ProcessRegistry` is the source of truth for the local pid).
 
-- **Standalone** (`PgLive::connect`). The constructor above
+- **Standalone** (`PgClient::connect`). The constructor above
   synthesises a fabricated `self_pid` against the supplied
   `LocalCaller`. The pid is never registered with any peer,
   serves only as the originator-slot value the wire format
@@ -63,7 +72,7 @@ for the **Node-bound** shape (a hosting `rizer-node`'s
   with no `rizer-node` use this path. This is the only
   constructor shipping today.
 
-- **Node-bound** (`Node::start_pg_live`, anticipated;
+- **Node-bound** (`Node::start_pg_blocking`, anticipated;
   hosted on `rizer-node` per ADR 0025). When a
   consumer is running a `rizer_node::Node`, the Node-bound
   constructor borrows a real local pid from the Node's
@@ -93,16 +102,16 @@ authority.
 
 What this crate adds on top of the codec:
 
-- The `PgLive` type and its `connect` constructor.
-- The three live methods that drive each BIF round trip
+- The `PgClient` type and its `connect` constructor.
+- The three blocking methods that drive each BIF round trip
   through an `Adapter`.
-- The four live-only `PgLiveError` variants (`Connect`,
+- The four blocking-only `PgClientError` variants (`Connect`,
   `Adapter`, `RpcTimeout`, `NodeDown`) plus `BadRpc` lifted from
   the codec for top-level visibility.
-- `From<PgError> for PgLiveError` so codec errors flatten
-  naturally into the live error during `?` propagation.
+- `From<PgError> for PgClientError` so codec errors flatten
+  naturally into the blocking error during `?` propagation.
 
-The live methods take their scope and group arguments through
+The blocking methods take their scope and group arguments through
 the codec's wire shape: scopes are atoms, groups are arbitrary
 `Term`. Consumers calling against the default scope use
 `rizer_pg::default_scope()` (re-exported from this crate).
@@ -117,16 +126,21 @@ the codec's wire shape: scopes are atoms, groups are arbitrary
 - **Wire-format hardening / DoS resistance.** Per the trust
   model: this crate trusts its peer is cookie-authenticated.
   Adversarial-input handling is not a goal.
+- **Tokio / async drive loop.** Out of domain for this crate;
+  the tokio sibling `rizer-pg-tokio` is planned Wave 4 work per
+  ADR 0028 / ADR 0029. The blocking `Adapter` trait covers
+  this crate; the `AsyncAdapter` sibling (ADR 0030) backs the
+  tokio variant.
 
 ### Deferred (with engineering reason)
 
-- **Async drive loop.** The `Adapter` trait is generic over
-  blocking-vs-async; a future async backend would land as a
-  sibling adapter (e.g. via a `rizer-erldist-tokio` adapter
-  crate). *Engineering reason:* a consumer profile that needs
-  non-blocking I/O has not surfaced. The blocking shape is
-  sufficient for the cluster-toolkit consumers; deferred until
-  a long-running server-style consumer surfaces.
+- **`Node::start_pg_blocking` constructor.** Per ADR 0025, the
+  Node-bound entry point lives on `rizer-node` rather than
+  `PgClient`. It lands in a sweep across `rizer-node`'s
+  `Node::start_X_blocking` surface once Wave 4 ships the
+  adapter-borrow primitive. The scope doc section above documents
+  the constructor shape; implementation is blocked on
+  `rizer-node`'s buildout.
 
 ## Definition of done for v0.1
 
@@ -139,7 +153,7 @@ the codec's wire shape: scopes are atoms, groups are arbitrary
 - Reply-unwrapping tests cover the happy and malformed paths
   for each BIF.
 - `From<PgError>` flattens each codec variant into the matching
-  live variant.
+  blocking variant.
 - All five workspace gates green.
 - Scope-doc Status = `ready`, table row + ADR 0017 reference
   in `02-roadmap.md`.
@@ -148,7 +162,7 @@ the codec's wire shape: scopes are atoms, groups are arbitrary
 
 Inherits from `rizer-erldist-blocking`'s peer model: the peer
 has presented a valid cookie at handshake time. Same posture
-as the rest of the phase-9.5 live family.
+as the rest of the phase-9.5 blocking family.
 
 ## Performance budget
 
@@ -163,14 +177,14 @@ thousands of pg queries per second).
 ## Test strategy
 
 - **Mock-adapter unit / lifecycle tests** (`tests/lifecycle.rs`,
-  `tests/reply_unwrapping.rs`): drive each live method through
+  `tests/reply_unwrapping.rs`): drive each blocking method through
   `rizer_otp_harness::mock::MockAdapter` with canned replies;
   assert lifecycle invariants and reply-shape envelopes. Pure
   decoder edge-cases live next to the codec in
   `rizer-pg::tests::decoding`; this crate covers the
-  live-driven surface.
-- **Real-OTP integration test** (`tests/realotp.rs`, `#[ignore]`
-  by default): runs the three BIFs end-to-end against an
+  blocking-client surface.
+- **Real-OTP integration test** (`tests/realotp.rs`):
+  runs the three BIFs end-to-end against an
   ephemeral `erl` node from `rizer-otp-harness::OtpFixture`.
   The default `pg` scope is started by the kernel app
   (`start_pg` setting in `OtpNodeSpec`'s default args). The
@@ -185,14 +199,14 @@ thousands of pg queries per second).
 
 `Send + Sync` (all fields are `Send + Sync`; no interior
 mutability). All three BIF methods take `&mut self`, so shared
-access across threads requires wrapping in `Arc<Mutex<PgLive>>`
--- but moving a `PgLive` to another thread is safe.
+access across threads requires wrapping in `Arc<Mutex<PgClient>>`
+-- but moving a `PgClient` to another thread is safe.
 
 ## Open questions
 
-1. **Connection re-use across multiple `XLive` families.** A
+1. **Connection re-use across multiple `XBlocking` families.** A
    tool builder driving cluster-style queries across multiple
-   BIF families currently builds one `XLive` per family. A
+   BIF families currently builds one `XBlocking` per family. A
    shared-connection abstraction earns its place when a
    consumer surfaces multi-wrapper composition; not earned at
    v0.1.
@@ -200,16 +214,16 @@ access across threads requires wrapping in `Arc<Mutex<PgLive>>`
 ## Notes on design choices
 
 - **Connection-owning, not borrowing.** Same call as the rest
-  of the phase-9.5 live family. v0.1 keeps the connection-
+  of the phase-9.5 blocking family. v0.1 keeps the connection-
   owning shape for symmetry; a borrowed-connection abstraction
   earns its place when a consumer surfaces.
   `rizer-cluster::Session<'a, A>` is the borrowed-adapter
   alternative for that consumer profile; the two shapes are
   first-class and coexist.
-- **Error wrapping over flattening.** `PgLiveError` has its
+- **Error wrapping over flattening.** `PgClientError` has its
   own variants (`UnexpectedReply`, `DecodeMember`, `RpcEncode`)
   that mirror the codec's `PgError` rather than carrying a
   `Codec(PgError)` wrapper. `From<PgError>` flattens at the
   boundary so call sites use `?` naturally. Per ADR 0017's
   API-stability commitment, the shape matches the rest of
-  the phase-9.5 live family.
+  the phase-9.5 blocking family.

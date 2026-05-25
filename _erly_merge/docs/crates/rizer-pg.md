@@ -33,7 +33,7 @@ over `rizer_etf::Term`; no I/O, no connection management, no
 
 Two consumer profiles compose against this surface:
 
-- **Live**: `rizer-pg-live::PgLive` owns a
+- **Blocking**: `rizer-pg-blocking::PgClient` owns a
   `rizer-erldist-blocking` adapter, calls these encoders, drives
   the RPC round trip, and feeds the reply through these
   decoders. Tool builders that want a synchronous client use
@@ -45,9 +45,9 @@ Two consumer profiles compose against this surface:
   path. Not wired at v0.1 -- the codec ships ready for that
   delegation when cluster's surface widens.
 
-ADR 0017 is the sans-io / -live split this crate follows: each
+ADR 0017 is the sans-io / -blocking split this crate follows: each
 phase-9.5 BIF-query wrapper ships as a codec at layer 4 + a
-live client at layer 5.
+blocking client at layer 5.
 
 References:
 
@@ -126,10 +126,10 @@ pub enum PgError {
 }
 ```
 
-The live wrapping (`rizer-pg-live::PgLiveError`) re-surfaces
-these three variants verbatim and adds four live-only variants
+The blocking wrapping (`rizer-pg-blocking::PgClientError`) re-surfaces
+these three variants verbatim and adds four blocking-only variants
 (`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`).
-`From<PgError> for PgLiveError` lets live methods
+`From<PgError> for PgClientError` lets blocking methods
 `?`-propagate.
 
 `BadRpc` fires when the reply carries a `{badrpc, Reason}`
@@ -200,8 +200,8 @@ so the encode path cannot fail.
 
 ### Out of domain
 
-- **Live drive loop.** `PgLive`, `connect`, `peer`, `close`, and
-  the four live-only error variants live in `rizer-pg-live`.
+- **Blocking drive loop.** `PgClient`, `connect`, `peer`, `close`, and
+  the four blocking-only error variants live in `rizer-pg-blocking`.
   ADR 0017 split that surface out so the sans-io property is
   preserved by construction.
 - **Mutating `pg` operations.** `join/2,3`, `leave/2,3`,
@@ -257,8 +257,8 @@ so the encode path cannot fail.
   (`tests/encoding.rs`).
 - Decoder unit tests cover happy + malformed paths
   (`tests/decoding.rs`).
-- Real-fixture / differential oracle: live-side integration
-  tests in `rizer-pg-live::tests::realotp` validate the
+- Real-fixture / differential oracle: blocking-side integration
+  tests in `rizer-pg-blocking::tests::realotp` validate the
   end-to-end shape against an OTP node; per ADR 0016 the codec
   itself does not need a separate committed-oracle file at v0.1.
 - Layer 4 entry in `crates/xtask/src/main.rs::layer_map`;
@@ -295,17 +295,17 @@ panics. No DoS hardening, no adversarial-input expectations.
 - **Unit tests of decoders** (`tests/decoding.rs`): construct
   reply `Term` values directly and call `parse_*_reply`
   functions; assert typed results and per-error-variant shape.
-  Sans-io; no `Adapter`, no `PgLive`.
+  Sans-io; no `Adapter`, no `PgClient`.
 - **Unit tests of encoders** (`tests/encoding.rs`): call
   `encode_*_call` and assert the `(module, function, args)`
   shape directly. Sans-io.
-- **Live-driven invariants** (in `rizer-pg-live::
+- **Blocking-driven invariants** (in `rizer-pg-blocking::
   tests::lifecycle` / `reply_unwrapping`): mock-adapter tests
   cover lifecycle invariants (reentrant in sequence, no extra
   envelopes on drop) and reply-shape envelopes for each BIF.
-  These belong with the live client; the codec tests here are
+  These belong with the blocking client; the codec tests here are
   pure-function unit tests.
-- **Real-OTP integration** (in `rizer-pg-live::tests::
+- **Real-OTP integration** (in `rizer-pg-blocking::tests::
   realotp`): end-to-end against an `OtpFixture` ephemeral
   node. Default scope is started by the kernel app
   (`start_pg` setting); the realotp test joins a transient

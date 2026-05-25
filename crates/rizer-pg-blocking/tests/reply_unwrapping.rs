@@ -18,16 +18,16 @@ use rizer_otp_harness::mock::{
 };
 use rizer_symbols::Pid;
 
-use rizer_pg_live::{PgLive, PgLiveError};
+use rizer_pg_blocking::{PgClient, PgClientError};
 
-fn build_live(replies: Vec<Term>) -> PgLive<MockAdapter> {
+fn build_live(replies: Vec<Term>) -> PgClient<MockAdapter> {
     let (adapter, _sent) = MockAdapter::new(replies);
-    PgLive::with_adapter(adapter, mock_rpc(), mock_peer_info())
+    PgClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
 }
 
-fn build_failing_live() -> PgLive<MockAdapter> {
+fn build_failing_live() -> PgClient<MockAdapter> {
     let (adapter, _sent) = MockAdapter::failing();
-    PgLive::with_adapter(adapter, mock_rpc(), mock_peer_info())
+    PgClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
 }
 
 fn make_pid() -> Pid {
@@ -115,7 +115,7 @@ fn which_groups_non_list_reply_is_unexpected_reply() {
     let mut live = build_live(vec![reply]);
     let err = live.which_groups(atom("pg")).unwrap_err();
     assert!(
-        matches!(err, PgLiveError::UnexpectedReply { .. }),
+        matches!(err, PgClientError::UnexpectedReply { .. }),
         "expected UnexpectedReply, got {err:?}"
     );
 }
@@ -127,7 +127,7 @@ fn get_members_non_pid_element_is_decode_member() {
     let mut live = build_live(vec![reply]);
     let err = live.get_members(atom("pg"), atom_term("g")).unwrap_err();
     assert!(
-        matches!(err, PgLiveError::DecodeMember { .. }),
+        matches!(err, PgClientError::DecodeMember { .. }),
         "expected DecodeMember, got {err:?}"
     );
 }
@@ -141,7 +141,7 @@ fn get_local_members_non_pid_element_is_decode_member() {
         .get_local_members(atom("pg"), atom_term("g"))
         .unwrap_err();
     assert!(
-        matches!(err, PgLiveError::DecodeMember { .. }),
+        matches!(err, PgClientError::DecodeMember { .. }),
         "expected DecodeMember, got {err:?}"
     );
 }
@@ -156,7 +156,7 @@ fn adapter_send_error_surfaces_as_adapter_variant() {
     let mut live = build_failing_live();
     let err = live.which_groups(atom("pg")).unwrap_err();
     assert!(
-        matches!(err, PgLiveError::Adapter(_)),
+        matches!(err, PgClientError::Adapter(_)),
         "expected Adapter error, got {err:?}"
     );
 }
@@ -170,7 +170,7 @@ fn rpc_timeout_surfaces_on_no_reply() {
     live.set_rpc_timeout(std::time::Duration::from_millis(50));
     let err = live.which_groups(atom("pg")).unwrap_err();
     assert!(
-        matches!(err, PgLiveError::RpcTimeout { .. }),
+        matches!(err, PgClientError::RpcTimeout { .. }),
         "expected RpcTimeout, got {err:?}"
     );
 }
@@ -178,7 +178,7 @@ fn rpc_timeout_surfaces_on_no_reply() {
 /// `NodeDown` variant displays the call name.
 #[test]
 fn node_down_error_displays_call_name() {
-    let err = PgLiveError::NodeDown {
+    let err = PgClientError::NodeDown {
         call: "pg:which_groups",
     };
     let msg = err.to_string();

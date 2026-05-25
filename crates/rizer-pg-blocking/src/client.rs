@@ -1,4 +1,4 @@
-//! `PgLive` connection type and BIF wrappers.
+//! `PgClient` connection type and BIF wrappers.
 
 use std::time::Duration;
 
@@ -14,9 +14,9 @@ use rizer_rpc::Rpc;
 use rizer_rpc_live::LiveClient;
 use rizer_symbols::{Atom, NodeName, Pid};
 
-use crate::error::PgLiveError;
+use crate::error::PgClientError;
 
-/// A live connection to a remote BEAM node for querying `pg` process groups.
+/// A blocking connection to a remote BEAM node for querying `pg` process groups.
 ///
 /// Wraps `pg:which_groups/1`, `pg:get_members/2`, and
 /// `pg:get_local_members/2` via the BEAM distribution protocol.
@@ -25,10 +25,10 @@ use crate::error::PgLiveError;
 /// the RPC correlation state machine, and the per-call timeout); this type
 /// adds the typed `pg` query surface. Generic over the control-plane adapter
 /// so tests can substitute a recording mock; production code uses the default
-/// [`DistConnection`] adapter via [`PgLive::connect`].
-pub struct PgLive<A: Adapter = DistConnection>(LiveClient<A, PgLiveError>);
+/// [`DistConnection`] adapter via [`PgClient::connect`].
+pub struct PgClient<A: Adapter = DistConnection>(LiveClient<A, PgClientError>);
 
-impl PgLive<DistConnection> {
+impl PgClient<DistConnection> {
     /// Connect to a remote BEAM node and prepare for `pg` queries.
     ///
     /// Performs the full EPMD lookup + dist handshake via
@@ -39,24 +39,24 @@ impl PgLive<DistConnection> {
         peer: &NodeName,
         cookie: &str,
         options: &ConnectOptions,
-    ) -> Result<Self, PgLiveError> {
+    ) -> Result<Self, PgClientError> {
         LiveClient::connect(local, peer, cookie, options).map(Self)
     }
 }
 
-impl<A: Adapter> PgLive<A> {
-    /// Build a `PgLive` from caller-supplied parts.
+impl<A: Adapter> PgClient<A> {
+    /// Build a `PgClient` from caller-supplied parts.
     ///
     /// Test-only entry point used to drive the lifecycle through a
     /// recording mock adapter; production code calls
-    /// [`PgLive::connect`].
+    /// [`PgClient::connect`].
     #[doc(hidden)]
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         Self(LiveClient::with_adapter(adapter, rpc, peer_info))
     }
 
     /// The per-call RPC timeout (the round-trip deadline each query waits
-    /// for a reply before returning [`PgLiveError::RpcTimeout`]).
+    /// for a reply before returning [`PgClientError::RpcTimeout`]).
     /// Defaults to 5s.
     pub fn rpc_timeout(&self) -> Duration {
         self.0.rpc_timeout()
@@ -74,7 +74,7 @@ impl<A: Adapter> PgLive<A> {
         self.0.peer()
     }
 
-    /// Explicit close. Equivalent to letting `PgLive` drop;
+    /// Explicit close. Equivalent to letting `PgClient` drop;
     /// surfaced for symmetry with `rizer-erldist-blocking::DistConnection`.
     pub fn close(self) {
         self.0.close();
@@ -94,7 +94,7 @@ impl<A: Adapter> PgLive<A> {
     /// around it; an unknown scope therefore lets the ETS `badarg` escape,
     /// the rex worker exits, and the reply arrives as
     /// `{badrpc, {'EXIT', {badarg, _}}}`. This wrapper surfaces that as
-    /// [`Err(PgLiveError::BadRpc)`](PgLiveError::BadRpc) (via
+    /// [`Err(PgClientError::BadRpc)`](PgClientError::BadRpc) (via
     /// `rpc.erl::execute_call/3` lines 306-323) -- it is **not** an
     /// empty-list reply. Contrast with `get_members/2`
     /// (lines 369-375) and `get_local_members/2` (lines 391-398), which
@@ -103,7 +103,7 @@ impl<A: Adapter> PgLive<A> {
     /// itself, not in this client.
     ///
     /// Reference: `lib/kernel/src/pg.erl::which_groups/1` spec, lines 403-413.
-    pub fn which_groups(&mut self, scope: Atom) -> Result<Vec<Term>, PgLiveError> {
+    pub fn which_groups(&mut self, scope: Atom) -> Result<Vec<Term>, PgClientError> {
         let reply = self.0.run_rpc(encode_which_groups_call(scope))?;
         parse_which_groups_reply(reply, "pg:which_groups").map_err(Into::into)
     }
@@ -119,7 +119,7 @@ impl<A: Adapter> PgLive<A> {
     /// `Group` is an arbitrary `term()` per OTP.
     ///
     /// Reference: `lib/kernel/src/pg.erl::get_members/2` spec, lines 357-375.
-    pub fn get_members(&mut self, scope: Atom, group: Term) -> Result<Vec<Pid>, PgLiveError> {
+    pub fn get_members(&mut self, scope: Atom, group: Term) -> Result<Vec<Pid>, PgClientError> {
         let reply = self.0.run_rpc(encode_get_members_call(scope, group))?;
         parse_get_members_reply(reply, "pg:get_members").map_err(Into::into)
     }
@@ -135,7 +135,11 @@ impl<A: Adapter> PgLive<A> {
     /// `Group` is an arbitrary `term()` per OTP.
     ///
     /// Reference: `lib/kernel/src/pg.erl::get_local_members/2` spec, lines 380-398.
-    pub fn get_local_members(&mut self, scope: Atom, group: Term) -> Result<Vec<Pid>, PgLiveError> {
+    pub fn get_local_members(
+        &mut self,
+        scope: Atom,
+        group: Term,
+    ) -> Result<Vec<Pid>, PgClientError> {
         let reply = self
             .0
             .run_rpc(encode_get_local_members_call(scope, group))?;

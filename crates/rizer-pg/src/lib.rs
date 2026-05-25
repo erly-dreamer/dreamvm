@@ -12,9 +12,9 @@
 //!
 //! Consumers compose the codec with their own I/O strategy:
 //!
-//! - The live consumer: `rizer-pg-live` calls the encoder, drives the round
-//!   trip through a `rizer-erldist-blocking` adapter, and feeds the reply
-//!   back through the decoder.
+//! - The blocking consumer: `rizer-pg-blocking` calls the encoder, drives the
+//!   round trip through a `rizer-erldist-blocking` adapter, and feeds the
+//!   reply back through the decoder.
 //! - The sans-io consumer: `rizer-cluster` may delegate to these encoders
 //!   when the cluster session earns process-groups verbs.
 //!
