@@ -1432,8 +1432,11 @@ mod tests {
     fn visible_peer_no_tick_during_active_writes() {
         let t0 = Instant::now();
         let (clock, shared) = FakeClock::new(t0);
-        // Visible peer: flags WITH DFlag::Published.
-        let flags = DFlags::default(); // Published is included in default
+        // Visible peer: flags WITH DFlag::Published. The default flag set
+        // does NOT include Published (per `DFlags::default`'s doc, OTP sets
+        // it conditionally via `adjust_flags`/`publish_flag`); we must set
+        // it explicitly to model the visible-peer policy here.
+        let flags = DFlags::default().set(DFlag::Published);
         let mut state = make_state(flags, clock, t0);
 
         // Put bytes in write_buf and set write_timeout so flush stalls.
