@@ -225,6 +225,22 @@ fn fast_tick_opts(addr: SocketAddr) -> ConnectOptions {
     }
 }
 
+/// Like `fast_tick_opts` but with `net_ticktime` lengthened so the dead-peer
+/// deadline cannot race a deliberately-timed `health_check` call. Use this
+/// for tests that exercise `health_check`'s own timeout path (where a 200ms
+/// `health_check` against a 200ms `net_ticktime` is a coin flip under
+/// workspace-parallel load).
+fn health_check_test_opts(addr: SocketAddr) -> ConnectOptions {
+    let base = fast_tick_opts(addr);
+    ConnectOptions {
+        tick: TickConfig {
+            net_ticktime: Duration::from_secs(5),
+            ..base.tick
+        },
+        ..base
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Test 1: successful_initiator_handshake
 // ---------------------------------------------------------------------------
@@ -1231,7 +1247,7 @@ fn health_check_timeout_when_peer_silent() {
         Vec::new()
     });
 
-    let opts = fast_tick_opts(addr);
+    let opts = health_check_test_opts(addr);
     let mut conn =
         connect_at(addr, &local_identity(), &peer_name(), COOKIE, &opts).expect("connect");
 
@@ -1284,7 +1300,7 @@ fn health_check_probe_uses_alias_mref_tag_shape() {
         Vec::new()
     });
 
-    let opts = fast_tick_opts(addr);
+    let opts = health_check_test_opts(addr);
     let mut conn =
         connect_at(addr, &local_identity(), &peer_name(), COOKIE, &opts).expect("connect");
 
