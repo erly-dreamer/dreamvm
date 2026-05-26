@@ -1,6 +1,6 @@
 # dreamvm-cli
 
-Status: not started
+Status: ready
 Milestone: v0.1
 Layer: 8 (see `crates/xtask/src/main.rs::layer_map`)
 

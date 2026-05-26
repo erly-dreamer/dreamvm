@@ -12,3 +12,16 @@ path = "src/main.rs"
 
 [dependencies]
 dreamvm = { path = "../dreamvm" }
+dreamvm-atom-table = { path = "../dreamvm-atom-table" }
+dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
+dreamvm-interp = { path = "../dreamvm-interp" }
+dreamvm-ir = { path = "../dreamvm-ir" }
+dreamvm-loader = { path = "../dreamvm-loader" }
+dreamvm-term = { path = "../dreamvm-term" }
+erly-symbols = { workspace = true }
+clap = { workspace = true }
+
+[dev-dependencies]
+dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
+assert_cmd = { workspace = true }
+predicates = { workspace = true }
