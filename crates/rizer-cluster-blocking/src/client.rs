@@ -21,7 +21,7 @@
 
 use std::time::Duration;
 
-use rizer_cluster::{Session, app, ets, process, system};
+use rizer_cluster::{Session, app, code, ets, process, system};
 use rizer_erldist::{HandshakeIdentity, PeerInfo};
 use rizer_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use rizer_etf::Term;
@@ -232,6 +232,50 @@ where
             .map_err(|e| map_session_error(e, "application_master"))
     }
 
+    /// Call `application_master:get_child/1` for an application master.
+    pub fn application_master_child(
+        &mut self,
+        master: Pid,
+    ) -> Result<Option<Pid>, ClusterClientError> {
+        let mut session = Session::new(&mut self.rpc, &mut self.adapter);
+        session
+            .application_master_child(master, self.timeout)
+            .map_err(|e| map_session_error(e, "application_master_child"))
+    }
+
+    /// Call `supervisor:count_children/1` for `root`.
+    pub fn count_children(
+        &mut self,
+        root: app::SupervisorRef,
+    ) -> Result<app::ChildCounts, ClusterClientError> {
+        let mut session = Session::new(&mut self.rpc, &mut self.adapter);
+        session
+            .count_children(root, self.timeout)
+            .map_err(|e| map_session_error(e, "count_children"))
+    }
+
+    // ------------------------------------------------------------------
+    // code verbs
+    // ------------------------------------------------------------------
+
+    /// Call `code:all_loaded/0`.
+    pub fn code_all_loaded(&mut self) -> Result<Vec<code::ModuleEntry>, ClusterClientError> {
+        let mut session = Session::new(&mut self.rpc, &mut self.adapter);
+        session
+            .code_all_loaded(self.timeout)
+            .map_err(|e| map_session_error(e, "code_all_loaded"))
+    }
+
+    /// Call `code:module_status/0`.
+    pub fn code_module_status_all(
+        &mut self,
+    ) -> Result<Vec<(Atom, code::ModuleStatus)>, ClusterClientError> {
+        let mut session = Session::new(&mut self.rpc, &mut self.adapter);
+        session
+            .code_module_status_all(self.timeout)
+            .map_err(|e| map_session_error(e, "code_module_status_all"))
+    }
+
     // ------------------------------------------------------------------
     // ets verbs
     // ------------------------------------------------------------------
@@ -369,6 +413,28 @@ where
         session
             .nodes(self.timeout)
             .map_err(|e| map_session_error(e, "nodes"))
+    }
+
+    /// Call `erlang:nodes(Filter)`.
+    pub fn nodes_filtered(
+        &mut self,
+        filter: system::NodeFilter,
+    ) -> Result<Vec<rizer_symbols::NodeName>, ClusterClientError> {
+        let mut session = Session::new(&mut self.rpc, &mut self.adapter);
+        session
+            .nodes_filtered(filter, self.timeout)
+            .map_err(|e| map_session_error(e, "nodes_filtered"))
+    }
+
+    /// Call `erlang:system_flag(Flag, Value)`.
+    pub fn system_flag(
+        &mut self,
+        flag: system::SystemFlag,
+    ) -> Result<system::SystemFlagPrevious, ClusterClientError> {
+        let mut session = Session::new(&mut self.rpc, &mut self.adapter);
+        session
+            .system_flag(flag, self.timeout)
+            .map_err(|e| map_session_error(e, "system_flag"))
     }
 
     // ------------------------------------------------------------------

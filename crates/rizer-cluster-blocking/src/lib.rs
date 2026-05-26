@@ -50,9 +50,10 @@ pub use rizer_erldist_blocking::ConnectOptions;
 // Re-export typed reply shapes from rizer-cluster so consumers need only
 // one dep for the live client and its result types.
 pub use rizer_cluster::app::{
-    ApplicationEntry, ChildKind, ChildModules, ChildSpec, ChildState, SupervisionTree,
+    ApplicationEntry, ChildCounts, ChildKind, ChildModules, ChildSpec, ChildState, SupervisionTree,
     SupervisorRef,
 };
+pub use rizer_cluster::code::{ModuleEntry, ModuleSource, ModuleStatus};
 pub use rizer_cluster::ets::{
     EtsFixation, EtsInfo, EtsInfoKey, EtsInfoKeys, EtsProtection, EtsTableId, EtsType,
     EtsWriteConcurrency,
@@ -64,8 +65,9 @@ pub use rizer_cluster::process::{
     Suspending,
 };
 pub use rizer_cluster::system::{
-    BuildKind, EmuFlavor, MemorySnapshot, NodeInfo, NodeTypeInfo, SchedulerWallTime, StatisticsKey,
-    StatisticsValue, SystemInfo, SystemInfoKey, SystemInfoValue, TimeOffset, TimeWarpMode,
+    BuildKind, EmuFlavor, MemorySnapshot, NodeFilter, NodeInfo, NodeTypeInfo, SchedulerWallTime,
+    StatisticsKey, StatisticsValue, SystemFlag, SystemFlagPrevious, SystemInfo, SystemInfoKey,
+    SystemInfoValue, TimeOffset, TimeWarpMode,
 };
 pub use rizer_cluster::{ClusterError, ReplyParseError, SessionError, TermDescription};
 

@@ -20,7 +20,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use rizer_cluster::{ReplyParser, SessionError, app, ets, process, system};
+use rizer_cluster::{ReplyParser, SessionError, app, code, ets, process, system};
 use rizer_erldist::{AsyncAdapter, DistMessage, HandshakeIdentity, PeerInfo};
 use rizer_etf::Term;
 use rizer_rpc::{LocalCaller, PendingId, Rpc, RpcEnvelope, Status};
@@ -462,6 +462,97 @@ where
         .await
     }
 
+    /// Call `application_master:get_child/1` for an application master.
+    pub async fn application_master_child(
+        &self,
+        master: Pid,
+    ) -> Result<Option<Pid>, ClusterTokioClientError> {
+        let deadline = Instant::now() + self.timeout();
+        let mut inner = self.inner.lock().await;
+        let (pending_id, msg, parser) = app::application_master_child(&mut inner.rpc, master)
+            .map_err(|e| {
+                map_session_error(
+                    SessionError::<A::Error>::Cluster(e),
+                    "application_master_child",
+                )
+            })?;
+        Self::drive_inner(
+            &mut inner,
+            pending_id,
+            msg,
+            parser,
+            "application_master_child",
+            deadline,
+        )
+        .await
+    }
+
+    /// Call `supervisor:count_children/1` for `root`.
+    pub async fn count_children(
+        &self,
+        root: app::SupervisorRef,
+    ) -> Result<app::ChildCounts, ClusterTokioClientError> {
+        let deadline = Instant::now() + self.timeout();
+        let mut inner = self.inner.lock().await;
+        let (pending_id, msg, parser) = app::count_children(&mut inner.rpc, root).map_err(|e| {
+            map_session_error(SessionError::<A::Error>::Cluster(e), "count_children")
+        })?;
+        Self::drive_inner(
+            &mut inner,
+            pending_id,
+            msg,
+            parser,
+            "count_children",
+            deadline,
+        )
+        .await
+    }
+
+    // ------------------------------------------------------------------
+    // code verbs
+    // ------------------------------------------------------------------
+
+    /// Call `code:all_loaded/0`.
+    pub async fn code_all_loaded(&self) -> Result<Vec<code::ModuleEntry>, ClusterTokioClientError> {
+        let deadline = Instant::now() + self.timeout();
+        let mut inner = self.inner.lock().await;
+        let (pending_id, msg, parser) = code::all_loaded(&mut inner.rpc).map_err(|e| {
+            map_session_error(SessionError::<A::Error>::Cluster(e), "code_all_loaded")
+        })?;
+        Self::drive_inner(
+            &mut inner,
+            pending_id,
+            msg,
+            parser,
+            "code_all_loaded",
+            deadline,
+        )
+        .await
+    }
+
+    /// Call `code:module_status/0`.
+    pub async fn code_module_status_all(
+        &self,
+    ) -> Result<Vec<(Atom, code::ModuleStatus)>, ClusterTokioClientError> {
+        let deadline = Instant::now() + self.timeout();
+        let mut inner = self.inner.lock().await;
+        let (pending_id, msg, parser) = code::module_status_all(&mut inner.rpc).map_err(|e| {
+            map_session_error(
+                SessionError::<A::Error>::Cluster(e),
+                "code_module_status_all",
+            )
+        })?;
+        Self::drive_inner(
+            &mut inner,
+            pending_id,
+            msg,
+            parser,
+            "code_module_status_all",
+            deadline,
+        )
+        .await
+    }
+
     // ------------------------------------------------------------------
     // ets verbs
     // ------------------------------------------------------------------
@@ -595,6 +686,40 @@ where
         let (pending_id, msg, parser) = system::nodes(&mut inner.rpc)
             .map_err(|e| map_session_error(SessionError::<A::Error>::Cluster(e), "nodes"))?;
         Self::drive_inner(&mut inner, pending_id, msg, parser, "nodes", deadline).await
+    }
+
+    /// Call `erlang:nodes(Filter)`.
+    pub async fn nodes_filtered(
+        &self,
+        filter: system::NodeFilter,
+    ) -> Result<Vec<rizer_symbols::NodeName>, ClusterTokioClientError> {
+        let deadline = Instant::now() + self.timeout();
+        let mut inner = self.inner.lock().await;
+        let (pending_id, msg, parser) =
+            system::nodes_filtered(&mut inner.rpc, filter).map_err(|e| {
+                map_session_error(SessionError::<A::Error>::Cluster(e), "nodes_filtered")
+            })?;
+        Self::drive_inner(
+            &mut inner,
+            pending_id,
+            msg,
+            parser,
+            "nodes_filtered",
+            deadline,
+        )
+        .await
+    }
+
+    /// Call `erlang:system_flag(Flag, Value)`.
+    pub async fn system_flag(
+        &self,
+        flag: system::SystemFlag,
+    ) -> Result<system::SystemFlagPrevious, ClusterTokioClientError> {
+        let deadline = Instant::now() + self.timeout();
+        let mut inner = self.inner.lock().await;
+        let (pending_id, msg, parser) = system::system_flag(&mut inner.rpc, flag)
+            .map_err(|e| map_session_error(SessionError::<A::Error>::Cluster(e), "system_flag"))?;
+        Self::drive_inner(&mut inner, pending_id, msg, parser, "system_flag", deadline).await
     }
 
     // ------------------------------------------------------------------
