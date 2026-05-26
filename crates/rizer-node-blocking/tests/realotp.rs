@@ -790,6 +790,112 @@ fn mailbox_exit_noconnection_on_fixture_kill() {
     result.expect("all retry attempts failed");
 }
 
+/// Monitor a remote named process: when the OTP peer disconnects, the
+/// local mailbox observes `MailboxEvent::MonitorDown` with `target` as
+/// the OTP-canonical `{Atom(Name), Atom(Node)}` 2-tuple per
+/// `erlang.erl:4546-4560`. Regression for the pre-fix bug where the node
+/// layer dropped the node info and emitted a bare `Atom(Name)`.
+///
+/// Wrapped in `try_with_retry` per the fixture-with-observation pattern.
+#[test]
+fn monitor_named_remote_delivers_down_with_name_node_tuple() {
+    if !epmd_available() || !erl_available() {
+        return;
+    }
+    let _lock = TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let result: Result<(), String> = try_with_retry(
+        3,
+        Duration::from_millis(500),
+        |_e: &String| true,
+        || {
+            let sentinel = "rizer_mon_named_target";
+            let eval = format!("register('{sentinel}', self()), timer:sleep(infinity).");
+            let fixture = OtpFixture::start(&OtpNodeSpec::new("nodetest_mon_named").eval(eval))
+                .ok_or_else(|| "OtpFixture::start returned None".to_string())?;
+
+            if !fixture.wait_for_registered_name(sentinel, Duration::from_secs(10)) {
+                return Err("sentinel never registered on fixture".to_string());
+            }
+
+            let fixture_peer = fixture.peer_node_name();
+            let config = node_config_for_fixture("rizer_mon_named", &fixture, NodeMode::Visible);
+            let mut node = Node::start(config).map_err(|e| format!("Node::start failed: {e}"))?;
+
+            let local_pid = node.local_pid();
+            let mut mailbox = node
+                .subscribe_with_options(
+                    local_pid.clone(),
+                    MailboxOptions {
+                        policy: MailboxOverflowPolicy::Unbounded,
+                        trap_exit: false,
+                    },
+                )
+                .ok_or_else(|| "subscribe_with_options returned None".to_string())?;
+
+            node.connect(&fixture_peer)
+                .map_err(|e| format!("connect to fixture failed: {e}"))?;
+            drain_node(&mut node, Duration::from_millis(300));
+
+            // Install a named monitor; the node side records the
+            // (name, target_node) so peer disconnect can fire DOWN with
+            // the OTP-canonical 2-tuple.
+            let monitor_ref = node
+                .monitor_named(local_pid.clone(), atom(sentinel), fixture_peer.clone())
+                .map_err(|e| format!("monitor_named failed: {e}"))?;
+
+            // Kill the fixture; named-monitor cleanup fires noconnection.
+            drop(fixture);
+
+            let deadline = Instant::now() + TIMEOUT;
+            while Instant::now() < deadline {
+                node.poll(TICK);
+                if let Ok(Some(event)) = mailbox.try_recv() {
+                    match &event {
+                        MailboxEvent::MonitorDown {
+                            ref_,
+                            target,
+                            reason,
+                        } => {
+                            if ref_ != &monitor_ref {
+                                continue;
+                            }
+                            let expected_target = Term::Tuple(vec![
+                                Term::Atom(atom(sentinel)),
+                                Term::Atom(
+                                    Atom::from_utf8(fixture_peer.as_str().as_bytes())
+                                        .expect("node name is valid UTF-8"),
+                                ),
+                            ]);
+                            if target != &expected_target {
+                                node.shutdown().ok();
+                                return Err(format!(
+                                    "MonitorDown target must be `{{Name, Node}}` per \
+                                     erlang.erl:4546-4560; got {target:?}"
+                                ));
+                            }
+                            if !matches!(reason, Term::Atom(a) if a.as_str() == "noconnection") {
+                                node.shutdown().ok();
+                                return Err(format!(
+                                    "MonitorDown reason must be noconnection; got {reason:?}"
+                                ));
+                            }
+                            node.shutdown().ok();
+                            return Ok(());
+                        }
+                        _ => continue,
+                    }
+                }
+            }
+
+            node.shutdown().ok();
+            Err("timed out waiting for MailboxEvent::MonitorDown".to_string())
+        },
+    );
+
+    result.expect("all retry attempts failed");
+}
+
 /// Link across nodes: link a local rizer-node-blocking pid to an OTP process; when the
 /// OTP process exits, the linked mailbox observes `MailboxEvent::Exit`.
 ///
