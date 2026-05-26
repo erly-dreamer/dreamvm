@@ -1,0 +1,56 @@
+# Architecture Decision Records
+
+DREAM's architectural decisions. Numbered, dated, with a status.
+Decisions are not overwritten when they evolve; new ADRs amend or
+supersede older ones.
+
+## Index
+
+- [0001 -- Layered architecture, enforced](0001-layered-architecture.md)
+- [0002 -- Sans-io where applicable](0002-sans-io-where-applicable.md)
+- [0003 -- BIF macro discipline](0003-bif-macro-discipline.md)
+- [0004 -- Identity types live once](0004-identity-types-live-once.md)
+- [0005 -- Per-crate scope docs](0005-per-crate-scope-docs.md)
+- [0006 -- The `dreamvm-` prefix](0006-dreamvm-prefix.md)
+- [0007 -- Versioning and 1.0 stability](0007-versioning-and-stability.md)
+- [0008 -- Differential testing and committed oracles](0008-differential-testing.md)
+
+## How to add an ADR
+
+Pick the next number. Use the template at the bottom of this file
+or copy an existing ADR's shape. Land the ADR in the same commit
+as the code it describes (when it describes new code) or as a
+standalone commit (when it codifies an existing decision).
+
+Statuses:
+
+- **Proposed** -- under discussion; not yet enforced.
+- **Accepted** -- in effect; the disciplines apply.
+- **Amended by NNNN** -- still in effect but modified by a later
+  ADR; both docs apply.
+- **Superseded by NNNN** -- no longer in effect; left in place so
+  the historical reasoning is recoverable.
+- **Withdrawn** -- decision retracted before it shipped.
+
+## Template
+
+```markdown
+# NNNN: Title
+
+Status: Accepted (or Proposed / Amended by ... / Superseded by ...)
+Date: YYYY-MM-DD
+
+## Context
+
+What problem is this addressing? What forces are in play?
+
+## Decision
+
+What is being decided. Concrete enough that a future contributor
+can implement against it.
+
+## Consequences
+
+What this implies for the codebase and for future decisions. What
+gets harder; what gets easier.
+```
