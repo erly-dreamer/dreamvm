@@ -4,11 +4,6 @@ Cargo.lock.bak
 .DS_Store
 erl_crash.dump
 
-# fprof realotp tests now write to `$CARGO_TARGET_TMPDIR/*.trace`, which
-# is already gitignored as part of `target/`. This rule is a safety net
-# in case a future test path writes a stray .trace into the crate dir.
-crates/rizer-fprof-blocking/*.trace
-
 # gleam check writes build artefacts and a manifest.toml into the gleam
 # project root. The fixture sources are committed; the build outputs are
 # not.
