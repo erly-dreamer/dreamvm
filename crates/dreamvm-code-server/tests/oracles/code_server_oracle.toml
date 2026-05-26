@@ -87,6 +87,34 @@ description = "Empty instruction list produces zero instructions"
 oracle_tag = "boot_empty"
 expected_value = "0"
 
+[[entries]]
+name = "boot_path_instruction_parsed"
+description = "path instruction round-trips through parser; init.erl:1323"
+oracle_tag = "boot_path"
+expected_value = "ok"
+
+[[entries]]
+name = "boot_kernel_load_completed_instruction_parsed"
+description = "kernel_load_completed instruction round-trips through parser; init.erl:1336"
+oracle_tag = "boot_kernel_load_completed"
+expected_value = "ok"
+
+[[entries]]
+name = "boot_stop_instruction_parsed"
+description = "stop instruction round-trips through parser"
+oracle_tag = "boot_stop"
+expected_value = "ok"
+
+# ---------------------------------------------------------------------------
+# on_load detection entry
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "on_load_attribute_detected_in_module_repr"
+description = "extract_on_load_function finds on_load attribute; code_server.erl:1351"
+oracle_tag = "on_load_attribute_detected"
+expected_value = "ok"
+
 # ---------------------------------------------------------------------------
 # Soft/hard purge entries
 # ---------------------------------------------------------------------------

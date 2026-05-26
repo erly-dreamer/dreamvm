@@ -362,29 +362,39 @@ impl Default for CodeServer {
 /// soft_purge returns `false` more often than strictly necessary, which is
 /// safe (the process is still alive and may yet call old code).
 ///
+/// The comparison uses `AtomIndex::atom().as_str()` against `module_name.as_str()`.
+/// `AtomIndex` identity delegates to its wrapped `erly_symbols::Atom`, so
+/// this comparison is equivalent to an atom equality check without threading
+/// an `AtomTable` reference (ADR 0004).
+///
 /// OTP source: `erts_code_purger.erl:186` -- `check_proc_code/4` iterates
 /// all processes and sends `{check_process_code, Mod, Hard, Ref}` to each,
 /// awaiting replies. The v0.3 proxy avoids inter-process messaging but
 /// preserves the safety invariant.
 fn has_processes_in_old(processes: &ProcessTable, module_name: &Atom) -> bool {
-    let _ = module_name; // v0.4: thread AtomTable to compare AtomIndex by name
+    let target = module_name.as_str();
     for pid in processes.iter_pids() {
         if let Some(proc) = processes.get(&pid)
-            && proc.spawn_intent.is_some()
+            && let Some(intent) = &proc.spawn_intent
+            && intent.module.atom().as_str() == target
         {
-            // Conservative: without AtomTable we cannot resolve AtomIndex
-            // back to a name; return true (safe: may over-block soft purge).
-            // v0.4 will compare `intent.module` by string via an AtomTable ref.
             return true;
         }
     }
     false
 }
 
-/// Kill all processes in the table that have a `spawn_intent` in `module_name`.
+/// Kill all processes in the table that have a `spawn_intent` pointing at
+/// `module_name`.
 ///
 /// Sends `Signal::Exit { reason: ExitReason::Kill, link_exit: false }` into
-/// each process's signal queue via `Process::push_signal`.
+/// each matching process's signal queue via `Process::push_signal`. Only
+/// processes whose `spawn_intent.module` names the target module are
+/// signalled; bystander processes in other modules are unaffected.
+///
+/// The comparison uses `AtomIndex::atom().as_str()` against `module_name.as_str()`
+/// per the same approach as `has_processes_in_old` (no AtomTable threading
+/// required; identity delegates to the wrapped `erly_symbols::Atom`).
 ///
 /// OTP source: `erts_code_purger.erl:120` -- `do_purge/2` iterates processes
 /// with `Hard = true`, causing processes with old frames to be killed.
@@ -393,21 +403,18 @@ fn has_processes_in_old(processes: &ProcessTable, module_name: &Atom) -> bool {
 ///
 /// Returns `true` if at least one signal was sent.
 fn kill_processes_in_old(processes: &mut ProcessTable, module_name: &Atom) -> bool {
+    let target = module_name.as_str().to_string();
     let pids: Vec<ErlPid> = processes.iter_pids().collect();
     let mut killed = false;
 
     for pid in &pids {
-        let has_intent = processes
+        let targets_module = processes
             .get(pid)
             .and_then(|p| p.spawn_intent.as_ref())
-            .is_some();
+            .map(|intent| intent.module.atom().as_str() == target)
+            .unwrap_or(false);
 
-        // Same conservative proxy as has_processes_in_old: any process with a
-        // spawn_intent in any module is treated as potentially running old code.
-        // v0.4 will narrow this to `intent.module == module_name` via AtomTable.
-        let _ = module_name;
-
-        if has_intent {
+        if targets_module {
             // Build a synthetic "killed" pid. We use a local nonode pid for the
             // signal `from` field; hard purge originates from the code server,
             // not from a user process.
@@ -743,6 +750,47 @@ mod tests {
         assert!(
             proc.has_pending_signals(),
             "killed process must have a pending signal"
+        );
+    }
+
+    /// OTP hard_purge contract: only processes running code from the *target*
+    /// module are killed. Bystander processes in other modules must not receive
+    /// an exit signal.
+    ///
+    /// OTP source: `erts_code_purger.erl:120` -- `do_purge/2` passes the
+    /// module name to `check_proc_code` which filters by module.
+    #[test]
+    fn hard_purge_of_module_a_does_not_signal_process_in_module_b() {
+        let mut cs = CodeServer::new();
+        // Load module_a twice so it has an old generation.
+        for _ in 0..2 {
+            let (dm, repr) = make_module("module_a");
+            cs.load_module(dm, repr);
+        }
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(at);
+
+        // Spawn a bystander process with spawn_intent pointing at module_b.
+        let bystander_pid = pt.spawn(SpawnOpts::default());
+        let at2 = AtomTable::default();
+        let mod_b_idx = at2.intern("module_b").expect("intern");
+        let fn_idx = at2.intern("start").expect("intern");
+        pt.get_mut(&bystander_pid).unwrap().spawn_intent = Some(dreamvm_process::SpawnIntent {
+            module: mod_b_idx,
+            function: fn_idx,
+            args: vec![],
+        });
+
+        // Hard purge module_a -- bystander in module_b must NOT be signalled.
+        let killed = cs.hard_purge(&make_atom("module_a"), &mut pt);
+        assert!(
+            !killed,
+            "hard_purge of module_a must not kill bystander in module_b"
+        );
+        let bystander = pt.get(&bystander_pid).expect("bystander still in table");
+        assert!(
+            !bystander.has_pending_signals(),
+            "bystander in module_b must have no signals after purge of module_a"
         );
     }
 

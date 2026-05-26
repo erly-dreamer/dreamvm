@@ -187,11 +187,22 @@ impl PurgerState {
     ///
     /// If `result == OnLoadResult::Ok`, the module stays as current (already
     /// installed during load). If `result == OnLoadResult::Fail(_)`, the
-    /// current generation is removed (the module was never visible externally).
+    /// rollback follows OTP semantics (code_server.erl:1360,
+    /// erts_code_purger.erl:166):
+    ///
+    /// - If an `old` generation exists, it was the previous `curr` before this
+    ///   load. Restore it: move `old` back to `curr`, clear `old`. The module
+    ///   remains callable from the previous version.
+    /// - If there is no `old` (first-ever load for this module), clear `curr`
+    ///   so the module is `undef`. A load that never succeeded leaves nothing
+    ///   callable.
     ///
     /// OTP source: `erts_code_purger.erl:166` -- `do_finish_after_on_load/3`:
     /// calls `erlang:finish_after_on_load(Mod, Keep)` and conditionally purges
-    /// the staging version.
+    /// the staging version. On the C side, the previous version stays current
+    /// while the on_load version is in the staging slot; on Keep=false, the
+    /// staging slot is discarded and the previous version remains active. DREAM
+    /// models the same invariant by tracking old explicitly and restoring it.
     ///
     /// Returns the `OnLoadResult` for the caller to propagate errors.
     pub fn finish_after_on_load(
@@ -205,11 +216,15 @@ impl PurgerState {
                 // Module is kept; nothing to do here.
             }
             OnLoadResult::Fail(_) => {
-                // Remove the curr generation -- module is rejected.
-                // OTP: Keep = false triggers purge of the staging version.
+                // Rollback: discard the failed curr. If old exists, restore it
+                // to curr so the previous version stays callable.
                 if let Some(entry) = code_server.entry_mut(module_name) {
                     entry.curr = None;
                     entry.repr = None;
+                    if entry.old.is_some() {
+                        // Restore old -> curr. The module remains callable.
+                        entry.curr = entry.old.take();
+                    }
                 }
             }
         }
@@ -389,5 +404,78 @@ mod tests {
         );
         assert!(matches!(r, OnLoadResult::Fail(_)));
         assert!(!cs.is_loaded(&make_atom("m")));
+    }
+
+    // -----------------------------------------------------------------------
+    // on_load rollback: BEAM-compat critical
+    // -----------------------------------------------------------------------
+
+    /// OTP: when on_load fails on an upgrade (a previous version existed),
+    /// the previous version is restored as current. The module must remain
+    /// callable.
+    ///
+    /// code_server.erl:1360 + erts_code_purger.erl:166: Keep=false discards
+    /// the staged (new) version; the previous current version stays active.
+    #[test]
+    fn on_load_fail_on_upgrade_restores_previous_version() {
+        let purger = PurgerState::new();
+        let mut cs = CodeServer::new();
+
+        // Load v1 (becomes curr).
+        let (dm1, repr1) = make_module("m");
+        let r1 = cs.load_module(dm1.clone(), repr1);
+        assert_eq!(r1, LoadResult::Loaded);
+
+        // Load v2 (promotes v1 to old, v2 becomes curr).
+        let (dm2, repr2) = make_module("m");
+        let r2 = cs.load_module(dm2, repr2);
+        assert_eq!(r2, LoadResult::Upgraded);
+
+        // Simulate on_load Fail for v2.
+        let fail = OnLoadResult::Fail("bad".to_string());
+        let r = purger.finish_after_on_load(&make_atom("m"), fail, &mut cs);
+        assert!(matches!(r, OnLoadResult::Fail(_)));
+
+        // v1 must be restored as curr; the module is still callable.
+        assert!(
+            cs.is_loaded(&make_atom("m")),
+            "previous version must be restored as curr on on_load Fail"
+        );
+        let entry = cs.entry(&make_atom("m")).unwrap();
+        assert!(
+            entry.old.is_none(),
+            "old slot must be empty after rollback restores it to curr"
+        );
+        // The restored curr must be v1 (same Arc pointer).
+        assert!(
+            Arc::ptr_eq(entry.curr.as_ref().unwrap(), &dm1),
+            "curr must be the v1 module after rollback"
+        );
+    }
+
+    /// OTP: when on_load fails on a fresh first load (no previous version),
+    /// the module is `undef`. A load that never succeeded leaves nothing callable.
+    ///
+    /// code_server.erl:1360 + erts_code_purger.erl:166: Keep=false with no
+    /// previous curr means the module slot is cleared entirely.
+    #[test]
+    fn on_load_fail_on_fresh_load_leaves_module_undef() {
+        let purger = PurgerState::new();
+        let mut cs = CodeServer::new();
+
+        // Load v1 (first ever load).
+        let (dm, repr) = make_module("m");
+        let r = cs.load_module(dm, repr);
+        assert_eq!(r, LoadResult::Loaded);
+
+        // Simulate on_load Fail with no previous version.
+        let fail = OnLoadResult::Fail("bad".to_string());
+        purger.finish_after_on_load(&make_atom("m"), fail, &mut cs);
+
+        // Module must be undef (no curr).
+        assert!(
+            !cs.is_loaded(&make_atom("m")),
+            "module must be undef when on_load Fail has no previous version to restore"
+        );
     }
 }

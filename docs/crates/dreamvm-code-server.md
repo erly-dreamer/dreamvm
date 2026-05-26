@@ -37,7 +37,13 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
 - Hard purge: kills processes with old-generation frames via exit signal.
 - Process-stack scanning interface: asks `dreamvm-interp` / `dreamvm-process`
   for "does this process have a frame in old code?"
-- `on_load` hook: block all callers of a module until the hook completes.
+- `on_load` hook: detect the `on_load` attribute in a loaded module and expose
+  `finish_after_on_load` for callers to commit or roll back the load. Actual
+  hook execution (spawning a process to call the `on_load` function and awaiting
+  the result) defers to G1 when `application:boot/1` integration drives the
+  requirement. The failure-rollback semantics (restoring the previous version on
+  `Fail`, leaving the module `undef` on a fresh-load `Fail`) are implemented and
+  tested at v0.3.
 - Boot-script interpreter: reads OTP `.boot` files to seed the initial module set.
 - Core BIFs: `code:load_file/1`, `code:load_binary/3`, `code:purge/1`,
   `code:soft_purge/1`, `code:ensure_loaded/1`, `code:is_loaded/1`,
@@ -63,6 +69,10 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
   for Phoenix startup. Full `.rel` / `.script` coverage defers to v0.4.
   Engineering reason: full coverage requires Mnesia and other apps not yet
   implemented.
+- **`.app`, `sys.config`, `vm.args` parsers.** Deferred to G1 when
+  `application:boot/1` integration drives the requirement. Engineering reason:
+  no internal consumer yet at v0.3; adding parsers without an integration test
+  produces dead code with no BEAM-compat oracle coverage.
 
 ## Definition of done
 
@@ -110,15 +120,14 @@ scheduler's coordination thread.
 
 ## Open questions
 
-- **Process-stack scanning precision** (resolved v0.3, improve at v0.4):
-  v0.3 uses `spawn_intent` presence as a conservative proxy (any process with a
-  `spawn_intent` is treated as potentially running old code). This prevents
-  soft_purge from succeeding when running processes exist but may over-block.
-  v0.4 should thread an `AtomTable` reference into `has_processes_in_old` so
-  `intent.module` can be compared by name to the module being purged.
-  Engineering: requires the interpreter to expose a "has frame in module X?"
-  query OR the scheduler to track which module each process is currently
-  executing at the `ProcessTable` level.
+- **Process-stack scanning precision** (improved v0.3, full precision at v0.4):
+  v0.3 uses `spawn_intent.module` as a conservative proxy: processes whose
+  `spawn_intent` targets module M are treated as potentially running M's code.
+  Comparison is by atom string (`AtomIndex::atom().as_str()`) so no AtomTable
+  threading is required. The conservative gap: a process may have already
+  returned from its spawn frame but still has `spawn_intent` set; soft_purge
+  may over-block in that case. Full frame-level precision requires the
+  interpreter to expose a "has frame in module X?" query (v0.4 concern).
 
 - **Core BIF surface** (deferred to G1):
   `code:load_file/1`, `code:load_binary/3`, `code:purge/1`, `code:soft_purge/1`,

@@ -138,20 +138,12 @@ fn dispatch_entry(entry: &OracleEntry) -> Option<String> {
         }
 
         "load_upgrade" => {
+            // Load x once (Loaded), then again (Upgraded). Verify second load.
             let mut cs = CodeServer::new();
-            for _ in 0..2 {
-                let (dm, repr) = make_module("mymod");
-                cs.load_module(dm, repr);
-            }
-            // Second load returns Upgraded. We verify the entry's outcome.
-            let (dm, repr) = make_module("mymod_v2");
-            // Actually check by loading into a fresh server.
-            let mut cs2 = CodeServer::new();
             let (dm1, r1) = make_module("x");
-            cs2.load_module(dm1, r1);
+            cs.load_module(dm1, r1);
             let (dm2, r2) = make_module("x");
-            let result = cs2.load_module(dm2, r2);
-            let _ = (dm, repr);
+            let result = cs.load_module(dm2, r2);
             match result {
                 LoadResult::Loaded => "loaded".to_string(),
                 LoadResult::Upgraded => "upgraded".to_string(),
@@ -240,6 +232,79 @@ fn dispatch_entry(entry: &OracleEntry) -> Option<String> {
             let bytes = build_boot(vec![]);
             let script = parse_boot_script(&bytes).expect("parse");
             script.instructions.len().to_string()
+        }
+
+        "boot_path" => {
+            // {path, [Dir]} -- OTP: init.erl:1323.
+            let dir_chars: Vec<EtfTerm> = b"/usr/lib/erlang/lib"
+                .iter()
+                .map(|b| EtfTerm::SmallInteger(*b))
+                .collect();
+            let dir = EtfTerm::List {
+                elements: dir_chars,
+                tail: Box::new(EtfTerm::Nil),
+            };
+            let instr = EtfTerm::Tuple(vec![atom_etf("path"), list(vec![dir])]);
+            let bytes = build_boot(vec![instr]);
+            let script = parse_boot_script(&bytes).expect("parse");
+            match &script.instructions[0] {
+                BootInstruction::Path(dirs) if dirs.len() == 1 => "ok".to_string(),
+                other => format!("unexpected: {other:?}"),
+            }
+        }
+
+        "boot_kernel_load_completed" => {
+            // {kernel_load_completed} -- OTP: init.erl:1336.
+            let instr = EtfTerm::Tuple(vec![atom_etf("kernel_load_completed")]);
+            let bytes = build_boot(vec![instr]);
+            let script = parse_boot_script(&bytes).expect("parse");
+            match &script.instructions[0] {
+                BootInstruction::KernelLoadCompleted => "ok".to_string(),
+                other => format!("unexpected: {other:?}"),
+            }
+        }
+
+        "boot_stop" => {
+            // {stop, Reason} -- halts boot sequence.
+            let instr = EtfTerm::Tuple(vec![atom_etf("stop"), atom_etf("shutdown")]);
+            let bytes = build_boot(vec![instr]);
+            let script = parse_boot_script(&bytes).expect("parse");
+            match &script.instructions[0] {
+                BootInstruction::Stop(reason) if reason.as_str() == "shutdown" => "ok".to_string(),
+                other => format!("unexpected: {other:?}"),
+            }
+        }
+
+        // ----- on_load detection -----
+        "on_load_attribute_detected" => {
+            // Verify extract_on_load_function finds the on_load attribute.
+            // OTP: code_server.erl:1351 schedule_on_load/4 checks this attribute.
+            let attrs = EtfTerm::List {
+                elements: vec![EtfTerm::Tuple(vec![
+                    EtfTerm::Atom(make_atom("on_load")),
+                    EtfTerm::List {
+                        elements: vec![EtfTerm::Atom(make_atom("my_init"))],
+                        tail: Box::new(EtfTerm::Nil),
+                    },
+                ])],
+                tail: Box::new(EtfTerm::Nil),
+            };
+            let repr = ModuleRepr {
+                name: make_atom("mymod"),
+                atoms: vec![],
+                exports: vec![],
+                imports: vec![],
+                locals: vec![],
+                functions: vec![],
+                literals: vec![],
+                line_table: None,
+                attributes: Some(attrs),
+                md5: [0u8; 16],
+            };
+            match CodeServer::on_load_function(&repr) {
+                Some(fn_name) if fn_name.as_str() == "my_init" => "ok".to_string(),
+                other => format!("unexpected: {other:?}"),
+            }
         }
 
         // ----- Purge -----

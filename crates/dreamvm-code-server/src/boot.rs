@@ -77,6 +77,13 @@ pub enum BootScriptError {
     #[error("bad MFA in instruction: {0}")]
     BadMfa(String),
 
+    /// A `primLoad` instruction failed to load a module (e.g. not found on
+    /// the code path).
+    ///
+    /// Distinct from `BadMfa`: this is a load failure, not an MFA shape error.
+    #[error("primLoad failed: {0}")]
+    PrimLoadFailed(String),
+
     /// A `stop` instruction was encountered.
     #[error("boot script halted with reason: {0}")]
     Stopped(String),
@@ -465,7 +472,7 @@ pub fn interpret_boot_script<C: BootContext>(
             }
             BootInstruction::PrimLoad(mods) => {
                 ctx.prim_load(mods)
-                    .map_err(|e| BootScriptError::BadMfa(format!("primLoad: {e}")))?;
+                    .map_err(BootScriptError::PrimLoadFailed)?;
             }
             BootInstruction::KernelProcess(entry) => {
                 ctx.kernel_process(entry);
@@ -907,6 +914,9 @@ mod tests {
         let bytes = encode_boot(vec![instr]);
         let script = parse_boot_script(&bytes).expect("parse");
         let err = interpret_boot_script(&script, &mut FailCtx).unwrap_err();
-        assert!(matches!(err, BootScriptError::BadMfa(_)));
+        assert!(
+            matches!(err, BootScriptError::PrimLoadFailed(_)),
+            "prim_load failure must surface as PrimLoadFailed, not BadMfa; got: {err:?}"
+        );
     }
 }
