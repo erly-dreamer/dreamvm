@@ -95,11 +95,10 @@ fn cmd_preflight() -> Result<(), String> {
 
 /// The DREAM layer map.
 ///
-/// Layer numbers follow the v0.1 crate-map from
-/// `~/projects/dreamvm-docs/crate-map/discussion.md` and the dependency
-/// graph in `docs/design/01-architecture.md`. A crate at layer N may
-/// depend on workspace crates at layer <= N (same-layer DAGs allowed,
-/// no upward dependencies). See ADR 0001.
+/// Layer numbers follow the v0.1 dependency graph in
+/// `docs/design/01-architecture.md`. A crate at layer N may depend
+/// on workspace crates at layer <= N (same-layer DAGs allowed, no
+/// upward dependencies). See ADR 0001.
 ///
 /// Layer 4: foundation -- term layout and loader (consume only erly).
 /// Layer 5: subsystems that build on `dreamvm-term` (atom GC, exceptions).
@@ -266,16 +265,29 @@ fn current_git_commit(workspace_root: &Path) -> Result<String, String> {
 /// The compilation is run with `sources_dir` as the working directory so
 /// that the source path passed to erlc is a simple filename, which keeps
 /// error messages clean.
+///
+/// Determinism is enforced via two mechanisms:
+///
+/// - The `+deterministic` flag tells erlc to zero out cwd, source path,
+///   and compile-options in the `CInf` chunk so identical sources +
+///   identical OTP produce identical bytes regardless of where they were
+///   compiled.
+/// - `ERL_AFLAGS`, `ERL_FLAGS`, and `ERLC_EMULATOR` are scrubbed from
+///   the subprocess environment. Those variables are honoured by `erlc`
+///   and would silently perturb output across machines if set.
 fn compile_erl(source_path: &Path, sources_dir: &Path, out_dir: &Path) -> Result<(), String> {
     let file_name = source_path
         .file_name()
         .ok_or_else(|| format!("source has no filename: {}", source_path.display()))?;
 
     let out = Command::new("mise")
-        .args(["exec", "--", "erlc", "-o"])
+        .args(["exec", "--", "erlc", "+deterministic", "-o"])
         .arg(out_dir)
         .arg(file_name)
         .current_dir(sources_dir)
+        .env_remove("ERL_AFLAGS")
+        .env_remove("ERL_FLAGS")
+        .env_remove("ERLC_EMULATOR")
         .output()
         .map_err(|e| format!("spawning erlc for {}: {e}", source_path.display()))?;
 
