@@ -1,7 +1,7 @@
 # dreamvm-sched
 
 Status: ready
-Milestone: v0.2
+Milestone: v0.2 (grew at v0.3 D2 GC trigger wireup, E2 signal wakeup path)
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -391,6 +391,16 @@ process correctness fixture with C BEAM differential).
   interp grow item; see TODO at `crates/dreamvm-sched/src/lib.rs`
   in the GC trigger block).
 
+- **Signal wakeup path** (E2, v0.3). `Scheduler::run_one` now drains
+  `proc_ctx.signal_wakeups` after the message-wakeup drain. Any Waiting
+  process that received a signal (pushed via `Process::push_signal` by
+  an F1 BIF during a slot) is transitioned Waiting -> Runnable and
+  re-enqueued. OTP: `erts_proc_notify_new_sig` in `erl_proc_sig_queue.c`
+  transitions receiving processes on signal enqueue; DREAM mirrors this
+  at slot boundary. The `atom_table: &AtomTable` field added to
+  `ProcessBifCtx` enables the signal drain loop in `dispatch_loop` to
+  construct EXIT/DOWN message terms without a separate parameter.
+
 ## Definition of done
 
 - `Pool<LatencyPolicy>` and `Scheduler` types defined and building.
@@ -403,6 +413,8 @@ process correctness fixture with C BEAM differential).
   `ProcessTable` -- no disjoint-table bug.
 - `Task<P>` holds execution-side state only; lifecycle state is the
   canonical record in `ProcessTable`.
+- Signal wakeup drain: `signal_wakeups` from `ProcessBifCtx` processed
+  after message-wakeup drain; Waiting processes woken by signal. (E2)
 - `Scheduler::run()` drains the full pool (returns `Drained`).
 - `Scheduler::spawn` derives priority from `opts.priority`.
 - Framework invariant violations in `run_one` (task missing from map

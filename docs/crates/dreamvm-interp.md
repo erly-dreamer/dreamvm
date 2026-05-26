@@ -1,7 +1,7 @@
 # dreamvm-interp
 
 Status: ready
-Milestone: v0.2 (A1 substrate landed)
+Milestone: v0.2 (A1 substrate landed; grew at v0.3 D1 ring.beam fix, E2 signal queue drain)
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -354,11 +354,16 @@ Synchronous by design. No `tokio`, no `async-std`, no async functions. BIF
 dispatch is synchronous; async BIFs are a v0.2+ concern handled by the
 trap-and-resume mechanism once the scheduler exists.
 
-### ProcessBifCtx (B3c addition)
+### ProcessBifCtx (B3c addition; grew at E2)
 
 `pub struct ProcessBifCtx<'a>` -- context for process-aware BIFs. Carries:
 - `table: &'a mut ProcessTable` -- the process table.
 - `process_bif_table: &'a ProcessBifTable` -- the process BIF dispatch table.
+- `atom_table: &'a AtomTable` -- for EXIT/DOWN message construction in the
+  signal drain. (Added E2)
+- `spawn_requests: Vec<SpawnRequest>` -- pending spawn requests.
+- `wakeups: Vec<ErlPid>` -- PIDs woken by message arrival.
+- `signal_wakeups: Vec<ErlPid>` -- PIDs woken by signal arrival. (Added E2)
 
 Passed as `Option<&mut ProcessBifCtx<'_>>` into `Dispatcher::run`,
 `run`, and `dispatch_loop`. The `CallExt` and `CallExtOnly` opcode arms
@@ -367,8 +372,27 @@ match for an MFA. Callers that do not need process BIFs (unit tests,
 single-process paths) pass `None` and pay no overhead.
 
 The `Scheduler` in `dreamvm-sched` wires the ctx on each slot using its
-`self.table` (mutable borrow, scoped to the dispatcher call) and
-`self.process_bif_table` (immutable borrow).
+`self.table` (mutable borrow, scoped to the dispatcher call),
+`self.process_bif_table` (immutable borrow), and `self.atom_table`
+(shared Arc, accessed via deref).
+
+### Signal drain at LoopRec (E2)
+
+At each `LoopRec` dispatch boundary, before scanning the inner message
+queue, `dispatch_loop` drains the current process's `signal_queue` via
+`process.next_signal()`. Each signal is type-dispatched:
+
+- `Exit`: calls `SignalDispatch::deliver_exit_signal` (handles trap_exit
+  gate, EXIT message construction, kill-bypass). If the process dies,
+  returns `InterpError::Exception` so the scheduler handles cleanup.
+- `Down`: calls `signal_queue::down_message` to build `{'DOWN', ...}`
+  and pushes into the process's mailbox.
+- `Monitor`: inserts into `monitors_in`.
+- `Link`/`Unlink`: inserts/removes from `links`.
+
+OTP: matches middle-queue drain in `erts_proc_sig_handle_pending_signals`
+in `erl_proc_sig_queue.c`. Non-message signals are processed before the
+`loop_rec` message scan in the C BEAM.
 
 ## Dependencies
 

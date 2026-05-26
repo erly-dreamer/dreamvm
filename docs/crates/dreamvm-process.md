@@ -1,7 +1,7 @@
 # dreamvm-process
 
 Status: ready
-Milestone: v0.2
+Milestone: v0.2 (grew at v0.3 E2: signal queue separation)
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -45,11 +45,35 @@ redefine it.
 
 `ProcessImpl<P>` in `dreamvm-interp` (layer 7) holds execution state (registers, instruction pointer, `fcalls`). The scheduler (B2, layer 7) composes both. This keeps `dreamvm-process` at layer 6 without a layer violation.
 
-### Signal handling at v0.2
+### Signal handling at v0.3 (E2: signal queue separation)
 
-Signal dispatch is synchronous: exit signals, DOWN messages, and link notifications are applied immediately at the call site (inside `ProcessTable::exit_process`). The full OTP-faithful signal queue -- a separate FIFO per process drained at receive boundaries with the correct `handle_exit_signal` preemption semantics from `erl_proc_sig_queue.c` -- is deferred to v0.3+.
+Each `Process` now carries a `SignalQueue` (separate from the `Mailbox`).
+Typed signals (`Exit`, `Down`, `Monitor`, `Link`, `Unlink`) arrive via
+`Process::push_signal` and are drained preemptively at `LoopRec` dispatch
+boundaries by the interpreter before the message scan. Conversion rules:
 
-**Engineering reason for deferral**: the OTP signal queue drain loop interleaves with the scheduler's run-one-process inner loop. At v0.2 there is no multi-process concurrent execution (no scheduler yet); synchronous dispatch is correct and preserves BEAM-observable signal ordering within a single-scheduler context. The v0.3 scheduler integration creates the forcing function for the full signal queue.
+- `Exit` (kill): bypasses trap_exit; process dies with reason `killed`.
+- `Exit` (normal, trap_exit=false): silently consumed.
+- `Exit` (normal, trap_exit=true): `{'EXIT', From, normal}` into mailbox.
+- `Exit` (abnormal, trap_exit=false): process transitions to `Exiting`.
+- `Exit` (abnormal, trap_exit=true): `{'EXIT', From, Reason}` into mailbox.
+- `Down`: `{'DOWN', Ref, process, Pid, Reason}` into mailbox (always).
+- `Monitor`: record incoming monitor in `monitors_in`.
+- `Link`: insert from-pid into `links`.
+- `Unlink`: remove from-pid from `links`.
+
+OTP citations: `handle_exit_signal` line 4633, line 4741 (trap_exit gate),
+`erl_proc_sig_queue.c:1762` (EXIT shape), `erl_proc_sig_queue.c:1767`
+(DOWN shape), `erl_process.h:1643` (F_TRAP_EXIT). Signal taxonomy:
+`erl_proc_sig_queue.h:176-182` (ERTS_SIG_Q_OP_* constants).
+
+The v0.2 synchronous dispatch path (`ProcessTable::exit_process` calling
+`SignalDispatch::deliver_exit_signal` directly) continues to serve the
+existing exit-propagation use case until F1 migrates process BIFs to the
+signal-push API.
+
+Deferred: cross-node EXIT/DOWN propagation (C2 dist work); signal priority
+ordering beyond FIFO; async multi-scheduler outer queue (v0.5+).
 
 ### BEAM-compat citation
 
@@ -65,7 +89,7 @@ Exit signal semantics cited from OTP source:
 
 - `Process` struct: PID, heap (`dreamvm-gc::ProcessHeap`), mailbox
   (`dreamvm-mailbox::Mailbox`), link set, monitor table, process
-  flags, status.
+  flags, status, signal queue (`signal_queue::SignalQueue`).
 - `ProcessTable`: in-VM process registry. Coordinates spawn, exit
   propagation, link/monitor dispatch at v0.2 (single-scheduler).
 - `PidGenerator`: monotonically-increasing local PID counter. Issues
@@ -73,6 +97,11 @@ Exit signal semantics cited from OTP source:
 - `ExitReason`: `Normal | Abnormal(Term) | Kill` -- the three routing
   cases the signal dispatch logic needs (BEAM-faithful).
 - `MonitorRef`: handle returned by `monitor`, used by `demonitor`.
+- `Signal`: typed signal enum (`Exit`, `Down`, `Monitor`, `Link`,
+  `Unlink`). OTP signal taxonomy per `erl_proc_sig_queue.h:176-182`.
+- `SignalQueue`: per-process `VecDeque<Signal>` wrapper with
+  `push/pop/is_empty` API. (v0.3 E2)
+- `Process::push_signal`, `next_signal`, `has_pending_signals`. (v0.3 E2)
 - Spawn: allocate a `Process`, assign a PID, return PID to caller.
 - `spawn_link`: atomic spawn-and-link closing the spawn-link race.
 - Exit (normal): silently consumed by non-trapping linked processes.
@@ -106,10 +135,11 @@ Exit signal semantics cited from OTP source:
 ### Deferred (with engineering reason)
 
 - **Full OTP signal queue** (separate FIFO per process, drain at
-  receive boundaries). v0.3+. Engineering reason: the drain loop
-  interleaves with the scheduler's inner loop; at v0.2 there is no
-  concurrent multi-process execution so synchronous dispatch is
-  correct. The v0.3 scheduler creates the forcing function.
+  receive boundaries). LANDED at v0.3 E2: `Process::signal_queue`
+  (`SignalQueue`), `push_signal`, `next_signal`, `has_pending_signals`.
+  Drain at `LoopRec` boundaries in `dreamvm-interp`. Remaining deferred
+  items: cross-node EXIT/DOWN (C2 dist), signal priority ordering
+  beyond FIFO, async multi-scheduler outer queue (v0.5+).
 - **Priority scheduling with effect.** v0.3+. Engineering reason:
   the multi-queue scheduler that runs high/low/normal/max queues
   separately is a v0.3 `dreamvm-sched` concern.
@@ -153,10 +183,12 @@ Exit signal semantics cited from OTP source:
 - `DOWN` message delivery on monitored process exit. Status: complete.
 - `process_flag/2` for `trap_exit` and `min_heap_size` implemented;
   `priority` accepted without effect. Status: complete.
-- Constructed-input unit tests: 51 tests covering all above.
-  Status: 51/51 passing.
+- Constructed-input unit tests: 51 + 7 signal_queue tests covering all above.
+  Status: 58/58 passing. (7 new tests added at E2)
+- Signal queue (E2): `Signal` enum, `SignalQueue`, `push_signal`,
+  `next_signal`, `has_pending_signals`. Status: complete.
 - The ADR 0005 7-item release-readiness checklist applies; details
-  deferred to the C6 walk.
+  deferred to the C6 walk (v0.3 Z3).
 
 ## Performance budget
 
