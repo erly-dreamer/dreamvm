@@ -2121,9 +2121,7 @@ fn disconnect_fires_monitor_down_for_remote_named_process() {
         Some(MailboxEvent::MonitorDown { reason, target, .. }) => {
             let expected_target = Term::Tuple(vec![
                 Term::Atom(target_name.clone()),
-                Term::Atom(
-                    Atom::from_utf8(peer_node.as_str().as_bytes()).expect("valid atom"),
-                ),
+                Term::Atom(Atom::from_utf8(peer_node.as_str().as_bytes()).expect("valid atom")),
             ]);
             assert_eq!(
                 target, &expected_target,

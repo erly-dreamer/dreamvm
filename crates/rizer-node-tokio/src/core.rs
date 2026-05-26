@@ -430,10 +430,7 @@ impl NodeCore {
                         // DOWNs through this helper does not silently produce
                         // the wrong term shape -- node tuple is required by
                         // OTP `erlang.erl:4546-4560`.
-                        debug_assert!(
-                            false,
-                            "fire_monitor_down_for_pid invoked with Name target",
-                        );
+                        debug_assert!(false, "fire_monitor_down_for_pid invoked with Name target",);
                         Term::Atom(name)
                     }
                 };
