@@ -1,0 +1,211 @@
+# 0009: Feature-gated unsafe performance paths
+
+Status: Accepted
+Date: 2026-05-26
+
+## Context
+
+DREAM defaults to `#![forbid(unsafe_code)]` per ADR 0001's layered-
+architecture posture and the stewardship simplicity discipline.
+This is the right default: safe Rust catches an enormous class of
+bugs at compile time, and pre-1.0 DREAM is not constrained by
+microbenchmark deadlines that would justify unsafe shortcuts.
+
+But some hot paths have a genuine safety / performance trade-off
+that a single implementation can't span. The first concrete example
+is `dreamvm-gc` (A6 of v0.2): the safe implementation uses
+`Vec<Term>` for the young and old generations and performs liveness
+via `Term::eq` against roots. A BEAM-faithful copying GC at scale
+would benefit from a raw-pointer arena that lays terms out
+contiguously and bumps an integer to allocate; the copy phase would
+be cache-friendly and avoid `Vec::drain` overhead. That arena cannot
+be expressed in safe Rust without significant API contortions, and
+the safe path's runtime cost is unmeasured at A6 -- C4 benchmarks
+land later and may or may not show that the arena is needed.
+
+Other v0.2-v0.5 hot paths sit in the same shape:
+
+- `dreamvm-interp` dispatch loop: threaded dispatch (`*mut Instr`
+  walking) is faster than the safe match-on-slice approach used at
+  v0.1, but the safe approach is correct and not yet proven slow.
+- `dreamvm-term` equality / hashing: the safe `match` against
+  `Repr` variants is fine; SIMD-accelerated bulk-equality for
+  binaries would need `unsafe` blocks.
+- `dreamvm-mailbox` selective receive: the v0.2 safe path uses
+  `VecDeque::remove(i)` (O(n) shift); a linked-list mailbox with
+  raw-pointer cursors would be O(1) at the cost of `unsafe`.
+
+Forcing every consumer to take the unsafe path is wrong (safety-
+conscious deployments lose the type system's guarantees); forcing
+every consumer to take the safe path is wrong (perf-conscious
+deployments lose the ceiling). A compile-time choice is the
+ecosystem-standard answer: `hashbrown` exposes `nightly` for
+SIMD-accelerated probes; `bytes` keeps unsafe pointer arithmetic
+behind a stable API; `rayon` gates `unstable` features.
+
+## Decision
+
+DREAM allows per-crate Cargo features that opt into an unsafe
+implementation of a specific hot path. The discipline:
+
+### 1. Safe is the default
+
+`cargo build` (no features) produces a binary with `#![forbid(
+unsafe_code)]` everywhere it applies. A user must explicitly opt
+in to any unsafe path by enabling the relevant feature. Workspace
+default-features must not enable any unsafe path.
+
+### 2. Per-crate opt-in, not workspace-wide
+
+Each crate that ships a feature-gated unsafe path names it locally
+and specifically:
+
+- `dreamvm-gc/unsafe-arena` (not `dreamvm/unsafe`).
+- `dreamvm-interp/unsafe-threaded-dispatch`.
+- `dreamvm-term/unsafe-simd-eq`.
+
+Feature names signal what the unsafe enables. There is no
+workspace-wide `unsafe-perf` umbrella; turning unsafe on or off is
+a per-subsystem decision the operator makes consciously.
+
+### 3. Identical public API on both paths
+
+Enabling the feature must not change any type signature, trait
+implementation, or observable behaviour beyond performance.
+Downstream code (other DREAM crates, user code) must build
+unchanged regardless of which path is selected. The unsafe path is
+an *implementation* swap, not an *interface* swap.
+
+If the proposed unsafe path requires a different public shape, it
+is not a candidate for feature-gating -- it is a separate crate or
+a deferred design decision.
+
+### 4. `#![forbid(unsafe_code)]` stays in non-feature code
+
+The unsafe implementation lives in a `#[cfg(feature = "unsafe-...")]`
+module that has its own attribute relaxation:
+
+```rust
+// crate root
+#![cfg_attr(not(feature = "unsafe-arena"), forbid(unsafe_code))]
+
+#[cfg(feature = "unsafe-arena")]
+mod arena_unsafe;
+
+#[cfg(not(feature = "unsafe-arena"))]
+mod heap_safe;
+```
+
+The unsafe module is the smallest possible kernel: ideally a single
+`unsafe fn` with documented preconditions, surrounded by safe
+wrappers. The blast radius of any soundness bug is bounded by that
+module's surface.
+
+### 5. Measurement gate
+
+A feature-gated unsafe path lands only after C-tier (criterion)
+benchmarks demonstrate a meaningful win on a real workload:
+
+- **Threshold**: >=20% improvement on a representative benchmark
+  that maps to a v0.5 acceptance-test workload (Phoenix LiveView,
+  process churn, distribution round-trips, etc.).
+- **Workload realism**: the benchmark must reflect what consumers
+  actually do, not a synthetic microbenchmark that exercises the
+  fast path exclusively.
+- **Evidence in the ADR or scope-doc Open-questions section**:
+  the benchmark output is committed; the perf claim is reproducible.
+
+"Could be faster" is not enough. The discipline echoes
+`docs/stewardship/performance-bar.md` and the v0.1 pattern of
+deferring concrete cost models until a second consumer creates the
+forcing function.
+
+### 6. Differential property tests across both paths
+
+Where possible, the safe and unsafe paths share a property-test
+suite that exercises both implementations on identical inputs and
+asserts byte-equal results. This is the soundness check that the
+type system cannot provide for the unsafe path. UB that produces
+different observable behaviour will be caught; UB that produces
+"happens to work" results will not, which is why the unsafe code
+must also be reviewed against established patterns (Miri runs,
+`cargo +nightly miri test` in CI for the feature configuration).
+
+### 7. CI tests both configurations
+
+GitHub Actions runs `just preflight` in two matrix entries per crate
+that ships an unsafe feature:
+
+- `--no-default-features` (or `--features ""`): safe path.
+- `--features unsafe-arena` (or whichever feature): unsafe path.
+
+Both must pass. Adding a feature without the matrix entry is a
+ADR-violation that the reviewer catches.
+
+### 8. BEAM compatibility unchanged
+
+Both paths produce identical observable behaviour. Per
+`docs/stewardship/beam-compatibility.md`, semantics are non-
+negotiable; performance differs, semantics do not. The differential
+oracle (ADR 0008) runs against both configurations; both must
+match C BEAM.
+
+## Consequences
+
+- The safe-by-default posture is preserved. Naive `cargo build`
+  produces a fully safe binary; users who want the performance
+  ceiling opt in explicitly.
+- Maintenance cost doubles for the affected hot paths: every
+  algorithmic change has to land in both implementations.
+  Mitigated by (a) keeping the unsafe kernel small, (b) sharing
+  the high-level structure between the two paths, (c) the shared
+  property-test suite that surfaces drift.
+- CI cost grows: matrix entries per unsafe feature. Acceptable;
+  the cost is in seconds-per-PR, not engineer-hours.
+- A natural place for the differential-oracle discipline to apply
+  *within* DREAM: safe-vs-unsafe equivalence is checked the same
+  way DREAM-vs-BEAM equivalence is.
+- The ADR is the gatekeeper. New unsafe paths land via a per-crate
+  ADR amendment (or a brief scope-doc note that cites this ADR
+  and the measurement evidence). Drive-by `unsafe` blocks outside
+  the feature-gated module are not allowed.
+
+## What this does not say
+
+- This is not permission to add `unsafe` opportunistically. The
+  measurement gate (item 5) is load-bearing: without benchmark
+  evidence, the safe path stays.
+- This is not a workspace-wide feature. There is no
+  `dreamvm/unsafe-perf` umbrella that enables every crate's
+  unsafe path. The operator's choice is per-subsystem.
+- This does not lift `#![forbid(unsafe_code)]` from the
+  foundation crates (`dreamvm-term`, `dreamvm-error`,
+  `dreamvm-atom-table`) absent a specific feature gate; the
+  default attribute remains.
+- This does not retroactively affect existing crates. v0.1
+  crates ship safe; v0.2 crates ship safe; the unsafe paths
+  land when (and only when) C4 benchmarks justify a specific
+  feature.
+
+## First applicants
+
+The following are v0.2-v0.4 candidates for the feature-gated
+unsafe pattern, in priority order based on expected impact:
+
+1. **`dreamvm-gc/unsafe-arena`** -- raw-pointer arena copy phase.
+   First instance; the open question raised at A6's safe ship.
+   Evaluation: C4 benchmarks (v0.2 end) measure the safe path
+   against representative process-churn workloads; the unsafe
+   arena lands as a v0.3 chunk if the threshold is cleared.
+2. **`dreamvm-interp/unsafe-threaded-dispatch`** -- raw-pointer
+   instruction-pointer walking. Evaluation: C4 benchmarks
+   measure the safe `match` path; threaded dispatch is the
+   classic BEAM perf win.
+3. **`dreamvm-mailbox/unsafe-linked-list`** -- O(1) selective-
+   receive removal via raw-pointer linked list. Evaluation:
+   v0.3 benchmark of pathological selective-receive workloads
+   (gen_server scattered messages, OTP supervisor floods).
+
+Each lands as a separate chunk with its own measurement evidence
+and the per-crate feature gate. Until then, the safe path is
+canonical.

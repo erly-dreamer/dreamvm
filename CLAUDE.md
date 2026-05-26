@@ -67,8 +67,10 @@ prefix (ADR 0006); the `#[bif]` macro is the canonical BIF surface
 from v0.2 onward (ADR 0003); real `.beam` fixtures for bytecode
 execution tests (mocks that pass while reality is broken are an
 explicit anti-pattern); differential testing against C BEAM for any
-crate whose behaviour must match (ADR 0008); no fabrication -- verify
-against OTP source.
+crate whose behaviour must match (ADR 0008); safe Rust is the default
+and `unsafe` is only allowed behind a per-crate Cargo feature gate
+with benchmark evidence (ADR 0009); no fabrication -- verify against
+OTP source.
 
 ### Trust model
 
@@ -151,6 +153,9 @@ No silent OTP-version drift -- the supported OTP is named in
   1.0 sweep (ADR 0007).
 - "Harden against malicious bytecode" -> v0.5+ per multi-tenant
   roadmap; not a v0.1-v0.4 concern.
+- "Add `unsafe` for a perf win" -> decline unless behind a per-crate
+  Cargo feature gate (default off) with criterion benchmark evidence
+  showing >=20% on a realistic workload (ADR 0009).
 - Novel question that does not map -> research, form a judgment, and
   proceed. Document the reasoning in the relevant design doc or plan.
   Only escalate when the question has material consequences beyond

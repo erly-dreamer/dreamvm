@@ -14,6 +14,7 @@ supersede older ones.
 - [0006 -- The `dreamvm-` prefix](0006-dreamvm-prefix.md)
 - [0007 -- Versioning and 1.0 stability](0007-versioning-and-stability.md)
 - [0008 -- Differential testing and committed oracles](0008-differential-testing.md)
+- [0009 -- Feature-gated unsafe performance paths](0009-feature-gated-unsafe-performance.md)
 
 ## How to add an ADR
 
