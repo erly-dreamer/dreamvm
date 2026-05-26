@@ -200,7 +200,11 @@ dependencies = [
  "dreamvm-bif-erlang",
  "dreamvm-error",
  "dreamvm-ir",
+ "dreamvm-loader",
  "dreamvm-term",
+ "dreamvm-test-fixtures",
+ "erly-symbols",
+ "thiserror",
 ]
 
 [[package]]

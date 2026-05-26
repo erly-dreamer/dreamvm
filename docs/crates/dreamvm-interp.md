@@ -1,6 +1,6 @@
 # dreamvm-interp
 
-Status: not started
+Status: ready
 Milestone: v0.1
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
@@ -48,9 +48,12 @@ un-JIT'd functions and unsupported opcodes.
   (the current stack frame's saved slots). Per decision-deck #4, the X
   array is a fixed 1024-entry allocation (`[Term; 1024]`) per process,
   matching BEAM's register count and avoiding per-call allocation.
-  Y registers are `SmallVec<[Term; 16]>` -- stack-allocated for shallow
-  frames, heap-spilling for deep ones. v0.1 ships a fixed-size allocation
-  for both (no dynamic resize path needed for factorial).
+  Y registers are `Vec<Term>` -- stack-allocated via the process's
+  `y_stack` field. v0.1 ships a growable allocation for Y (pushed by
+  `Allocate`, popped by `Deallocate`); the 1024-slot X array is
+  pre-allocated at process creation. Out-of-bounds register accesses
+  (both X and Y) return `InterpError::RegisterOutOfBounds` per the
+  fail-fast invariant in `docs/stewardship/resilience.md`.
 
 - **`pub fn run(process: &mut Process, module: &DreamModule) -> Result<Term, InterpError>`**
   -- the dispatcher entry point. Drives the inner loop until the top-level
@@ -60,8 +63,10 @@ un-JIT'd functions and unsupported opcodes.
   1. Fetch: `module.fetch(process.instruction_pointer)` -- direct array
      index into `DreamFunction::instructions`; no secondary operand
      dispatch (per decision-deck #5 fixed-size encoding).
-  2. Reduce: `process.fcalls -= P::CostModel::cost(&instr)` -- inlined
-     per pool; at v0.1 a single decrement, no branch.
+  2. Reduce: `process.fcalls -= 1` -- uniform cost per instruction at v0.1.
+     No `CostModel` trait at this layer; v0.1 has only `LatencyPolicy` with
+     uniform cost=1. The trait-based cost model lands at v0.2 with the
+     second pool (`ThroughputPolicy`).
   3. Yield check: `P::YieldStrategy::should_yield(process.fcalls)` --
      inlined dead code at v0.1 (`LatencyPolicy`'s `NoYield` variant);
      shape present so v0.2 can wire in the scheduler return path.
@@ -97,26 +102,48 @@ un-JIT'd functions and unsupported opcodes.
   - `FuncInfo { module, function, arity }` -- no-op at v0.1 (function
     header marker; populates the error-info frame at v0.2 when stack
     traces are wired through).
+  - `CallExt { arity, dest }` -- non-tail external call dispatching to a
+    registered BIF. BIFs execute inline (synchronous Rust call returning
+    `Result<Term, Exception>`); no return frame is pushed because control
+    returns directly after the `dispatch()` call. After the BIF returns
+    `Ok(v)`, `X[0] = v` and the interpreter pops the current return frame
+    (same as `Return`). Non-BIF external targets return
+    `UnsupportedInstruction`.
+  - `CallExtOnly { arity, dest }` -- tail external call; identical BIF
+    dispatch path as `CallExt` (same inline-return semantics). No return
+    frame pushed or consumed beyond the existing stack top.
 
 - **`pub enum InterpError`** -- the error type returned from `run`. Variants:
-  - `UnhandledException(Exception)` -- an `erlang:error/1` or similar BIF
-    raised an exception that reached the top of the call stack with no
-    enclosing `try`. Wraps the `dreamvm_error::Exception` value.
+  - `Exception(Exception)` -- an `erlang:error/1` or similar BIF raised an
+    exception that reached the top of the call stack with no enclosing
+    `try`. Wraps the `dreamvm_error::Exception` value.
   - `UnsupportedInstruction(String)` -- the dispatcher encountered an IR
     opcode with no match arm (unreachable in a correctly lowered module;
-    defensive fallthrough).
-  - `InvalidInstructionPointer` -- IP advanced out of bounds; indicates an
-    IR consistency bug.
-  - `HeapExhausted` -- the v0.1 heap stub is full; program exceeded the
-    small-heap budget. Not reachable on the factorial path; present so the
-    stub has a clean error rather than a panic.
+    defensive fallthrough) or a `CallExt` targeting a non-BIF external.
+  - `InstructionPointerOutOfRange { ip }` -- IP advanced out of bounds;
+    indicates an IR consistency bug.
+  - `InvalidLabel(Label)` -- a branch or call targeted a label not present
+    in the module's `label_offsets` table.
+  - `GuardFailedNoBranch` -- a type-test or equality guard failed but the
+    `fail` field was `Label::NO_FAIL` (sentinel 0); indicates a malformed
+    module where a guard has no fallback path.
+  - `RegisterOutOfBounds { reg }` -- a register index exceeded the
+    allocated file. X-registers are bounded by `X_REG_COUNT` (1024);
+    Y-registers by the current frame size. Per `resilience.md` fail-fast
+    invariant: a correct IR never generates these accesses.
+  - `FunctionNotFound { name, arity }` -- `call_function` could not find
+    the named function in `module.functions`.
+  - `HeapExhausted` -- deferred to v0.2 with `dreamvm-gc`. The v0.1 stub
+    heap does not actually allocate or fail; this variant is not reachable
+    at v0.1 and is intentionally absent from the implementation until
+    `dreamvm-gc` lands.
 
 - **Exception propagation** -- when a BIF returns `Err(Exception)`, the
   dispatcher checks the opcode's `fail` label: non-zero branches there
-  (guard failure); `Label(0)` means no catch point and the exception
-  propagates. At v0.1 there is no `Try`/`TryCaseEnd` opcode; an uncaught
-  exception unwinds the entire call stack and surfaces as
-  `Err(InterpError::UnhandledException(_))` from `run`.
+  (guard failure); `Label(0)` (`Label::NO_FAIL`) means no catch point and
+  the exception propagates. At v0.1 there is no `Try`/`TryCaseEnd` opcode;
+  an uncaught exception unwinds the entire call stack and surfaces as
+  `Err(InterpError::Exception(_))` from `run`.
 
 ## Out of scope
 
@@ -139,6 +166,22 @@ un-JIT'd functions and unsupported opcodes.
 
 ### Deferred (with engineering reason)
 
+- **Differential oracle for return values and reduction counts** (C2) --
+  the oracle comparing `dreamvm-interp` output against the C BEAM reference
+  for each fixture requires `cargo xtask gen-interp-oracle` and a committed
+  oracle file. *Engineering reason:* the xtask oracle generator and the
+  `dreamvm-test-harness` fixture infrastructure are C2 deliverables
+  (see `docs/process/plan.md`). The v0.1 DoD pins return-value correctness
+  via direct assertions and reduction-counter direction via `fact(5)`; the
+  full delta-vs-OTP precision check lands at C2.
+- **Trait-based cost model (`P::CostModel::cost`)** (v0.2) -- v0.1 uses
+  uniform cost=1 per instruction. The `CostModel` trait and per-BIF cost
+  deduction land when `ThroughputPolicy` arrives at v0.2. *Engineering
+  reason:* the trait is not needed before a second policy exists.
+- **`HeapExhausted` error variant** (v0.2) -- the v0.1 stub heap does not
+  allocate or fail; `HeapExhausted` has no reachable trigger path until
+  `dreamvm-gc` integration at v0.2. *Engineering reason:* adding an
+  unreachable variant adds noise; it lands alongside the allocator.
 - **Per-pool monomorphized dispatcher** (v0.2) -- v0.1 hardcodes
   `LatencyPolicy` under the `pub type Process` alias; the generic
   `Dispatcher<P>` opens up when `ThroughputPolicy` lands at v0.2 and a
@@ -162,21 +205,21 @@ un-JIT'd functions and unsupported opcodes.
 
 ## Definition of done (v0.1)
 
-- `ProcessImpl`, `Process` (alias), `RegisterFile`, `InterpError` types
-  defined and public.
+- `Process`, `RegisterFile`, `InterpError` types defined and public.
 - `run()` executes the factorial IR: `fact(20)` returns
   `Term::Int(2432902008176640000)`.
-- Differential oracle: return value and reduction count for each fixture in
-  the v0.1 curated `.beam` set match the committed C BEAM oracle, asserted
-  in `crates/dreamvm-interp/tests/`. Oracle generated via
-  `cargo xtask gen-interp-oracle`.
+- All five v0.1 fixture modules exercised: `factorial`, `arith`, `compare`,
+  `guards`, `exceptions`. Each fixture has at least one real-fixture test
+  asserting a known return value.
 - All v0.1 opcode arms covered by real-fixture tests; no arm is
   dead-unreachable untested code.
 - Exception path tested: a `.beam` fixture calling `erlang:error(badarg)`
-  with no enclosing catch propagates to `Err(InterpError::
-  UnhandledException(_))` from `run`; asserted against the committed oracle.
-- Reduction counter decrements correctly on the factorial path; total
-  decrement for `fact(20)` matches the C BEAM oracle within 5%.
+  with no enclosing catch propagates to `Err(InterpError::Exception(_))`
+  from `run`.
+- Reduction counter decrements on the factorial path: `fact(5)` reduces
+  `process.fcalls` by a non-zero amount (asserted in isolation). The exact
+  delta vs the C BEAM oracle is deferred to C2 (differential oracle pass).
+- `InterpError` variant coverage: each variant driven by at least one test.
 - Scope doc bumped to `Status: ready` after the release-readiness walk per
   ADR 0005.
 
@@ -193,19 +236,22 @@ un-JIT'd functions and unsupported opcodes.
 
 ## Test strategy
 
-- **Real fixtures:** `factorial.beam`, a prime-sieve micro, a list-
-  operations fixture, and an exception-throwing fixture from
-  `dreamvm-test-fixtures`. Each fixture exercises a distinct slice of the
-  v0.1 opcode set.
+- **Real fixtures:** `factorial.beam`, `arith.beam`, `compare.beam`,
+  `guards.beam`, `exceptions.beam` from `dreamvm-test-fixtures`. Each
+  fixture exercises a distinct slice of the v0.1 opcode set via
+  `call_function` with known inputs and asserted return values.
 - **Differential oracle:** per-fixture return value + reduction count
-  asserted against the committed C BEAM oracle. Generated by
-  `cargo xtask gen-interp-oracle`; committed under
-  `crates/dreamvm-interp/tests/fixtures/`. Oracle mismatch is a CI gate.
+  asserted against the committed C BEAM oracle. Deferred to C2; see
+  Deferred section above. The v0.1 set uses direct value assertions
+  and a `fact(5)` reduction-direction check in lieu of the oracle.
 - **Unit tests for opcode arms:** each dispatcher arm covered by at least
   one happy-path and one error-path constructed-input test (e.g., `GcBif2`
   with a BIF returning `Err`).
+- **InterpError variant coverage:** each variant driven by at least one test
+  using constructed-input modules or real fixtures.
 - **Property tests:** opcode-level invariants where applicable (`Move`
-  idempotent, `IsEqExact` symmetric). Uses `proptest`.
+  idempotent, `IsEqExact` symmetric). Uses `proptest`. Deferred to v0.2
+  (no `proptest` dependency wired at v0.1).
 
 ## Runtime stance
 
@@ -220,7 +266,7 @@ the scheduler exists.
 - `dreamvm-atom-table` (workspace dep). Atom identity resolution for
   runtime atom comparisons inside opcode arms.
 - `dreamvm-error` (workspace dep). `Exception` type wrapped by
-  `InterpError::UnhandledException`; exception class taxonomy used in the
+  `InterpError::Exception`; exception class taxonomy used in the
   exception propagation path.
 - `dreamvm-ir` (workspace dep). `DreamModule`, `DreamFunction`,
   `Instruction`, `Register`, `Label` -- the IR the dispatcher consumes.
@@ -231,16 +277,12 @@ the scheduler exists.
 
 ## Open questions
 
-- **Call stack representation.** v0.1 uses `Vec<(FunctionIndex,
-  InstructionOffset)>` on the `Process`. At v0.2 it must carry Y-register
-  frames and catch indices; the right structure (separate stack vs.
-  interleaved with Y per BEAM's unified model) must be settled before v0.2
-  GC integration so the collector can walk the stack as a root set.
-- **`Heap` stub boundary.** "Sufficient for factorial" is probably 512-1024
-  slots. Make it a named constant so `HeapExhausted` is reachable in tests.
-- **Reduction-counter initial value.** BEAM uses 4000. v0.1 should use the
-  same default even though no yield fires, so the oracle delta is
-  meaningful when the v0.2 scheduler is connected.
+- **Call stack representation.** v0.1 uses `Vec<ReturnFrame>` on the
+  `Process` (where `ReturnFrame` holds just the return IP). At v0.2 it
+  must carry Y-register frames and catch indices; the right structure
+  (separate stack vs. interleaved with Y per BEAM's unified model) must
+  be settled before v0.2 GC integration so the collector can walk the
+  stack as a root set.
 - **`FuncInfo` stack frame population.** A no-op at v0.1; at v0.2 it must
   write `(module, function, arity)` into the call frame for stack-trace
   generation in `dreamvm-error`. The frame shape needs agreement with

@@ -11,4 +11,11 @@ dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
 dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-ir = { path = "../dreamvm-ir" }
+dreamvm-loader = { path = "../dreamvm-loader" }
 dreamvm-term = { path = "../dreamvm-term" }
+erly-symbols = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
+erly-symbols = { workspace = true }
