@@ -104,11 +104,9 @@ for the IR and inference is an analyzer we are not yet wiring).
    the keystone above the lattice and the main open design problem of the
    tier.
 
-3. **A call graph over the unified IR.** Generalizes today's
-   `rizer-callgraph` (which walks Core Erlang, so Erlang-shaped) to all
-   three languages uniformly. When this lands, the IR-callgraph is the
-   reusable surface; the Core-Erlang callgraph is subsumed or kept as a
-   special case.
+3. **A call graph over the unified IR.** Covers all three languages
+   uniformly. When this lands, the IR-callgraph is the reusable surface
+   across Erlang, Elixir, and Gleam.
 
 4. **Signature inference.** Constraint generation + call-graph-SCC
    fixpoint over the IR and the lattice, consuming `-spec` upper bounds

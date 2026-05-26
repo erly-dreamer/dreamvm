@@ -26,13 +26,7 @@ matches the other phase-6 view crates (`rizer-appup`, `rizer-
 relup`, `rizer-release`).
 
 This is the first crate of phase 7.5 (focused-toolbox follow-on).
-The named consumer is `rizer-hcr-safety`'s deferred supervision-
-tree-aware findings (`docs/crates/rizer-hcr-safety.md` Out-of-
-scope / Deferred section: "Detecting [child specs whose Module is
-the module being upgraded] requires walking the release's `.app`
-files for child specs and is a layer of release-shape interpretation
-we defer until `rizer-app-resource` (anticipated) ships."). Beyond
-that named consumer, the crate also serves the standard tool-builder
+It serves the standard tool-builder
 test: a developer writing a release-graph linter, a dependency
 auditor, or an LSP completion provider for `applications` lists
 will reach for this crate without prompting from rizer.
@@ -235,8 +229,8 @@ Ok(app.clone())`. Atom quoting follows `rizer_symbols::push_atom_name`.
 - **`mod_callback` invocation modelling.** The crate carries the
   `{Module, StartArgs}` declaration; whether `Module:start/2`
   exists, what its arity is, and whether it returns `{ok, Pid}`
-  vs. some other shape are static-analysis concerns the
-  `rizer-hcr-safety` and `rizer-checker` consumers handle.
+  vs. some other shape are static-analysis concerns for
+  higher-tier consumers.
 - **OTP-version compatibility.** A v0.1 `.app` resource parser
   accepts the union of property keys OTP 26 / 27 / 28 emit;
   per-OTP-version diff modelling is a separate axis.
@@ -371,9 +365,9 @@ input.
 1. **`mod_callback` for kernel-style hot-loaded applications.**
    Some OTP applications declare `{mod, {kernel, []}}` referring
    to themselves; others reference a separate `_app` module.
-   v0.1 carries the declaration verbatim; later analysis (in
-   `rizer-hcr-safety` or a static checker) decides whether the
-   referenced module exists.
+   v0.1 carries the declaration verbatim; later static analysis
+   in a higher-tier consumer decides whether the referenced module
+   exists.
 2. **Round-trip stability of comments and whitespace.** The
    `render` function emits canonical output; it does not
    preserve source comments or original whitespace. A

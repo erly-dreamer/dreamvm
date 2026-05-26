@@ -16,8 +16,8 @@ abstractions.
 
 This is the larger of the two blocking adapters. Together with
 `rizer-epmd-blocking` (phase 4 item 17) it forms the sync I/O
-surface that `rizer-explorer` (phase 5) will reach for. A node
-that wants to RPC into a real BEAM cluster wires
+surface for cluster introspection tools. A node that wants to
+RPC into a real BEAM cluster wires
 `rizer-epmd-blocking::port_please` into `rizer-erldist-blocking::
 connect`, then drives `rizer-rpc` over the resulting
 `DistConnection`.
@@ -1038,8 +1038,8 @@ deferred for concrete engineering reasons.
   -- the iterator-return shape lands when profiling
   shows it matters (`rizer-erldist` Open Q4).
 - **Benchmarks.** Deferred for v0.1, matching the
-  format-crate and protocol-crate pattern. Lands
-  alongside `rizer-explorer`'s phase-5 workload.
+  format-crate and protocol-crate pattern. Lands when a
+  consumer surfaces a measured workload.
   Criterion target at
   `crates/rizer-erldist-blocking/benches/throughput.rs`
   with three input sizes: a single small `RegSend`, a

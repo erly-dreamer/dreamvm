@@ -12,10 +12,9 @@ crates:
   `rizer-beam-format`, `rizer-erldist`, ...) that downstream
   consumers depend on. These accumulate Hyrum's-Law obligations
   the moment they have external users.
-- **Application crates** (`rizer-explorer`, `rizer-hcr-safety`,
-  `rizer-rollout`, ...) that are end-user tools. These are
-  consumed as binaries or as an internal stack, not as a
-  library API.
+- **Application crates** (`rizer-rollout`, ...) that are end-user
+  tools. These are consumed as binaries or as an internal stack, not
+  as a library API.
 
 The two kinds have different stability needs. Foundations need
 strict, predictable semver once they hit 1.0; applications can

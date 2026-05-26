@@ -15,12 +15,11 @@ carries. These are the typed output of a live coverage capture
 (`rizer-cover-blocking`).
 
 It exists so the model lives at a low tier, separate from the live client
-that produces it. A renderer (`rizer-cover-report`) or analyzer
-(`rizer-cover-analyze`) consumes the model without depending on
-`rizer-cover-blocking` (tier 7) and dragging its dist / RPC / anchor stack into a
-consumer that only reads on-disk `.coverdata` or renders a snapshot it was
-handed. This is the same "factor the shared shape so each piece stays
-focused" move as the `-sync` / `-salsa` adapter crates.
+that produces it. A renderer or analyzer consumes the model without depending
+on `rizer-cover-blocking` (tier 7) and dragging its dist / RPC / anchor
+stack into a consumer that only reads on-disk `.coverdata` or renders a
+snapshot it was handed. This is the same "factor the shared shape so each
+piece stays focused" move as the `-sync` / `-salsa` adapter crates.
 
 ## Scope
 
@@ -68,8 +67,7 @@ fields.
 - The snapshot model types compile with their fields and derives intact,
   moved verbatim from `rizer-cover-blocking`.
 - `rizer-cover-blocking` re-exports them; its tests pass unchanged.
-- `rizer-cover-report` depends on this crate (not the live client) and its
-  tests pass.
+- Coverage renderers depend on this crate (not the live client).
 - Layer 4 registered in `crates/xtask/src/main.rs`; `just preflight` green.
 
 ## Trust model / performance / runtime stance
@@ -82,8 +80,8 @@ concerns.
 
 Smoke tests in `src/lib.rs` verify that new fields compile and are accessible
 via `Debug` formatting. The types are exercised substantively by
-`rizer-cover-blocking` (which fills them) and `rizer-cover-report` (which reads
-them).
+`rizer-cover-blocking` (which fills them) and coverage renderers (which
+read them).
 
 ## Notes on design choices
 
@@ -95,4 +93,4 @@ them).
   the live capturer and the renderers can reach without a tier inversion.
 - **Why not in `rizer-cover-blocking`.** That is where it started; it was
   relocated precisely so renderers/analyzers do not inherit the live stack.
-  See `rizer-cover-report.md`'s resolved open question.
+  The renderer crates' scope docs carry the resolved open question.

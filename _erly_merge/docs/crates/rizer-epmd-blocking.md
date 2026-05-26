@@ -24,8 +24,7 @@ read timeout from the `after 10000` clauses in
 This is the smaller of the two blocking adapters and ships
 first per the phase-4 cadence in `docs/design/02-roadmap.md`.
 Together with `rizer-erldist-blocking` (phase 4 item 19) it
-forms the sync I/O surface that `rizer-explorer` (phase 5)
-will reach for. Per ADR 0016 (adapter-crate oracle carve-out),
+forms the sync I/O surface for cluster introspection tools. Per ADR 0016 (adapter-crate oracle carve-out),
 the discipline is *scope-doc -> skeleton -> implementation ->
 integration test against a real OTP node* (no oracle: the
 wire-shape oracle lives one layer down in `rizer-epmd`, and
@@ -414,10 +413,8 @@ crate does not pick these up.
     cluster size. A 1000-node cluster decodes in
     milliseconds.
   - Kill: two-byte read; trivial.
-- Benchmarks: not earned. The validation app
-  (`rizer-explorer` in phase 5) will surface workloads that
-  motivate measurement; until then the budget is
-  workload-described, not measured.
+- Benchmarks: not earned. The budget is workload-described,
+  not measured; revisit when a consumer surfaces one.
 
 ## Test strategy
 
@@ -478,10 +475,9 @@ trigger for revisiting. Resolved questions are removed
 rather than kept for history.
 
 1. **Auto-reconnect for `EpmdRegistration`.** Deferred. See
-   Out of scope / Deferred. Trigger:
-   `rizer-explorer`'s long-running mode surfaces the need;
-   the design has to settle the creation-drift semantics
-   first.
+   Out of scope / Deferred. Trigger: a long-running consumer
+   surfaces the need; the design has to settle the
+   creation-drift semantics first.
 2. **Custom DNS resolver.** Deferred. See Out of scope /
    Deferred. Trigger: a consumer with a workflow
    `ConnectOptions::address` does not cover.

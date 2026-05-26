@@ -215,11 +215,10 @@ compose. Hot code reload safety analysis is the canonical example:
 it pulls on axes 1, 2, 3, 4, 5, and 8 simultaneously.
 
 The toolbox feel is real precisely when our APIs make this
-composition trivial -- when `rizer-cluster` and `rizer-hcr-safety`
-and `rizer-beam-format` use the same `Atom`, the same
-`ModuleRef`, the same diagnostic shape, with no glue code at
-the boundaries. ADR 0004 (identity types in one place) is the
-load-bearing decision that protects this.
+composition trivial -- when `rizer-cluster` and `rizer-beam-format`
+use the same `Atom`, the same `ModuleRef`, the same diagnostic
+shape, with no glue code at the boundaries. ADR 0004 (identity
+types in one place) is the load-bearing decision that protects this.
 
 Lose composition and we are a collection of crates, not a
 toolbox.
@@ -302,9 +301,8 @@ no amount of catalogue growth makes us a toolbox.
 expansion.** (1) The axis 1 -> axis 8 catalysing prediction
 ("once you can read a thing, you can diff two of them") is now
 on track: phase 2 closed with the read side of BEAM, ETF,
-absform, and cookies; phase 6's diff primitives
-(`rizer-beam-diff`, `rizer-spec-diff`) inherit those readers
-nearly free. (2) Identity-types-live-once (ADR 0004) cashed in
+absform, and cookies; phase 6's diff primitives (`rizer-beam-diff`
+and others) inherit those readers nearly free. (2) Identity-types-live-once (ADR 0004) cashed in
 repeatedly: `rizer-etf::Term` carries
 `rizer_symbols::Atom`/`Pid`/`Port`/`Ref` directly,
 `rizer-beam-format` reuses the same `Atom` for its atom table,

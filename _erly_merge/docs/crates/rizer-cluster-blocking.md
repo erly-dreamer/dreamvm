@@ -80,9 +80,8 @@ where a tool just wants to issue cluster queries against a peer:
   `(DistConnection, Rpc)` tuples through
   `OtpFixture::connect_live_with_retry`, then re-construct a `Session`
   outside the helper.
-- A consumer like `rizer-explorer` already wraps roughly this shape
-  ad-hoc; promoting it to a typed `ClusterClient` retires the wrapper
-  and the boilerplate at every call site.
+- Consumers wrapping this shape ad-hoc benefit from a typed
+  `ClusterClient` that retires the boilerplate at every call site.
 - The `Session::probe_companion` and `Session::drive_codec` helpers
   are not externally callable when `Session` is borrow-scoped to a
   single function; `ClusterClient` owns them across the connection

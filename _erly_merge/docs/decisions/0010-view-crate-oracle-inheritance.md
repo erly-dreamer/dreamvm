@@ -12,7 +12,7 @@ oracle file under `crates/<name>/tests/fixtures/`, regenerated
 deliberately via `cargo xtask gen-<crate>-oracle`.
 
 Phase 6 introduced six crates -- `rizer-spec`, `rizer-beam-diff`,
-`rizer-spec-diff`, `rizer-appup`, `rizer-relup`, `rizer-release`
+`rizer-spec-diff` (now in rizer-tools), `rizer-appup`, `rizer-relup`, `rizer-release`
 -- that do not fit the format/protocol-crate pattern cleanly.
 They are *view* crates: their inputs are already-decoded values
 from upstream format crates (`Vec<Form>` from `rizer-erl-ast`,
@@ -89,7 +89,7 @@ For the audit trail and to anchor future view-crate authors:
 | ------------------ | ---------------- | ------ |
 | `rizer-spec`       | Owns             | Materialises spec-form defaults; validates type-form arities; dispatches across `-spec` / `-type` / `-opaque` / `-nominal` / `-callback` / `-export_type` / `-optional_callbacks` form variants. |
 | `rizer-beam-diff`  | Inherits         | Walks `ParsedBeam` (oracle-backed) and `Vec<Form>` (oracle-backed). Computes set differences and per-axis comparisons. No interpretation. |
-| `rizer-spec-diff`  | Inherits         | Walks two `SpecDb` values from `rizer-spec`. Subtyping predicate is internal logic covered by property tests; no upstream-format-equivalent bias risk. |
+| `rizer-spec-diff`  | Inherits         | Walks two `SpecDb` values from `rizer-spec`. Subtyping predicate is internal logic covered by property tests; no upstream-format-equivalent bias risk. (Crate moved to rizer-tools; row retained as audit trail.) |
 | `rizer-appup`      | Inherits         | Walks `&Term` from `rizer-etf` (oracle-backed). The `from_term` probe escript runs `file:consult/1` -- a real external oracle for the term shape -- so the round-trip property + real-fixture corpus covers the same ground. The seven-arity `update` dispatch is bias-risk-adjacent but each arity has dedicated unit tests against constructed inputs. |
 | `rizer-relup`      | Inherits         | Walks `&Term`. The strict-subset `LowLevelInstruction` enum reuses `rizer-appup`'s per-variant struct types; no new interpretation. Test pattern mirrors `rizer-appup`. |
 | `rizer-release`    | Inherits         | Walks tarball bytes via `tar` + `flate2` (both pure-data crates with their own upstream coverage); the `.rel` term parsing reuses `rizer_etf::decode_term` (oracle-backed). Per-application BEAM bytes are surfaced as borrowed slices for downstream `rizer-beam-format` consumption -- no decode in this crate. |

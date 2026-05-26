@@ -15,22 +15,16 @@ on what would happen if we performed an operation (`load`,
 `purge`, `soft_purge`, `delete`) against that state.
 
 The crate decides nothing about whether an operation is *wise*
-under a given upgrade plan -- that is `rizer-hcr-safety`'s
-policy. It models the runtime rules: how many module versions
-can exist at once, what triggers an automatic purge, who gets
-killed when a brutal purge runs, when a soft purge fails. The
-analyzer one layer up combines these rules with diff data and
-upgrade intent to reach safety verdicts.
+under a given upgrade plan -- that is HCR-safety policy. It
+models the runtime rules: how many module versions can exist at
+once, what triggers an automatic purge, who gets killed when a
+brutal purge runs, when a soft purge fails. The analyzer one
+layer up combines these rules with diff data and upgrade intent
+to reach safety verdicts.
 
 This is the first crate of phase 7 (HCR safety primitives
-consumer). The forcing function is `rizer-hcr-safety` (next),
-which reaches for this model when it needs to answer "if we
-load this new module while these processes hold references to
-the old one, what happens?". Without this model, that question
-would either require shelling out to a live Erlang node (which
-the project explicitly declines per stewardship) or re-deriving
-the runtime rules ad-hoc inside `rizer-hcr-safety` (which would
-duplicate logic across the two phase-7 crates).
+consumer). It answers "if we load this new module while these
+processes hold references to the old one, what happens?"
 
 Reference: `lib/kernel/src/code_server.erl` (the canonical
 implementation), `lib/kernel/src/code.erl` (the public-facing
@@ -42,8 +36,8 @@ of the OTP system documentation on hot code reload.
 
 This crate is **not** a wire format or protocol crate; ADR 0008
 does not apply. Its inputs are constructed in-process (either
-hand-built test cases or a Snapshot derived by
-`rizer-hcr-safety` from `rizer-cluster` data). The
+hand-built test cases or a Snapshot derived from
+`rizer-cluster` data). The
 correctness contract is "the model's transitions match the
 documented OTP code-server rules"; the test discipline is
 property tests over the rules plus per-rule unit tests.
@@ -57,9 +51,9 @@ predicate queries the analyzer uses (`is_safe_to_load`,
 `processes_holding_old`, `versions_present`).
 
 The model is **immutable**: every operation returns a new
-`Snapshot` rather than mutating in place. This matches how
-`rizer-hcr-safety` will use it (exploring "what would happen if
-...?") and makes the crate trivially `Send + Sync + 'static`.
+`Snapshot` rather than mutating in place. This supports
+exploration ("what would happen if ...?") and makes the crate
+trivially `Send + Sync + 'static`.
 
 ### Snapshot shape
 
@@ -75,8 +69,8 @@ pub struct ModuleState {
     /// Version is the value of the module's `-vsn(...)` attribute
     /// when present, or a synthetic identifier (e.g. an MD5 of the
     /// `Code` chunk) for modules that don't declare a `-vsn`.
-    /// rizer-hcr-safety derives this; the model treats versions as
-    /// opaque labels.
+    /// Derived by the consumer from beam-format or similar; the model
+    /// treats versions as opaque labels.
     pub current: Option<ModuleVersion>,
 
     /// The previous version, kept alive while at least one process
@@ -339,8 +333,8 @@ node satisfy these invariants by construction.
 - **Module version derivation from BEAM bytes.** Whether the
   `-vsn` attribute is present, what its value is, what the
   fallback synthetic identifier looks like -- all of that lives
-  in `rizer-beam-format` (which exposes attributes) plus
-  `rizer-hcr-safety` (which decides the synthetic-id strategy).
+  in `rizer-beam-format` (which exposes attributes) plus the
+  consumer (which decides the synthetic-id strategy).
   `ModuleVersion` here is opaque.
 - **Sticky directories.** OTP's sticky-directory mechanism
   prevents reloading kernel/stdlib modules. Static analysis
@@ -392,7 +386,7 @@ the same boundary `would_load` already draws.
 - **Process linking and exit-signal propagation on auto-purge.**
   When an auto-purge kills a holder, that process's links
   may propagate the exit signal to other processes. Modelling
-  the supervision-tree fallout is `rizer-hcr-safety`'s job
+  the supervision-tree fallout is a higher-tier consumer's job
   (it knows the supervision tree from the appup / release
   context); this crate just reports the directly-killed pids.
 
@@ -511,13 +505,11 @@ input.
    `Attr` chunk, or "absent" as a sentinel that prevents
    shift-to-old (forcing a delete-then-load workflow). v0.1
    treats `ModuleVersion` as opaque and pushes the strategy
-   to the consumer (`rizer-hcr-safety`); revisit when the
-   consumer settles on one.
+   to the consumer; revisit when the consumer settles on one.
 2. **`Snapshot::default()` semantics.** Empty snapshot vs.
    "core OTP loaded" snapshot. v0.1 ships empty (no modules
-   loaded); `rizer-hcr-safety` populates kernel/stdlib/sasl
-   if it needs them. If a consumer surfaces a need for "the
-   default OTP set" as a constructor, add `Snapshot::otp_default()`.
+   loaded). If a consumer surfaces a need for "the default OTP
+   set" as a constructor, add `Snapshot::otp_default()`.
 3. **`process_call` and `process_exit` transitions.**
    v0.1 does not include functions for "process X made an
    FQ call to module Y, transferring its hold to current"
@@ -530,27 +522,26 @@ input.
 5. **Snapshot diffing.** Two snapshots differ in which
    modules are loaded, which versions are current, who
    holds what. A `diff_snapshots` accessor would be useful
-   for `rizer-hcr-safety` rendering progress through an
-   upgrade. Lands as a follow-on if the consumer asks.
+   for rendering upgrade progress. Lands as a follow-on if
+   a consumer asks.
 
 ## Notes on design choices
 
 Three load-bearing decisions:
 
-- **Immutable snapshot, pure functions.** The analyzer
+- **Immutable snapshot, pure functions.** The consumer
   explores hypotheticals ("if we did X, then Y, what
   would happen?"); a mutable model would require
   defensive cloning at every branch. Immutability via
   cheap `BTreeMap` cloning is the natural shape for this
   access pattern. Cost: every operation allocates a small
-  amount; benefit: the analyzer's exploration logic is
-  straightforward.
+  amount; benefit: the exploration logic is straightforward.
 - **Opaque `ModuleVersion`.** The strategy for deriving a
   version label from a BEAM (vsn attribute, MD5 of code
   chunk, etc.) is a higher-layer policy decision, not a
   code-server-rule fact. Pushing it out of this crate
-  keeps the model narrow and lets `rizer-hcr-safety`
-  evolve the strategy without churning the model crate.
+  keeps the model narrow and lets the consumer evolve the
+  strategy without churning the model crate.
 - **No live-cluster simulation.** The crate's value is in
   *predicting* runtime behaviour from a static snapshot,
   not in *running* a model. A simulator that drove

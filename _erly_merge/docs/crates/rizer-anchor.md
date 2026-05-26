@@ -690,9 +690,9 @@ Permanent, principled scope cuts.
   unloading its code; the trust boundary belongs to the
   operator who deployed the peer. `code:purge/1` is also
   HCR-safety adjacent (purging code with live processes
-  kills those processes) and belongs in the
-  `rizer-hcr-safety` family if it ships at all. Consumers
-  who genuinely need a system-level operation surface use
+  kills those processes) and belongs with safety-aware
+  consumers, not in this crate. Consumers who genuinely
+  need a system-level operation surface use
   `CleanupAction::Apply` with explicit eyes-open intent.
 
 ### Deferred (with engineering reason)
@@ -705,10 +705,10 @@ Permanent, principled scope cuts.
   and HCR-safety adjacent (the loaded code may not match
   on the peer side; the binding closure may reference
   modules absent on the peer). The right home for this
-  is alongside HCR-safety primitives when the
-  `rizer-hcr-safety` work surfaces a safe-fun protocol.
-  Until then, `CleanupAction::Apply { module, function,
-  args }` covers the cases consumers can name in advance.
+  is alongside HCR-safety primitives when a safe-fun
+  protocol exists. Until then, `CleanupAction::Apply
+  { module, function, args }` covers the cases consumers
+  can name in advance.
 - **Discover-and-adopt for orphan anchors.** A future
   `Anchor::list_existing(rpc, adapter, local_node) ->
   Result<Vec<Anchor>, _>` would query the companion for

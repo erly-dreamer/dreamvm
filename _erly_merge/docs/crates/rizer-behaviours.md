@@ -43,11 +43,10 @@ References:
   callbacks; we surface the same information as a typed
   result rather than as a warning string
 
-This is a phase 8 analysis crate. The named consumer is
-`rizer-hcr-safety` (knows whether a `code_change/3` callback
-is present, which gates the upgrade path); secondary
-consumers are linters, documentation generators, and LSP
-completion providers for behaviour-implementing modules.
+This is a phase 8 analysis crate. Consumers include HCR-safety
+tooling (knowing whether a `code_change/3` callback is present
+gates the upgrade path), linters, documentation generators, and
+LSP completion providers for behaviour-implementing modules.
 
 ## Scope
 

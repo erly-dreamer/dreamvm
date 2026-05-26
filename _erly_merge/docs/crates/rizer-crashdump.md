@@ -534,9 +534,8 @@ the header.
   emits the original text format. Consumers wanting prose
   render their own.
 - **Crashdump diff.** A `diff_dumps(left, right)` analogue to
-  `rizer-beam-diff` is plausible but lives in a future
-  `rizer-crashdump-diff` crate. Lands when a real
-  diff-consumer surfaces the need.
+  `rizer-beam-diff` is plausible but lives in a future separate
+  crate. Lands when a real diff-consumer surfaces the need.
 - **Salsa, async runtimes, logging.** Sans-io per ADR 0002.
 
 ### Deferred (with engineering reason)
@@ -738,9 +737,7 @@ returned at the call site, not persisted.
    global `addr -> HeapEntry` map, then resolves
    `TermValue::HeapPointer(addr)` recursively. This is genuinely
    a toolbox primitive -- any tool reading process state needs
-   it -- and is queued as `rizer-crashdump-resolver` (Phase 7.5
-   candidate, see `docs/design/02-roadmap.md`). Whether it lives
-   in this crate or a sibling is the open question. Sibling is
+   it -- and is a candidate for a sibling crate. Sibling is
    the leading shape: per ADR 0010 it's a view crate (structural
    computation over already-validated heap data), inherits the
    crashdump oracle, and keeps the format-reader's surface narrow.

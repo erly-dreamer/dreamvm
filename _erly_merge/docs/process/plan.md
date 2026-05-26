@@ -158,9 +158,7 @@ follow-ups* above.
   `rizer-types-stdlib` are ready. The tier above (`rizer-ir`,
   IR-callgraph, signature inference) is shaped-now / built-at-
   wiring per design doc 04; unscheduled, awaits forcing function.
-  `rizer-spec-diff` per-position data: trigger met (PrimedType
-  pattern proven in diarizer); hoist vs local-echo decision
-  deferred. `rizer-beam-disasm` Type-chunk: lattice exists,
+  `rizer-beam-disasm` Type-chunk: lattice exists,
   beam_types decode is its own work-unit.
 
 ## Recent discoveries
@@ -200,8 +198,9 @@ runs.
   publication for consumers who want the source path.
 - **`LowLevelInstruction` consolidation.** rizer-relup defines
   a strict-subset enum; rizer-appup defines a unified enum.
-  Reconciliation earns its place when rizer-hcr-safety confirms
-  which representation consumers prefer.
+  Reconciliation earns its place when a downstream consumer
+  (e.g. rizer-hcr-safety in rizer-tools) confirms which
+  representation consumers prefer.
 - **Post-handshake `DistBlockingError` variant consolidation.**
   *The `DistEvent::Closed` reason-payload half is done* -- ADR 0026:
   `Closed { reason: NodeDownReason }` carries an OTP-faithful reason
@@ -216,11 +215,6 @@ runs.
   `DriveError::NodeDown` -> the `-live` wrappers' `NodeDown` was
   scoped out (deep ripple, marginal value); revisit if a consumer
   needs to branch on the reason from inside a `-live` call.
-- **rizer-spec-diff per-position consumer-facing data.** Trigger
-  met (`rizer-types` shipped + the PrimedType serializable-projection
-  pattern is proven in diarizer-types). Open design choice: hoist
-  `PrimedType` into a rizer crate or define a spec-diff-local echo.
-  Detail in `docs/crates/rizer-spec-diff.md`. Listed under *Up next*.
 - **`rizer-logger-events` shape.** Candidate phase-9 crate for
   parsing OTP `logger` event maps + SASL reports + legacy
   `error_logger` formats. Earns its place when the boundary is

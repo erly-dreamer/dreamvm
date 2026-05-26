@@ -452,11 +452,10 @@ lives in our code (or "N/A: documented only").
   assuming the `apply` node always survives; grounding it against the
   default pipeline first would have shown zero apply nodes and led to
   the wrong conclusion that the recovery code was unreachable.
-- **Mitigation:** `rizer-callgraph`'s apply/3 + make_fun recovery is
-  tested against the `no_copt` oracle corpus
-  (`crates/xtask/oracles/core-erlang/inputs/apply_refs.erl`); the
-  classification rules in `docs/crates/rizer-callgraph.md` note the
-  `no_copt` dependency explicitly.
+- **Mitigation:** `rizer-callgraph` (now in rizer-tools) handles
+  apply/3 + make_fun recovery by testing against the `no_copt` oracle
+  corpus; tools building on Core Erlang must account for the same
+  optimised-vs-unoptimised distinction.
 
 ### `beam_disasm` reverses each function's leading label/line run (after the first)
 
@@ -665,24 +664,22 @@ lives in our code (or "N/A: documented only").
   immediately reconnect under the **same** local node name (e.g. a CLI that
   derives its node name from a fixed seed, or a test that drives many
   one-shot connections from one process so they share a PID-derived name)?
-- **What bit us:** the `rizer-explorer` realotp test walks ~14 connecting
-  verbs from a single test process. The CLI synthesises its local node name
-  as `rizer-explorer-<pid>@host`, so every in-process invocation reused the
-  same name. Measured against a healthy, well-aged peer: reconnecting under
-  one name failed ~25% per reconnect with "remote node disconnected during
-  the call", versus ~5% when each connection used a distinct name. The
-  handshake succeeds; the peer's net_kernel then tears the connection down,
-  because a fresh setup request arrives under a node name it still has in
-  its connection table (the prior nodedown has not been processed yet) and
-  the simultaneous-connection / already-pending resolution drops one side.
+- **What bit us:** a CLI tool (`rizer-explorer`, now in rizer-tools)
+  synthesised its local node name as `<name>-<pid>@host` and walked ~14
+  connecting verbs from a single test process, reusing the same name.
+  Measured against a healthy, well-aged peer: reconnecting under one name
+  failed ~25% per reconnect with "remote node disconnected during the call",
+  versus ~5% when each connection used a distinct name. The handshake
+  succeeds; the peer's net_kernel then tears the connection down, because a
+  fresh setup request arrives under a node name it still has in its
+  connection table (the prior nodedown has not been processed yet) and the
+  simultaneous-connection / already-pending resolution drops one side.
   Distinct from the separate ~5% early-life / post-handshake transient that
   affects even first connections.
 - **Mitigation:** N/A: documented only. Real per-process clients get a
   fresh PID (hence a fresh name) per invocation and do not hit this; the
-  trap is specific to reusing one name across rapid reconnects. The
-  `rizer-explorer` test reproduces real per-process identity by giving each
-  connecting invocation a unique `--name`
-  (`crates/rizer-explorer/tests/realotp.rs`). If a long-running client ever
+  trap is specific to reusing one name across rapid reconnects. Give each
+  connecting invocation a unique `--name`. If a long-running client ever
   needs to reconnect under a stable name, space reconnects past the peer's
   nodedown detection or expect to retry the teardown.
 

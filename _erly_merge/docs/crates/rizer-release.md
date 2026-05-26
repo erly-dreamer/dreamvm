@@ -19,14 +19,8 @@ slices into the tarball for the boot-script (`.script` /
 (`sys.config`, `vm.args`).
 
 This is the sixth and final crate of phase 6 (HCR safety
-primitives). The forcing function is `rizer-hcr-safety`
-(phase 7), which reaches for `rizer-release` to enumerate the
-old-release and new-release application graphs ("which apps,
-which versions, which modules?") before asking
-`rizer-beam-diff` and `rizer-spec-diff` to classify each
-module's deltas. `rizer-release` answers "what does this
-release contain?"; the diff crates answer "what changed
-across two releases?"
+primitives). `rizer-release` answers "what does this release
+contain?"; diff crates answer "what changed across two releases?"
 
 The crate decides nothing about whether a release is
 *correct* (e.g. all `Application` references in the `.rel`
@@ -252,9 +246,8 @@ but semantically invalid per OTP.
   `lib/<App>-<Vsn>/` directory, whether every `.beam` has a
   module-name matching its filename, whether
   `included_apps` references real apps -- consistency
-  analysis is policy and lives one level up
-  (`rizer-hcr-safety` or a hypothetical `rizer-release-
-  validator`).
+  analysis is policy and lives one level up in a
+  higher-tier consumer.
 - **Boot-script semantics.** Whether the `.script` /
   `.boot` actually starts the system correctly is policy.
   v0.1 does not parse those at all (they are exposed as

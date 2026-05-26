@@ -18,12 +18,7 @@ satisfaction; it surfaces the *shape* of declared specs and
 types, normalised once so consumers do not redo the per-form
 sifting work.
 
-This is the first crate of phase 6 (HCR safety primitives). The
-forcing function is `rizer-spec-diff` (phase 6 item 5), which
-consumes a `SpecDb` from each side of an upgrade and classifies
-each public function's signature change. `rizer-spec` is the
-shape both sides agree on; the diff is what `rizer-spec-diff`
-produces.
+This is the first crate of phase 6 (HCR safety primitives).
 
 Reference: `lib/stdlib/src/erl_pp.erl` (the canonical source-level
 pretty-printer for absform; `erl_pp:attribute/1` and
@@ -51,9 +46,8 @@ does not define a parallel `FunctionRef` or `TypeRef`.
 `TypeRef`. Both are identity types per ADR 0004 ("atom / module
 / pid / ref / term live once"); they earn their place in
 `rizer-symbols` because two known consumers exist in this same
-phase (`rizer-spec` here, `rizer-spec-diff` next). The
-identity-types extension lands as a focused `rizer-symbols`
-update **before** this crate's skeleton.
+phase (`rizer-spec`). The identity-types extension landed as a
+focused `rizer-symbols` update before this crate's skeleton.
 
 ```text
 pub struct FunctionRef { module: ModuleRef, name: Atom, arity: u8 }
@@ -202,7 +196,7 @@ listing a function that has no `-callback f/1.` declaration.
 `UnboundTypeVar` is a soft-validation: if a type body references
 a variable not in `params`, that's a malformed type declaration
 even if the absform decoded cleanly. We surface it because
-`rizer-spec-diff` cannot meaningfully diff malformed types. The
+consumers cannot meaningfully diff malformed types. The
 anonymous wildcard `_` is exempt: it is Erlang's "any unconstrained
 value" placeholder (each occurrence independent), pervasive in OTP
 stdlib parameterised types (`gb_trees:tree(_, _)`, `sets`, `dict`, ...),
@@ -263,8 +257,8 @@ surface returns the uninhabited `TypeRef`s only.
 - **Subtyping or type-equivalence checks.** Whether
   `non_neg_integer() | undefined` is a subtype of `integer() |
   atom()` is a typing question, not a shape question.
-  `rizer-spec-diff` does the structural diff over surface shape;
-  `rizer-types` (now ready v0.1) does the lattice work.
+  `rizer-types` (now ready v0.1) does the lattice work;
+  structural diff over surface shape is a higher-tier concern.
 - **Type inhabitation / satisfaction.** "Does this `Term`
   satisfy this `TypeExpr`?" is not in scope. Consumers that
   need it (e.g. a Dialyzer-equivalent at HCR time) build the
@@ -301,7 +295,7 @@ surface returns the uninhabited `TypeRef`s only.
   cross-module resolution of behaviour declarations (the
   `-behaviour(gen_server)` directive) plus pulling in the
   behaviour module's `-callback` set. Multi-module work
-  belongs in `rizer-spec-diff` or higher; this crate stays
+  belongs in a higher-tier consumer; this crate stays
   single-module.
 - **OTP 28+ `nominal` types.** Tool-builder test: a recent
   OTP-shipped module declaring `-nominal foo()`. Engineering
@@ -388,8 +382,8 @@ surface as `SpecError`, not panics.
   `SpecDb` is a hundred microseconds at the upper end.
 - Benchmarks: not earned. The crate is not in any hot loop;
   consumers build a `SpecDb` once per module per analysis pass.
-  If `rizer-spec-diff` or a future incremental analyzer surfaces
-  a performance concern, reconsider.
+  If a future incremental analyzer surfaces a performance concern,
+  reconsider.
 
 ## Test strategy
 
@@ -445,7 +439,7 @@ no panics on user input.
    integer().`. v0.1 preserves the source shape (the `when`
    clause survives in `FunctionType::constraints`); a
    normalising pass that inlines simple constraints lands when
-   `rizer-spec-diff` finds the un-normalised shape painful.
+   a consumer finds the un-normalised shape painful.
 4. **Pretty-printer output stability.** See Out of scope /
    Deferred. Track which OTP version's `erl_pp` output we
    match.
@@ -472,16 +466,14 @@ Three load-bearing decisions:
   a similar shape; rizer's design is independent but lands at
   a similar place because the OTP source forces it.
 - **`BTreeMap` / `BTreeSet` for stable iteration.** A
-  `SpecDb`'s consumers (`rizer-spec-diff` chief among them)
-  benefit from deterministic order. The cost over `HashMap`
-  is `O(log n)` lookup vs `O(1)` average; on the scales we
-  hit (hundreds to low thousands of entries per module), the
-  log-factor is invisible against the surrounding work.
+  `SpecDb`'s consumers benefit from deterministic order. The
+  cost over `HashMap` is `O(log n)` lookup vs `O(1)` average;
+  on the scales we hit (hundreds to low thousands of entries per
+  module), the log-factor is invisible against the surrounding work.
 - **`FunctionRef` and `TypeRef` in `rizer-symbols`, not
-  here.** ADR 0004 is non-negotiable for identity types; with
-  two known consumers in this same phase
-  (`rizer-spec`, `rizer-spec-diff`), the time to extract is
-  now, not later.
+  here.** ADR 0004 is non-negotiable for identity types; multiple
+  known consumers in this phase, so the time to extract is now,
+  not later.
 
 ## Notes on shape
 

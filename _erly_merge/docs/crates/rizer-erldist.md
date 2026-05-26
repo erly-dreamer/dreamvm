@@ -1280,11 +1280,9 @@ the work that makes it honest to ship without it now.
   iterator-based variant lands if profiling shows the
   call-site allocation cost matters (see Open questions,
   item 4).
-- **Benchmarks.** Deferred for v0.1. Per the roadmap's
-  "lighter commitment" note, the oracle pins correctness
-  and the validation app (`rizer-explorer` in phase 5) is
-  the surface that surfaces workloads benchmarks need to
-  defend against. A Criterion target at
+- **Benchmarks.** Deferred for v0.1. The oracle pins correctness;
+  benchmarks land when a consumer surfaces a workload they need
+  to defend against. A Criterion target at
   `crates/rizer-erldist/benches/dist_throughput.rs` lands
   then with three input sizes: a single small `Send`, a
   thousand small `Send`s in a tight loop (warm-path

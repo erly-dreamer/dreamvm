@@ -319,7 +319,7 @@ needs supervision but not pg pulls in only `-supervisor-host`.
 - **Cluster-wide locking primitives outside of pg/global**: not
   scoped. Consumers needing distributed locking implement it
   in their application layer.
-- **Hot code reload at the host level**: rizer-hcr-safety is
+- **Hot code reload at the host level**: HCR safety analysis is
   client-side analysis; hosting hot code reload requests
   (`code:load_module` shipping new beam files) is out of scope
   for the initial host crates.

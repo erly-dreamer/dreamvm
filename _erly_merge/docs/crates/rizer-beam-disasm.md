@@ -209,9 +209,9 @@ NumFree:32, OldUniq:32>>]>>` (`beam_dict.erl`).
   N/A; correctness rests on the differential oracle (the decode is the
   whole product, and `beam_disasm` is the reference for it).
 - **Control-flow / data-flow analysis over the instructions.** That is
-  `rizer-callgraph` / `rizer-dataflow` / a future bytecode-analysis
-  crate's domain. This crate produces the typed instruction stream they
-  would consume; it does not interpret it.
+  callgraph / dataflow analysis crates' domain (in rizer-tools or
+  future substrate crates). This crate produces the typed instruction
+  stream they would consume; it does not interpret it.
 - **Semantic operand regrouping.** `beam_disasm` reshapes instructions
   into per-opcode tuples (pulling out fail labels, live counts). We
   keep operands in faithful wire order; consumers that want the

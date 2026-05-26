@@ -23,15 +23,9 @@ under load, or *consistent* with the underlying releases; it
 surfaces the *shape* of the upgrade script, normalised once so
 consumers do not redo the per-instruction sifting work.
 
-This is the fifth crate of phase 6 (HCR safety primitives). The
-forcing function is `rizer-hcr-safety` (phase 7), which consumes
-a `Relup` (intent: "what does the build system say will happen
-during this upgrade?") alongside an `Appup` (developer intent
-per-application) and a `ModuleDiff` / `SpecDiff` (actual
-changes) and arbitrates whether the script is faithful to its
-inputs. `rizer-relup` answers "what did `systools:make_relup`
-produce?"; `rizer-appup` answers the per-application
-intent-form question.
+This is the fifth crate of phase 6 (HCR safety primitives).
+`rizer-relup` answers "what did `systools:make_relup` produce?";
+`rizer-appup` answers the per-application intent-form question.
 
 Reference: `lib/sasl/doc/references/relup.md` (the canonical
 syntax description), `lib/sasl/src/systools_relup.erl` (the
@@ -231,8 +225,7 @@ Errors carry no `Anno` -- relup terms have no source positions.
   This crate sees the relup in isolation.
 - **Safety analysis.** Whether the script is *correct*
   (e.g. `point_of_no_return` placement rules, no `purge`
-  before `remove`, etc.) is policy and lives in
-  `rizer-hcr-safety`.
+  before `remove`, etc.) is policy in a higher-tier consumer.
 - **Generating a relup from inputs.** That is `systools_relup`;
   not this crate. A `rizer-relup-synth` (anticipated, not on
   the roadmap) is the right shape if rizer ever ships a

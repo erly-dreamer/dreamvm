@@ -166,10 +166,10 @@ of `rizer-erldist` (see `02-roadmap.md` phase 3).
   `TypeRef`** (record names, variable names, behaviour names).
   Those live with the source crate that produces them, keyed on
   `Atom` where they need cross-crate equality. Function and type
-  references earn their place here because two known consumers
-  (`rizer-spec`, `rizer-spec-diff`) are in flight, satisfying ADR
-  0004's identity-once trigger. Other source-language names
-  remain out of domain unless and until the same identity-once
+  references earn their place here because known consumers
+  (`rizer-spec`, and signature-diff tools in rizer-tools) exist,
+  satisfying ADR 0004's identity-once trigger. Other source-language
+  names remain out of domain unless and until the same identity-once
   trigger fires for them.
 - **File ids and source-position types.** These are analysis and
   source-crate concerns, not runtime identity types. A tool builder

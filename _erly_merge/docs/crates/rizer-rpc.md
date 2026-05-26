@@ -635,10 +635,10 @@ construction boundary via `TryFrom<&HandshakeIdentity>`.
   `Rpc::call_batch(&[(M, F, A)])` returning
   `Vec<(PendingId, DistMessage)>` to reduce per-call
   `HashMap::insert` overhead. Engineering reason for deferral:
-  profile-driven; lands when a warm-path workload (likely
-  `rizer-explorer`'s top-N process scan) demonstrates the
-  per-call `HashMap` cost is the bottleneck. Speculative
-  optimisation without a benchmark is not warranted.
+  profile-driven; lands when a warm-path workload (e.g. a
+  custom node-scanning client driving many concurrent RPCs)
+  demonstrates the per-call `HashMap` cost is the bottleneck.
+  Speculative optimisation without a benchmark is not warranted.
 - **Oracle reply-match coverage.** The v0.1 oracle pins
   the encode side only (bytes OTP emits when calling into
   rex). Promoting the match path to an oracle scenario
@@ -1041,8 +1041,8 @@ and the connection's lifecycle.
    `Rpc::call_batch(&[(M, F, A)])` returning a `Vec<(PendingId,
    DistMessage)>` to minimise `HashMap::insert` and
    per-call allocation overhead. Deferred; lands when a
-   real workload (probably `rizer-explorer`'s top-N
-   process scan) shows the per-call cost matters.
+   real workload (e.g. a custom node-scanning client driving
+   many concurrent RPCs) shows the per-call cost matters.
 2. **Legacy-reply oracle coverage.** The legacy `call` /
    `block_call` / `server_call` oracle scenarios pin the
    encode side only (the bytes OTP emits when calling into

@@ -12,10 +12,8 @@ phase shipped to date -- format readers (`rizer-cover`,
 `rizer-msacc`, `rizer-instrument`, `rizer-fprof`, `rizer-cprof`,
 `rizer-eprof`, `rizer-dets`, `rizer-disk-log`, `rizer-mnesia`,
 `rizer-trace-events`, `rizer-ttb`, `rizer-ets-snapshot`),
-view crates (`rizer-crashdump-resolver`, `rizer-crashdump-diff`),
-analysis tier (`rizer-xref`), and protocol crates (`rizer-epmd`,
-`rizer-erldist`, `rizer-rpc`, `rizer-cluster`, `rizer-explorer`,
-`rizer-cookie`).
+and protocol crates (`rizer-epmd`, `rizer-erldist`, `rizer-rpc`,
+`rizer-cluster`, `rizer-cookie`).
 
 The `Performance budget` section of each scope doc names a workload
 and budget, declines to commit to a measured number, and cites
@@ -51,8 +49,8 @@ scope doc's `Performance budget` section are:
 - **Cold-path crate.** "Don't be embarrassing." No benchmark
   warranted; the workload is one-shot startup, error
   formatting, fixture loading, or comparable. Honest naming
-  suffices. Examples: `rizer-cookie`, `rizer-crashdump-diff`,
-  `rizer-app-resource`.
+  suffices. Examples: `rizer-cookie`, `rizer-app-resource`,
+  `rizer-boot-script`.
 - **Hot-path crate, deferred with trigger.** The crate has
   a hot path on paper but no consumer pressing it yet. The
   scope doc declares the workload, the budget, and the

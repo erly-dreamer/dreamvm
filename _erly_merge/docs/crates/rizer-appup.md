@@ -21,12 +21,7 @@ under a given runtime, or *compatible* with the module graph;
 it surfaces the *shape* of the upgrade plan, normalised once so
 consumers do not redo the per-instruction sifting work.
 
-This is the fourth crate of phase 6 (HCR safety primitives). The
-forcing function is `rizer-hcr-safety` (phase 7), which consumes
-an `Appup` (intent: "what does the developer want to happen
-during this upgrade?") alongside a `ModuleDiff` and a `SpecDiff`
-(actual: "what changed at the binary surface and the signature
-surface?") and arbitrates the gap between intent and reality.
+This is the fourth crate of phase 6 (HCR safety primitives).
 `rizer-appup` answers "what did the developer write down?";
 `rizer-relup` (next) answers the analogous question for compiled
 release upgrade scripts.
@@ -276,13 +271,13 @@ consumers pattern-match programmatically.
   ...}` references a module that exists in the application's
   module list, or whether the listed `DepMods` are real, is the
   job of an analyzer that has both the appup and the application
-  graph. `rizer-hcr-safety` consumes both. This crate sees the
-  appup in isolation and surfaces only intra-term shape errors.
+  graph. This crate sees the appup in isolation and surfaces only
+  intra-term shape errors.
 - **Applicability checking.** Whether the appup's instructions
   are *appropriate* for the actual diff between two compiled
   modules (e.g. an `update` with `Change = soft` against a
-  module that needs `code_change/3`) is policy. Lives in
-  `rizer-hcr-safety`.
+  module that needs `code_change/3`) is policy in a
+  higher-tier consumer.
 - **Regex matching against version strings.** Surfacing the
   regex bytes is in scope; executing them against a candidate
   version is the consumer's call. Different consumers pick

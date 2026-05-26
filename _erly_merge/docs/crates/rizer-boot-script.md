@@ -222,9 +222,7 @@ as `rizer-supervisor` and the rest of the phase-9.5 codecs.
   output).
 - **Comparing two boot scripts.** A `diff_scripts(left, right)
   -> ScriptDiff` analogue to `rizer-beam-diff` is a separate
-  view crate; lands when a consumer surfaces (likely
-  `rizer-hcr-safety` for verifying that an upgrade preserves
-  load order).
+  view crate; lands when a consumer surfaces the need.
 - **Salsa, async, logging.** Sans-io per ADR 0002. No
   incremental adapter at v0.1.
 
@@ -240,8 +238,7 @@ as `rizer-supervisor` and the rest of the phase-9.5 codecs.
   small but each requires its own typed projection plus a
   fixture-driven test that the wire shape matches what
   `systools` actually emits across OTP versions. Earns its
-  place when a consumer (likely `rizer-release` or
-  `rizer-hcr-safety`) wants typed walks over the application-
+  place when a consumer wants typed walks over the application-
   startup section of the script.
 - **Path-variable resolution.** `path` entries contain
   `$ROOT` and `$<Var>` placeholders that `init.erl::patch_path`

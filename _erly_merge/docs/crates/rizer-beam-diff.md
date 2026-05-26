@@ -22,18 +22,12 @@ exposes two entry points working in series:
    enumerating what changed across each axis.
 
 The crate decides nothing about whether a change is *safe* for
-hot code reload -- that is `rizer-hcr-safety`'s job at a higher
-tier; it only surfaces the *shape* of the change, deduplicated
-and normalised, so consumers do not redo per-chunk sifting
-work.
+hot code reload -- it only surfaces the *shape* of the change,
+deduplicated and normalised, so consumers do not redo per-chunk
+sifting work. Safety classification is policy that lives in a
+higher-tier consumer.
 
-This is the second crate of phase 6 (HCR safety primitives). The
-forcing function is `rizer-hcr-safety` (phase 7), which consumes
-a `ModuleDiff` plus a `SpecDiff` (from `rizer-spec-diff`) and
-classifies the upgrade. `rizer-beam-diff` answers "what, at the
-binary-module surface, is different?"; `rizer-spec-diff` answers
-the analogous question for specs and types; `rizer-hcr-safety`
-combines them with a safety policy.
+This is the second crate of phase 6 (HCR safety primitives).
 
 Reference: `lib/kernel/src/code.erl` and `erts/preloaded/src/
 erlang.erl` for the runtime's view of an upgraded module
@@ -254,9 +248,8 @@ identifies which proplist atom failed.
   Everything else falls into `other`.
 - **Absform diff.** Only computed when both sides have
   `Some(abstract_form)`. Surfaces what's *present*, not what
-  changed in the body -- the body-level work belongs in
-  `rizer-spec-diff` (specs / types / callbacks) and a future
-  `rizer-funbody-diff` (function clauses). Records and
+  changed in the body -- body-level work (specs, types, callbacks,
+  function clauses) belongs in consumers above this crate. Records and
   function/callback names matter at the upgrade-safety layer
   because adding or removing them breaks ABI; this crate
   surfaces presence diffs, not body diffs.
@@ -269,10 +262,9 @@ identifies which proplist atom failed.
 
 ### Out of domain
 
-- **Spec / type / callback signature diff.** That's
-  `rizer-spec-diff`'s job. This crate surfaces *presence*
-  (`-callback f/1` exists on right, not on left) but does not
-  classify how a callback's signature changed.
+- **Spec / type / callback signature diff.** This crate surfaces
+  *presence* (`-callback f/1` exists on right, not on left) but
+  does not classify how a callback's signature changed.
 - **Function-body / clause diff.** A function's body shape (clauses,
   guards, expressions) is not in scope. A separate
   `rizer-funbody-diff` (anticipated, deferred) would do that
@@ -289,7 +281,7 @@ identifies which proplist atom failed.
 - **OTP version compatibility classification.** "Module compiled
   on OTP 25 vs OTP 28" surfaces here as a `compile_info`
   difference, not as a typed "incompatible" verdict; the
-  classification is policy and lives in `rizer-hcr-safety`.
+  classification is policy and lives in a higher-tier consumer.
 - **Salsa, async runtimes, logging.** Sans-io per ADR 0002. A
   `rizer-beam-diff-salsa` adapter is a focused sibling crate
   that ships when its scope is nailed down.
@@ -326,7 +318,7 @@ identifies which proplist atom failed.
   Engineering reason: the absform-side diff in this crate is
   presence-only, so cross-version anno noise does not affect
   the diff; structural anno-ignoring comparison is for
-  `rizer-spec-diff`. Not a v0.1 concern here.
+  `rizer-spec-diff` (in rizer-tools). Not a v0.1 concern here.
 - **Compiler-version-bump real-fixture pair.** Tool-builder test:
   the same module compiled across two OTP minor versions
   exercises `compile_info.compiler_version_changed`. Engineering
@@ -435,7 +427,7 @@ values). No `unsafe`, no panics on user input.
 ## Open questions
 
 1. **Absform diff scope.** v0.1 ships *presence* (records,
-   callbacks, functions). If `rizer-hcr-safety` later wants
+   callbacks, functions). If a consumer later wants a
    record-arity-changed delta or function-arity-changed delta
    surfaced separately, that's an extension to `RecordsDiff`
    / `FunctionsPresenceDiff` rather than a new axis. Revisit
@@ -454,10 +446,10 @@ values). No `unsafe`, no panics on user input.
 4. **Record-field-type comparison.** A `-record(point, {x, y
    :: integer()})` -> `-record(point, {x, y :: float()})`
    change is detected as `reordered: false, added: [], removed:
-   []` because field names match. Field-type diff lives in
-   `rizer-spec-diff` (records compile to a typed-record-field
-   absform that `rizer-spec` already sees); revisit when that
-   crate's surface is concrete.
+   []` because field names match. Field-type diff requires a
+   consumer that parses the typed-record-field absform (records
+   compile to a form that `rizer-spec` already sees); revisit
+   when a consumer demands it.
 5. **Fixture regeneration toolchain.** v0.1 ships hand-curated
    real-fixture pairs with the regen recipe documented in
    `tests/fixtures/README.md`. A `cargo xtask

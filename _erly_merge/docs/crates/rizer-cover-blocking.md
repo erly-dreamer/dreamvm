@@ -501,8 +501,8 @@ Asymmetric depth is by design, not a flaw.
   produced when an Elixir `if` or `cond` lowers to a `case` --
   carry `{generated,true}` in their clause anno; these are counted
   and flagged via `BranchCoverage.generated`. A downstream reporter
-  (`rizer-cover-report`) can suppress or separately bucket them;
-  the coverage crate's job is to surface the raw data faithfully.
+  can suppress or separately bucket them; the coverage crate's
+  job is to surface the raw data faithfully.
 - **Gleam.** Gleam emits Erlang source which goes through the
   standard Erlang compile path. Native + form-patch both work
   in principle; reverse-mapping for branch labels back to
@@ -717,10 +717,9 @@ crate does.
   inside cold-path modules dominate the counter overhead.
 - **HCR-aware coverage.** Coverage that survives hot module
   reload without losing counter state or double-instrumenting.
-  *Engineering reason:* requires HCR-safety integration not
-  yet present in rizer. The `rizer-hcr-safety` family (and
-  its eventual `code:purge/1` companion-side surface) is the
-  prerequisite; cover-blocking during a relup is currently
+  *Engineering reason:* requires HCR-safety integration. The
+  companion-side `code:purge/1` surface is the prerequisite;
+  cover-blocking during a relup is currently
   undefined-behaviour territory.
 - **Per-process coverage.** Coverage scoped to specific pids
   rather than the whole VM. *Engineering reason:* the native
@@ -968,7 +967,7 @@ No tokio, no async-std, no salsa. No logging.
    undefined; the counter slots persist briefly until
    purged, after which `get_coverage/2` returns empty data.
    Detection and a typed `ModuleReplacedExternally` event
-   need `rizer-hcr-safety` primitives we do not yet have.
+   need HCR-safety primitives not yet available.
 3. **`Auto` + `Branch` mode.** *Resolved as shipped:* `Auto` +
    `Branch` resolves to `FormPatch` (the consumer asked for the
    mode, not the path; native has no branch hook). The

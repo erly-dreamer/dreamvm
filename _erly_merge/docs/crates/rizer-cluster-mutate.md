@@ -64,8 +64,8 @@ Submodule structure mirrors `rizer-cluster`:
 - `code` -- module-table mutations: `purge(Module)`,
   `soft_purge(Module)`. Verified against `code.erl`. The HCR-
   safety / hot-code-load lattice is out of scope here; this
-  crate exposes the primitives, the safety analysis lives in
-  `rizer-hcr-safety`.
+  crate exposes the primitives, safety analysis is a
+  higher-tier consumer's concern.
 - `app` -- application lifecycle: `start(App)`, `stop(App)`.
   Verified against `application.erl`. The richer
   `application:start/2` (with `Type` and `permanent | transient
@@ -118,8 +118,7 @@ dance into a single call. Re-exports `Adapter` from
   is HCR-safety territory. The mutation primitives in this
   crate operate on modules already in the peer's code path;
   the act of *putting* a module there is a different concern
-  with its own safety analysis (`rizer-hcr-safety`,
-  eventually `rizer-rollout`).
+  with its own safety analysis (eventually `rizer-rollout`).
 - **Distributed locks / coordination primitives.** Mutating
   cluster state across N peers safely requires coordination
   (consensus, leases, fencing tokens) that is a separate

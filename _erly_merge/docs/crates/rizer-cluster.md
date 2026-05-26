@@ -22,13 +22,9 @@ threads them through whichever `rizer-erldist` adapter they
 prefer. No transport, no runtime, no state beyond what each
 `rpc:call` carries.
 
-This is the *toolkit* layer the validation app
-(`rizer-explorer`, phase 5) sits on top of. Per the
-phase-5 prose in `docs/design/02-roadmap.md`: "If
-`rizer-cluster` is awkward to use here, fix `rizer-cluster`,
-not the explorer." The explorer is the forcing function for
-ergonomics; this scope doc declares the v0.1 surface that the
-explorer's first cuts will exercise.
+This is the *toolkit* layer for cluster introspection tools.
+This scope doc declares the v0.1 surface that consumers
+exercise; ergonomics surface from real tool use.
 
 Reference: `erts/preloaded/src/erlang.erl` (process_info,
 system_info, statistics, memory), `lib/kernel/src/application.erl`
@@ -69,7 +65,7 @@ routing several submodules through sans-io codec sibling crates
   table). No committed oracle file at this layer -- the wire-format
   truth lives in `rizer-rpc` / `rizer-erldist`, which are
   oracle-backed; ADR-0015 oracle-file generation here stays
-  deferred behind the `rizer-explorer` usage trigger.
+  deferred until a consumer surfaces the need.
 
 **Deferred (not blocking ready):**
 
@@ -177,9 +173,8 @@ but not the default:
   `message_queue_data`, `parent`, `sequential_trace_token`,
   `suspending`.
 
-The curated 23-key default is what
-`rizer-explorer`'s top-N process view exercises. A consumer
-wanting `initial_call` or `parent` constructs its own
+The curated 23-key default covers a standard top-N process view.
+A consumer wanting `initial_call` or `parent` constructs its own
 `ProcessInfoKeys` set rather than waiting for the default to
 grow; the typed surface accepts every documented variant.
 
@@ -733,10 +728,9 @@ record of what the ready bar required lives in git history.
 
 ## Performance budget
 
-- Workload: cold-to-warm. A `rizer-explorer`-style tool issues
-  on the order of 10-100 introspection calls per session.
-  `rizer-cluster` is not in any hot loop; the perf bar is
-  "don't be embarrassing."
+- Workload: cold-to-warm. A cluster introspection tool issues
+  on the order of 10-100 calls per session. `rizer-cluster` is
+  not in any hot loop; the perf bar is "don't be embarrassing."
 - Budget: per-call overhead dominated by the underlying RPC
   round trip (sub-millisecond on loopback, tens of
   milliseconds on a typical LAN). The crate's own work --
@@ -824,15 +818,14 @@ to introspect specific keys do so on the typed `Term`.
    scope via `rizer_companion:ets_first_keys/2`. Same
    operator-deployment story as `rizer-anchor`.*
 2. **Trace event streaming.** Deferred. See Out of scope.
-   Trigger: `rizer-explorer` surfaces the need.
+   Trigger: a consumer surfaces the need.
 3. **`Session::supervision_tree` walk strategy.** v0.1 walks
    the tree depth-first issuing one
    `supervisor:which_children/1` per node. A cluster with
    thousands of supervisors is slow under that pattern. A
    batched variant (single RPC running the full walk via a
    companion-side helper) is a candidate follow-on once the
-   walk surfaces as a real bottleneck under
-   `rizer-explorer` workloads.
+   walk surfaces as a real bottleneck.
 4. **`Adapter` trait shape for async adapters.** The trait
    (now living in `rizer-erldist`) takes `&mut self`,
    mirroring the canonical
@@ -845,8 +838,8 @@ to introspect specific keys do so on the typed `Term`.
 5. **Per-call timeout vs per-session timeout.**
    `Session::<verb>` takes `timeout: Duration` per call. A
    per-session default (with per-call override) is more
-   ergonomic for long-running tools. Lands when the
-   ergonomics surface tightens after `rizer-explorer` lands.
+   ergonomic for long-running tools. Lands when a consumer
+   surfaces the need.
 6. ~~**`TermDescription` list / map / binary lengths optional.**~~
    *Resolved: codec siblings now carry counts; mapping fns
    preserve them.*

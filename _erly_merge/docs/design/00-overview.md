@@ -128,12 +128,11 @@ sequencing. The tier sketch below is for orientation.
 - `rizer-appup`, `rizer-relup`, `rizer-release`.
 - `rizer-crashdump`, `rizer-trace-events` (anticipated).
 
-### Tier 4: protocol core, code model, signature diff
+### Tier 4: protocol core, code model
 
 - `rizer-erldist`: distribution protocol (sans-io).
 - `rizer-rpc`: typed RPC.
 - `rizer-epmd-blocking`: sync adapter for EPMD.
-- `rizer-spec-diff`: signature-level diff.
 - `rizer-core-erlang` (anticipated): Core Erlang AST + lifter.
 
 ### Tier 5: protocol adapter, HCR primitives
@@ -141,11 +140,9 @@ sequencing. The tier sketch below is for orientation.
 - `rizer-erldist-blocking`: sync adapter for distribution.
 - `rizer-code-server-model`: code server load/purge model.
 
-### Tier 6+: cluster toolkit, HCR analyzer, applications
+### Tier 6+: cluster toolkit, applications
 
 - `rizer-cluster`: process / app / ETS / system / trace introspection.
-- `rizer-hcr-safety`: hot code reload compatibility analyzer.
-- `rizer-explorer`: cluster CLI (validation app).
 - `rizer-rollout` (anticipated): safe staged deployment.
 
 ### Salsa adapters
@@ -165,12 +162,10 @@ The phased plan with per-crate scope sketches lives in
    `rizer-cookie`. Nothing above ships without these solid.
 2. **Wire protocol next.** `rizer-epmd`, `rizer-erldist`,
    `rizer-rpc` (sans-io) plus a blocking adapter pair.
-3. **Validate with a real app.** `rizer-cluster` toolkit and
-   `rizer-explorer` CLI prove the foundation under non-trivial
-   use before we layer more on top.
-4. **HCR safety.** Primitives (`rizer-spec`, `rizer-beam-diff`,
-   `rizer-spec-diff`, `rizer-appup`, `rizer-relup`,
-   `rizer-release`) then the analyzer (`rizer-hcr-safety`).
+3. **Validate with real use.** `rizer-cluster` toolkit proves the
+   foundation under non-trivial use before we layer more on top.
+4. **HCR safety primitives.** `rizer-spec`, `rizer-beam-diff`,
+   `rizer-appup`, `rizer-relup`, `rizer-release`.
 5. **Source / static analysis.** Land only when an analyzer
    consumer demands them. `rizer-types` stays in diarizer until
    a second consumer materialises.

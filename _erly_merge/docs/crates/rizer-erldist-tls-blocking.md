@@ -905,8 +905,8 @@ testing-only.
   matters.
 - **Benchmarks.** Deferred for v0.1, matching the
   format-crate and protocol-crate pattern (ADR 0015
-  deferred-with-trigger). Lands alongside `rizer-explorer`'s
-  phase-5 workload. Criterion target at
+  deferred-with-trigger). Lands when a consumer surfaces
+  a measured workload. Criterion target at
   `crates/rizer-erldist-tls-blocking/benches/throughput.rs`
   with the same three input sizes as the plaintext sibling.
 
@@ -970,8 +970,8 @@ trigger for revisiting. Resolved questions are removed.
    accessors. A future `tls_stats() -> TlsStats` returning
    bytes-encrypted, records-sent, peer-cert-fingerprint
    would help long-running consumers diagnose slowdowns and
-   confirm cert pinning. Trigger: `rizer-explorer` or
-   `rizer-cluster` surfaces the need. Note: TLS 1.3
+   confirm cert pinning. Trigger: `rizer-cluster` or another
+   consumer surfaces the need. Note: TLS 1.3
    forbids renegotiation, so a counter for that is
    permanently zero for TLS 1.3-only deployments; the
    stats surface omits it.

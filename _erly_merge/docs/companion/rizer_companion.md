@@ -468,12 +468,13 @@ Permanent, principled scope cuts.
   follow-on. *Engineering reason:* the safe-reload contract
   for processes spawned via `proc_lib`-style helpers without
   a supervisor parent depends on the broader HCR-safety
-  primitives `rizer-hcr-safety` will provide. v0.1's
+  primitives that downstream HCR safety analyzers (e.g.
+  rizer-hcr-safety in rizer-tools) will provide. v0.1's
   `update_anchor/2` is sufficient for swapping actions on a
   running anchor without restart; a full hot-reload story
-  for the companion's own code lands when HCR-safety
-  surfaces. Until then, operators redeploying the companion
-  cycle the anchors they care about.
+  for the companion's own code lands when that HCR-safety
+  layer surfaces. Until then, operators redeploying the
+  companion cycle the anchors they care about.
 - **Peer-side `monitor_nodes` forwarder.** *Tool-builder
   test:* a rizer-side tool that wants to observe a peer's
   `nodes()` / `monitor_nodes` view -- the cluster as the
@@ -503,11 +504,12 @@ Permanent, principled scope cuts.
   path and load it with proper HCR-safety semantics
   (purge old, load new, suspend / resume processes that
   use the module). *Engineering reason:* the right
-  surface depends on `rizer-hcr-safety`'s API, which is
-  itself anticipated. Hand-rolling a `code:load_binary/3`
+  surface depends on the HCR safety analyzer API
+  (rizer-hcr-safety in rizer-tools), which is itself
+  anticipated. Hand-rolling a `code:load_binary/3`
   helper today would prejudice that design. The companion
   is the natural deployment surface for these helpers
-  once `rizer-hcr-safety` ships.
+  once that layer ships.
 - **Trace setup helpers.** *Tool-builder test:* a tool
   that wants to install a `dbg`-style tracer with
   `trace_pattern` match-specs without hand-encoding the

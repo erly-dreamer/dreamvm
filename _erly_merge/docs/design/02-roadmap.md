@@ -180,8 +180,7 @@ design contract.
   preserving declared parametric polymorphism + resolving erlang's
   predefined-builtin self-ref markers. Then -- shaped now, built when a
   concrete consumer is in view -- a faithful unified
-  IR (`rizer-ir`), a call graph over that IR (generalizing the current
-  Core-Erlang `rizer-callgraph`), and signature inference. The line is
+  IR (`rizer-ir`), a call graph over that IR, and signature inference. The line is
   fact-computing substrate (rizer / future `erly-*`) vs analysis policy
   (rule definitions, severities, presentation -- an analyzer's product,
   not rizer's). The substrate is salsa-free by design. **Trigger** for
@@ -213,15 +212,10 @@ design contract.
 - **`rizer-authorization`** -- capability-tier gating for
   tier-2+ operations (read-only / mutate-safe /
   mutate-with-risk / arbitrary-code tiers). Subjects include
-  `rizer-cluster-mutate`, `rizer-hcr-safety`, and any future
-  crate whose verbs cross tier boundaries. **Trigger:** likely
-  after `rizer-cluster-mutate` lands and a tool-builder
-  profile demands "let some agents read but not mutate."
-- **`rizer-hcr-safety` (completion)** -- the v0.1 surface is in
-  tree; the differential-analysis story against real HCR
-  scenarios is partial. **Trigger:** deployment tooling
-  (`rizer-rollout`) work that needs HCR safety verification
-  beyond the v0.1 static-analysis paths.
+  `rizer-cluster-mutate` and any future crate whose verbs
+  cross tier boundaries. **Trigger:** likely after
+  `rizer-cluster-mutate` lands and a tool-builder profile
+  demands "let some agents read but not mutate."
 - **Async sibling adapters** (`rizer-erldist-tokio`,
   `rizer-dist-pool-tokio`, friends). The sans-io codecs work
   uniformly with async adapters by construction; design needs
@@ -276,10 +270,9 @@ design contract.
 ### Application-tier candidates
 
 - **`rizer-rollout`** -- safe staged deployment orchestration.
-  Inputs: cluster snapshot, candidate release, intended HCR
-  plan. Outputs: stage-by-stage execution with verification
-  gates. Consumes `rizer-hcr-safety`,
-  `rizer-cluster-mutate`, `rizer-anchor`, and
+  Inputs: cluster snapshot, candidate release, intended HCR plan.
+  Outputs: stage-by-stage execution with verification gates.
+  Consumes `rizer-cluster-mutate`, `rizer-anchor`, and
   `rizer-cluster-fanout`. The apex consumer of the foundation
   stack. **Trigger:** when deployment work becomes a forcing
   function for a real consumer profile.
@@ -290,18 +283,6 @@ design contract.
   chunk that `rizer-beam-format` exposes as raw bytes;
   `rizer-elixir-spec` is a candidate sibling of `rizer-spec`
   on the Elixir side once `rizer-elixir-dbgi` lands.
-- **`rizer-cover-report`** -- renders a `rizer-cover-blocking`
-  `CoverageSnapshot` (or a `rizer-cover` on-disk `CoverData`) to
-  standard report formats: lcov, cobertura, coveralls JSON, HTML.
-  `rizer-cover-blocking` deliberately punts presentation to a sibling
-  domain (it emits the typed primitive; this crate consumes it).
-  Table-stakes for the coverage story end-to-end -- a tool builder
-  measuring coverage expects to report it. Pure consumer of the
-  snapshot type; no live-node dependency. **Trigger:** the
-  coverage primitives are shipped (`rizer-cover` + `rizer-cover-blocking`
-  are `ready`), so this is pullable now; sequence it when a
-  consumer wants rendered output. **Shipped: ready (v0.1),
-  `docs/crates/rizer-cover-report.md`.**
 - **`rizer-cover-analyze`** -- coverage diff / delta / baseline
   comparison / per-PR attribution over snapshots. Distinct domain
   from rendering: this computes "what newly executed since the
@@ -400,21 +381,18 @@ phase, and its status.
   the initial narrow `rizer-erldist-blocking`. Async siblings
   remain deferred per ADR 0002.
 - **Phase 5 -- first validation app.** `rizer-cluster` (initial
-  narrow scope) and `rizer-explorer`, the CLI/TUI validation
-  app modeled on OTP `observer`. Cluster-tier widening
-  continues in the buildout's Wave 2.
+  narrow scope). Cluster-tier widening continues in the
+  buildout's Wave 2.
 - **Phase 6 -- HCR safety primitives.** `rizer-spec`,
-  `rizer-beam-diff`, `rizer-spec-diff`, `rizer-appup`,
-  `rizer-relup`, `rizer-release`. `rizer-erl-rewrite` lands
-  in the buildout's Wave 3.
+  `rizer-beam-diff`, `rizer-appup`, `rizer-relup`,
+  `rizer-release`. `rizer-erl-rewrite` lands in the buildout's
+  Wave 3.
 - **Phase 6.5 -- shared substrate.** `rizer-erl-term` factored
   out for sys.config / rebar.lock / cprof consumers.
-- **Phase 7 -- HCR safety analyzer.** `rizer-code-server-model`
-  and the v0.1 surface of `rizer-hcr-safety`. Completion
-  tracked under *Future foundation work* above.
+- **Phase 7 -- HCR safety analyzer.** `rizer-code-server-model`.
+  The HCR safety analyzer (`rizer-hcr-safety`) moved to rizer-tools.
 - **Phase 7.5 -- focused-toolbox follow-on.**
-  `rizer-app-resource`, `rizer-crashdump`,
-  `rizer-crashdump-resolver`, `rizer-crashdump-diff`.
+  `rizer-app-resource`, `rizer-crashdump`.
 - **Phase 8 -- source analysis foundations.** `rizer-source`,
   `rizer-project`, `rizer-gleam-cache`, `rizer-core-erlang`,
   `rizer-behaviours`, `rizer-edoc`, `rizer-exdoc`,
@@ -448,24 +426,19 @@ phase, and its status.
   `rizer-supervisor`(+live), `rizer-persistent-term`(+blocking),
   `rizer-sys`(+live).
 - **Phase 10 -- static analysis (partial).**
-  `rizer-diagnostics`, `rizer-callgraph`, `rizer-xref`
-  (modules-mode v0.1), and `rizer-childspec`. `rizer-types`,
-  `rizer-typesig`, `rizer-dataflow`, `rizer-rules`,
-  `rizer-checker` remain anticipated; `rizer-types` is the most
-  complex crate in the stack and benefits from callgraph and
-  diagnostics arriving first. `rizer-childspec` was built as a
-  focused extractor of supervisor child specs from
-  `supervisor:init/1` over `rizer-core-erlang` cerl, surfacing
-  each child's `{id, start MFA, restart, shutdown, type, modules}`
-  as typed values. The forcing function is concrete --
-  `rizer-hcr-safety`'s "is this module named in a child spec?"
-  finding has no home because child specs live in `init/1` source,
-  not `.app` files. Named consumers: HCR-safety (child-spec-module
-  findings), dead-code analysis (a child-spec'd module is
-  reachable), and cross-module dependency analysis. Boundary vs
-  `rizer-behaviours` (which records *which* modules are
-  supervisors): `rizer-childspec` is the deeper, init/1-return-
-  shape analysis, ADR 0010 oracle-inheriting view crate.
+  `rizer-childspec`, `rizer-types`, `rizer-spec-lower`,
+  `rizer-types-stdlib`. `rizer-typesig`, `rizer-dataflow`,
+  `rizer-rules`, `rizer-checker` remain anticipated.
+  `rizer-childspec` was built as a focused extractor of supervisor
+  child specs from `supervisor:init/1` over `rizer-core-erlang`
+  cerl, surfacing each child's `{id, start MFA, restart, shutdown,
+  type, modules}` as typed values. Named consumers: tooling that
+  needs to know which modules are child-spec'd (dead-code analysis,
+  cross-module dependency analysis). Boundary vs `rizer-behaviours`
+  (which records *which* modules are supervisors): `rizer-childspec`
+  is the deeper, init/1-return-shape analysis, ADR 0010
+  oracle-inheriting view crate. `rizer-diagnostics`, `rizer-callgraph`,
+  and `rizer-xref` moved to rizer-tools.
 
 ### Per-crate at-a-glance
 
@@ -508,19 +481,15 @@ when the crate actually lands. Scope docs at
 | `rizer-pg-host-tokio`          | 8    | 8     | anticipated (Wave 8 of the concurrency buildout; Mode A; local-node surface; peer-broadcast deferred) |
 | `rizer-cover-blocking`             | 7    | 5     | ready (v0.1) |
 | `rizer-cover-types`            | 4    | 9     | ready (v0.1) |
-| `rizer-cover-report`           | 5    | 9     | ready (v0.1) |
 | `rizer-erl-rewrite`            | 3    | 6     | ready (v0.1) |
-| `rizer-explorer`               | 9    | 5     | ready (v0.1) |
 | `rizer-spec`                   | 3    | 6     | ready (v0.1) |
 | `rizer-beam-diff`              | 3    | 6     | ready (v0.1) |
-| `rizer-spec-diff`              | 4    | 6     | ready (v0.1) |
 | `rizer-appup`                  | 3    | 6     | ready (v0.1) |
 | `rizer-dialect`                | 3    | 9.5   | ready (v0.1) |
 | `rizer-relup`                  | 3    | 6     | ready (v0.1) |
 | `rizer-release`                | 3    | 6     | ready (v0.1) |
 | `rizer-erl-term`               | 2    | 6.5   | ready (v0.1) |
 | `rizer-code-server-model`      | 5    | 7     | ready (v0.1) |
-| `rizer-hcr-safety`             | 7    | 7     | ready (v0.1) |
 | `rizer-source`                 | 2    | 8     | ready (v0.1) |
 | `rizer-project`                | 3    | 8     | ready (v0.1) |
 | `rizer-app-resource`           | 3    | 7.5   | ready (v0.1) |
@@ -534,8 +503,6 @@ when the crate actually lands. Scope docs at
 | `rizer-elixir-spec`            | 3    | 8     | ready (v0.1) |
 | `rizer-project-lock`           | 4    | 8     | ready (v0.1) |
 | `rizer-crashdump`              | 3    | 7.5   | ready (v0.1) |
-| `rizer-crashdump-resolver`     | 4    | 7.5   | ready (v0.1) |
-| `rizer-crashdump-diff`         | 4    | 7.5   | ready (v0.1) |
 | `rizer-crashdump-trigger`      | 5    | 9.5   | candidate |
 | `rizer-trace-events`           | 3    | 9     | ready (v0.1) |
 | `rizer-config`                 | 3    | 9     | ready (v0.1) |
@@ -573,10 +540,7 @@ when the crate actually lands. Scope docs at
 | `rizer-port-info` + `-blocking`    | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
 | `rizer-code` + `-blocking`         | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
 | `rizer-file` + `-blocking`         | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
-| `rizer-diagnostics`            | 2    | 10    | ready (v0.1) |
-| `rizer-callgraph`              | 5    | 10    | ready (v0.1) |
 | `rizer-childspec`              | 5    | 10    | ready (v0.1) |
-| `rizer-xref`                   | 5    | 10    | ready (v0.1, modules-mode) |
 | `rizer-types`                  | 2    | 10    | ready (v0.1) |
 | `rizer-spec-lower`             | 4    | 10    | ready (v0.1) |
 | `rizer-types-stdlib`           | 3    | 10    | ready (v0.1) |
@@ -726,8 +690,8 @@ commitment when the relevant work begins.
   for regeneration.
 - ~~`rizer-diagnostics` vs LSP types.~~ Resolved at scope-doc
   time (phase 10): rizer-native shape. LSP projection deferred
-  to a future bridge crate. See
-  `docs/crates/rizer-diagnostics.md`.
+  to a future bridge crate. (rizer-diagnostics moved to
+  rizer-tools; scope doc lives there.)
 - ~~Cluster crate granularity.~~ Resolved by Wave 2 widening:
   `rizer-cluster` stays single crate with submodules;
   fan-out and pool concerns split into their own crates

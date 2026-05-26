@@ -12,18 +12,12 @@ Input is a `rizer_core_erlang::Module`; output is a typed
 `SupervisorChildSpecs` value carrying per-child `{id, start MFA,
 restart, shutdown, type, modules}` as `Resolved<T>` fields.
 
-This is the structural sibling of `rizer-callgraph`: both are
-analysis-tier (layer 5) crates that walk the typed Core Erlang tree and
-surface a specific structural pattern. Where callgraph finds call sites,
-this crate finds supervisor child registrations.
-
-The forcing function is concrete: `rizer-hcr-safety`'s "is this module
-named in a child spec?" finding has no home, because child specs live in
-`supervisor:init/1` source, not `.app` files. `rizer-app-resource`
+This is an analysis-tier (layer 5) crate that walks the typed Core
+Erlang tree and surfaces supervisor child registrations. `rizer-app-resource`
 exposes only the `mod_callback` attribute; the actual child specs require
 `init/1`-return-shape analysis over Core Erlang. Named consumers:
-HCR-safety (child-spec-module findings), dead-code analysis (a
-child-spec'd module is reachable), and cross-module dependency analysis.
+tooling that needs to know which modules are child-spec'd (dead-code
+analysis, cross-module dependency analysis, HCR-safety tooling).
 
 Both child-spec forms are supported: the map form
 `#{id => ..., start => {M,F,Args}, ...}` and the legacy 6-tuple
@@ -208,7 +202,7 @@ matched as a child list).
   numbers; the extractor drops them. Consumers needing per-spec location
   reach back to the `Module` directly.
 - **Diagnostic emission.** This crate produces typed values, not
-  findings. Consumers build diagnostics on top using `rizer-diagnostics`.
+  findings. Consumers build diagnostics on top of the typed surface.
 - **Salsa, async, logging.** ADR 0002 / 0003.
 
 ### Deferred (with engineering reason)

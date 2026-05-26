@@ -84,8 +84,8 @@ rizer-beam-diff   rizer-epmd   rizer-appup          <- layer 3: small diffs /
                                 rizer-release                   resource readers
                           |
                           v
-                  rizer-spec-diff   rizer-erldist   <- layer 4: signature diff
-                                    rizer-rpc                  / distribution
+                  [rizer-spec-diff]  rizer-erldist   <- layer 4: signature diff
+                  (rizer-tools)      rizer-rpc                 / distribution
                                     (sans-io)                  protocol + RPC
                           |
                           +-- rizer-epmd-blocking   <- layer 4: sync adapter
@@ -98,11 +98,7 @@ rizer-beam-diff   rizer-epmd   rizer-appup          <- layer 3: small diffs /
                           rizer-cluster             <- layer 6: introspection
                                        |
                                        v
-                          rizer-hcr-safety          <- layer 7: HCR analyzer
-                                       |
-                                       v
-                          rizer-explorer            <- layer 9: validation app
-                          rizer-rollout                         (rollout deferred)
+                          rizer-rollout (anticipated)<- layer 9: deployment app
 
 rizer-app-resource  rizer-crashdump  rizer-trace-events  <- layer 2-3: .app / crash
 rizer-config        rizer-profiling  rizer-dets               dump / trace events /
@@ -123,8 +119,8 @@ rizer-core-erlang      rizer-project                <- layer 3: Core Erlang AST 
    rizer-elixir-ast  rizer-project-lock                         doc extraction /
                                                                 Elixir AST / lock files
    rizer-ets-snapshot                               <- layer 2: ETS snapshot reader
-   rizer-diagnostics                                <- layer 2: shared diagnostic model
-   rizer-xref  rizer-callgraph  rizer-types         <- layer 5+ (analysis pipeline)
+   rizer-diagnostics (rizer-tools)                  <- layer 2: shared diagnostic model
+   rizer-xref  rizer-callgraph (rizer-tools)        <- layer 5+ (analysis pipeline)
    rizer-typesig  rizer-dataflow  rizer-rules
    rizer-checker
    rizer-<base>-salsa adapters                      <- per ADR 0003
@@ -186,7 +182,7 @@ old.beam, new.beam --[rizer-beam-format]--> two ParsedBeams
                                             |
                                   [rizer-beam-diff]   structural diff
                                             |
-                                  [rizer-spec] x2 -> [rizer-spec-diff]
+                                  [rizer-spec] x2 -> [rizer-spec-diff*]
                                             |        signature diff
                                             |
 appup terms      --[rizer-appup]--> Appup --+        intent
@@ -196,7 +192,7 @@ cluster snapshot --[rizer-cluster]----------+        live state
 code-server snap --[rizer-code-server-model]+        load/purge rules
                                             |
                                             v
-                                    [rizer-hcr-safety]
+                                    [rizer-hcr-safety*]
                                             |
                                             v
                                   compatibility verdict
@@ -204,9 +200,8 @@ code-server snap --[rizer-code-server-model]+        load/purge rules
 ```
 
 The two BEAMs are required; everything else is optional.
-`rizer-hcr-safety` degrades gracefully on missing inputs and
-surfaces a `CheckSkippedMissingInput` finding for each absent
-optional input.
+(* `rizer-spec-diff` and `rizer-hcr-safety` moved to rizer-tools.
+rizer provides the foundational inputs they consume.)
 
 ## Sibling rules
 

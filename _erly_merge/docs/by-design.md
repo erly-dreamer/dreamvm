@@ -115,7 +115,7 @@ shapes rather than encode/decode round-trips.
 
 ## Why does `rizer-spec` ship its own oracle while five sibling view crates inherit?
 
-`rizer-beam-diff`, `rizer-spec-diff`, `rizer-appup`, `rizer-relup`,
+`rizer-beam-diff`, `rizer-appup`, `rizer-relup`,
 and `rizer-release` all ship without a dedicated differential
 oracle. `rizer-spec` ships one. What's the principle?
 
@@ -167,8 +167,9 @@ underlying field shapes, just a strict-subset enum on top.
 
 Future consolidation (splitting `rizer-appup::Instruction` into
 `HighLevel` + `LowLevel` + a sum type) is tracked in plan.md
-*Open questions*; it earns its place when `rizer-hcr-safety`
-confirms which representation consumers prefer.
+*Open questions*; it earns its place when a downstream consumer
+(e.g. rizer-hcr-safety in rizer-tools) confirms which
+representation consumers prefer.
 
 ## Why is `rizer-release` sans-io despite `flate2` and `tar` deps?
 
@@ -1386,8 +1387,8 @@ emptiness checks consistently. Adopting "loose" semantics in the
 lattice would break the algebraic laws the proptest campaign verifies
 (reflexivity, distributivity, etc.).
 
-Consumers that need OTP-spec-author intent (e.g. a future
-`rizer-spec-diff` deciding whether one spec is "compatible with" /
+Consumers that need OTP-spec-author intent (e.g. a signature-diff
+analyzer deciding whether one spec is "compatible with" /
 "weaker than" another) should implement that comparison ON TOP of the
 lattice primitives:
 
@@ -1427,8 +1428,9 @@ loud and is the right call for any user-supplied config.
 The same attribute is NOT applied to the `#[cfg_attr(feature =
 "serde", derive(...))]` data-model derives across `rizer-symbols`,
 `rizer-etf`, `rizer-crashdump`, `rizer-trace-events`, `rizer-eprof`,
-`rizer-cprof`, `rizer-cover`, `rizer-msacc`, `rizer-crashdump-diff`,
-`rizer-crashdump-resolver`, and others, for two reasons:
+`rizer-cprof`, `rizer-cover`, `rizer-msacc`,
+`rizer-crashdump-diff` (in rizer-tools),
+`rizer-crashdump-resolver` (in rizer-tools), and others, for two reasons:
 
 1. **Zero current production deserializers.** A workspace grep for
    `serde_json::from_*` / `toml::from_*` / `serde::Deserializer` use

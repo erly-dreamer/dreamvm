@@ -27,8 +27,8 @@ All crates in the workspace use the `rizer-` prefix:
 - `rizer-symbols`, `rizer-etf`, `rizer-beam-format`,
   `rizer-source`, `rizer-project`.
 - `rizer-epmd`, `rizer-erldist`, `rizer-rpc`.
-- `rizer-types`, `rizer-callgraph`, etc.
-- `rizer-hcr-safety`, `rizer-observer`, etc. for applications.
+- `rizer-types`, `rizer-childspec`, etc.
+- `rizer-rollout`, etc. for applications.
 - Salsa adapters use `rizer-<base>-salsa`.
 - Runtime adapters use `rizer-<base>-<runtime>` (e.g.
   `rizer-erldist-blocking`).

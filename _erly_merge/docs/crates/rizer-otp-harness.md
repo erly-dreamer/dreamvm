@@ -598,8 +598,7 @@ each, with `cite` pointing at the implementation.
   (`oracle::shared::mise_exec` / `otp_release_for`) already
   cover the regenerate-fixtures workflow; live multi-OTP
   realotp testing is a separate axis and lands when a
-  consumer needs it (e.g. `rizer-crashdump-diff`'s
-  cross-OTP-version diff currently uses static fixtures).
+  consumer needs it.
 - **Workload helpers.** `OtpNodeSpec::workload(Workload::SeqLoop)`
   for canned eval scripts, instead of the free-form `eval`
   string. *Engineering reason:* only `rizer-trace-blocking`
