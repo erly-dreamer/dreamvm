@@ -126,12 +126,17 @@ fn layer_map() -> HashMap<&'static str, u32> {
         // Layer 5: subsystems built on dreamvm-term.
         ("dreamvm-atom-table", 5),
         ("dreamvm-error", 5),
-        // Layer 6: IR + BIF surface.
+        ("dreamvm-mailbox", 5),
+        ("dreamvm-resources", 5),
+        // Layer 6: IR + BIF surface; v0.2 process model + GC.
         ("dreamvm-ir", 6),
         ("dreamvm-bif-erlang", 6),
-        // Layer 7: interpreter + top-level library facade.
+        ("dreamvm-gc", 6),
+        ("dreamvm-process", 6),
+        // Layer 7: interpreter + top-level library facade; v0.2 scheduler.
         ("dreamvm-interp", 7),
         ("dreamvm", 7),
+        ("dreamvm-sched", 7),
         // Layer 8: CLI binary.
         ("dreamvm-cli", 8),
     ];
@@ -148,11 +153,18 @@ fn cmd_check_layers() -> Result<(), String> {
     // Build-time and test-only crates are exempt from layer enforcement.
     // `xtask` is the build-time runner; `dreamvm-test-harness` and
     // `dreamvm-test-fixtures` are test infrastructure consumed only as
-    // [dev-dependencies] of the runtime crates.
-    let excluded: HashSet<&str> = ["xtask", "dreamvm-test-harness", "dreamvm-test-fixtures"]
-        .iter()
-        .copied()
-        .collect();
+    // [dev-dependencies] of the runtime crates. `dreamvm-bif-macro` is a
+    // proc-macro crate (compile-time tooling); it sits outside the runtime
+    // layer graph per ADR 0001.
+    let excluded: HashSet<&str> = [
+        "xtask",
+        "dreamvm-test-harness",
+        "dreamvm-test-fixtures",
+        "dreamvm-bif-macro",
+    ]
+    .iter()
+    .copied()
+    .collect();
 
     let workspace_names: HashSet<String> = metadata
         .workspace_packages()

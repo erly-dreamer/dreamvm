@@ -16,6 +16,12 @@ members = [
     "crates/dreamvm-cli",
     "crates/dreamvm-test-harness",
     "crates/dreamvm-test-fixtures",
+    "crates/dreamvm-bif-macro",
+    "crates/dreamvm-mailbox",
+    "crates/dreamvm-resources",
+    "crates/dreamvm-gc",
+    "crates/dreamvm-process",
+    "crates/dreamvm-sched",
     # All crates -- runtime, binary, test infra, and build-time tooling --
     # live in `crates/` and are added here as they come online. Each
     # runtime crate must also appear in the xtask layer map; build-time
@@ -49,3 +55,9 @@ toml = "0.8"
 clap = { version = "4", features = ["derive"] }
 assert_cmd = "2"
 predicates = "3"
+# Proc-macro dependencies (dreamvm-bif-macro).
+syn = { version = "2", features = ["full", "extra-traits"] }
+quote = "1"
+proc-macro2 = "1"
+inventory = "0.3"
+trybuild = "1"
